@@ -129,16 +129,16 @@ func (h Holder) String() string {
 }
 
 // ReadLSN returns the LSN of the last committed entry of j, after j confirmed
-// with a quorum that the node is the leader. It fails with the error of ctx
-// when ctx ends first, and with LEADER_UNAVAILABLE when j cannot confirm the
-// leadership.
+// with a quorum that the node is the leader. It fails with the cancellation
+// cause of ctx when ctx ends first and err matches ctx.Err(), and with
+// LEADER_UNAVAILABLE when j cannot confirm the leadership.
 func ReadLSN(ctx context.Context, j Journal) (logentry.LSN, error) {
 	lsn, err := j.ReadLSN(ctx)
 	switch {
 	case err == nil:
 		return lsn, nil
 	case ctx.Err() != nil && errors.Is(err, ctx.Err()):
-		return 0, err
+		return 0, context.Cause(ctx)
 	}
 	return 0, dberr.New(reasons.LeaderUnavailable, "the node could not confirm with a quorum that it is the leader, so it reads no state that can miss a commit")
 }

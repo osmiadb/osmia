@@ -55,7 +55,7 @@ func OpenShardSnapshot(ctx context.Context, sh Shard) (*ShardSnap, error) {
 // Open constructs a synthetic MultiView from pre-opened shard snapshots owned
 // by the returned MultiView until Close.
 func Open(ctx context.Context, cfg OpenConfig) *MultiView {
-	qctx, qcancel := context.WithCancel(ctx)
+	qctx, qcancel := context.WithCancelCause(ctx)
 	byID := map[ids.ShardID]*shardSnap{}
 	var all []*shardSnap
 	if cfg.Meta != nil {

@@ -117,7 +117,7 @@ func TestMultiViewCloseReleasesRootAndShardRegistryEntries(t *testing.T) {
 	rootEntry := rootReg.Track(1, t0, m0, snapshots.HolderQuery, func(error) {})
 	subEntry := subReg.Track(2, t0, m0, snapshots.HolderQuery, func(error) {})
 	v := &trackedCloseView{}
-	ctx, cancel := context.WithCancel(t.Context())
+	ctx, cancel := context.WithCancelCause(t.Context())
 	mv := &MultiView{
 		ctx:          ctx,
 		cancel:       cancel,
@@ -135,8 +135,8 @@ func TestMultiViewCloseReleasesRootAndShardRegistryEntries(t *testing.T) {
 	if rootReg.Len() != 0 || subReg.Len() != 0 {
 		t.Fatalf("after Close: root=%d sub=%d, want 0, 0", rootReg.Len(), subReg.Len())
 	}
-	if !v.closed || !errors.Is(ctx.Err(), context.Canceled) {
-		t.Fatalf("after Close: viewClosed=%t ctxErr=%v, want true, Canceled", v.closed, ctx.Err())
+	if !v.closed || !errors.Is(ctx.Err(), context.Canceled) || !errors.Is(context.Cause(ctx), errQueryEnded) {
+		t.Fatalf("after Close: viewClosed=%t ctxErr=%v cause=%v, want true, Canceled, errQueryEnded", v.closed, ctx.Err(), context.Cause(ctx))
 	}
 }
 

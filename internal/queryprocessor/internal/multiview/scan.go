@@ -8,6 +8,8 @@ import (
 	"sync"
 
 	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -86,12 +88,15 @@ func (mv *MultiView) scanSingleReverseWith(sn *shardSnap, lower, upper []byte, f
 func scanReverseChunkFromSnap(ctx context.Context, sn *shardSnap, lower, upper []byte, getScanner func(*shardSnap) (scanner, error)) (chunk, error) {
 	var c chunk
 	err := sn.read(func(snapshots.View) error {
-		if err := ctx.Err(); err != nil {
-			return err
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
 		}
 		sc, err := getScanner(sn)
 		if err != nil {
 			return err
+		}
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
 		}
 		cs := chunkedScanner{Mode: scanReverse}
 		c, err = cs.Finish(sc.ScanReverse(lower, upper, cs.Visitor(ctx)))
@@ -133,12 +138,15 @@ func scanChunkFromSnap(ctx context.Context, sn *shardSnap, lower, upper []byte, 
 		mode = scanForwardDeferLarge
 	}
 	err := sn.read(func(snapshots.View) error {
-		if err := ctx.Err(); err != nil {
-			return err
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
 		}
 		sc, err := getScanner(sn)
 		if err != nil {
 			return err
+		}
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
 		}
 		cs := chunkedScanner{Mode: mode}
 		c, err = cs.Finish(sc.Scan(lower, upper, cs.Visitor(ctx)))
@@ -207,6 +215,23 @@ func siftDown(h []*shardStream, i int) {
 	}
 }
 
+func isFatalStorageErr(err error) bool {
+	return errors.Is(err, diskerr.ErrDataCorrupted) ||
+		errors.Is(err, diskerr.ErrWriteFailed) ||
+		errors.Is(err, diskerr.ErrDefect) ||
+		errors.Is(err, vfs.ErrStalled)
+}
+
+func (mv *MultiView) checkUnlessFatal(err error) error {
+	if isFatalStorageErr(err) {
+		return err
+	}
+	if aerr := mv.acct.Check(); aerr != nil {
+		return aerr
+	}
+	return err
+}
+
 func (mv *MultiView) scanMerged(shards []*shardSnap, lower, upper []byte, fn func(key, value []byte) error, getScanner func(*shardSnap) (scanner, error)) error {
 	if len(shards) == 0 {
 		return nil
@@ -215,30 +240,56 @@ func (mv *MultiView) scanMerged(shards []*shardSnap, lower, upper []byte, fn fun
 		return mv.scanSingleWith(shards[0], lower, upper, fn, getScanner)
 	}
 
-	scanCtx, cancelScan := context.WithCancel(mv.ctx)
-	defer cancelScan()
+	scanCtx, cancelScan := context.WithCancelCause(mv.ctx)
+	defer cancelScan(nil)
 
 	initChunks := make([]chunk, len(shards))
 	background.ForkJoin(len(shards), func(i int) {
 		c, err := scanChunkFromSnap(scanCtx, shards[i], lower, upper, true, getScanner)
 		if err != nil {
 			c.Err = err
-			cancelScan()
+			cancelScan(err)
 		}
 		initChunks[i] = c
 	})
 
+	var fatalErr, firstErr, cancelErr error
+	for _, c := range initChunks {
+		if c.Err == nil {
+			continue
+		}
+		if isFatalStorageErr(c.Err) {
+			if fatalErr == nil {
+				fatalErr = c.Err
+			}
+			continue
+		}
+		if errors.Is(c.Err, context.Canceled) && mv.ctx.Err() == nil {
+			if cancelErr == nil {
+				cancelErr = c.Err
+			}
+			continue
+		}
+		if firstErr == nil {
+			firstErr = c.Err
+		}
+	}
+	if fatalErr != nil {
+		return fatalErr
+	}
+	initErr := firstErr
+	if initErr == nil {
+		initErr = cancelErr
+	}
+	if initErr != nil {
+		return mv.checkUnlessFatal(initErr)
+	}
+	if err := mv.acct.Check(); err != nil {
+		return err
+	}
+
 	heap := make([]*shardStream, 0, len(shards))
 	for i, c := range initChunks {
-		if err := mv.acct.Check(); err != nil {
-			return err
-		}
-		if c.Err != nil {
-			if aerr := mv.acct.Check(); aerr != nil {
-				return aerr
-			}
-			return c.Err
-		}
 		if len(c.Ends) == 0 {
 			continue
 		}
@@ -262,10 +313,7 @@ func (mv *MultiView) scanMerged(shards []*shardSnap, lower, upper []byte, fn fun
 				val, found, gerr = v.Get(key)
 				return gerr
 			}); err != nil {
-				if aerr := mv.acct.Check(); aerr != nil {
-					return aerr
-				}
-				return err
+				return mv.checkUnlessFatal(err)
 			}
 			if !found {
 				return fmt.Errorf("merged scan key disappeared from snapshot of shard %q", top.sn.id)
@@ -274,17 +322,11 @@ func (mv *MultiView) scanMerged(shards []*shardSnap, lower, upper []byte, fn fun
 			val = top.value()
 		}
 		if err := fn(key, val); err != nil {
-			if aerr := mv.acct.Check(); aerr != nil {
-				return aerr
-			}
-			return err
+			return mv.checkUnlessFatal(err)
 		}
 		ok, err := top.advance(scanCtx, upper, getScanner)
 		if err != nil {
-			if aerr := mv.acct.Check(); aerr != nil {
-				return aerr
-			}
-			return err
+			return mv.checkUnlessFatal(err)
 		}
 		if ok {
 			siftDown(heap, 0)
@@ -553,7 +595,10 @@ func openTempShardSnapshot(ctx context.Context, sh Shard) (*shardSnap, error) {
 	select {
 	case <-sh.Storage().Wait(lsn):
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, context.Cause(ctx)
+	}
+	if ctx.Err() != nil {
+		return nil, context.Cause(ctx)
 	}
 	if _, err := sh.Storage().Applied(); err != nil {
 		return nil, snapshots.StateStopped()

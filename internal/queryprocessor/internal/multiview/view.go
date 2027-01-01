@@ -203,7 +203,11 @@ func openShardSnapshot(ctx context.Context, sh Shard, minLSN logentry.LSN) (*sha
 	case <-sh.Storage().Wait(target):
 	case <-ctx.Done():
 		release()
-		return nil, ctx.Err()
+		return nil, context.Cause(ctx)
+	}
+	if ctx.Err() != nil {
+		release()
+		return nil, context.Cause(ctx)
 	}
 	if _, err := sh.Storage().Applied(); err != nil {
 		release()
@@ -231,7 +235,7 @@ func openShardSnapshot(ctx context.Context, sh Shard, minLSN logentry.LSN) (*sha
 type MultiView struct {
 	router Router
 	ctx    context.Context
-	cancel context.CancelFunc
+	cancel context.CancelCauseFunc
 
 	meta       *shardSnap
 	global     *shardSnap
@@ -264,7 +268,7 @@ func (mv *MultiView) Close() error {
 	if mv.acct != nil {
 		mv.acct.ReleaseTurn()
 	}
-	mv.cancel()
+	mv.cancel(errQueryEnded)
 	if mv.snapEntry != nil {
 		mv.snapshots.Release(mv.snapEntry)
 	}
@@ -374,7 +378,7 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 			metaSnap.CloseView(errQueryEnded)
 		}
 
-		qctx, qcancel := context.WithCancel(ctx)
+		qctx, qcancel := context.WithCancelCause(ctx)
 		mv := &MultiView{
 			router:    deps.Router,
 			ctx:       qctx,
@@ -394,7 +398,7 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 		bindTx := &MetaBindView{mv: mv, globalIsMeta: deps.Router.Global().ID() == metaSnap.id}
 		ps, err := deps.Prepare(bindTx)
 		if err != nil {
-			qcancel()
+			qcancel(errQueryEnded)
 			releaseMeta()
 			return exec.PageTokens{}, err
 		}
@@ -402,7 +406,7 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 			if bindTx.globalIsMeta {
 				minMetaLSN = max(minMetaLSN, bindTx.minGlobalLSN)
 			}
-			qcancel()
+			qcancel(errQueryEnded)
 			releaseMeta()
 			continue
 		}
@@ -421,7 +425,7 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 			if needs.dataShards {
 				sh, serr := deps.Router.ShardForTenant(tn.TypeID(), id)
 				if serr != nil {
-					qcancel()
+					qcancel(errQueryEnded)
 					releaseMeta()
 					return exec.PageTokens{}, serr
 				}
@@ -471,7 +475,7 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 				shardIDs = []ids.ShardID{shardmap.MetaID}
 			}
 			if err := deps.Router.CatchUpCatalog(ctx, minVer, shardIDs...); err != nil {
-				qcancel()
+				qcancel(errQueryEnded)
 				releaseMeta()
 				return exec.PageTokens{}, err
 			}
@@ -487,7 +491,7 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 			opened, err = openShardsParallel(ctx, targetShards, deps.Router.Global().ID(), minGlobalLSN)
 		}
 		if err != nil {
-			qcancel()
+			qcancel(errQueryEnded)
 			releaseMeta()
 			if errors.Is(err, errCatalogAdvanced) {
 				continue
@@ -507,7 +511,7 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 					snap.CloseView(errQueryEnded)
 				}
 			}
-			qcancel()
+			qcancel(errQueryEnded)
 			releaseMeta()
 			continue
 		}
@@ -624,8 +628,8 @@ func openTenantShards(ctx context.Context, shards []Shard) ([]*shardSnap, error)
 }
 
 func openShardsParallel(ctx context.Context, shards []Shard, minShardID ids.ShardID, minShardLSN logentry.LSN) ([]*shardSnap, error) {
-	openCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	openCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 
 	snaps := make([]*shardSnap, len(shards))
 	errs := make([]error, len(shards))
@@ -637,7 +641,7 @@ func openShardsParallel(ctx context.Context, shards []Shard, minShardID ids.Shar
 		sn, err := openShardSnapshot(openCtx, shards[i], minLSN)
 		if err != nil {
 			errs[i] = err
-			cancel()
+			cancel(err)
 			return
 		}
 		snaps[i] = sn
@@ -736,13 +740,14 @@ func (mv *MultiView) expire(err error) {
 	if mv.expiredErr == nil {
 		mv.expiredErr = err
 	}
+	cause := mv.expiredErr
 	mv.expMu.Unlock()
-	mv.cancel()
+	mv.cancel(cause)
 	for _, sn := range mv.all {
 		if !sn.mu.TryLock() {
 			continue
 		}
-		sn.closeLocked(err)
+		sn.closeLocked(cause)
 		sn.mu.Unlock()
 	}
 }

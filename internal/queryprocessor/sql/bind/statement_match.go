@@ -36,7 +36,6 @@ type StatementCases[R any] struct {
 	InsertDeadLetters func(*InsertDeadLetters) R
 	Redrive           func(*Redrive) R
 	DeleteDeadLetters func(*DeleteDeadLetters) R
-	SeekConsumer      func(*SeekConsumer) R
 	CreateConsumer    func(*CreateConsumer) R
 	AlterConsumer     func(*AlterConsumer) R
 	DropConsumer      func(*DropConsumer) R
@@ -103,7 +102,6 @@ type streamQueueVisitor interface {
 	insertDeadLetters(*InsertDeadLetters)
 	redrive(*Redrive)
 	deleteDeadLetters(*DeleteDeadLetters)
-	seekConsumer(*SeekConsumer)
 	createConsumer(*CreateConsumer)
 	alterConsumer(*AlterConsumer)
 	dropConsumer(*DropConsumer)
@@ -184,7 +182,6 @@ func (m streamQueueMatcher[R]) redrive(s *Redrive) { *m.out = m.cases.Redrive(s)
 func (m streamQueueMatcher[R]) deleteDeadLetters(s *DeleteDeadLetters) {
 	*m.out = m.cases.DeleteDeadLetters(s)
 }
-func (m streamQueueMatcher[R]) seekConsumer(s *SeekConsumer)     { *m.out = m.cases.SeekConsumer(s) }
 func (m streamQueueMatcher[R]) createConsumer(s *CreateConsumer) { *m.out = m.cases.CreateConsumer(s) }
 func (m streamQueueMatcher[R]) alterConsumer(s *AlterConsumer)   { *m.out = m.cases.AlterConsumer(s) }
 func (m streamQueueMatcher[R]) dropConsumer(s *DropConsumer)     { *m.out = m.cases.DropConsumer(s) }

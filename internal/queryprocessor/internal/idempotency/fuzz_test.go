@@ -42,7 +42,7 @@ func FuzzDecodeIdempotencyRecord(f *testing.F) {
 		ObjectPrivilege(PrivTargetTable, authz.PrivSelect, 1, 3),
 		ObjectPrivilege(PrivTargetStream, authz.PrivEmit, 1, 4),
 		ObjectPrivilege(PrivTargetQueue, authz.PrivConsume, 1, 5),
-		ObjectPrivilege(PrivTargetConsumer, authz.PrivSeek, 1, 6),
+		ObjectPrivilege(PrivTargetConsumer, authz.PrivRedrive, 1, 6),
 		ObjectPrivilege(PrivTargetSchedule, authz.PrivTrigger, 1, 7),
 		SystemViewPrivilege(systemviews.Tables),
 	}, "resp"))

@@ -51,7 +51,7 @@ func controlled(t *testing.T, cl *client, sql string, changed bool) {
 // time of the PAUSE, which system.consumer_stats and system.queue_stats
 // show, and osmia_delivery_paused with 1. A PAUSE of a paused object and a
 // RESUME of an active one succeed with changed false, and keep paused_at.
-// ALTER and SEEK CONSUMER keep the pause. RESUME makes the object ACTIVE
+// ALTER keeps the pause. RESUME makes the object ACTIVE
 // with no paused_at, and DROP takes its series of osmia_delivery_paused
 // away.
 func TestConsumerPauseChangesTheStateOfConsumersAndQueues(t *testing.T) {
@@ -59,7 +59,7 @@ func TestConsumerPauseChangesTheStateOfConsumersAndQueues(t *testing.T) {
 	runScenario(t, scenario{
 		entry:  AllEntryPoints(),
 		config: AllConfigs(),
-		send:   EachSendMode(),
+		send:   BatchOnly("PAUSE, RESUME, ALTER, and system view reads do not open a Transaction stream"),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -91,9 +91,6 @@ func TestConsumerPauseChangesTheStateOfConsumersAndQueues(t *testing.T) {
 				controlled(t, cl, "PAUSE "+o.kind+" "+o.name, false)
 				alter := "ALTER " + o.kind + " " + o.name + " SET max_deliver = 7"
 				cl.execDDL(t, sqlStep(alter))
-				if o.kind == "CONSUMER" {
-					cl.batchIn(t, "", sqlStep("SEEK CONSUMER "+o.name+" TO LATEST"))
-				}
 				if state, pausedAt := pauseState(t, cl, o); state != "PAUSED" || !proto.Equal(pausedAt, at) {
 					t.Errorf("after a second PAUSE and %s, %s is %s at %v, want PAUSED at %v", alter, o.name, state, pausedAt, at)
 				}

@@ -796,7 +796,7 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 	case *syntax.Settle:
 		b.completed.recordSettle(b, s)
 		return nil, nil
-	case *syntax.Redrive, *syntax.SeekConsumer:
+	case *syntax.Redrive:
 		// The checks of the Consumers compare the moves of the events of the
 		// entry with these statements (consumercheck).
 		return nil, nil

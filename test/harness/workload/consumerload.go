@@ -52,21 +52,14 @@ import (
 //     cw.term, which the workers of c_fan TERM, so that the DLQ of the tenant
 //     holds enough events for the REDRIVE near the limit of the writes of a
 //     transaction (consumerworker.go),
-//   - seekOps SEEKs of c_fan, each with the delete of the effects of c_fan
-//     of its tenant in the same transaction, as a projection is rebuilt:
-//     TO EARLIEST, TO LATEST, TO TIMESTAMP a few milliseconds before NOW(),
-//     or TO SEQ a small number,
 //   - redriveOps REDRIVEs of c_fan, c_work, ev_q, or ev_gq, some with a
 //     WHERE on the type or the reason of the events and some with a LIMIT,
-//   - an INSERT INTO dead_letters() of an event into the DLQ of c_idle, a
-//     REDRIVE of it, which puts it out of the Stream, and a SEEK of c_idle,
-//     which keeps it (idleKeepOps),
+//   - an INSERT INTO dead_letters() of an event into the DLQ of c_idle and a
+//     REDRIVE of it, which puts it out of the Stream (idleKeepOps),
 //   - dlqDeleteOps deletes from the DLQ of c_fan of the tenant of the burst,
-//     some with a LIMIT, after the burst in its worker, each followed by a
-//     SEEK TO EARLIEST or TO SEQ 1 of c_fan of the tenant, which gives the
-//     events that the delete took again.
+//     some with a LIMIT, after the burst in its worker.
 //
-// The SEEKs, the REDRIVEs, and the deletes from a DLQ go after the first
+// The REDRIVEs and the deletes from a DLQ go after the first
 // third of the requests of their workers, when the DLQs hold events.
 //
 // The workers of the Consumers (consumerworker.go) attach to the Consumers
@@ -128,9 +121,8 @@ var consumerTypes = []string{CwJobType, CwJobType, cwPaidType, CwNakType, CwTerm
 // events of one ordering key of each tenant, and bigEvents the number of the
 // events of almost 1 MiB, of bigPayload bytes each, which pass the
 // dead_letter_max_bytes_per_tenant of c_fan together. termBurst is the
-// number of the events of cw.term of the burst, and seekOps, redriveOps,
-// and dlqDeleteOps the numbers of the SEEKs to a random place, the
-// REDRIVEs, and the deletes from a DLQ of a load.
+// number of the events of cw.term of the burst, and redriveOps
+// and dlqDeleteOps the numbers of the REDRIVEs and the deletes from a DLQ of a load.
 const (
 	consumerOpOneIn       = 32
 	consumerTruncateOneIn = 25
@@ -138,7 +130,6 @@ const (
 	BigEvents             = 2
 	BigPayload            = 530 << 10
 	termBurst             = 8
-	seekOps               = 2
 	redriveOps            = 2
 	dlqDeleteOps          = 1
 )
@@ -353,14 +344,13 @@ func (p *Planner) DLQInsertStep(rng *rand.Rand, target string, n int) history.St
 }
 
 // idleKeepOps returns the batches of the tenant tn that put an event in the
-// DLQ of c_idle with INSERT INTO dead_letters(), move it back with a
+// DLQ of c_idle with INSERT INTO dead_letters() and move it back with a
 // REDRIVE, which puts it out of the Stream, as no worker takes the events
-// of c_idle, and SEEK c_idle for the tenant, which keeps the event.
+// of c_idle.
 func (p *Planner) idleKeepOps(rng *rand.Rand, tn string) []TxOp {
 	ins := ExecuteTxOp(tn, p.MarkedIn(tn, []history.Step{p.DLQInsertStep(rng, CwIdleName, 1)})...)
 	redrive := ExecuteTxOp(tn, p.MarkedIn(tn, []history.Step{{SQL: "REDRIVE FROM dead_letters(" + CwIdleName + ") WHERE type = '" + CwJobType + "'"}})...)
-	seek := ExecuteTxOp(tn, p.MarkedIn(tn, []history.Step{{SQL: "SEEK CONSUMER " + CwIdleName + " TO LATEST"}})...)
-	return []TxOp{ins, redrive, seek}
+	return []TxOp{ins, redrive}
 }
 
 // FloodTenant returns the flood tenant on the shard of tenants[0] under
@@ -466,9 +456,6 @@ func (p *Planner) AddConsumerOps(rng *rand.Rand, l *TxLoad) {
 	burstTenant := p.Tenants[rng.IntN(len(p.Tenants))]
 	burst.Ops = slices.Insert(burst.Ops, burstAt, p.EventsOf(burstTenant, CwFanStream, CwTermType, termBurst, 8, ""))
 	var dlqOps []TxOp
-	for range seekOps {
-		dlqOps = append(dlqOps, p.seekOp(rng))
-	}
 	for range redriveOps {
 		dlqOps = append(dlqOps, p.redriveOp(rng))
 	}
@@ -482,48 +469,13 @@ func (p *Planner) AddConsumerOps(rng *rand.Rand, l *TxLoad) {
 		rest := len(burst.Ops) - burstAt - 1
 		at := burstAt + 1 + rest/2 + rng.IntN(rest-rest/2+1)
 		burst.Ops = slices.Insert(burst.Ops, at, p.dlqDeleteOp(rng, burstTenant))
-		target := "EARLIEST"
-		if rng.IntN(2) == 0 {
-			target = "SEQ 1"
-		}
-		burst.Ops = slices.Insert(burst.Ops, at+1+rng.IntN(len(burst.Ops)-at), p.SeekOpTo(burstTenant, target))
 	}
 }
 
-// dlqTenant returns the tenant of a SEEK, a REDRIVE, or a delete from a DLQ
-// of the load, with the random numbers of rng: a tenant of the load.
+// dlqTenant returns the tenant of a REDRIVE or a delete from a DLQ of the
+// load, with the random numbers of rng: a tenant of the load.
 func (p *Planner) dlqTenant(rng *rand.Rand) string {
 	return p.Tenants[rng.IntN(len(p.Tenants))]
-}
-
-// seekOp returns a batch that deletes the effects of c_fan of its tenant,
-// and SEEKs c_fan for the tenant, with the random numbers of rng.
-func (p *Planner) seekOp(rng *rand.Rand) TxOp {
-	var target string
-	switch k := rng.IntN(8); {
-	case k < 3:
-		target = "EARLIEST"
-	case k < 4:
-		target = "LATEST"
-	case k < 6:
-		target = fmt.Sprintf("TIMESTAMP NOW() - %dms", 5+rng.IntN(60))
-	default:
-		target = fmt.Sprintf("SEQ %d", 1+rng.IntN(3))
-	}
-	return p.SeekOpTo(p.dlqTenant(rng), target)
-}
-
-// SeekOpTo returns a batch of the tenant tn that deletes the effects of
-// c_fan of the tenant, and SEEKs c_fan TO target.
-func (p *Planner) SeekOpTo(tn, target string) TxOp {
-	table := CwTable
-	if tn != "" {
-		table = CwTenantTable
-	}
-	from, to := effectKeySpan(CwFanName)
-	reset := history.Step{SQL: "DELETE FROM " + table + " WHERE k >= $p1 AND k < $p2", Params: []history.Value{history.StringValue(from), history.StringValue(to)}}
-	seek := history.Step{SQL: "SEEK CONSUMER " + CwFanName + " TO " + target}
-	return ExecuteTxOp(tn, p.MarkedIn(tn, []history.Step{reset, seek})...)
 }
 
 // redriveOp returns a batch that REDRIVEs c_fan, or c_work in about one in
@@ -605,12 +557,6 @@ func ConsumerFinalReads(tenants []string) []TxOp {
 // Consumers.
 func IsConsumerStreamName(name string) bool {
 	return slices.ContainsFunc(ConsumerStreams, func(s StreamSpec) bool { return s.Name == name })
-}
-
-// effectKeySpan returns the range of the keys of the rows of the effects of
-// the Consumer consumer: from from up to to.
-func effectKeySpan(consumer string) (from, to string) {
-	return consumer + "/", consumer + "0"
 }
 
 // pauseStatsOp returns the Query of the state and of paused_at of the

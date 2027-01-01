@@ -455,7 +455,6 @@ func TestLinkTraversalUnprunedCTEsAndStartJob(t *testing.T) {
 		{"FENCE TENANT", authz.PrivFence, authz.PrivAnyTenant, authz.TenantTypeTarget(typestest.TenantTypeID), Request{Scope: ScopeOf(tn)}},
 		{"PURGE TENANT", authz.PrivPurge, authz.PrivAnyTenant, authz.TenantTypeTarget(typestest.TenantTypeID), Request{Scope: ScopeOf(tn)}},
 		{"TRIGGER SCHEDULE public.sched", authz.PrivTrigger, authz.PrivConsume, authz.ScheduleTarget(pub, vn(t, "schedule", "sched")), Request{}},
-		{"SEEK CONSUMER other.c1 TO EARLIEST", authz.PrivSeek, authz.PrivConsume, authz.ConsumerTarget(oth, vn(t, "consumer", "c1")), Request{}},
 	} {
 		b, err := bindPriv(t, pc, tc.sql, tc.req)
 		if err != nil {

@@ -127,8 +127,6 @@ const (
 	StreamReadSkipsChecksums                  = "stream_read_skips_checksums"
 	SyncFromDiffSkipsDroppedSpans             = "sync_from_diff_skips_dropped_spans"
 	ConsumerColdStartIgnoresInflight          = "consumer_cold_start_ignores_inflight"
-	SeekAcceptsStaleReceipt                   = "seek_accepts_stale_receipt"
-	SeekRequeuesDlqEvents                     = "seek_requeues_dlq_events"
 	RedriveKeepsRedriveCount                  = "redrive_keeps_redrive_count"
 	ConsumerDeliversWhilePaused               = "consumer_delivers_while_paused"
 	ScheduleFiresBeforeScheduledAt            = "schedule_fires_before_scheduled_at"

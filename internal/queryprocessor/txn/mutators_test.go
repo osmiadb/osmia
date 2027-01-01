@@ -118,7 +118,7 @@ func TestEveryTxMutatorReturnsTxTooLargeImmediately(t *testing.T) {
 			return tx.Cancel(receipt, target)
 		}},
 		{"Settle", func(_ *testing.T, tx *Tx) error {
-			return tx.Settle(commitrequest.ConsumerSettle{Stream: 3, Consumer: 9, Tenant: kt, EventID: [16]byte{1}, SeekEpoch: 1, Token: 1, Action: commitrequest.SettleAck})
+			return tx.Settle(commitrequest.ConsumerSettle{Stream: 3, Consumer: 9, Tenant: kt, EventID: [16]byte{1}, Token: 1, Action: commitrequest.SettleAck})
 		}},
 		{"InsertDeadLetter", func(_ *testing.T, tx *Tx) error {
 			_, err := tx.InsertDeadLetter(owner, commitrequest.ConsumerInsertDLQ{Stream: 3, Consumer: 9, Event: logentry.StreamEvent{HasTenant: true, TenantTypeID: typestest.TenantTypeID, Tenant: "acme"}})
@@ -130,9 +130,6 @@ func TestEveryTxMutatorReturnsTxTooLargeImmediately(t *testing.T) {
 				t.Fatalf("TakeDeadLetters: %v", err)
 			}
 			return take.Take(commitrequest.DeadLetter{EventID: [16]byte{1}})
-		}},
-		{"Seek", func(_ *testing.T, tx *Tx) error {
-			return tx.Seek(commitrequest.ConsumerSeek{Stream: 3, Consumer: 9, Tenant: kt, To: commitrequest.SeekSeq, Seq: 1}, "public.c", qualifiedIdent("public.c"))
 		}},
 	}
 

@@ -571,7 +571,6 @@ func (*streamOpStatsVisitor) VisitConsumerRedrive(commitrequest.ConsumerRedrive)
 func (*streamOpStatsVisitor) VisitConsumerDeleteDLQ(commitrequest.ConsumerDeleteDLQ) error {
 	return nil
 }
-func (*streamOpStatsVisitor) VisitConsumerSeek(commitrequest.ConsumerSeek) error { return nil }
 func (*streamOpStatsVisitor) VisitConsumerInsertDLQ(commitrequest.ConsumerInsertDLQ) error {
 	return nil
 }

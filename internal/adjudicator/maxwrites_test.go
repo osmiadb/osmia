@@ -2,9 +2,7 @@ package adjudicator
 
 import (
 	"bytes"
-	"fmt"
 	"math"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -70,7 +68,7 @@ func settleOf(t *testing.T, c Consumer, d commitrequest.Delivery, action commitr
 		t.Fatal(err)
 	}
 	return commitrequest.ConsumerSettle{
-		Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(),
+		Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, Token: r.Token.Raw(),
 		Action: action, Delay: delayWhen(action == commitrequest.SettleNak, 0), Reason: reasonWhen(reason), LatestMicros: latestMicros,
 	}
 }
@@ -133,57 +131,6 @@ func TestTheEntryOfASettlementOfARedrivenEventWritesAtMostItsBound(t *testing.T)
 	}
 }
 
-// The entry of a SEEK writes at most what MaxWrites counts for it, with the
-// largest events and the longest tenant ID: a SEEK that gives
-// commitrequest.MaxSeekEvents events and starts a backfill, forgets the
-// events in process and the events that came back from the DLQ, and moves
-// the lowest held position to the DLQ; and a SEEK that ends the backfill of
-// the SEEK before it. The REDRIVE and the deletion of the events of the DLQ
-// ahead of the cursor of the backfill write the keys of the events that the
-// backfill skips within their bounds.
-func TestTheEntryOfASeekWritesAtMostItsBound(t *testing.T) {
-	useSmallThresholds(t)
-	c := testConsumer(10, 1)
-	c.Start, c.MaxInflightPerTenant, c.MaxInflight = ConsumerStartEarliest, 5000, 5000
-	e := newConsumerEnv(newTestSet().add(c))
-	var ops []commitrequest.StreamOp
-	n := commitrequest.MaxSeekEvents() + 20
-	for i := range n {
-		key := fmt.Sprintf("%03d", i) + longKey('k')[3:]
-		ops = append(ops, e.event(1, longTenant, key))
-	}
-	e.commitMany(t, ops)
-	e.run(t, commitrequest.ConsumerBackfill{Stream: 1, Consumer: c.ID})
-	ds := e.deliverAll(t, c, 4, commitrequest.MaxDeliveredEvents)
-	if len(ds) != n {
-		t.Fatalf("got %d deliveries, want %d", len(ds), n)
-	}
-	for _, d := range append(slices.Clone(ds[:2]), ds[n-4:]...) {
-		e.mustCommit(t, settleOf(t, c, d, commitrequest.SettleTerm, longReason))
-	}
-	e.mustCommit(t, e.redriveOf(t, c, ds[0]))
-	seek := seekOf(c, longTenant, commitrequest.SeekEarliest, 0, 0)
-	checkBound(t, e, "a SEEK that starts a backfill", seek.MaxWrites, seek)
-	st := e.checkConsumer(t, c)
-	if len(st.seeking) != 1 || st.meta.ShardInProcessCount != 0 {
-		t.Fatalf("after the SEEK the counts are %+v with %d backfills, want none in process and a backfill", st.meta, len(st.seeking))
-	}
-	redrive := e.redriveOf(t, c, ds[n-1], ds[n-2])
-	checkBound(t, e, "a REDRIVE ahead of the backfill", redrive.MaxWrites, redrive)
-	del := e.deleteOf(t, c, ds[n-3])
-	checkBound(t, e, "a deletion ahead of the backfill", del.MaxWrites, del)
-	part, err := streamkey.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, longTenant))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if st := e.checkConsumer(t, c); len(st.tenants[string(part)].skips) != 3 {
-		t.Fatal("the REDRIVE and the deletion ahead of the backfill left no keys of the events that it skips")
-	}
-	latest := seekOf(c, longTenant, commitrequest.SeekLatest, 0, 0)
-	checkBound(t, e, "a SEEK that ends a backfill", latest.MaxWrites, latest)
-	e.checkConsumer(t, c)
-}
-
 // The entry of a settlement writes at most what MaxWrites counts for it,
 // on each path of its decision, with the largest events: an ACK that
 // releases an ordering key, a NAK that writes the record again with a new
@@ -212,7 +159,7 @@ func TestTheEntryOfASettlementWritesAtMostItsBound(t *testing.T) {
 			t.Fatal(err)
 		}
 		op := commitrequest.ConsumerSettle{
-			Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(),
+			Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, Token: r.Token.Raw(),
 			Action: action, Delay: delayWhen(action == commitrequest.SettleNak, 0), Reason: reasonWhen(reason), LatestMicros: latestMicros,
 		}
 		bound, err := op.MaxWrites()
@@ -298,7 +245,7 @@ func TestTheEntryOfADLQOperationWritesAtMostItsBound(t *testing.T) {
 				t.Fatal(err)
 			}
 			e.mustCommit(t, commitrequest.ConsumerSettle{
-				Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(),
+				Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, Token: r.Token.Raw(),
 				Action: commitrequest.SettleTerm, Reason: opt.Some(longReason),
 			})
 		}

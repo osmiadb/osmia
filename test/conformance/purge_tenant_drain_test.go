@@ -141,7 +141,7 @@ func TestPurgeTenantFailsInADryRunAndAtTheStatement(t *testing.T) {
 // statement, as the commit would: a TERM before it moves its event to the
 // DLQ, an EMIT VISIBLE AT a later time adds an event that is not visible
 // yet, and a PURGE TENANT FORCE before it removes what the statements
-// before the FORCE did, a SEEK too, so the EMIT after the FORCE counts.
+// before the FORCE did, so the EMIT after the FORCE counts.
 func TestPurgeTenantInADryRunCountsTheStatementsBeforeIt(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -161,8 +161,6 @@ func TestPurgeTenantInADryRunCountsTheStatementsBeforeIt(t *testing.T) {
 			dryRun("a dry run of an EMIT VISIBLE AT a later time and PURGE TENANT", "scheduled", 1, later)
 			dryRun("a dry run of an EMIT VISIBLE AT a later time, PURGE TENANT FORCE, an EMIT, and PURGE TENANT", "pending", 1,
 				later, sqlStep("PURGE TENANT FORCE"), sqlStep("EMIT INTO jobs (type) VALUES ('p1')"))
-			dryRun("a dry run of a SEEK, PURGE TENANT FORCE, an EMIT, and PURGE TENANT", "pending", 1,
-				sqlStep("SEEK CONSUMER w TO TIMESTAMP NOW() - 1h"), sqlStep("PURGE TENANT FORCE"), sqlStep("EMIT INTO jobs (type) VALUES ('p1')"))
 
 			cl.emitIn(t, "acme", sqlStep("EMIT INTO jobs (type) VALUES ('r1')"))
 			worker := newClient(t, s, entryGRPC)
@@ -176,9 +174,9 @@ func TestPurgeTenantInADryRunCountsTheStatementsBeforeIt(t *testing.T) {
 }
 
 // An EMIT before PURGE TENANT adds an event only to the Consumers that take
-// it: a Consumer whose SEEK of the tenant went to a later time does not take
+// it: a Consumer whose START AT TIMESTAMP is after the event does not take
 // it, so PURGE TENANT commits.
-func TestPurgeTenantSkipsAConsumerThatSoughtPastAnEmit(t *testing.T) {
+func TestPurgeTenantSkipsAConsumerThatStartsAfterAnEmit(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
 		entry:  AllEntryPoints(),
@@ -187,31 +185,14 @@ func TestPurgeTenantSkipsAConsumerThatSoughtPastAnEmit(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, drainTargets...)
-			cl.emitIn(t, "acme", sqlStep("SEEK CONSUMER w TO TIMESTAMP '2099-01-01T00:00:00Z'"))
+			cl.execDDL(t,
+				sqlStep(createTKString), sqlStep(createTKInt64),
+				sqlStep("CREATE STREAM events "+tenantEvents),
+				sqlStep("CREATE CONSUMER w ON events START AT TIMESTAMP '2099-01-01T00:00:00Z'"),
+				sqlStep("CREATE QUEUE jobs (ws tk_string, type Nullable(STRING)) TENANT KEY (ws)"),
+				sqlStep("CREATE STREAM inbox (n INT64)"),
+			)
 			cl.emitIn(t, "acme", sqlStep("EMIT INTO events (type) VALUES ('x')"), sqlStep("PURGE TENANT"))
-		},
-	})
-}
-
-// After a statement whose effect only the commit knows, a PURGE TENANT
-// without FORCE does not hide it from the PURGE TENANT that follows: the
-// commit fails at the first one, not with what a later statement added.
-func TestPurgeTenantKeepsTheEffectOfASeekAfterAPurgeWithoutForce(t *testing.T) {
-	parallel(t)
-	runScenario(t, scenario{
-		entry:  AllEntryPoints(),
-		config: AllConfigs(),
-		send:   EachSendMode(),
-		run: func(t *testing.T, c combination) {
-			s := startIn(t, c.configuration)
-			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, drainTargets...)
-			cl.emitIn(t, "acme", sqlStep("SEEK CONSUMER w TO TIMESTAMP '2099-01-01T00:00:00Z'"))
-			cl.emitIn(t, "acme", sqlStep("EMIT INTO events (type) VALUES ('x')"))
-			got := cl.executeTx(t, inTenant("acme", sqlStep("SEEK CONSUMER w TO EARLIEST"), sqlStep("PURGE TENANT"),
-				sqlStep("EMIT ASYNC INTO inbox (n) VALUES (1)"), sqlStep("PURGE TENANT")))
-			notDrained(t, "a SEEK, PURGE TENANT, an EMIT ASYNC INTO, and PURGE TENANT", got, "pending", 1)
 		},
 	})
 }
@@ -249,22 +230,28 @@ func TestPurgeTenantCountsNoDeadLetterForATermOfAFinishedEvent(t *testing.T) {
 }
 
 // An INSERT INTO dead_letters() takes a sequence number of its Stream, so an
-// EMIT after it gets the next one, which a Consumer that sought to that
-// number takes.
+// EMIT after it gets the next one.
 func TestPurgeTenantCountsTheSequenceNumberOfAnInsertedDeadLetter(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
 		entry:  AllEntryPoints(),
 		config: AllConfigs(),
-		send:   EachSendMode(),
+		send:   BatchOnly("RETURNING _seq from INSERT INTO dead_letters requires ExecuteTx"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, drainTargets...)
-			cl.emitIn(t, "acme", sqlStep("SEEK CONSUMER w TO SEQ 2"))
-			got := cl.executeTx(t, inTenant("acme", sqlStep("INSERT INTO dead_letters(w) (type) VALUES ('d1')"),
-				sqlStep("EMIT INTO events (type) VALUES ('x')"), sqlStep("PURGE TENANT")))
-			notDrained(t, "an INSERT INTO dead_letters(), an EMIT, and PURGE TENANT", got, "pending", 1)
+			res := cl.emitIn(t, "acme",
+				sqlStep("INSERT INTO dead_letters(w) (type) VALUES ('d1') RETURNING _seq"),
+				sqlStep("EMIT INTO events (type) VALUES ('x') RETURNING _seq"),
+			)
+			dSeq := res[0].GetRows().GetRows()[0].GetValues()[0].GetUint64Value()
+			eSeq := res[1].GetRows().GetRows()[0].GetValues()[0].GetUint64Value()
+			if eSeq != dSeq+1 {
+				t.Errorf("EMIT after INSERT INTO dead_letters got _seq=%d, want %d", eSeq, dSeq+1)
+			}
+			got := cl.executeTx(t, inTenant("acme", sqlStep("PURGE TENANT")))
+			notDrained(t, "PURGE TENANT after INSERT INTO dead_letters and EMIT", got, "pending", 1)
 		},
 	})
 }

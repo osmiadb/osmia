@@ -196,7 +196,7 @@ type Request struct {
 // *Update, *Delete, *TruncateTable, *PurgeTenant, *FenceTenant,
 // *UnfenceTenant, *CreateSchema, *DropSchema, *CreateTable, *AlterTable, *DropTable, *CreateStream,
 // *AlterStream, *DropStream, *TruncateStream, *Emit, *Cancel, *Settle,
-// *InsertDeadLetters, *Redrive, *DeleteDeadLetters, *SeekConsumer,
+// *InsertDeadLetters, *Redrive, *DeleteDeadLetters,
 // *CreateConsumer, *AlterConsumer, *DropConsumer, or *Nothing.
 type Statement interface {
 	bound()

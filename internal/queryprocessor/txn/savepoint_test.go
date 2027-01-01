@@ -817,7 +817,7 @@ func TestSavepointDifferentialReplayMatchesDirectRun(t *testing.T) {
 			if err := tx.Cancel(rc2, rt2); err != nil {
 				t.Fatal(err)
 			}
-			if err := tx.Settle(commitrequest.ConsumerSettle{Stream: 3, Consumer: 9, Tenant: kt, EventID: [16]byte{6}, SeekEpoch: 1, Token: 1, Action: commitrequest.SettleAck}); err != nil {
+			if err := tx.Settle(commitrequest.ConsumerSettle{Stream: 3, Consumer: 9, Tenant: kt, EventID: [16]byte{6}, Token: 1, Action: commitrequest.SettleAck}); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := tx.InsertDeadLetter(owner, commitrequest.ConsumerInsertDLQ{Stream: 3, Consumer: 9, Event: logentry.StreamEvent{EventID: [16]byte{7}, HasTenant: true, TenantTypeID: typestest.TenantTypeID, Tenant: "t1"}}); err != nil {
@@ -828,9 +828,6 @@ func TestSavepointDifferentialReplayMatchesDirectRun(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := take.Take(commitrequest.DeadLetter{EventID: [16]byte{8}}); err != nil {
-				t.Fatal(err)
-			}
-			if err := tx.Seek(commitrequest.ConsumerSeek{Stream: 3, Consumer: 9, Tenant: kt, To: commitrequest.SeekSeq, Seq: 1}, "public.c", qualifiedIdent("public.c")); err != nil {
 				t.Fatal(err)
 			}
 			tx.TruncateStream(3, "public.s", qualifiedIdent("public.s"), tn2)

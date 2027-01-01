@@ -21,7 +21,6 @@ func TestDefaultDiskFullPolicyClassifiesAllStreamOps(t *testing.T) {
 		{"ConsumerBackfill", ConsumerBackfill{}, DiskFullAllowInternal},
 		{"ConsumerRedrive", ConsumerRedrive{}, DiskFullRejectClient},
 		{"ConsumerDeleteDLQ", ConsumerDeleteDLQ{}, DiskFullRejectClient},
-		{"ConsumerSeek", ConsumerSeek{}, DiskFullRejectClient},
 		{"ConsumerInsertDLQ", ConsumerInsertDLQ{}, DiskFullRejectClient},
 		{"ScheduleFire", ScheduleFire{}, DiskFullAllowInternal},
 		{"ScheduleLiquidate", ScheduleLiquidate{}, DiskFullAllowInternal},
@@ -36,8 +35,8 @@ func TestDefaultDiskFullPolicyClassifiesAllStreamOps(t *testing.T) {
 		{"OutboxSweep", OutboxSweep{}, DiskFullAllowInternal},
 		{"TenantPurge", TenantPurge{}, DiskFullAdmitClient},
 	}
-	if len(cases) != 27 {
-		t.Fatalf("got %d StreamOp cases, want 27", len(cases))
+	if len(cases) != 26 {
+		t.Fatalf("got %d StreamOp cases, want 26", len(cases))
 	}
 	for _, tc := range cases {
 		if got := tc.op.DefaultDiskFullPolicy(); got != tc.want {

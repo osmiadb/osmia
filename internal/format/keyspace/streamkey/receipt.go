@@ -20,13 +20,13 @@ import (
 // The bytes of a receipt are, in this order: the version of the format (1
 // byte, 0x01), the tenant type ID of the event (8 bytes, 0 for an event with
 // no tenant), the kind (1 byte), the object ID (8 bytes), the event ID (16
-// bytes), the seek epoch (8 bytes), the token (8 bytes), the flags (1 byte),
-// the bytes of the tenant ID, and the CRC-32C of all the bytes before it (4
-// bytes). The numbers are in big endian order. The flag 0x01 says that the
-// event has a tenant, and then the tenant type ID is not 0. The tenant ID is all the bytes between the flags and
-// the CRC: it is empty for an event with no tenant, and not empty for an
-// event with a tenant. The string of a receipt is these bytes in base64url
-// with no padding.
+// bytes), the token (8 bytes), the flags (1 byte), the bytes of the tenant
+// ID, and the CRC-32C of all the bytes before it (4 bytes). The numbers are
+// in big endian order. The flag 0x01 says that the event has a tenant, and
+// then the tenant type ID is not 0. The tenant ID is all the bytes between the
+// flags and the CRC: it is empty for an event with no tenant, and not empty
+// for an event with a tenant. The string of a receipt is these bytes in
+// base64url with no padding.
 
 // ReceiptKind is the kind of a receipt.
 type ReceiptKind byte
@@ -34,7 +34,7 @@ type ReceiptKind byte
 // The kinds of the receipts.
 const (
 	// ReceiptScheduled is the receipt of a scheduled event. Its object ID is
-	// the ID of the Stream of the event, and its seek epoch is 0.
+	// the ID of the Stream of the event.
 	ReceiptScheduled ReceiptKind = 0x01
 	// ReceiptDelivery is the receipt of a delivery of an event to a
 	// Consumer.
@@ -46,7 +46,7 @@ const (
 	receiptVersion   byte = 0x01
 	receiptHasTenant byte = 0x01
 	// receiptFixed is the number of the bytes before the tenant ID.
-	receiptFixed = 1 + 8 + 1 + 8 + 16 + 8 + 8 + 1
+	receiptFixed = 1 + 8 + 1 + 8 + 16 + 8 + 1
 	receiptCRC   = 4
 )
 
@@ -65,17 +65,12 @@ func NewReceiptToken(v uint64) ReceiptToken { return ReceiptToken{v: v} }
 // Raw returns the token value.
 func (t ReceiptToken) Raw() uint64 { return t.v }
 
-// SeekEpoch is the SEEK epoch of a Consumer for a tenant. It increases on
-// each SEEK so receipts from before the SEEK are rejected.
-type SeekEpoch uint64
-
 // Receipt is what a receipt holds.
 type Receipt struct {
-	Kind      ReceiptKind
-	ObjectID  ids.ObjectID
-	EventID   [16]byte
-	SeekEpoch SeekEpoch
-	Token     ReceiptToken
+	Kind     ReceiptKind
+	ObjectID ids.ObjectID
+	EventID  [16]byte
+	Token    ReceiptToken
 	// Tenant is the tenant of the event.
 	Tenant keyspace.Tenant
 }
@@ -106,7 +101,6 @@ func EncodeReceipt(r Receipt) (string, error) {
 	b = append(b, byte(r.Kind))
 	b = binary.BigEndian.AppendUint64(b, uint64(r.ObjectID))
 	b = append(b, r.EventID[:]...)
-	b = binary.BigEndian.AppendUint64(b, uint64(r.SeekEpoch))
 	b = binary.BigEndian.AppendUint64(b, r.Token.Raw())
 	var flags byte
 	if has {
@@ -140,16 +134,15 @@ func DecodeReceipt(s string) (Receipt, error) {
 	}
 	typeID := ids.TenantTypeID(binary.BigEndian.Uint64(body[1:]))
 	r := Receipt{
-		Kind:      ReceiptKind(body[9]),
-		ObjectID:  ids.ObjectID(binary.BigEndian.Uint64(body[10:])),
-		EventID:   [16]byte(body[18:34]),
-		SeekEpoch: SeekEpoch(binary.BigEndian.Uint64(body[34:])),
-		Token:     NewReceiptToken(binary.BigEndian.Uint64(body[42:])),
+		Kind:     ReceiptKind(body[9]),
+		ObjectID: ids.ObjectID(binary.BigEndian.Uint64(body[10:])),
+		EventID:  [16]byte(body[18:34]),
+		Token:    NewReceiptToken(binary.BigEndian.Uint64(body[34:])),
 	}
 	if r.Kind != ReceiptScheduled && r.Kind != ReceiptDelivery {
 		return Receipt{}, fmt.Errorf("%w: its kind %d has no meaning", ErrReceipt, r.Kind)
 	}
-	flags, id := body[50], body[receiptFixed:]
+	flags, id := body[42], body[receiptFixed:]
 	switch {
 	case flags&^receiptHasTenant != 0:
 		return Receipt{}, fmt.Errorf("%w: its flags %#x have a bit with no meaning", ErrReceipt, flags)

@@ -13,7 +13,7 @@ import (
 // The sizes of the fixed values of the keys of the kind consumer_state.
 const (
 	ConsumerShardMetaValueSize   = 8 + 1 + 10*8
-	ConsumerTenantStatsValueSize = 10*8 + 2*consumerBandCountsSize + 7*8 + 2
+	ConsumerTenantStatsValueSize = 7*8 + 2*consumerBandCountsSize + 3*8
 	consumerBandCountsSize       = 5*8 + 2*8
 	ConsumerTimeValueSize        = 8
 	ConsumerCountValueSize       = 8
@@ -170,10 +170,6 @@ func decodeBandCounts(v []byte) ConsumerBandCounts {
 // ConsumerTenantStats is the value of the key of the counts of a Consumer for
 // a tenant.
 type ConsumerTenantStats struct {
-	// SeekEpoch is the number of the SEEKs of the tenant, which each receipt
-	// names, so that a SEEK makes the receipts of the band in the Stream
-	// before it invalid.
-	SeekEpoch streamkey.SeekEpoch
 	// InStream and OutOfStream are the counts of the events of each band.
 	InStream    ConsumerBandCounts
 	OutOfStream ConsumerBandCounts
@@ -209,55 +205,19 @@ type ConsumerTenantStats struct {
 	// (Stamp, EnqueueSeq) than (LastQueuedStamp, NextEnqueueSeq).
 	LastQueuedStamp ids.Stamp
 	NextEnqueueSeq  EnqueueSeq
-	// SeekFloor says which of the events that become visible the last SEEK
-	// of the tenant takes: the events whose visible_at is SeekFloorAt or
-	// after it, or whose sequence number is SeekFloorSeq or more. With
-	// SeekFloorNone or SeekFloorTimePast, it takes every event that becomes
-	// visible later.
-	SeekFloor    ConsumerSeekFloor
-	SeekFloorAt  ids.EpochMicros
-	SeekFloorSeq ids.StreamSeq
-	// SeekBackfill is the cursor of the backfill of the last SEEK, when the
-	// SEEK gives the tenant the visible events of the Stream in later
-	// entries.
-	SeekBackfill opt.Val[ConsumerSeekBackfill]
 }
-
-// ConsumerSeekBackfill is the cursor of the backfill of a SEEK: the SEEK
-// gives the events after (Stamp, At, Seq) in place order, up to the events
-// whose stamp is Until.
-type ConsumerSeekBackfill struct {
-	Stamp ids.Stamp
-	At    ids.EpochMicros
-	Seq   ids.StreamSeq
-	Until ids.Stamp
-}
-
-// consumerSeekBackfillFlag is the bit of the flags of a ConsumerTenantStats
-// that says that its SEEK gives events in later entries.
-const consumerSeekBackfillFlag byte = 1 << 0
 
 // EncodeConsumerTenantStats returns the value of the key of the counts of a
 // Consumer for a tenant.
 func EncodeConsumerTenantStats(s ConsumerTenantStats) []byte {
 	v := make([]byte, 0, ConsumerTenantStatsValueSize)
-	backfill, hasBackfill := s.SeekBackfill.Get()
-	for _, n := range []uint64{uint64(s.SeekEpoch), s.OutOfStreamBytes, s.DLQCount, s.DLQBytes, s.HeldCount, uint64(s.MinHeldPos), uint64(s.NextEnqueueSeq), uint64(s.SeekFloorSeq), uint64(backfill.Seq), s.InStreamRedrivenBytes} {
+	for _, n := range []uint64{s.OutOfStreamBytes, s.DLQCount, s.DLQBytes, s.HeldCount, uint64(s.MinHeldPos), uint64(s.NextEnqueueSeq), s.InStreamRedrivenBytes} {
 		v = binary.BigEndian.AppendUint64(v, n)
 	}
 	v = appendBandCounts(appendBandCounts(v, s.InStream), s.OutOfStream)
 	v = keyenc.AppendTime(v, s.OldestDLQAt)
 	v = keyenc.AppendStamp(v, s.LastQueuedStamp)
-	v = keyenc.AppendTime(v, s.SeekFloorAt)
-	v = keyenc.AppendStamp(v, backfill.Stamp)
-	v = keyenc.AppendTime(v, backfill.At)
-	v = keyenc.AppendStamp(v, backfill.Until)
-	v = keyenc.AppendTime(v, s.WaitDueAt)
-	var flags byte
-	if hasBackfill {
-		flags |= consumerSeekBackfillFlag
-	}
-	return append(v, byte(s.SeekFloor), flags)
+	return keyenc.AppendTime(v, s.WaitDueAt)
 }
 
 // DecodeConsumerTenantStats reads a value that EncodeConsumerTenantStats
@@ -267,32 +227,16 @@ func DecodeConsumerTenantStats(value []byte) (ConsumerTenantStats, error) {
 		return ConsumerTenantStats{}, fmt.Errorf("decode the counts of a Consumer for a tenant: the value has %d bytes, want %d", len(value), ConsumerTenantStatsValueSize)
 	}
 	n := func(i int) uint64 { return binary.BigEndian.Uint64(value[8*i:]) }
-	bands := value[10*8:]
+	bands := value[7*8:]
 	times := bands[2*consumerBandCountsSize:]
 	at := func(i int) ids.EpochMicros { return keyenc.DecodeTime(times[8*i:]) }
 	st := func(i int) ids.Stamp { return keyenc.DecodeStamp(times[8*i:]) }
-	floor, flags := ConsumerSeekFloor(times[56]), times[57]
-	if floor > SeekFloorTimePast {
-		return ConsumerTenantStats{}, fmt.Errorf("decode the counts of a Consumer for a tenant: the bound of the SEEK %d has no meaning", floor)
-	}
-	if flags&^consumerSeekBackfillFlag != 0 {
-		return ConsumerTenantStats{}, fmt.Errorf("decode the counts of a Consumer for a tenant: the flags %#02x have bits with no meaning", flags)
-	}
-	s := ConsumerTenantStats{
-		SeekEpoch: streamkey.SeekEpoch(n(0)), OutOfStreamBytes: n(1), DLQCount: n(2), DLQBytes: n(3), HeldCount: n(4), MinHeldPos: ids.StreamPos(n(5)), NextEnqueueSeq: EnqueueSeq(n(6)),
-		SeekFloorSeq: ids.StreamSeq(n(7)), InStreamRedrivenBytes: n(9),
-		InStream: decodeBandCounts(bands), OutOfStream: decodeBandCounts(bands[consumerBandCountsSize:]),
-		OldestDLQAt: at(0), LastQueuedStamp: st(1), SeekFloorAt: at(2), WaitDueAt: at(6),
-		SeekFloor: floor,
-	}
-	backfill := ConsumerSeekBackfill{Stamp: st(3), At: at(4), Seq: ids.StreamSeq(n(8)), Until: st(5)}
-	switch {
-	case flags&consumerSeekBackfillFlag != 0:
-		s.SeekBackfill = opt.Some(backfill)
-	case backfill != ConsumerSeekBackfill{}:
-		return ConsumerTenantStats{}, fmt.Errorf("decode the counts of a Consumer for a tenant: the cursor of a backfill is set with no backfill")
-	}
-	return s, nil
+	return ConsumerTenantStats{
+		OutOfStreamBytes: n(0), DLQCount: n(1), DLQBytes: n(2), HeldCount: n(3), MinHeldPos: ids.StreamPos(n(4)), NextEnqueueSeq: EnqueueSeq(n(5)),
+		InStreamRedrivenBytes: n(6),
+		InStream:              decodeBandCounts(bands), OutOfStream: decodeBandCounts(bands[consumerBandCountsSize:]),
+		OldestDLQAt: at(0), LastQueuedStamp: st(1), WaitDueAt: at(2),
+	}, nil
 }
 
 // ConsumerEvent is what the state of a Consumer keeps of an event: all that
@@ -337,7 +281,7 @@ func ConsumerPendingSize(orderingKey, lastError opt.Val[int], counts bool) int {
 // orderingKey bytes and whose last error has lastError bytes, or that has
 // none of them.
 func ConsumerInflightSize(orderingKey, lastError opt.Val[int]) int {
-	return consumerEventSize(orderingKey) + 1 + 11*8 + 1 + keyenc.OptionalSize(lastError)
+	return consumerEventSize(orderingKey) + 1 + 10*8 + 1 + keyenc.OptionalSize(lastError)
 }
 
 // ConsumerDeadLetterSize returns the size of the value that
@@ -465,11 +409,8 @@ type ConsumerInflight struct {
 	DeliveredAt ids.EpochMicros
 	// AckWaitMicros is the ack_wait of the delivery, as the Consumer had it
 	// when it delivered the event, and Token the token of its receipt.
-	// ReceiptSeekEpoch is the SEEK epoch of the tenant that the receipt of
-	// the delivery names.
-	AckWaitMicros    ids.DurationMicros
-	Token            uint64
-	ReceiptSeekEpoch streamkey.SeekEpoch
+	AckWaitMicros ids.DurationMicros
+	Token         uint64
 	// DeliverCount is the number of the deliveries of the event since it
 	// became visible or came back from the DLQ, without the deliveries after
 	// a DEFER, DeferCount the number of its DEFERs, and RedriveCount the
@@ -489,7 +430,7 @@ func EncodeConsumerInflight(f ConsumerInflight) []byte {
 	v := appendConsumerEvent(nil, f.Event)
 	v = append(v, byte(f.State))
 	v = appendPlace(keyenc.AppendTime(keyenc.AppendDuration(keyenc.AppendTime(v, f.DueAt), f.AckWaitMicros), f.DeliveredAt), f.Place)
-	for _, n := range []uint64{f.Token, uint64(f.ReceiptSeekEpoch), f.DeliverCount, f.DeferCount, f.RedriveCount} {
+	for _, n := range []uint64{f.Token, f.DeliverCount, f.DeferCount, f.RedriveCount} {
 		v = binary.BigEndian.AppendUint64(v, n)
 	}
 	var flags byte
@@ -508,11 +449,11 @@ func DecodeConsumerInflight(value []byte) (ConsumerInflight, error) {
 	if r.Err() == nil && !f.State.valid() {
 		r.Fail(fmt.Errorf("decode the value of an event in process: the state %d has no meaning", f.State))
 	}
-	v := r.Fixed(11 * 8)
+	v := r.Fixed(10 * 8)
 	f.DueAt, f.AckWaitMicros, f.DeliveredAt = keyenc.DecodeTime(v), keyenc.DecodeDuration(v[8:]), keyenc.DecodeTime(v[16:])
 	f.Place = decodePlace(v[24:])
 	n := func(i int) uint64 { return binary.BigEndian.Uint64(v[48+8*i:]) }
-	f.Token, f.ReceiptSeekEpoch, f.DeliverCount, f.DeferCount, f.RedriveCount = n(0), streamkey.SeekEpoch(n(1)), n(2), n(3), n(4)
+	f.Token, f.DeliverCount, f.DeferCount, f.RedriveCount = n(0), n(1), n(2), n(3)
 	f.FromRedrive = r.Flags(consumerFromRedriveFlag)&consumerFromRedriveFlag != 0
 	f.LastError = r.Optional()
 	if err := r.End(); err != nil {

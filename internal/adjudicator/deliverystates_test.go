@@ -107,20 +107,6 @@ func TestAQueueFreesItsRoomAtAnACKAndAtTheDLQ(t *testing.T) {
 	}
 }
 
-// A request of a SEEK of a Queue fails: a Queue has no SEEK, and its state
-// stays.
-func TestASeekOfAQueueFails(t *testing.T) {
-	c := testQueue(5, commitrequest.StreamLimits{})
-	e := newConsumerEnv(newTestSet().add(c))
-	e.mustCommit(t, e.queueEvent(c, ""))
-	if _, err := e.commitOps(t, seekOf(c, "", commitrequest.SeekEarliest, 0, 0)); err == nil {
-		t.Fatal("a SEEK of a queue committed")
-	}
-	if st := e.checkConsumer(t, c); st.tenants["\xff\xfe"].stats.InStream.PendingCount != 1 {
-		t.Fatalf("after the SEEK that failed the queue has %+v, want its event waiting", st.tenants["\xff\xfe"].stats)
-	}
-}
-
 // A REDRIVE of a Queue with TENANT KEY fails with TENANT_QUOTA_EXCEEDED
 // when the tenant has no room for its events in max_bytes_per_tenant.
 func TestARedriveOfAQueueChecksTheRoomOfTheTenant(t *testing.T) {
@@ -157,7 +143,7 @@ func TestADeferKeepsTheDeliveriesAndMaxDeferMovesToTheDLQ(t *testing.T) {
 			t.Fatal(err)
 		}
 		e.mustCommit(t, commitrequest.ConsumerSettle{
-			Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(),
+			Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, Token: r.Token.Raw(),
 			Action: commitrequest.SettleDefer, Delay: opt.Some[ids.DurationMicros](ids.DurationMicros(time.Second.Microseconds())), Reason: reasonWhen(reason),
 		})
 	}
@@ -234,7 +220,7 @@ func TestARedeliveryKeepsThePlaceOfItsEvent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.mustCommit(t, commitrequest.ConsumerSettle{Stream: 1, Consumer: c.ID, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "a"), EventID: r.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(), Action: commitrequest.SettleAck})
+	e.mustCommit(t, commitrequest.ConsumerSettle{Stream: 1, Consumer: c.ID, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "a"), EventID: r.EventID, Token: r.Token.Raw(), Action: commitrequest.SettleAck})
 	got := e.deliver(t, c, 1)
 	got = append(got, e.deliver(t, c, 1)...)
 	e.settleAll(t, c, commitrequest.SettleAck, got...)
@@ -263,7 +249,7 @@ func (s *consumerState) receiptOf(t *testing.T, id [16]byte) string {
 		if err != nil {
 			t.Fatal(err)
 		}
-		r, err := streamkey.EncodeReceipt(streamkey.Receipt{Kind: streamkey.ReceiptDelivery, ObjectID: 10, EventID: id, SeekEpoch: f.ReceiptSeekEpoch, Token: streamkey.NewReceiptToken(f.Token), Tenant: tenant})
+		r, err := streamkey.EncodeReceipt(streamkey.Receipt{Kind: streamkey.ReceiptDelivery, ObjectID: 10, EventID: id, Token: streamkey.NewReceiptToken(f.Token), Tenant: tenant})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -275,9 +261,9 @@ func (s *consumerState) receiptOf(t *testing.T, id [16]byte) string {
 
 // An event that INSERT INTO dead_letters() puts in the DLQ of one Consumer
 // gets a sequence number and a position, and no other Consumer of the
-// Stream has it (EV-3): no index of the Stream has it, so no delivery, no
-// backfill, and no SEEK gives it. A REDRIVE gives it to its Consumer alone,
-// out of the Stream, and its ACK deletes its position.
+// Stream has it (EV-3): no index of the Stream has it, so no delivery and no
+// backfill gives it. A REDRIVE gives it to its Consumer alone, out of the
+// Stream, and its ACK deletes its position.
 func TestAnEventPutInTheDLQReachesItsConsumerAlone(t *testing.T) {
 	c1, c2 := testConsumer(10, 1), testConsumer(11, 1)
 	c2.Start = ConsumerStartEarliest
@@ -291,8 +277,6 @@ func TestAnEventPutInTheDLQReachesItsConsumerAlone(t *testing.T) {
 	if len(ans.Emits) != 1 || ans.Emits[0].Seq != 2 || ans.Emits[0].EventID != op.Event.EventID {
 		t.Fatalf("the answer of the insertion is %+v, want the event with the next sequence number 2", ans.Emits)
 	}
-	e.backfillAll(t, c2)
-	e.mustCommit(t, seekOf(c2, "a", commitrequest.SeekEarliest, 0, 0))
 	e.backfillAll(t, c2)
 	part, _ := streamkey.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
 	ts := e.checkConsumer(t, c1).tenants[string(part)]
@@ -350,8 +334,7 @@ func TestADeliveryForOneTenantKeepsTheTurnOfTheOthers(t *testing.T) {
 
 // The key of the earliest waiting event of a tenant follows its events that
 // wait for a redelivery or are deferred: a NAK and a DEFER move it, a
-// redelivery moves it to the next one, and a TRUNCATE deletes it. A SEEK
-// keeps it for an event out of the Stream, which it does not forget. A
+// redelivery moves it to the next one, and a TRUNCATE deletes it. A
 // scheduler that forgot the Consumer, as a new leader has none, delivers a
 // due redelivery from the key.
 func TestTheKeyOfTheEarliestWaitingEventFollowsTheWaitingEvents(t *testing.T) {
@@ -392,33 +375,6 @@ func TestTheKeyOfTheEarliestWaitingEventFollowsTheWaitingEvents(t *testing.T) {
 	if st := e.checkConsumer(t, c); len(st.waits) != 0 || len(st.tenants) != 0 {
 		t.Fatalf("after the PURGE of a the keys of the earliest waiting events are %v, want none", st.waits)
 	}
-
-	// An event out of the Stream that waits for a redelivery keeps its key
-	// through a SEEK, which forgets the waiting event in the Stream.
-	e.mustCommit(t, e.event(1, "c", ""), e.event(1, "c", ""))
-	out := e.deliver(t, c, 2)
-	e.settleAll(t, c, commitrequest.SettleTerm, out[0])
-	e.mustCommit(t, e.redriveOf(t, c, out[0]))
-	e.clk.add(time.Hour)
-	e.mustCommit(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: ids.DurationMicros(time.Minute.Microseconds())})
-	redelivered := e.deliver(t, c, 1)
-	if len(redelivered) != 1 || redelivered[0].EventID != out[0].EventID {
-		t.Fatalf("the delivery after the REDRIVE is %+v, want the event out of the Stream", redelivered)
-	}
-	if err := e.settle(t, c, redelivered[0], commitrequest.SettleNak, 5*time.Second, true); err != nil {
-		t.Fatal(err)
-	}
-	outAt := e.clk.WallNow().Time().Add(5 * time.Second).UnixMicro()
-	e.mustCommit(t, seekOf(c, "c", commitrequest.SeekLatest, 0, 0))
-	st = e.checkConsumer(t, c)
-	if ts := st.tenants[part("c")]; st.waits[part("c")] != outAt || ts.stats.OutOfStream.RetryWaitingCount != 1 || ts.stats.InStream.InProcess() != 0 {
-		t.Fatalf("after the SEEK the key of c is at %d and the counts %+v, want the event out of the Stream at %d", st.waits[part("c")], ts.stats, outAt)
-	}
-	e.clk.set(e.clk.WallNow().Time().Add(5 * time.Second))
-	if got := e.deliver(t, c, 10); len(got) != 1 || got[0].EventID != out[0].EventID {
-		t.Fatalf("after the SEEK the deliveries are %+v, want the event out of the Stream", got)
-	}
-	e.checkConsumer(t, c)
 }
 
 // A delivery that takes an event out of the Stream, whose place is the

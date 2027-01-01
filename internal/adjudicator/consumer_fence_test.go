@@ -439,7 +439,7 @@ func TestASettleInTheTransactionOfAFenceFindsTheDeliveryGivenBack(t *testing.T) 
 			}
 			target := mustReceiptTarget(t, commitrequest.ReceiptObjectConsumer, "public", fmt.Sprintf("c%d", c.ID))
 			settle := commitrequest.ConsumerSettle{
-				Stream: c.Stream, Consumer: c.ID, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "a"), EventID: r.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(),
+				Stream: c.Stream, Consumer: c.ID, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "a"), EventID: r.EventID, Token: r.Token.Raw(),
 				Action: action, Delay: delayWhen(action == commitrequest.SettleNak || action == commitrequest.SettleDefer, time.Hour), LatestMicros: latestMicros, Target: target,
 			}
 			_, err = e.a.Commit(t.Context(), Request{
@@ -503,51 +503,4 @@ func TestAFenceGivesBackARedrivenDelivery(t *testing.T) {
 		t.Fatalf("the deliveries after UNFENCE TENANT are %+v, want x", got)
 	}
 	e.checkConsumer(t, c)
-}
-
-// A SEEK in the transaction of a FENCE TENANT finds the tenant fenced: the
-// change of its waiting events writes no key of its earliest waiting
-// event, and UNFENCE TENANT writes it. The waiting event that stays is a
-// redriven event out of the Stream, which the SEEK keeps.
-func TestASeekInTheTransactionOfAFenceWritesNoKeyOfTheWaitingEvents(t *testing.T) {
-	c := fencedConsumer(10)
-	c.MaxDeliver = 1
-	e := newConsumerEnv(newTestSet().add(c))
-	x := e.event(1, "a", "")
-	e.mustCommit(t, x)
-	dead := e.deliver(t, c, 10)
-	if len(dead) != 1 {
-		t.Fatalf("the deliveries are %+v, want x", dead)
-	}
-	e.settleAll(t, c, commitrequest.SettleTerm, dead...)
-	e.clk.add(time.Hour)
-	e.mustCommit(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: ids.DurationMicros(time.Minute.Microseconds())})
-	e.mustCommit(t, e.redriveOf(t, c, dead...))
-	y := e.event(1, "a", "")
-	e.mustCommit(t, y)
-	ds := e.deliver(t, c, 10)
-	if len(ds) != 2 || ds[0].EventID != x.Event.EventID || ds[1].EventID != y.Event.EventID {
-		t.Fatalf("the deliveries after the REDRIVE are %+v, want x and y", ds)
-	}
-	if err := e.settle(t, c, ds[0], commitrequest.SettleDefer, 2*time.Hour, true); err != nil {
-		t.Fatal(err)
-	}
-	xDue := e.clk.WallNow().Time().Add(2 * time.Hour).UnixMicro()
-	if err := e.settle(t, c, ds[1], commitrequest.SettleDefer, time.Hour, true); err != nil {
-		t.Fatal(err)
-	}
-	token := fenceToken(t, 1)
-	e.fenceTx(t, "a", token, fenceStepPlain, seekOf(c, "a", commitrequest.SeekLatest, 0, 0))
-	st := e.checkConsumer(t, c)
-	if at, ok := st.waits[string(tenantPart(t, "a"))]; ok {
-		t.Fatalf("the fenced tenant has the key of its earliest waiting event at %d", at)
-	}
-	if ts := tenantOfTest(t, st, "a"); ts.stats.WaitDueAt != ids.EpochMicros(xDue) {
-		t.Fatalf("the counts of the fenced tenant hold the wait %d, want %d of x", ts.stats.WaitDueAt, xDue)
-	}
-	e.fenceTx(t, "a", token, unfenceStepPlain)
-	st = e.checkConsumer(t, c)
-	if at, ok := st.waits[string(tenantPart(t, "a"))]; !ok || at != xDue {
-		t.Fatalf("after UNFENCE TENANT the key of the earliest waiting event is at %d, %v, want %d", at, ok, xDue)
-	}
 }

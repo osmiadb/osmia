@@ -140,7 +140,7 @@ type consumerUnits struct {
 	dlq        *consumerDLQ
 	fence      *consumerFencer
 	fenceState *runFenceState
-	seek       *consumerSeeker
+	backfill   *consumerBackfiller
 	route      *consumerRouter
 	settle     *consumerSettler
 	deliver    *consumerDeliverer
@@ -417,7 +417,7 @@ func (c *streamCache) newRun(loads *streamLoads, et entryTime, deletable ids.Epo
 	comp := &consumerCompleted{core: con, diskFull: c.diskFull}
 	dlq := &consumerDLQ{core: con, holds: holds, comp: comp}
 	fence := &consumerFencer{core: con, state: fenceState}
-	seek := &consumerSeeker{core: con, holds: holds}
+	backfill := &consumerBackfiller{core: con}
 	route := &consumerRouter{core: con, holds: holds, comp: comp}
 	settle := &consumerSettler{core: con, holds: holds, dlq: dlq, comp: comp}
 	deliver := &consumerDeliverer{
@@ -444,7 +444,7 @@ func (c *streamCache) newRun(loads *streamLoads, et entryTime, deletable ids.Epo
 		dlq:        dlq,
 		fence:      fence,
 		fenceState: fenceState,
-		seek:       seek,
+		backfill:   backfill,
 		route:      route,
 		settle:     settle,
 		deliver:    deliver,
@@ -703,7 +703,7 @@ func (o *opRun) VisitConsumerExpire(op commitrequest.ConsumerExpire) error {
 }
 
 func (o *opRun) VisitConsumerBackfill(op commitrequest.ConsumerBackfill) error {
-	return o.set(o.r.con.seek.backfill(op))
+	return o.set(o.r.con.backfill.backfill(op))
 }
 
 func (o *opRun) VisitConsumerRedrive(op commitrequest.ConsumerRedrive) error {
@@ -712,10 +712,6 @@ func (o *opRun) VisitConsumerRedrive(op commitrequest.ConsumerRedrive) error {
 
 func (o *opRun) VisitConsumerDeleteDLQ(op commitrequest.ConsumerDeleteDLQ) error {
 	return o.set(o.r.con.dlq.deleteDLQ(op))
-}
-
-func (o *opRun) VisitConsumerSeek(op commitrequest.ConsumerSeek) error {
-	return o.set(o.r.con.seek.seek(op))
 }
 
 func (o *opRun) VisitConsumerInsertDLQ(op commitrequest.ConsumerInsertDLQ) error {

@@ -78,9 +78,9 @@ func TestAuthStatementsParseTypedASTs(t *testing.T) {
 				t.Fatalf("got %+v", pg)
 			}
 		}},
-		{"REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker", func(t *testing.T, s Statement) {
+		{"REVOKE CONSUME ON CONSUMER shipping.billing_listener FROM shipping_worker", func(t *testing.T, s Statement) {
 			pg := s.(*Revoke).Spec.(*PrivilegeGrantSpec)
-			if _, ok := pg.Target.(ConsumerGrantTarget); !ok || !slices.Equal(pg.Privileges, []string{"SEEK"}) || pg.Role.Name != "shipping_worker" {
+			if _, ok := pg.Target.(ConsumerGrantTarget); !ok || !slices.Equal(pg.Privileges, []string{"CONSUME"}) || pg.Role.Name != "shipping_worker" {
 				t.Fatalf("got %+v", pg)
 			}
 		}},

@@ -18,8 +18,8 @@ import (
 // the Consumers. A statement on a Queue that names another object finds no
 // Queue, and a statement on another object that names a Queue finds no such
 // object: both fail with OBJECT_NOT_FOUND, with the type of the object that
-// the statement wanted. So CREATE CONSUMER ... ON <queue> and SEEK CONSUMER
-// <queue> fail with OBJECT_NOT_FOUND: a Queue is its own single consumer.
+// the statement wanted. So CREATE CONSUMER ... ON <queue> fails with
+// OBJECT_NOT_FOUND: a Queue is its own single consumer.
 
 // CreateQueue is a CREATE QUEUE of a Queue whose name no object has.
 type CreateQueue struct {

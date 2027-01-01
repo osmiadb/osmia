@@ -499,8 +499,7 @@ func TestTheChecksOfTheConsumersReportAPurgeThatKeepsTheStateOfItsTenant(t *test
 // entry of a PURGE TENANT of the tenant tn makes with the keys of waits
 // earliest waiting events of the tenant: the range of the tenant, the state
 // of the Consumer on the shard, and the keys of the tenant among the oldest
-// events of the DLQs, the earliest waiting events, and the tenants whose
-// SEEK goes on.
+// events of the DLQs and the earliest waiting events.
 func purgeWrites(t *testing.T, id uint64, tn keyspace.Tenant, waits int) []logentry.Mutation {
 	t.Helper()
 	span, err := consumerkey.ConsumerTenantStateSpan(ids.ObjectID(id), tn)
@@ -511,15 +510,10 @@ func purgeWrites(t *testing.T, id uint64, tn keyspace.Tenant, waits int) []logen
 	if err != nil {
 		t.Fatal(err)
 	}
-	seek, err := consumerkey.ConsumerSeekKey(ids.ObjectID(id), tn)
-	if err != nil {
-		t.Fatal(err)
-	}
 	muts := []logentry.Mutation{
 		logentry.TableDeleteRange{Lower: span.Start, Upper: span.End},
 		logentry.TablePut{Key: consumerkey.ConsumerShardMetaKey(ids.ObjectID(id)), Value: []byte{}},
 		logentry.TableDelete{Key: age},
-		logentry.TableDelete{Key: seek},
 	}
 	for n := range waits {
 		wait, err := consumerkey.ConsumerWaitDueKey(ids.ObjectID(id), ids.EpochMicros(int64(n+1)), tn)
@@ -556,7 +550,7 @@ func purgeOfConsumers(t *testing.T, idList []uint64, waits []int) *consumerHisto
 }
 
 func TestTheChecksOfTheConsumersCountThePurgeWritesOfEachConsumerApart(t *testing.T) {
-	h := purgeOfConsumers(t, []uint64{1, 2, 3, 4}, []int{1, 1, 1, 1})
+	h := purgeOfConsumers(t, []uint64{1, 2, 3, 4}, []int{2, 2, 2, 2})
 	if vs := h.violations(); len(vs) > 0 {
 		t.Fatalf("the checks of the Consumers found violations in a PURGE TENANT that writes 5 keys of each of 4 Consumers: %v", vs)
 	}
@@ -564,7 +558,7 @@ func TestTheChecksOfTheConsumersCountThePurgeWritesOfEachConsumerApart(t *testin
 
 func TestTheChecksOfTheConsumersReportAPurgeThatWritesTooManyKeysOfAConsumer(t *testing.T) {
 	h := purgeOfConsumers(t, []uint64{1, 2, 3}, []int{1, 3, 1})
-	expectOnly(t, h.violations(), "TN-2", "writes 7 keys of the state of the Consumer c2")
+	expectOnly(t, h.violations(), "TN-2", "writes 6 keys of the state of the Consumer c2")
 }
 
 func TestTheScenesOfTheConsumersCountTheMovesOfTheOrderingKeys(t *testing.T) {
@@ -709,27 +703,6 @@ func TestTheChecksOfTheConsumersTakeARangeOverAnACKOfAnUnknownOutcome(t *testing
 	h.entry(-1, logentry.TableDeleteRange{Lower: span.Start, Upper: span.End})
 	if vs := h.violations(); len(vs) > 0 {
 		t.Fatalf("the checks of the Consumers report %v for a delivery that a range of its tenant ended", vs)
-	}
-}
-
-// A SEEK ends a delivery whose ACK of an unknown outcome never ran, and
-// gives its event to wait for a delivery again in the same entry, after the
-// deadline of the delivery passed.
-func TestTheChecksOfTheConsumersTakeASeekOverAnACKOfAnUnknownOutcome(t *testing.T) {
-	h := newConsumerHistory(t, dlqOp(0, "a", "SEEK CONSUMER c_test TO EARLIEST", 0))
-	h.consumes = append(h.consumes, history.ConsumeRecord{Kind: history.ConsumeSettle, Consumer: "c_test", Settle: &history.SettleRecord{
-		Actions: []history.Settlement{{Receipt: h.receiptOf("a", 1, 11), Action: history.SettleAck}}, Outcome: history.Unknown,
-	}})
-	h.entry(-1, h.pending("a", 1, ""))
-	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
-	h.now += 2e6
-	span, err := consumerkey.ConsumerTransientSpan(testConsumer, tenantOfTest("a"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	h.entry(0, logentry.TableDeleteRange{Lower: span.Start, Upper: span.End}, h.stats("a", 1), h.pending("a", 1, ""))
-	if vs := h.violations(); len(vs) > 0 {
-		t.Fatalf("the checks of the Consumers report %v for a delivery that a SEEK ended, and an ACK of an unknown outcome", vs)
 	}
 }
 
@@ -993,9 +966,9 @@ func TestTheScenesOfTheConsumersCountAKillWhileADeliveryIsInProcess(t *testing.T
 	}
 }
 
-// The tests below check the checks of REDRIVE, of the deletes from a DLQ,
-// and of SEEK. The batches of their statements are the operations of the
-// history, in the order of their IDs.
+// The tests below check the checks of REDRIVE and of the deletes from a DLQ.
+// The batches of their statements are the operations of the history, in the
+// order of their IDs.
 
 // dlqOp returns operation id: a committed batch of the tenant tn with the
 // statement sql, whose result counts count.
@@ -1050,17 +1023,6 @@ func (h *consumerHistory) inflightWith(tn string, n byte, f consumerkey.Consumer
 	}
 	f.Event, f.AckWaitMicros = testEvent(n, ""), 1e6
 	return logentry.TablePut{Key: k, Value: consumerkey.EncodeConsumerInflight(f)}
-}
-
-// stats returns the write of the counts of the tenant tn with the SEEK epoch
-// epoch.
-func (h *consumerHistory) stats(tn string, epoch uint64) logentry.TablePut {
-	h.t.Helper()
-	k, err := consumerkey.ConsumerTenantStatsKey(testConsumer, tenantOfTest(tn))
-	if err != nil {
-		h.t.Fatal(err)
-	}
-	return logentry.TablePut{Key: k, Value: consumerkey.EncodeConsumerTenantStats(consumerkey.ConsumerTenantStats{SeekEpoch: streamkey.SeekEpoch(epoch)})}
 }
 
 // redriveRules is keepRules after which a REDRIVE (operation 0) moves the
@@ -1208,152 +1170,17 @@ func TestTheChecksOfTheConsumersReportARedrivenEventDeliveredBeforeAnOlderPlace(
 }
 
 // A delete from the DLQ takes its event out of the state of the Consumer,
-// and only a SEEK of its tenant gives it again.
-func TestTheChecksOfTheConsumersTakeAnEventThatASeekGivesAfterADeleteFromTheDLQ(t *testing.T) {
-	ops := []history.Op{
-		dlqOp(0, "a", "DELETE FROM dead_letters(c_test) WHERE dead_letter_reason = 'TERM'", 1),
-		dlqOp(1, "a", "SEEK CONSUMER c_test TO EARLIEST", 0),
-	}
-	for _, seek := range []bool{true, false} {
-		h := redriveRules(t, ops[0])
-		h.addOp(ops[1])
-		dead := h.now
-		h.entry(0, h.delDLQ("a", 2, dead))
-		op := -1
-		if seek {
-			op = 1
-		}
-		h.entry(op, h.stats("a", 1), h.pending("a", 1, ""), h.pending("a", 2, ""))
-		vs := h.violations()
-		if seek && len(vs) > 0 {
-			t.Errorf("the checks of the Consumers report %v for an event that a SEEK gives again after a delete from the DLQ", vs)
-		}
-		if !seek {
-			expectOnly(t, vs, "EV-3", "again with no REDRIVE, and with no SEEK of its tenant after it left the DLQ")
-		}
-		h.cc.CountScenes(h.env())
-		if n := h.f.Scenes()[SceneDLQLimitDeleted]; n != 0 {
-			t.Errorf("the delete from the DLQ counts %d scenes of %s, want 0", n, SceneDLQLimitDeleted)
-		}
-	}
-}
-
-// redriveSeekRules is redriveRules after which a delivery takes the event 2
-// with the redrive_count 1, and a SEEK TO SEQ 2 (operation 1) gives the
-// event 2 again with the redrive_count count.
-func redriveSeekRules(t *testing.T, count uint64) *consumerHistory {
-	t.Helper()
-	ops := []history.Op{
-		dlqOp(0, "a", "REDRIVE FROM dead_letters(c_test)", 1),
-		dlqOp(1, "a", "SEEK CONSUMER c_test TO SEQ 2", 0),
-	}
-	h := redriveRules(t, ops[0])
-	h.addOp(ops[1])
+// and reappearing without a REDRIVE breaks EV-3.
+func TestTheChecksOfTheConsumersReportAnEventReappearingAfterADeleteFromTheDLQ(t *testing.T) {
+	h := redriveRules(t, dlqOp(0, "a", "DELETE FROM dead_letters(c_test) WHERE dead_letter_reason = 'TERM'", 1))
 	dead := h.now
-	h.now++
-	h.entry(0, h.delDLQ("a", 2, dead), h.redriven("a", 2, h.now, 1, 1))
-	h.entry(-1, h.delRedriven("a", 2, h.now, 1), h.inflightWith("a", 2, consumerkey.ConsumerInflight{State: consumerkey.StateDelivering, DueAt: ids.EpochMicros(h.now + 1e6), Token: 21, DeliverCount: 1, RedriveCount: 1, FromRedrive: true}))
-	span, kerr := consumerkey.ConsumerTransientSpan(testConsumer, tenantOfTest("a"))
-	if kerr != nil {
-		t.Fatal(kerr)
-	}
-	again := h.pending("a", 2, "")
-	again.Value = consumerkey.EncodeConsumerPending(consumerkey.ConsumerPending{Event: testEvent(2, ""), RedriveCount: count})
-	h.entry(1, logentry.TableDeleteRange{Lower: span.Start, Upper: span.End}, h.stats("a", 1), again)
-	return h
-}
-
-// A SEEK gives an event that came back from the DLQ again with the
-// redrive_count 0, and the deliveries after it count the REDRIVEs from 0.
-func TestTheChecksOfTheConsumersTakeASeekThatResetsTheRedriveCount(t *testing.T) {
-	h := redriveSeekRules(t, 0)
-	h.entry(-1, h.delPending("a", 2), h.inflight("a", 2, "", 1, 22, h.now+1e6, false))
-	if vs := h.violations(); len(vs) > 0 {
-		t.Fatalf("the checks of the Consumers report %v for a SEEK that gives a redriven event with the redrive_count 0", vs)
-	}
-}
-
-func TestTheChecksOfTheConsumersReportASeekThatKeepsTheRedriveCount(t *testing.T) {
-	h := redriveSeekRules(t, 1)
-	expectOnly(t, h.violations(), "EV-1", "gives the event e2.0 with the redrive_count 1 for the Consumer c_test, and 0 committed REDRIVEs")
-}
-
-// seekHistory returns a history whose operation 0 is a SEEK of the tenant a
-// with the statement sql, after the event 1 was delivered and ACKed.
-func seekHistory(t *testing.T, sql string) *consumerHistory {
-	h := newConsumerHistory(t, dlqOp(0, "a", sql, 0))
-	h.settled(h.receiptOf("a", 1, 11), history.SettleAck)
+	h.entry(0, h.delDLQ("a", 2, dead))
 	h.entry(-1, h.pending("a", 1, ""), h.pending("a", 2, ""))
-	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
-	h.entry(-1, h.delInflight("a", 1))
-	return h
-}
-
-func TestTheChecksOfTheConsumersTakeAnAckedEventThatASeekGivesAgain(t *testing.T) {
-	h := seekHistory(t, "SEEK CONSUMER c_test TO EARLIEST")
-	span, err := consumerkey.ConsumerTransientSpan(testConsumer, tenantOfTest("a"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	h.entry(0, logentry.TableDeleteRange{Lower: span.Start, Upper: span.End}, h.stats("a", 1), h.pending("a", 1, ""), h.pending("a", 2, ""))
-	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 21, h.now+1e6, false))
-	if vs := h.violations(); len(vs) > 0 {
-		t.Fatalf("the checks of the Consumers report %v for an event that a SEEK gives again after its ACK", vs)
-	}
-}
-
-func TestTheChecksOfTheConsumersReportASeekThatGivesAnEventBeforeItsPlace(t *testing.T) {
-	h := seekHistory(t, "SEEK CONSUMER c_test TO SEQ 2")
-	h.entry(0, h.stats("a", 1), h.pending("a", 1, ""), h.pending("a", 2, ""))
-	expectOnly(t, h.violations(), "EV-3", "the SEEK TO SEQ 2 of its tenant at LSN 4 does not take it")
-}
-
-func TestTheChecksOfTheConsumersReportASeekThatGivesAnEventOfTheDLQ(t *testing.T) {
-	h := redriveRules(t, dlqOp(0, "a", "SEEK CONSUMER c_test TO EARLIEST", 0))
-	h.entry(0, h.stats("a", 1), h.pending("a", 1, ""), h.pending("a", 2, ""))
-	expectOnly(t, h.violations(), "EV-3", "is in the DLQ of the Consumer c_test and waiting for a delivery too, with no REDRIVE")
-}
-
-// A SEEK ends the deliveries of its tenant: a settlement of a delivery from
-// before it breaks EV-4, and a settlement that fails with RECEIPT_INVALID
-// counts the scene.
-func TestTheChecksOfTheConsumersReportASettlementOfADeliveryFromBeforeASeek(t *testing.T) {
-	h := newConsumerHistory(t, dlqOp(0, "a", "SEEK CONSUMER c_test TO LATEST", 0))
-	h.settled(h.receiptOf("a", 1, 11), history.SettleAck)
-	h.entry(-1, h.pending("a", 1, ""))
-	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
-	h.entry(0, h.stats("a", 1))
-	h.entry(-1, h.delInflight("a", 1))
-	expectOnly(t, h.violations(), "EV-4", "the delivery started at LSN 2, before the SEEK of its tenant at LSN 3")
-}
-
-func TestTheScenesOfTheConsumersCountASettlementThatASeekRejected(t *testing.T) {
-	h := newConsumerHistory(t, dlqOp(0, "a", "SEEK CONSUMER c_test TO LATEST", 0))
-	h.entry(-1, h.pending("a", 1, ""))
-	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
-	span, err := consumerkey.ConsumerTransientSpan(testConsumer, tenantOfTest("a"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	h.entry(0, logentry.TableDeleteRange{Lower: span.Start, Upper: span.End}, h.stats("a", 1))
-	h.consumes = append(h.consumes, history.ConsumeRecord{Kind: history.ConsumeSettle, Consumer: "c_test", Settle: &history.SettleRecord{
-		Actions: []history.Settlement{{Receipt: h.receiptOf("a", 1, 11), Action: history.SettleAck}}, Outcome: history.OK, Reasons: []string{"RECEIPT_INVALID"},
-	}})
-	if vs := h.violations(); len(vs) > 0 {
-		t.Fatalf("the checks of the Consumers report %v for a SEEK that ends a delivery", vs)
-	}
+	expectOnly(t, h.violations(), "EV-3", "again with no REDRIVE")
 	h.cc.CountScenes(h.env())
-	if n := h.f.Scenes()[SceneSeekStaleSettleRejected]; n != 1 {
-		t.Errorf("the record has %d scenes of %s, want 1", n, SceneSeekStaleSettleRejected)
+	if n := h.f.Scenes()[SceneDLQLimitDeleted]; n != 0 {
+		t.Errorf("the delete from the DLQ counts %d scenes of %s, want 0", n, SceneDLQLimitDeleted)
 	}
-}
-
-func TestTheChecksOfTheConsumersReportAReceiptOfAnotherSeekEpoch(t *testing.T) {
-	h := newConsumerHistory(t)
-	h.entry(-1, h.pending("a", 1, ""), h.stats("a", 1))
-	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false), h.stats("a", 1))
-	h.delivered("a", 1, "", 1, 11)
-	expectOnly(t, h.violations(), "EV-4", "whose receipt names the SEEK epoch 0 of its tenant, and the tenant had the epoch 1")
 }
 
 func TestTheChecksOfTheConsumersReportARedeliveryThatSkipsADeliverCount(t *testing.T) {
@@ -1503,170 +1330,6 @@ func TestTheScenesOfTheConsumersCountTheRedrivesWithALimitAfterAProbe(t *testing
 	}
 }
 
-// transient returns the range of the state of the tenant tn that a SEEK
-// replaces.
-func (h *consumerHistory) transient(tn string) logentry.TableDeleteRange {
-	h.t.Helper()
-	span, err := consumerkey.ConsumerTransientSpan(testConsumer, tenantOfTest(tn))
-	if err != nil {
-		h.t.Fatal(err)
-	}
-	return logentry.TableDeleteRange{Lower: span.Start, Upper: span.End}
-}
-
-// seekGoesOn returns the write of the key that says that the SEEK of the
-// tenant tn gives events in later entries.
-func (h *consumerHistory) seekGoesOn(tn string) logentry.TablePut {
-	h.t.Helper()
-	k, err := consumerkey.ConsumerSeekKey(testConsumer, tenantOfTest(tn))
-	if err != nil {
-		h.t.Fatal(err)
-	}
-	return logentry.TablePut{Key: k, Value: []byte{}}
-}
-
-// A SEEK gives each event of its tenant that its Stream holds as visible and
-// that its place takes, also an event that it gives in no later entry, as a
-// SEEK TO SEQ with no backfill would leave.
-func TestTheChecksOfTheConsumersReportASeekThatDoesNotGiveAnEvent(t *testing.T) {
-	h := seekHistory(t, "SEEK CONSUMER c_test TO SEQ 1")
-	h.entry(0, h.transient("a"), h.stats("a", 1), h.pending("a", 2, ""))
-	expectOnly(t, h.violations(), "EV-2", "the SEEK TO SEQ 1 of the Consumer c_test of the tenant a committed at LSN 4, and the event e1.0, which its Stream held as visible then and which the SEEK takes, did not wait for a delivery after it")
-}
-
-// A SEEK whose key among the tenants whose SEEK goes on stays gives the rest
-// of its events in later entries, which the run did not reach.
-func TestTheChecksOfTheConsumersTakeASeekThatGoesOn(t *testing.T) {
-	h := seekHistory(t, "SEEK CONSUMER c_test TO EARLIEST")
-	h.entry(0, h.transient("a"), h.stats("a", 1), h.seekGoesOn("a"))
-	if vs := h.violations(); len(vs) > 0 {
-		t.Fatalf("the checks of the Consumers report %v for a SEEK that gives its events in later entries", vs)
-	}
-}
-
-// An event that a delete took out of the DLQ is an event that a later SEEK
-// gives again, as an event that a SEEK keeps in the DLQ is not.
-func TestTheChecksOfTheConsumersReportASeekThatDoesNotGiveAnEventDeletedFromTheDLQ(t *testing.T) {
-	h := redriveRules(t, dlqOp(0, "a", "DELETE FROM dead_letters(c_test)", 1))
-	h.addOp(dlqOp(1, "a", "SEEK CONSUMER c_test TO EARLIEST", 0))
-	h.entry(0, h.delDLQ("a", 2, h.now))
-	h.entry(1, h.transient("a"), h.stats("a", 1), h.pending("a", 1, ""))
-	expectOnly(t, h.violations(), "EV-2", "and the event e2.0, which its Stream held as visible then and which the SEEK takes, did not wait for a delivery after it")
-}
-
-// An event leaves the DLQ only with a cause: a SEEK that deletes it, with a
-// key or with a range that keeps the counts of its tenant, breaks EV-2.
-func TestTheChecksOfTheConsumersReportADepartureFromTheDLQInASeek(t *testing.T) {
-	for _, ranged := range []bool{false, true} {
-		h := redriveRules(t, dlqOp(0, "a", "SEEK CONSUMER c_test TO EARLIEST", 0))
-		var del logentry.Mutation = h.delDLQ("a", 2, h.now)
-		if ranged {
-			span, err := consumerkey.ConsumerDLQSpan(testConsumer, tenantOfTest("a"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			del = logentry.TableDeleteRange{Lower: span.Start, Upper: span.End}
-		}
-		h.entry(0, h.transient("a"), h.stats("a", 1), h.pending("a", 1, ""), del)
-		expectOnly(t, h.violations(), "EV-2", "deletes the event e2.0 from the DLQ of the Consumer c_test with no delete from the DLQ of its tenant, no deletion of the state of its tenant, and no limit of the DLQ that it passes")
-	}
-}
-
-// A SEEK whose backfill gives its events in a later entry, and whose key
-// among the tenants whose SEEK goes on that entry deletes, counts the scene.
-// A SEEK whose entry gives each of its events, and a backfill that a later
-// SEEK of the tenant replaces, count none.
-func TestTheScenesOfTheConsumersCountASeekWhoseBackfillEnds(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		run  func(h *consumerHistory, ended logentry.TableDelete)
-		want uint64
-	}{
-		{"backfill", func(h *consumerHistory, ended logentry.TableDelete) {
-			h.entry(0, h.transient("a"), h.stats("a", 1), h.pending("a", 1, ""), h.seekGoesOn("a"))
-			h.entry(-1, h.pending("a", 2, ""), ended)
-		}, 1},
-		{"one entry", func(h *consumerHistory, _ logentry.TableDelete) {
-			h.entry(0, h.transient("a"), h.stats("a", 1), h.pending("a", 1, ""), h.pending("a", 2, ""))
-		}, 0},
-		{"replaced", func(h *consumerHistory, ended logentry.TableDelete) {
-			h.entry(0, h.transient("a"), h.stats("a", 1), h.pending("a", 1, ""), h.seekGoesOn("a"))
-			h.entry(-1, h.pending("a", 2, ""))
-			h.entry(1, h.transient("a"), h.stats("a", 2), ended)
-		}, 0},
-	} {
-		h := seekHistory(t, "SEEK CONSUMER c_test TO EARLIEST")
-		h.addOp(dlqOp(1, "a", "SEEK CONSUMER c_test TO LATEST", 0))
-		key, kerr := consumerkey.ConsumerSeekKey(testConsumer, tenantOfTest("a"))
-		if kerr != nil {
-			t.Fatal(kerr)
-		}
-		tc.run(h, logentry.TableDelete{Key: key})
-		if vs := h.violations(); len(vs) > 0 {
-			t.Fatalf("%s: the checks of the Consumers report %v", tc.name, vs)
-		}
-		h.cc.CountScenes(h.env())
-		if n := h.f.Scenes()[SceneSeekBackfilled]; n != tc.want {
-			t.Errorf("%s: the history has %d scenes of %s, want %d", tc.name, n, SceneSeekBackfilled, tc.want)
-		}
-	}
-}
-
-// The counts of a tenant are on the shard of the tenant: an entry of another
-// shard that writes the state of the Consumer there, under the prefix of no
-// tenant, keeps the SEEK of the events with no tenant, whose backfill then
-// gives an ACKed event again.
-func TestTheChecksOfTheConsumersKeepASeekOfNoTenantAcrossAnEntryOfAnotherShard(t *testing.T) {
-	h := newConsumerHistory(t, dlqOp(0, "", "SEEK CONSUMER c_test TO EARLIEST", 0))
-	h.settled(h.receiptOf("", 1, 11), history.SettleAck)
-	h.entry(-1, h.pending("", 1, ""), h.pending("", 2, ""))
-	h.entry(-1, h.delPending("", 1), h.inflight("", 1, "", 1, 11, h.now+1e6, false))
-	h.entry(-1, h.delInflight("", 1))
-	h.entry(0, h.transient(""), h.stats("", 1), h.pending("", 2, ""), h.seekGoesOn(""))
-	h.entryOn("shard_2", -1, logentry.TablePut{Key: consumerkey.ConsumerShardMetaKey(testConsumer), Value: []byte{}})
-	key, err := consumerkey.ConsumerSeekKey(testConsumer, keyspace.NoTenant())
-	if err != nil {
-		t.Fatal(err)
-	}
-	h.entry(-1, h.pending("", 1, ""), logentry.TableDelete{Key: key})
-	if vs := h.violations(); len(vs) > 0 {
-		t.Fatalf("the checks of the Consumers report %v", vs)
-	}
-	h.cc.CountScenes(h.env())
-	if n := h.f.Scenes()[SceneSeekBackfilled]; n != 1 {
-		t.Errorf("the history has %d scenes of %s, want 1", n, SceneSeekBackfilled)
-	}
-}
-
-// While the backfill of a SEEK of a tenant goes on, the events that wait
-// after its cursor take no delivery, so an entry that delivers to another
-// tenant only keeps EV-8. Without the backfill, the tenant could take one.
-func TestTheChecksOfTheConsumersTakeTheEventsAfterTheCursorOfABackfillForWaiting(t *testing.T) {
-	for _, backfill := range []bool{true, false} {
-		h := newConsumerHistory(t)
-		h.cc.defs[testConsumer].MaxInflightPerTenant = opt.Some[uint64](3)
-		k, err := consumerkey.ConsumerTenantStatsKey(testConsumer, tenantOfTest("b"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		stats := consumerkey.ConsumerTenantStats{SeekEpoch: 1, SeekBackfill: optWhen(backfill, consumerkey.ConsumerSeekBackfill{At: 4, Seq: 4, Until: 10})}
-		h.entry(-1, h.pending("a", 1, ""), h.pending("a", 2, ""), h.pending("a", 3, ""), h.pending("b", 5, ""), h.pending("b", 6, ""),
-			logentry.TablePut{Key: k, Value: consumerkey.EncodeConsumerTenantStats(stats)})
-		var muts []logentry.Mutation
-		for n := byte(1); n <= 3; n++ {
-			muts = append(muts, h.delPending("a", n), h.inflight("a", n, "", 1, uint64(10+n), h.now+1e6, false))
-		}
-		h.entry(-1, muts...)
-		vs := h.violations()
-		if backfill && len(vs) > 0 {
-			t.Errorf("the checks of the Consumers report %v for a tenant whose events wait after the cursor of a backfill", vs)
-		}
-		if !backfill {
-			expectOnly(t, vs, "EV-8", "delivers 3 events of the tenant a and 0 events of the tenant b")
-		}
-	}
-}
-
 // asQueue makes testConsumer a Queue with the limits size and perTenant in
 // bytes, or none for 0, and the limit max of the events in process of its
 // events of no tenant.
@@ -1781,34 +1444,6 @@ func TestTheChecksOfTheConsumersReportAnEventOfTheDLQOfAnotherConsumer(t *testin
 	expectOnly(t, h.violations(), "TX-2", "and no INSERT INTO dead_letters() of its batch emits it in that entry")
 }
 
-// A SEEK keeps the events that a REDRIVE moved back out of the Stream.
-func TestTheChecksOfTheConsumersReportASeekThatDeletesAnEventOutOfTheStream(t *testing.T) {
-	for _, out := range []bool{false, true} {
-		h := newConsumerHistory(t, dlqOp(0, "a", "SEEK CONSUMER c_test TO EARLIEST", 0))
-		band := consumerkey.BandInStream
-		if out {
-			band = consumerkey.BandOutOfStream
-		}
-		h.streamEvent("a", 1, "")
-		ev := testEvent(1, "")
-		k, err := consumerkey.ConsumerPendingKey(testConsumer, tenantOfTest("a"), band, consumerkey.VisibleQueuePos(ev), consumerEventID(1))
-		if err != nil {
-			t.Fatal(err)
-		}
-		h.entry(-1, logentry.TablePut{Key: k, Value: consumerkey.EncodeConsumerPending(consumerkey.ConsumerPending{Event: ev})})
-		h.entry(0, logentry.TableDeleteRange{Lower: k, Upper: append(slices.Clone(k), 0)}, h.stats("a", 1))
-		vs := slices.DeleteFunc(h.violations(), func(v history.Violation) bool {
-			return v.Invariant == "EV-2" && strings.Contains(v.Message, "did not wait for a delivery after it")
-		})
-		if !out && len(vs) > 0 {
-			t.Errorf("the checks of the Consumers report %v for a SEEK that deletes an event of the band in the Stream", vs)
-		}
-		if out {
-			expectOnly(t, vs, "EV-2", "which a REDRIVE moved back out of its Stream, and a SEEK keeps such events")
-		}
-	}
-}
-
 // An event whose ack_wait passed waits from retry_delay_min up to
 // retry_delay_max for its redelivery.
 func TestTheChecksOfTheConsumersReportABackoffOutOfItsBounds(t *testing.T) {
@@ -1880,38 +1515,6 @@ func TestTheChecksOfTheConsumersReportAProbeOfTheLimitsThatDiffers(t *testing.T)
 			}
 			expectOnly(t, vs, "EV-9", tc.want)
 		})
-	}
-}
-
-// A SEEK leaves the deliveries of the events that a REDRIVE moved back out
-// of the Stream, so their settlements after it are valid, and makes the
-// receipts of the deliveries of the events of the Stream invalid.
-func TestTheChecksOfTheConsumersTakeASettlementOutOfTheStreamAfterASeek(t *testing.T) {
-	for _, band := range []consumerkey.ConsumerBand{consumerkey.BandOutOfStream, consumerkey.BandInStream} {
-		h := newConsumerHistory(t, dlqOp(0, "a", "SEEK CONSUMER c_test TO LATEST", 0))
-		h.settled(h.receiptOf("a", 1, 11), history.SettleAck)
-		h.streamEvent("a", 1, "")
-		ev := testEvent(1, "")
-		pk, err := consumerkey.ConsumerPendingKey(testConsumer, tenantOfTest("a"), band, consumerkey.VisibleQueuePos(ev), consumerEventID(1))
-		if err != nil {
-			t.Fatal(err)
-		}
-		ak, err := consumerkey.ConsumerActiveKey(testConsumer, tenantOfTest("a"), band, consumerEventID(1))
-		if err != nil {
-			t.Fatal(err)
-		}
-		f := consumerkey.ConsumerInflight{Event: ev, State: consumerkey.StateDelivering, DueAt: ids.EpochMicros(h.now + 1e6), AckWaitMicros: 1e6, Token: 11, DeliverCount: 1}
-		h.entry(-1, logentry.TablePut{Key: pk, Value: consumerkey.EncodeConsumerPending(consumerkey.ConsumerPending{Event: ev})})
-		h.entry(-1, logentry.TableDelete{Key: pk}, logentry.TablePut{Key: ak, Value: consumerkey.EncodeConsumerInflight(f)})
-		h.entry(0, h.stats("a", 1))
-		h.entry(-1, logentry.TableDelete{Key: ak})
-		vs := h.violations()
-		if band == consumerkey.BandOutOfStream && len(vs) > 0 {
-			t.Errorf("the checks of the Consumers report %v for a settlement of an event out of the Stream after a SEEK", vs)
-		}
-		if band == consumerkey.BandInStream {
-			expectOnly(t, vs, "EV-4", "before the SEEK of its tenant at LSN 3 made its receipt invalid")
-		}
 	}
 }
 
@@ -3280,15 +2883,14 @@ func TestWallClockMovedSkipsOnlyDeadlineTimeComparison(t *testing.T) {
 			t.Fatalf("with WallClockMovedFromLife=Some(0), violations = %v, want none", vs)
 		}
 
-		// Other EV-4 checks (such as settling after SEEK) stay active.
-		h2 := newConsumerHistory(t, dlqOp(0, "a", "SEEK CONSUMER c_test TO LATEST", 0))
+		// Other EV-4 checks (such as settling a non-INFLIGHT event) stay active.
+		h2 := newConsumerHistory(t)
 		h2.wallClockMovedFromLife = opt.Some(0)
 		h2.settled(h2.receiptOf("a", 1, 11), history.SettleAck)
 		h2.entry(-1, h2.pending("a", 1, ""))
-		h2.entry(-1, h2.delPending("a", 1), h2.inflight("a", 1, "", 1, 11, h2.now+1e6, false))
-		h2.entry(0, h2.stats("a", 1))
+		h2.entry(-1, h2.delPending("a", 1), h2.inflight("a", 1, "", 1, 11, h2.now+1e6, true))
 		h2.entry(-1, h2.delInflight("a", 1))
-		expectOnly(t, h2.violations(), "EV-4", "before the SEEK of its tenant at LSN 3 made its receipt invalid")
+		expectOnly(t, h2.violations(), "EV-4", "not INFLIGHT")
 	})
 }
 
@@ -3407,95 +3009,6 @@ func TestWallClockMovedKeepsAckEV3AndExpiryBoundaries(t *testing.T) {
 		before = len(h.violations())
 		h.entry(-1, h.delInflight("a", 3))
 		expectOnly(t, h.violations()[before:], "EV-2", "with no ACK and no move to the DLQ")
-	})
-}
-
-func TestAddSeeksChecksSavedFloorKind(t *testing.T) {
-	run := func(targetOffset time.Duration, floor consumerkey.ConsumerSeekFloor, wantViolation bool) {
-		t.Helper()
-		h := newConsumerHistory(t)
-		leader := time.UnixMicro(h.now).UTC()
-		target := leader.Add(targetOffset)
-		key, err := consumerkey.ConsumerTenantStatsKey(testConsumer, keyspace.NoTenant())
-		if err != nil {
-			t.Fatal(err)
-		}
-		g := cgroup{consumer: testConsumer, tenant: keyspace.NoTenant()}
-		s := &cshard{kv: map[string]*cval{
-			string(key): {stats: consumerkey.ConsumerTenantStats{
-				SeekFloor:   floor,
-				SeekFloorAt: ids.EpochMicrosOf(target),
-			}},
-		}}
-		env := Env{
-			History:  &checkcore.HistoryIndex{LeaderTime: map[logentry.LSN]time.Time{1: leader}},
-			Streams:  h.streams,
-			Findings: checkcore.NewFindings(nil, nil),
-		}
-		stmts := entryDLQStmts{
-			seeks: []dlqStmt{{group: g, seek: &syntax.SeekConsumer{To: syntax.SeekTimestamp}}},
-		}
-		h.cc.addSeeks(env, 1, 0, s, stmts, nil, func(cgroup, [16]byte) bool { return false })
-		vs := env.Findings.Violations()
-		if wantViolation {
-			if len(vs) == 0 || !strings.Contains(vs[0].Message, "saved SeekFloor") {
-				t.Fatalf("offset=%v floor=%d: violations = %v, want saved SeekFloor violation", targetOffset, floor, vs)
-			}
-			return
-		}
-		for _, v := range vs {
-			if strings.Contains(v.Message, "saved SeekFloor") {
-				t.Fatalf("offset=%v floor=%d: unexpected saved SeekFloor violation: %v", targetOffset, floor, v)
-			}
-		}
-	}
-
-	run(-time.Second, consumerkey.SeekFloorTimePast, false)
-	run(0, consumerkey.SeekFloorTimePast, false)
-	run(time.Second, consumerkey.SeekFloorTime, false)
-	run(-time.Second, consumerkey.SeekFloorTime, true)
-	run(0, consumerkey.SeekFloorTime, true)
-	run(time.Second, consumerkey.SeekFloorTimePast, true)
-
-	t.Run("future target allowed only in backward clock life", func(t *testing.T) {
-		mk := func(clockBack bool, floor consumerkey.ConsumerSeekFloor) []history.Violation {
-			h := newConsumerHistory(t)
-			leader := time.UnixMicro(h.now).UTC()
-			target := leader.Add(time.Second)
-			key, err := consumerkey.ConsumerTenantStatsKey(testConsumer, keyspace.NoTenant())
-			if err != nil {
-				t.Fatal(err)
-			}
-			g := cgroup{consumer: testConsumer, tenant: keyspace.NoTenant()}
-			s := &cshard{kv: map[string]*cval{
-				string(key): {stats: consumerkey.ConsumerTenantStats{
-					SeekFloor:   floor,
-					SeekFloorAt: ids.EpochMicrosOf(target),
-				}},
-			}}
-			env := Env{
-				History: &checkcore.HistoryIndex{
-					LeaderTime:         map[logentry.LSN]time.Time{1: leader},
-					WallClockBackLives: map[int]bool{0: clockBack},
-				},
-				Streams:  h.streams,
-				Findings: checkcore.NewFindings(nil, nil),
-			}
-			stmts := entryDLQStmts{
-				seeks: []dlqStmt{{group: g, seek: &syntax.SeekConsumer{To: syntax.SeekTimestamp}}},
-			}
-			h.cc.addSeeks(env, 1, 0, s, stmts, nil, func(cgroup, [16]byte) bool { return false })
-			return env.Findings.Violations()
-		}
-		if vs := mk(false, consumerkey.SeekFloorTime); len(vs) != 1 || !strings.Contains(vs[0].Message, "after its leader time") {
-			t.Fatalf("clockBack=false future target: violations = %v, want after its leader time", vs)
-		}
-		if vs := mk(true, consumerkey.SeekFloorTime); len(vs) != 0 {
-			t.Fatalf("clockBack=true future target: violations = %v, want none", vs)
-		}
-		if vs := mk(true, consumerkey.SeekFloorTimePast); len(vs) != 1 || !strings.Contains(vs[0].Message, "saved SeekFloor") {
-			t.Fatalf("clockBack=true mismatched floor: violations = %v, want saved SeekFloor", vs)
-		}
 	})
 }
 

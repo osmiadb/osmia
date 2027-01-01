@@ -592,8 +592,6 @@ func (p *parser) statement() Statement {
 		return p.settle(statements.Term)
 	case isWord(t, "REDRIVE"):
 		return p.redrive()
-	case isWord(t, "SEEK") && isWord(p.peekAt(1), "CONSUMER"):
-		return p.seekConsumer()
 	case isWord(t, "TRUNCATE") && isWord(p.peekAt(1), "STREAM"):
 		return p.truncateStream()
 	case isWord(t, "CREATE") && isWord(p.peekAt(1), "STREAM"):

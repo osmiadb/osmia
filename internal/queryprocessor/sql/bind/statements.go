@@ -33,7 +33,6 @@ func init() {
 		InsertIntoDeadLetters:  stmt(binder.bindInsertDeadLetters),
 		RedriveFromDeadLetters: stmt(binder.bindRedrive),
 		DeleteFromDeadLetters:  stmt(binder.bindDeleteDeadLetters),
-		SeekConsumer:           stmt(binder.bindSeek),
 		TruncateStream:         stmt(binder.bindTruncateStream),
 		TruncateQueue:          ddlStmt(ddlBinder.bindTruncateQueue),
 		TriggerSchedule:        stmt(binder.bindTriggerSchedule),

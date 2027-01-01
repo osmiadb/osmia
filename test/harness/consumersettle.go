@@ -165,15 +165,14 @@ func settlementOutcome(err error) (history.Outcome, string, error) {
 	return o, reason, err
 }
 
-// ackKey returns the event ID of a receipt with the epoch of the SEEKs of
-// its tenant that it names, or the receipt when it does not decode, as the
-// key of the events that a worker ACKed.
+// ackKey returns the event ID of a receipt, or the receipt when it does not
+// decode, as the key of the events that a worker ACKed.
 func ackKey(receipt string) string {
 	r, err := streamkey.DecodeReceipt(receipt)
 	if err != nil {
 		return receipt
 	}
-	return fmt.Sprintf("%s/%d", check.EventIDText(r.EventID), r.SeekEpoch)
+	return check.EventIDText(r.EventID)
 }
 
 // tenantOfReceipt returns the tenant ref of the event of a receipt under

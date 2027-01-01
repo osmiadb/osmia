@@ -106,36 +106,20 @@ func consumerKeys(t *testing.T, consumer uint64, tenant keyspace.Tenant, at int6
 			c, tn, p, err := consumerkey.DecodeConsumerRedrivePosKey(b)
 			return same(uint64(c), tn, err) && p == ids.StreamPos(n)
 		}},
-		ck{"seek skip", k(consumerkey.ConsumerSeekSkipKey(ids.ObjectID(consumer), tenant, ids.Stamp(at), ids.EpochMicros(at), ids.StreamSeq(n))), sp(consumerkey.ConsumerSeekSkipSpan(ids.ObjectID(consumer), tenant)), false, func(b []byte) bool {
-			c, tn, s, a, q, err := consumerkey.DecodeConsumerSeekSkipKey(b)
-			return same(uint64(c), tn, err) && s == ids.Stamp(at) && a == ids.EpochMicros(at) && q == ids.StreamSeq(n)
-		}},
 		ck{"wait due", k(consumerkey.ConsumerWaitDueKey(ids.ObjectID(consumer), ids.EpochMicros(at), tenant)), consumerkey.ConsumerWaitDueSpan(ids.ObjectID(consumer)), true, func(b []byte) bool {
 			c, a, tn, err := consumerkey.DecodeConsumerWaitDueKey(b)
 			return err == nil && c == ids.ObjectID(consumer) && a == ids.EpochMicros(at) && tn == tenant
 		}},
-		ck{"seek", k(consumerkey.ConsumerSeekKey(ids.ObjectID(consumer), tenant)), consumerkey.ConsumerSeekSpan(ids.ObjectID(consumer)), true, func(b []byte) bool {
-			c, tn, err := consumerkey.DecodeConsumerSeekKey(b)
-			return err == nil && c == ids.ObjectID(consumer) && tn == tenant
-		}},
 	)
-}
-
-// transient reports whether the key with the name name of consumerKeys is
-// a key that a SEEK replaces.
-func transient(name string) bool {
-	return strings.HasPrefix(name, "in ") || name == "redrive pos" || name == "seek skip"
 }
 
 // Each key of the state of a Consumer decodes to the parts that built it, and
 // no decoder of another index reads it. It is in the range of its Consumer
 // and in the range of its own index alone. A key of the state of a tenant is
-// in the range of the state of its tenant, and of no other tenant, and in
-// the range that a SEEK replaces when it is a key of the events in process
-// or of the positions that they hold, and not when it is a key of the
-// counts or of the DLQ. A key of the state of the shard has the prefix of
-// no tenant, is in no range of the state of a tenant, and comes after every
-// key of the tenants when it names a tenant.
+// in the range of the state of its tenant, and of no other tenant. A key of
+// the state of the shard has the prefix of no tenant, is in no range of the
+// state of a tenant, and comes after every key of the tenants when it names a
+// tenant.
 func FuzzConsumerKeys(f *testing.F) {
 	f.Add(uint64(1), true, "tenant-a", int64(0), uint64(1), []byte("id"), "order:1")
 	f.Add(uint64(0xf7), false, "", int64(math.MinInt64), uint64(math.MaxUint64), []byte{}, "")
@@ -184,9 +168,6 @@ func FuzzConsumerKeys(f *testing.F) {
 			}
 			if !own.Contains(ck.key) || tail.Contains(ck.key) {
 				t.Fatalf("the key %s is not in the range of the state of its tenant alone", ck.name)
-			}
-			if got := spanOf(t)(consumerkey.ConsumerTransientSpan(ids.ObjectID(consumer), tenant)).Contains(ck.key); got != transient(ck.name) {
-				t.Fatalf("the key %s is in the range that a SEEK replaces: %v", ck.name, got)
 			}
 			if hasTenant && (noTenant.Contains(ck.key) || spanOf(t)(consumerkey.ConsumerTenantStateSpan(ids.ObjectID(consumer), keyspace.ForTenant(testTenantType, tid+"x"))).Contains(ck.key)) {
 				t.Fatalf("the key %s is in the range of another tenant", ck.name)
@@ -245,9 +226,8 @@ func TestConsumerWaitDueAfterSpanBounds(t *testing.T) {
 // before the epoch, then the sequence numbers or the enqueue_seqs, then the
 // event IDs; the states before the times of the events in process by state;
 // the ordering keys, before the sequence numbers or the times after them;
-// the positions of each holder; the times and then the sequence numbers of
-// the events that a SEEK does not give; and the times and then the tenants
-// of the oldest events in the DLQ.
+// the positions of each holder; and the times and then the tenants of the
+// oldest events in the DLQ.
 func TestTheConsumerKeysAreInTheOrderOfTheirParts(t *testing.T) {
 	type at struct {
 		time int64
@@ -308,9 +288,6 @@ func TestTheConsumerKeysAreInTheOrderOfTheirParts(t *testing.T) {
 	})
 	sorts("DLQ by ordering key", only(func(a at) bool { return a.n == 0 }), func(a at) []byte {
 		return k(consumerkey.ConsumerDLQByOrdKey(4, tenant, "o", ids.EpochMicros(a.time), ident(a.id)))
-	})
-	sorts("seek skip", only(func(a at) bool { return a.id == 0 }), func(a at) []byte {
-		return k(consumerkey.ConsumerSeekSkipKey(4, tenant, ids.Stamp(a.time), ids.EpochMicros(a.time), ids.StreamSeq(a.n)))
 	})
 	positions := []ids.StreamPos{0, 1, 0xff, 0x100, math.MaxUint64}
 	for name, key := range map[string]func(ids.StreamPos) []byte{
@@ -429,18 +406,15 @@ func TestTheConsumerValuesKeepTheirFields(t *testing.T) {
 		}
 	}
 	stats := consumerkey.ConsumerTenantStats{
-		SeekEpoch: math.MaxUint64,
-		InStream:  consumerkey.ConsumerBandCounts{PendingCount: 1, DeliveringCount: 2, RetryWaitingCount: 3, DeferredCount: 4, BlockedKeyCount: 5, OldestPendingStamp: math.MinInt64, OldestPendingAt: math.MinInt64},
+		InStream: consumerkey.ConsumerBandCounts{PendingCount: 1, DeliveringCount: 2, RetryWaitingCount: 3, DeferredCount: 4, BlockedKeyCount: 5, OldestPendingStamp: math.MinInt64, OldestPendingAt: math.MinInt64},
 		OutOfStream: consumerkey.ConsumerBandCounts{
 			PendingCount: math.MaxUint64, DeliveringCount: 6, RetryWaitingCount: 7, DeferredCount: 8, BlockedKeyCount: 9, OldestPendingStamp: math.MaxInt64, OldestPendingAt: math.MaxInt64,
 		},
 		OutOfStreamBytes: 10, DLQCount: 11, DLQBytes: 12, OldestDLQAt: math.MaxInt64 - 2, HeldCount: 13, MinHeldPos: math.MaxUint64 - 7,
 		LastQueuedStamp: math.MinInt64 + 1, NextEnqueueSeq: math.MaxUint64 - 9,
-		SeekFloor: consumerkey.SeekFloorTimePast, SeekFloorAt: math.MinInt64 + 2, SeekFloorSeq: math.MaxUint64 - 10,
-		SeekBackfill: opt.Some(consumerkey.ConsumerSeekBackfill{Stamp: math.MaxInt64 - 2, At: math.MaxInt64 - 1, Seq: math.MaxUint64 - 11, Until: math.MinInt64}),
-		WaitDueAt:    -42, InStreamRedrivenBytes: math.MaxUint64 - 12,
+		WaitDueAt: -42, InStreamRedrivenBytes: math.MaxUint64 - 12,
 	}
-	for _, st := range []consumerkey.ConsumerTenantStats{stats, {}, {SeekFloor: consumerkey.SeekFloorTime, SeekFloorAt: -1}} {
+	for _, st := range []consumerkey.ConsumerTenantStats{stats, {}} {
 		if got, err := consumerkey.DecodeConsumerTenantStats(consumerkey.EncodeConsumerTenantStats(st)); err != nil || got != st {
 			t.Errorf("counts of a tenant: %+v, %v, want %+v", got, err, st)
 		}
@@ -465,7 +439,7 @@ func TestTheConsumerValuesKeepTheirFields(t *testing.T) {
 				for _, state := range []consumerkey.ConsumerDeliveryState{consumerkey.StateDelivering, consumerkey.StateRetryWaiting, consumerkey.StateDeferred} {
 					f := consumerkey.ConsumerInflight{
 						Event: ev, State: state, DueAt: -5, Place: consumerkey.ConsumerQueuePos{Stamp: math.MaxInt64 - 4, QueuedAt: math.MinInt64, EnqueueSeq: math.MaxUint64},
-						AckWaitMicros: math.MaxInt64, DeliveredAt: math.MinInt64 + 1, Token: math.MaxUint64, ReceiptSeekEpoch: 9, DeliverCount: 7,
+						AckWaitMicros: math.MaxInt64, DeliveredAt: math.MinInt64 + 1, Token: math.MaxUint64, DeliverCount: 7,
 						DeferCount: math.MaxUint64 - 1, RedriveCount: 8, LastError: optWhen(lastErr.has, lastErr.s), FromRedrive: redrive,
 					}
 					if got, err := consumerkey.DecodeConsumerInflight(consumerkey.EncodeConsumerInflight(f)); err != nil || got != f {
@@ -576,8 +550,8 @@ func TestTheCountsOfATenantAddItsBands(t *testing.T) {
 }
 
 // A value of the wrong size, a value that ends early, a byte after the last
-// field, a flag, a state, a reason, or a bound of a SEEK with no meaning, and
-// a held count of 0 do not decode.
+// field, a flag, a state, or a reason with no meaning, and a held count of 0
+// do not decode.
 func TestTheConsumerValuesRefuseBrokenBytes(t *testing.T) {
 	ev := consumerkey.ConsumerEvent{OrderingKey: opt.Some("k")}
 	inflight := consumerkey.EncodeConsumerInflight(consumerkey.ConsumerInflight{Event: ev, State: consumerkey.StateDeferred, LastError: opt.Some("e")})
@@ -597,7 +571,7 @@ func TestTheConsumerValuesRefuseBrokenBytes(t *testing.T) {
 		"inflight state": {inflight, func(b []byte) error {
 			_, err := consumerkey.DecodeConsumerInflight(b)
 			return err
-		}, 4 + 11*8 + 1},
+		}, 4 + 10*8 + 1},
 		"dead letter": {consumerkey.EncodeConsumerDeadLetter(consumerkey.ConsumerDeadLetter{Event: ev, Reason: consumerkey.DeadLetterMaxDefer, LastError: opt.Some("e")}), func(b []byte) error {
 			_, err := consumerkey.DecodeConsumerDeadLetter(b)
 			return err
@@ -646,17 +620,6 @@ func TestTheConsumerValuesRefuseBrokenBytes(t *testing.T) {
 	if _, err := consumerkey.DecodeConsumerShardMeta(consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{ShardDeliveringCount: 2, ShardInProcessCount: 1})); err == nil {
 		t.Error("shard meta: more events in delivery than in process decoded")
 	}
-	counts := consumerkey.EncodeConsumerTenantStats(consumerkey.ConsumerTenantStats{})
-	for _, bad := range []struct {
-		at int
-		b  byte
-	}{{len(counts) - 2, 4}, {len(counts) - 1, 0x02}} {
-		b := bytes.Clone(counts)
-		b[bad.at] = bad.b
-		if _, err := consumerkey.DecodeConsumerTenantStats(b); err == nil {
-			t.Errorf("counts: the value with the byte %#02x at %d decoded", bad.b, bad.at)
-		}
-	}
 	if _, err := consumerkey.DecodeConsumerHeldCount(consumerkey.EncodeConsumerHeldCount(0)); err == nil {
 		t.Error("held count: the count 0 decoded")
 	}
@@ -694,16 +657,10 @@ func TestTheConsumerKeysRefuseATenantIDWithTheEndByte(t *testing.T) {
 		"held pos": func() ([]byte, error) {
 			return consumerkey.ConsumerHeldPosKey(1, bad, consumerkey.HeldByOutOfStream, 1)
 		},
-		"seek skip": func() ([]byte, error) { return consumerkey.ConsumerSeekSkipKey(1, bad, 0, 0, 1) },
-		"seek":      func() ([]byte, error) { return consumerkey.ConsumerSeekKey(1, bad) },
-		"dlq age":   func() ([]byte, error) { return consumerkey.ConsumerDLQAgeKey(1, 0, bad) },
-		"wait due":  func() ([]byte, error) { return consumerkey.ConsumerWaitDueKey(1, 0, bad) },
+		"dlq age":  func() ([]byte, error) { return consumerkey.ConsumerDLQAgeKey(1, 0, bad) },
+		"wait due": func() ([]byte, error) { return consumerkey.ConsumerWaitDueKey(1, 0, bad) },
 		"span": func() ([]byte, error) {
 			s, err := consumerkey.ConsumerTenantStateSpan(1, bad)
-			return s.Start, err
-		},
-		"transient": func() ([]byte, error) {
-			s, err := consumerkey.ConsumerTransientSpan(1, bad)
 			return s.Start, err
 		},
 	} {
@@ -790,7 +747,7 @@ func TestTheSizesOfTheValuesOfAConsumerAreTheLengthsOfTheirEncodings(t *testing.
 			}
 			f := consumerkey.ConsumerInflight{
 				Event: ev, State: consumerkey.StateDelivering, DueAt: math.MaxInt64, DeliveredAt: math.MaxInt64, AckWaitMicros: math.MaxInt64,
-				Token: math.MaxUint64, ReceiptSeekEpoch: math.MaxUint64, DeliverCount: math.MaxUint64, DeferCount: math.MaxUint64, RedriveCount: math.MaxUint64,
+				Token: math.MaxUint64, DeliverCount: math.MaxUint64, DeferCount: math.MaxUint64, RedriveCount: math.MaxUint64,
 				LastError: text(last), FromRedrive: true,
 			}
 			if got, want := consumerkey.ConsumerInflightSize(key, last), len(consumerkey.EncodeConsumerInflight(f)); got != want {

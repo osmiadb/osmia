@@ -272,26 +272,3 @@ func (d *DeadLetterTake) Take(it commitrequest.DeadLetter) error {
 	}
 	return nil
 }
-
-// Seek moves at the commit of t the Consumer of s, whose name with its
-// namespace is name, for the tenant of t, as s says. A SEEK reads nothing:
-// it takes effect on the state at the commit. It counts in the writes of t
-// the most that the entry of the commit writes for it, as
-// commitrequest.ConsumerSeek.MaxWrites says, and fails with TX_TOO_LARGE
-// when the writes would grow over their limit. It fails at once when t
-// failed before.
-func (t *Tx) Seek(s commitrequest.ConsumerSeek, name string, nameIdent dberr.Ident) error {
-	if err := t.CheckLive(); err != nil {
-		return err
-	}
-	size, err := s.MaxWrites()
-	if err != nil {
-		return err
-	}
-	if err := t.acct.WriteOfSize(nil, size); err != nil {
-		return err
-	}
-	t.events.bytes += int64(size)
-	t.events.ops = append(t.events.ops, opSeek{name: name, nameIdent: nameIdent, seek: s})
-	return nil
-}

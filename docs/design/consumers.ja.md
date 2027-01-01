@@ -51,7 +51,8 @@ CREATE CONSUMER catalog_listener ON directory.plan_catalog_changed
 | `completed_max_bytes` | `64MiB` | 1 シャードあたり `completed_events(<consumer>)` に保持する完了記録の容量の上限。超えたらそのシャードの古い記録から削除する（`NULL` は指定できない） |
 
 * 値の範囲は、[設定値の範囲](limits.ja.md#設定値の範囲)にある。
-* 作成時の一回限りの初期位置指定 `START AT` を `SET <項目> = <値>, ...` の外へ分離しているため、`SET` に書ける 12 項目（各 Consumer では `max_delivering_per_tenant` と `max_delivering` の一方を含む 11 項目）はすべて永続属性であり、すべて `ALTER CONSUMER <consumer> SET <項目> = <値>, ...` で変更でき、[`system.consumers`](system-views.ja.md#systemconsumers) の設定列と 1 対 1 に一致する（購読先 Stream は作成後に変えられない。購読後の位置移動は [`SEEK CONSUMER`](#seek) で行う）。
+* 作成時の一回限りの初期位置指定 `START AT` を `SET <項目> = <値>, ...` の外へ分離しているため、`SET` に書ける 12 項目（各 Consumer では `max_delivering_per_tenant` と `max_delivering` の一方を含む 11 項目）はすべて永続属性であり、すべて `ALTER CONSUMER <consumer> SET <項目> = <値>, ...` で変更でき、[`system.consumers`](system-views.ja.md#systemconsumers) の設定列と 1 対 1 に一致する（購読先 Stream は作成後に変えられない）。
+* `START AT TIMESTAMP` で、コミット時刻以前の時刻を指定した場合は、コミットの後に見えるようになるイベントを、すべて受け取る。OS の時計が後ろへ動いて、`_visible_at` が指定した時刻より前になったイベントも、受け取る。
 * Consumer は [Stream](streams.ja.md) にだけ作成でき、常に購読先 Stream の全体を購読する（`0` 個以上の Consumer を作成でき、各 Consumer が独立して全イベントを受け取る。Queue に `CREATE CONSUMER` を指定した場合は `OBJECT_NOT_FOUND` とする）。
 * 一時的な Consumer は持たない。Stream の保持イベントを見るときは [Stream を読む](streams.ja.md#stream-を読む)（`FROM <stream>`）を、既存の Consumer の待機・処理中イベントを見るときは [未決着イベントを読む](#未決着イベントを読む)（`FROM unsettled_events(<consumer>)`）を使う。
 * 既定値は、無設定で安全に運用できることを基準に決める（[既定値を有用かつ安全にする](../principles.ja.md#既定値を有用かつ安全にする)）。
@@ -71,7 +72,7 @@ Consumer（および [Queue](queues.ja.md)）は、受け取る対象のイベ�
 | 配信中 | ワーカーに配信され、決着を待っている |
 | 再配信待ち | `NAK` されたか、`ack_wait` の期限が切れて、バックオフ後の次の配信を待っている |
 | 先送り待ち | `DEFER` され、指定された遅延が過ぎて次に配信されるのを待っている |
-| 完了 | `ACK` されたか（Consumer では `SEEK CONSUMER` で飛ばされた場合も含む）、配信を終えた |
+| 完了 | `ACK` された、配信を終えた |
 | DLQ | DLQ に移った |
 
 * 「処理中」は、配信中、再配信待ち、先送り待ちを合わせたものである。
@@ -91,7 +92,6 @@ Consumer（および [Queue](queues.ja.md)）は、受け取る対象のイベ�
 | `TERM` | 配信中から、DLQ になる（Queue では本体から DLQ へ移動する） |
 | `INSERT INTO dead_letters()`（[直接投入](#直接投入)） | 配信を経ずに直接 DLQ に入る |
 | `REDRIVE FROM dead_letters()` | DLQ から、待機になる。`deliver_count` と `defer_count` を 0 に戻す |
-| `SEEK CONSUMER`（Consumer のみ） | 指定した位置より前の Stream 本体イベントは完了に、位置以降の Stream 本体イベントは待機になる（待機になるイベントの `deliver_count`、`defer_count`、`redrive_count` は 0 に、`last_error` は `NULL` に戻す）。DLQ のイベントおよび本体外 `REDRIVE` の未決着イベントは変わらない |
 | `FENCE TENANT`（新規遮断または別 `fence_token` への交代） | 対象テナントの配信中（`'INFLIGHT'`）イベントはただちに `receipt` を失効させ、`deliver_count` を `1` 減らして待機（`'PENDING'`）に戻る（DLQ への移行や `max_deliver` の消費は起こさない） |
 | Stream 保持の上限による削除（`max_age`、`DROP_OLDEST`） | Stream 上の DLQ・本体外 `REDRIVE` 以外のイベントが、状態ごとなくなる |
 | DLQ の上限による削除（`dead_letter_max_age`、`dead_letter_max_bytes_per_tenant`、`dead_letter_max_bytes`） | DLQ のイベントが、状態ごとなくなる |
@@ -106,7 +106,6 @@ Consumer（および [Queue](queues.ja.md)）は、受け取る対象のイベ�
   * その配信が決着した。
   * `ack_wait` の期限切れ遷移エントリが確定した（[`PAUSE BACKGROUND`](operations.ja.md#バックグラウンドの静止と複製) 中は期限切れ遷移エントリが確定しないため、再開後に期限切れ遷移が確定するまでは決着も `Extend` も有効に受け付ける）。
   * 対象テナントに新しい [`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) が確定してイベントが待機へ戻された。
-  * `SEEK CONSUMER` が、そのイベント（Stream 本体保持分）のテナントを対象に実行された。
   * イベントが削除された。
   * 対象の Consumer または Queue が削除された。
 * 無効な `receipt` を使った決着と期限延長（`Extend` RPC）は、`RECEIPT_INVALID` で失敗する。配信の `receipt` を [`CANCEL`](streams.ja.md#cancel) や `ExtendRequest.scheduled` に渡した場合と、未可視イベントの `receipt`（[未可視イベントの `receipt` と `EXTEND`](streams.ja.md#未可視イベントの-receipt-と-extend)）を `ACK`、`NAK`、`DEFER`、`TERM`、または `ExtendRequest.delivery` に渡した場合も、`RECEIPT_INVALID` とする。
@@ -182,7 +181,7 @@ ACK ON job_queue $receipt;
 * 同じ Tenant Shard に属するテナント（[`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) で遮断中のテナントを除く）の間では、ラウンドロビンで公平に配信する（再配信待ち・先送り待ちからの再配信を含め、配信件数の差は 1 を超えない）。Fence 中のテナントのイベントは `UNFENCE TENANT` まで配信しない。異なるシャードにまたがる配信では、入口ノードが対象シャード間でクレジットを配分する（[読み取りの一貫性](high-availability.ja.md#読み取りの一貫性)）。
 * テナントごとに配信の割合を変える設定（重み）は、持たない。同じシャードに属するテナントは、同じ割合で配信を受ける。特定のテナントに多くの処理を割り当てたい場合は、そのテナントを専用シャードへピン留めするか、別の Stream（と Consumer）または Queue で受け取る。
 * 配信のために使うメモリは、未処理のイベントを持つテナント（グローバル対象ではその対象）と順序キーの数に比例する。未処理のイベントのないテナントは、メモリを使わない。
-* 同じテナント（グローバル対象ではその対象）の中では、見えるようになった順（`REDRIVE` で再投入されたイベントは再投入コミット時点の末尾）に配信する。この順は、イベントを見えるようにしたコミット（`REDRIVE` では再投入のコミット）の順である。同じコミットで見えるようになったイベントは、`_visible_at` の早い順に、それも同じ場合は対象内の単調投入連番 `enqueue_seq` の順に並ぶ（[時刻指定のイベント](streams.ja.md#時刻指定のイベント)）。`SEEK CONSUMER` で待機に戻したイベントは、`REDRIVE` の前の順に戻る（SQL の `_visible_at` 列は、`REDRIVE` でも変わらない）。`NAK`、`ack_wait` 期限切れ、または `DEFER` によってこの順は変わらず、待ち時間を過ぎた再配信待ち・先送り待ちのイベントと配信できる待機のイベントが同時にあるときも、この順に配信する。
+* 同じテナント（グローバル対象ではその対象）の中では、見えるようになった順（`REDRIVE` で再投入されたイベントは再投入コミット時点の末尾）に配信する。この順は、イベントを見えるようにしたコミット（`REDRIVE` では再投入のコミット）の順である。同じコミットで見えるようになったイベントは、`_visible_at` の早い順に、それも同じ場合は対象内の単調投入連番 `enqueue_seq` の順に並ぶ（[時刻指定のイベント](streams.ja.md#時刻指定のイベント)）。`NAK`、`ack_wait` 期限切れ、または `DEFER` によってこの順は変わらず、待ち時間を過ぎた再配信待ち・先送り待ちのイベントと配信できる待機のイベントが同時にあるときも、この順に配信する。
 * `max_delivering_per_tenant`（`TENANT KEY` 付きの Consumer・Queue、`1`〜`1,000`）および `max_delivering`（グローバルの Consumer・Queue、`1`〜`10,000`）は、それぞれの範囲における処理中のイベント（配信中、再配信待ち、先送り待ち）を数える（[イベントの状態](#イベントの状態)）。処理中の数が上限以上である間は、その範囲の新たな待機のイベントを配信しない。ただし、すでに処理中として数えている再配信待ちと先送り待ちのイベントは、`ALTER` で上限を引き下げた後であっても、待ち時間が過ぎれば再配信する。
 * 1 つの Consumer または Queue の、1 シャードの**現在配信中（`'INFLIGHT'` / `delivering_count`）**のイベントの数には、固定の上限（`10,000`。[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）がある（配信期限を持たず時刻索引で待機する `'RETRY_WAITING'` と `'DEFERRED'` はこのシャード固定上限には含めず、特定のテナントの先送りが同じシャードの他テナントの配信を止めないようにする）。上限に達した後のクレジットは、エラーにならずに待つ（`UNPIN TENANT` の合流直後に一時的に上限を上回った場合も、下回るまで新たな配信を控える）。
 * `max_delivering_per_tenant = 1`（グローバル対象では `max_delivering = 1`）を指定すると、その範囲のイベントは同時に処理されず、見えるようになった順に 1 件ずつ処理される。`NAK`・期限切れ・`DEFER` されたイベントが完了するか DLQ に移るまで、後続イベントは配信しない。
@@ -197,7 +196,6 @@ ACK ON job_queue $receipt;
 * イベントが DLQ に移ったら、その順序キーの後続イベントの配信を再開する。1 件の不正なイベントでその順序キーの配信全体が止まり続けるのを防ぐためであり、後続を止める設定は持たない。
   * 1 件を飛ばすと後続を正しく処理できない場合は、業務更新および決着と同じトランザクション内で `dead_letters()` に同じ `_ordering_key` のイベントがあるかを確認し、あれば後続も `TERM` で DLQ に移す。原因の修正後に `REDRIVE FROM dead_letters(<target>) WHERE _ordering_key = $ordering_key` でまとめて戻すと、元の `_seq` 順で処理し直される。
 * 時刻指定のイベントは、見えるようになった時点でその順序キーの待ち行列に並ぶ。再投入したイベントは、その順序キーの待ち行列の最後に並ぶ。
-* Consumer で `SEEK CONSUMER` を実行すると、巻き戻した範囲のイベントを順序キーごとに再び順番に配信する。
 * テナントのすべてのイベントを一列に処理したい場合は、順序キーではなく `max_delivering_per_tenant = 1` を使う。
 
 ## `ACK` / `NAK` / `DEFER` / `TERM`
@@ -260,12 +258,12 @@ ORDER BY w._seq ASC;
 | システム列 | 型 | 内容 |
 | --- | --- | --- |
 | `_state` | `STRING` | `'PENDING'`（待機）、`'INFLIGHT'`（配信中）、`'RETRY_WAITING'`（再配信待ち）、または `'DEFERRED'`（先送り待ち） |
-| `_delivered_at` | `Nullable(TIMESTAMP)` | 直近の配信時刻。`'PENDING'`（まだ配信されていないもの、および `REDRIVE`、`SEEK CONSUMER`、`FENCE TENANT` で待機に戻ったもの）では `NULL` |
+| `_delivered_at` | `Nullable(TIMESTAMP)` | 直近の配信時刻。`'PENDING'`（まだ配信されていないもの、および `REDRIVE`、`FENCE TENANT` で待機に戻ったもの）では `NULL` |
 | `_due_at` | `Nullable(TIMESTAMP)` | 現在の状態における時間遷移の予定時刻。`'INFLIGHT'` では配信または最後の `EXTEND` の時刻に `ack_wait` を足した時刻（OS の時計が動いた後と再起動の後は、実際に期限が切れる時点と違うことがある。[時刻](transactions.ja.md#時刻)の 3）、`'RETRY_WAITING'` では再配信バックオフまたは `NAK ... DELAY` が明ける時刻、`'DEFERRED'` では `DEFER ... DELAY` が明ける時刻、`'PENDING'` では `NULL` |
 | `_deliver_count` | `UINT64` | これまでに配信した回数（先送り後の再配信を除く。`'PENDING'` では `0`。ただし `FENCE TENANT` で配信中から待機に戻ったイベントは、戻る前の回数から `1` 減らした値を保つ） |
-| `_defer_count` | `UINT64` | これまでに `DEFER` で先送りした回数（初期値および `REDRIVE`・`SEEK CONSUMER` によるリセット後は `0`） |
-| `_redrive_count` | `UINT64` | これまでに `REDRIVE` で DLQ から戻された回数（`SEEK CONSUMER` で待機に戻ると `0`） |
-| `_last_error` | `Nullable(STRING)` | 直近の `NAK` または `DEFER` で付けた理由（`REDRIVE` 後も保持され、`SEEK CONSUMER` で待機に戻ると `NULL`。一度も付いていなければ `NULL`） |
+| `_defer_count` | `UINT64` | これまでに `DEFER` で先送りした回数（初期値および `REDRIVE` によるリセット後は `0`） |
+| `_redrive_count` | `UINT64` | これまでに `REDRIVE` で DLQ から戻された回数 |
+| `_last_error` | `Nullable(STRING)` | 直近の `NAK` または `DEFER` で付けた理由（`REDRIVE` 後も保持される。一度も付いていなければ `NULL`） |
 
 * **読み取り専用 RPC 境界（OCC 競合の排除）と権限：**
   * `unsettled_events(<consumer|queue>)` は、読み取り専用の **`Query` RPC**（単一パーティションの通常 `SELECT` および横断の `CROSS TENANT [EXCLUDING FENCED] SELECT`）および **`read_only = true` の[読み取り専用のトランザクション](transactions.ja.md#読み取り専用のトランザクション)**（`ExecuteTx` および `Transaction`、単一パーティションの通常 `SELECT`）でのみ実行できる。書き込み可能な `ExecuteTx` / `Transaction`（`read_only = false`）または `Watch` の文（サブクエリ・`WITH`・`INSERT ... SELECT`・`EMIT ... FROM` を含む）の中で参照した場合はエラー（`INVALID_REQUEST`）とする。これにより、単一スナップショット上での複数クエリ一括読み取りや複数ページ走査を可能にしつつ、書き込みトランザクションが並行ワーカーの配信・`EXTEND`・`ACK` と `TX_CONFLICT` を起こす余地をなくし、高頻度の配信状態遷移を OCC の競合履歴から完全に切り離す。
@@ -298,7 +296,7 @@ ORDER BY w._seq ASC;
 | `_dead_letter_reason` | `STRING` | `'MAX_DELIVER'`（`deliver_count` が `max_deliver` 以上で `NAK` または期限切れになった）、`'MAX_DEFER'`（`defer_count` が `max_defer` 以上でさらに `DEFER` された）、または `'TERM'` |
 | `_deliver_count` | `UINT64` | DLQ に移るまでに配信した回数（先送り後の再配信を除く） |
 | `_defer_count` | `UINT64` | DLQ に移るまでに `DEFER` で先送りした回数 |
-| `_redrive_count` | `UINT64` | 再投入した回数。Consumer で `SEEK CONSUMER` によりイベントが待機に戻ると 0 に戻る |
+| `_redrive_count` | `UINT64` | 再投入した回数 |
 | `_last_error` | `Nullable(STRING)` | 最後に `NAK`、`DEFER`、または `TERM` で付けた理由。一度も付いていなければ `NULL` |
 
 ### 直接投入
@@ -382,7 +380,7 @@ COMMIT;
 
 * **対象の選択と `RETURNING`：** `dead_letters(<consumer|queue>)` で `SELECT`・`DELETE` と同じテーブル値表現を使い（任意の `AS <別名>` でリンクパス `d.<リンク名>.<列>` も記述可）、`WHERE` と `RETURNING` には `dead_letters()` の列（システム列 14 列および定義列、`WHERE` 内のサブクエリを含む）を書ける（`RETURNING` の列値は再投入前の DLQ 行の値、すなわち今回の再投入でリセットされる前の `_deliver_count`・`_defer_count`・`_redrive_count` 等を返す）。`WHERE` を省略するとそのトランザクションから見える全件を対象とし、`LIMIT` を指定すると `_dead_lettered_at` の古い順にその件数までを戻す。戻した件数を返し、[`assert`](sql.ja.md#assert) で検証できる。事前の確認には同じ条件で `SELECT count(*) FROM dead_letters(<target>) WHERE ...` を使う。
 * **移動と状態のリセット：** コミット時に DLQ から待ち行列へ移動する（コピーではなく移動。アボート時は DLQ に残る）。Consumer の場合はその Consumer にだけ配信され、同じ Stream の他 Consumer には配信されない。`_deliver_count` と `_defer_count` は 0 に戻し、配信時に `_redrive_count` は 1 増えた値として数え続ける（`_last_error` はそのまま残る）。`_event_id` と `_seq` は変わらず、`receipt` は配信のたびに新しくなる。
-* **並び順・保持・容量帰属：** 再投入のコミットで見えるようになったものとして、そのパーティションの待ち行列（順序キーがあればその待ち行列）の末尾に並べる。同じ文で戻したイベントどうしは、`_seq` 順に並べる。再投入したイベントにも `max_delivering_per_tenant` / `max_delivering` を適用する。対象が [Queue](queues.ja.md) の場合は DLQ から Queue 本体の待機列へ戻るため、Queue の `max_bytes`（超過時は `BUFFER_FULL`）および `max_bytes_per_tenant`（超過時は `TENANT_QUOTA_EXCEEDED`）を超えないことを検査する（`EV-9`）。一方、対象が Consumer の場合は、再投入したイベントは完了するか DLQ に移るまで、引き続き**その Consumer 自身の `dead_letter_max_bytes_per_tenant` と `dead_letter_max_bytes` の枠**に数える（再投入は枠の使用量を変えない。未決着の間は新規 DLQ 流入時の古いイベント自動押し出し対象から除外する）。再投入したイベントは購読先 Stream の `max_age` を過ぎていても完了するか DLQ に移るまで保持され、元のイベントが購読先 Stream 本体からすでに外れている（[`INSERT INTO dead_letters(<consumer>)`](#直接投入) による直接投入分および Stream から期限・容量削除済みの分）本体外再投入イベントは、上流 Stream への `EMIT` を塞がないよう Stream の容量には数えず、`SEEK CONSUMER` を実行しても消えずに保持される。購読先 Stream 本体にまだある再投入イベントは、`SEEK CONSUMER` で待機に戻ると枠から外れる。
+* **並び順・保持・容量帰属：** 再投入のコミットで見えるようになったものとして、そのパーティションの待ち行列（順序キーがあればその待ち行列）の末尾に並べる。同じ文で戻したイベントどうしは、`_seq` 順に並べる。再投入したイベントにも `max_delivering_per_tenant` / `max_delivering` を適用する。対象が [Queue](queues.ja.md) の場合は DLQ から Queue 本体の待機列へ戻るため、Queue の `max_bytes`（超過時は `BUFFER_FULL`）および `max_bytes_per_tenant`（超過時は `TENANT_QUOTA_EXCEEDED`）を超えないことを検査する（`EV-9`）。一方、対象が Consumer の場合は、再投入したイベントは完了するか DLQ に移るまで、引き続き**その Consumer 自身の `dead_letter_max_bytes_per_tenant` と `dead_letter_max_bytes` の枠**に数える（再投入は枠の使用量を変えない。未決着の間は新規 DLQ 流入時の古いイベント自動押し出し対象から除外する）。再投入したイベントは購読先 Stream の `max_age` を過ぎていても完了するか DLQ に移るまで保持され、元のイベントが購読先 Stream 本体からすでに外れている（[`INSERT INTO dead_letters(<consumer>)`](#直接投入) による直接投入分および Stream から期限・容量削除済みの分）本体外再投入イベントは、上流 Stream への `EMIT` を塞がないよう Stream の容量には数えない。
 * **テナントとトランザクション：** 対象と要る権限（対象の `REDRIVE` 権限、およびテナント非束縛認証情報で `TENANT KEY` 付き対象を操作するときはそのテナント型の `ANY TENANT`）は、[権限](security.ja.md#権限)および[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)にある。他の DML や `EMIT` と原子的に確定できる。トランザクションの上限を超える場合は `TX_TOO_LARGE` となり、`LIMIT` 付きで戻した件数が 0 になるまで繰り返す。
 * **配信の速さ：** 再投入に専用のレート制限は設けない。再投入したイベントの配信速度は、通常の配信と同じくワーカーのクレジットと `max_delivering_per_tenant` / `max_delivering` で制御する。
 * **CLI：** `osmia dlq redrive <consumer|queue> [--where <条件>] [--dry-run]` で、対象件数の内訳を確認し、`LIMIT` 付きで分割しながら安全に再投入できる。
@@ -407,7 +405,7 @@ DELETE FROM dead_letters(email.welcome_jobs)
 * `LIMIT` を指定すると、`_dead_lettered_at` の古い順に、その件数までを消す（[再投入](#再投入)の `LIMIT` と同じ）。
 * 対象になるイベントの範囲と要る権限（対象の `DELETE` 権限、およびテナント非束縛認証情報で `TENANT KEY` 付き対象を操作するときはそのテナント型の `ANY TENANT`）は、[権限](security.ja.md#権限)および[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)にある。
 * コミットしたときに消える。他の DML や `EMIT` と、同じトランザクションで確定できる。
-* 消したイベントは、`REDRIVE` で戻せない。その対象には配信しない。ただし Consumer において購読先 Stream にイベントがまだ残っている場合は、`SEEK CONSUMER` で巻き戻すと再び配信の対象になる。DLQ の上限によって削除されたイベントも、同じである。
+* 消したイベントは、`REDRIVE` で戻せない。その対象には配信しない。DLQ の上限によって削除されたイベントも、同じである。
 * 消した件数を返す（[文の結果](sql.ja.md#文の結果)）。
 * 消す量は、トランザクションの書き込みの上限に数える。上限を超える場合は、`LIMIT` 付きで、消した件数が 0 になるまで繰り返す。
 * イベント系で `INSERT` を書けるのは `dead_letters(<consumer|queue>)`（[直接投入](#直接投入)）だけであり、`DELETE` を書けるのは `dead_letters(<consumer|queue>)` だけである。`FROM <stream>`、`unsettled_events()`、`scheduled_events()`、`completed_events()` には `INSERT` も `DELETE` も書けない。イベントの発行には [`EMIT`](streams.ja.md#emit) を、まだ見えていないイベントの取り消しには [`CANCEL`](streams.ja.md#cancel) を使う。
@@ -425,7 +423,7 @@ ORDER BY _completed_at DESC;
 消費と同時にイベント本体を破棄する [Queue](queues.ja.md) や複数段の非同期パイプラインにおいて、アプリケーション側に別途監査テーブルを作らなくても「特定の `_event_id` をどの Consumer または Queue がいつ完了・隔離し、そこからどの下流イベントが派生したか」を SQL でそのまま追跡できるよう、**ペイロードを持たない有界の完了記録 `completed_events(<consumer|queue>)`** と **トランザクション内の自動因果リンク `_caused_by`** を提供する（`EV-12`）。
 
 * **記録のタイミングと `completed_events(<consumer|queue>)` の列：**
-  * 対象 Consumer または Queue の設定 `completed_max_age` が `0s` より大きい間、イベントの配信が **`ACK` で完了**したとき、または **`TERM`・`max_deliver` 到達・`max_defer` 到達で DLQ へ移行**したときに、そのコミット（期限切れによる DLQ 移行では期限切れ遷移の確定エントリ）と同じ `LSN` で **`_event_id` ごとに高々 1 件の最新の終結記録**を書く（Consumer の `SEEK CONSUMER` による位置移動や `REDRIVE` 前の途中 `NAK` / `DEFER` では完了記録を書かない。`REDRIVE` 後に再び `ACK` または DLQ 移行したときは、同じ `_event_id` の既存の終結記録があれば最新の `_completed_at`・`_outcome`・各種回数で上書き更新し、すべてのイベント読み取り面で「1 つの `_event_id` は高々 1 行」を保つ）。
+  * 対象 Consumer または Queue の設定 `completed_max_age` が `0s` より大きい間、イベントの配信が **`ACK` で完了**したとき、または **`TERM`・`max_deliver` 到達・`max_defer` 到達で DLQ へ移行**したときに、そのコミット（期限切れによる DLQ 移行では期限切れ遷移の確定エントリ）と同じ `LSN` で **`_event_id` ごとに高々 1 件の最新の終結記録**を書く（`REDRIVE` 前の途中 `NAK` / `DEFER` では完了記録を書かない。`REDRIVE` 後に再び `ACK` または DLQ 移行したときは、同じ `_event_id` の既存の終結記録があれば最新の `_completed_at`・`_outcome`・各種回数で上書き更新し、すべてのイベント読み取り面で「1 つの `_event_id` は高々 1 行」を保つ）。
   * Queue の即時破棄とディスク効率を損なわないよう、イベントの通常定義列や `_headers` は複製しない。列順は他のすべてのイベント読み取り面（[Stream を読む](streams.ja.md#stream-を読む)）と同じく、先頭に固定の `_` システム列 8 列を並べ、対象が `TENANT KEY` を宣言している場合にのみその保持定義列（`<TENANT KEY の列>`）を末尾（9 列目）に続ける（そのため、`1..8` 列目のシステム列の位置はグローバル対象と `TENANT KEY` 対象で変わらない）。
 
 | 列 | 型 | 内容 |
@@ -448,41 +446,9 @@ ORDER BY _completed_at DESC;
   * 必要な権限は、`unsettled_events(<consumer|queue>)` および `dead_letters(<consumer|queue>)` と同じく、名指しした対象 Consumer の `SELECT` 権限または対象 Queue の `SELECT` 権限に統一される（`TENANT KEY` 対象を `CROSS TENANT` クエリで横断参照するときは、あわせてそのテナント型の `CROSS TENANT SELECT` 権限を要する。[権限](security.ja.md#権限)、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)）。
   * [ページング](api.ja.md#ページング)で補う一意なキーは `(_completed_at, _event_id)`（`_completed_at` がすでに `ORDER BY` にある場合は `_event_id`）であり、キーの順に読める `ORDER BY` は `_completed_at` だけのものである。`_completed_at`、`_event_id`、および `CROSS TENANT` での `TENANT KEY` の列への条件は走査範囲を狭め、`Query` 上の [`EXPLAIN`](sql.ja.md#explain) にも `object_type = 'CONSUMER'`（または `'QUEUE'`）、`key_type = 'COMPLETED_AT'` として現れる。
 * **トランザクション内の自動因果リンク（`_caused_by`）：**
-  * 1 つのトランザクション（`ExecuteTx` または `Transaction`）の中で 1 件以上の Consumer、Queue、または Schedule の配信を決着（`ACK`・`NAK`・`DEFER`・`TERM`。未可視予約を取り消す `CANCEL`・`REDRIVE`・`SEEK CONSUMER` は含めない）し、同じトランザクションの中でイベントを発行または直接投入（同期 `EMIT INTO`、非同期 `EMIT ASYNC INTO`、[削除フック](tables.ja.md#行の削除で発行するイベントon-delete-emit-into)による発行、`TRIGGER SCHEDULE`、または `INSERT INTO dead_letters()`）すると、ステップの実行順にかかわらずコミット時に、発行・投入されたすべてのイベントのシステム列 `_caused_by`（`Array(UUID)`）へそのトランザクション内で決着した配信の重複のない `_event_id` が決着の実行順（初出順）で自動的に記録される（決着を含まないトランザクションが出したイベントでは空配列 `[]` となる。記録するのはそのトランザクションで決着した直接の起因イベントだけであり、起因イベント自身が持つ `_caused_by` は畳み込まない）。
+  * 1 つのトランザクション（`ExecuteTx` または `Transaction`）の中で 1 件以上の Consumer、Queue、または Schedule の配信を決着（`ACK`・`NAK`・`DEFER`・`TERM`。未可視予約を取り消す `CANCEL` や `REDRIVE` は含めない）し、同じトランザクションの中でイベントを発行または直接投入（同期 `EMIT INTO`、非同期 `EMIT ASYNC INTO`、[削除フック](tables.ja.md#行の削除で発行するイベントon-delete-emit-into)による発行、`TRIGGER SCHEDULE`、または `INSERT INTO dead_letters()`）すると、ステップの実行順にかかわらずコミット時に、発行・投入されたすべてのイベントのシステム列 `_caused_by`（`Array(UUID)`）へそのトランザクション内で決着した配信の重複のない `_event_id` が決着の実行順（初出順）で自動的に記録される（決着を含まないトランザクションが出したイベントでは空配列 `[]` となる。記録するのはそのトランザクションで決着した直接の起因イベントだけであり、起因イベント自身が持つ `_caused_by` は畳み込まない）。
   * これにより、`DML → EMIT → ACK` の順で書くトランザクションや、コールバック終了時に `CommitTx` の直前に応答を待たずに送る通常の `TransactionRequest.execute`（または一括末尾の `ExecuteTxRequest.steps`）として `ACK ON <target> $receipt` を添付する公式 SDK の `AckTransaction` / `AckBatch`（[Consumer ランタイム](sdk.ja.md#consumer-ランタイム)）でもそのまま因果リンクが記録され、1 つのトランザクションで複数件の配信をまとめて決着して集約イベントを出すファンイン処理では、集約元のすべての `_event_id` が記録される（独立した 1 対 1 の配信処理は、配信ごとに別トランザクションとして実行する）。
   * `_caused_by` はコミットのときに決まる項目である（[`EMIT`](streams.ja.md#emit)、[直接投入](#直接投入)、[対話型トランザクションの結果](transactions.ja.md#対話型トランザクションの結果)）。`EMIT ASYNC INTO` の Outbox 転送でもそのまま宛先 Stream または Queue へ引き継がれるため（`EV-11`）、テナント軸やグローバル領域をまたぐ非同期イベント連鎖でも `WHERE has(_caused_by, $upstream_event_id)` で下流イベントを正確にたどれる。
-
-## `SEEK`
-
-```sql
-SEEK CONSUMER <consumer>
-  TO { EARLIEST | LATEST | TIMESTAMP <式> | SEQ <式> };
-```
-
-```sql
-SEEK CONSUMER billing_audit_projector TO EARLIEST;
-SEEK CONSUMER billing_audit_projector TO LATEST;
-SEEK CONSUMER billing_audit_projector TO TIMESTAMP NOW() - 2h;
-SEEK CONSUMER billing_audit_projector TO SEQ 12345;
-```
-
-| 指定 | 意味 |
-| --- | --- |
-| `TO EARLIEST` | 保持されている最初のイベントから受け取り直す |
-| `TO LATEST` | すでに見えているイベントを飛ばし、これから見えるようになるイベントだけを受け取る |
-| `TO TIMESTAMP` | `_visible_at` がその時刻以降のイベントから受け取り直す |
-| `TO SEQ` | `_seq` がその値以上のイベントから受け取り直す |
-
-* `SEEK CONSUMER` は Stream を購読する Consumer 専用の操作である（Queue は完了済みイベントを破棄するため `SEEK` を持たず、Queue 名を指定した場合は `OBJECT_NOT_FOUND` とする）。対象と、要る権限は、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)にある。対象でないテナントの配信には影響しない。
-* `SEEK CONSUMER ... TO TIMESTAMP` と `START AT TIMESTAMP` で、コミット時刻以前の時刻を指定した場合は、コミットの後に見えるようになるイベントを、すべて受け取る。OS の時計が後ろへ動いて、`_visible_at` が指定した時刻より前になったイベントも、受け取る。
-* `SEEK CONSUMER` を実行すると、対象のパーティションで配信中だったイベントの `receipt` は、すぐに無効になる（[`receipt`](#receipt)）。処理中だったイベントは、`max_delivering_per_tenant`（または `max_delivering`）の数からすぐに外れる。
-* `SEEK CONSUMER` は、DLQ のイベントおよび購読先 Stream 本体の保持対象から外れている本体外再投入（`REDRIVE`）イベントには影響しない。巻き戻した範囲に DLQ のイベントがあっても再配信せず（戻すには [`REDRIVE`](#再投入) を使う）、すでに `REDRIVE` されて待機・処理中にある本体外イベントは `SEEK CONSUMER` で消えずに保持される（購読先 Stream 本体に保持されているイベントのみが指定位置に応じて完了または待機へ移動する）。
-* `SEEK CONSUMER` は、他の文と同じトランザクションに入れられる。たとえば Read モデルのテーブルの初期化と `SEEK CONSUMER` を同一トランザクションで確定すれば、ワーカーを止めずに再構築できる。
-
-```sql
-DELETE FROM hourly_sales;
-SEEK CONSUMER billing_audit_projector TO TIMESTAMP NOW() - 2h;
-```
 
 ## 一時停止
 
@@ -502,9 +468,9 @@ Consumer の配信を、一時的に止める。依存先の障害の間に処�
 * 配信中のイベントは、止めた後も、決着と `EXTEND` を受け付ける。
 * `ack_wait` の期限および `NAK`・期限切れバックオフ・`DEFER` の遅延は、止めている間も進む。期限が切れたイベントは、再配信待ち（`deliver_count >= max_deliver` なら DLQ）になる。
 * 止めている間も、新しく見えるようになったイベントは待機になる。保持の上限による削除も働く。
-* `RESUME CONSUMER` の後は、溜まったイベントを、通常の順で配信する。処理しない場合は、再開の前に `SEEK CONSUMER ... TO LATEST` を実行する（[`SEEK`](#seek)）。
+* `RESUME CONSUMER` の後は、溜まったイベントを、通常の順で配信する。
 * `Consume` ストリームは、切らない。
-* `SEEK CONSUMER`、`INSERT INTO dead_letters()`、`REDRIVE`、`DELETE FROM dead_letters()` は、止めている間も実行できる。
+* `INSERT INTO dead_letters()`、`REDRIVE`、`DELETE FROM dead_letters()` は、止めている間も実行できる。
 * 止めた状態は、再起動、リーダーの交代、復元の後も変わらない。
 * すでに止まっている Consumer への `PAUSE CONSUMER` と、すでに動いている Consumer への `RESUME CONSUMER` はエラーとせず、`paused_at` を書き換えずに現在のカタログ版が全データシャードへ適用済みであることを確認してから `changed = false` で成功を返す（新たに状態を切り替えたときは `changed = true`。通信断後の再送や複数ワーカーからの同時一時停止でも、成功を返した時点で `EV-10` が成り立つ）。
 * 状態は、[`system.consumer_stats`](system-views.ja.md#systemconsumer_stats) で見られる。

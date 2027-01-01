@@ -27,16 +27,16 @@ const maxDecodePrivilegeListBytes = 1 << 20
 type PrivilegeTargetKind uint8
 
 const (
-	PrivTargetAdmin PrivilegeTargetKind = iota + 1
-	PrivTargetInstance
-	PrivTargetSchema
-	PrivTargetTenantType
-	PrivTargetTable
-	PrivTargetStream
-	PrivTargetQueue
-	PrivTargetConsumer
-	PrivTargetSchedule
-	PrivTargetSystemView
+	PrivTargetAdmin      PrivilegeTargetKind = 1
+	PrivTargetInstance   PrivilegeTargetKind = 2
+	PrivTargetSchema     PrivilegeTargetKind = 3
+	PrivTargetTenantType PrivilegeTargetKind = 4
+	PrivTargetTable      PrivilegeTargetKind = 5
+	PrivTargetStream     PrivilegeTargetKind = 6
+	PrivTargetQueue      PrivilegeTargetKind = 7
+	PrivTargetConsumer   PrivilegeTargetKind = 8
+	PrivTargetSchedule   PrivilegeTargetKind = 9
+	PrivTargetSystemView PrivilegeTargetKind = 10
 )
 
 // PrivilegeEntry holds one persisted authorization requirement recorded in a

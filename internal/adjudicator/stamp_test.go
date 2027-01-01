@@ -11,7 +11,6 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -122,11 +121,10 @@ func TestNowMovesLastStampBeforeBackwardClockCommit(t *testing.T) {
 	}
 }
 
-// SEEK CONSUMER TO EARLIEST / TO TIMESTAMP (past and +10s future) and START AT
-// TIMESTAMP (past and +10s future) deliver each qualifying event exactly once
-// while new events become visible during backfill, and never deliver events
-// whose _visible_at is before a future T.
-func TestSeekAndStartAtTimestampDuringBackfill(t *testing.T) {
+// START AT TIMESTAMP (past and +10s future) delivers each qualifying event
+// exactly once while new events become visible during backfill, and never
+// delivers events whose _visible_at is before a future T.
+func TestStartAtTimestampDuringBackfill(t *testing.T) {
 	const streamID = logentry.StreamID(102)
 	idByName := map[string][16]byte{}
 	nameByID := map[[16]byte]string{}
@@ -159,78 +157,6 @@ func TestSeekAndStartAtTimestampDuringBackfill(t *testing.T) {
 		}
 		return got
 	}
-
-	t.Run("seek_earliest_and_timestamp", func(t *testing.T) {
-		c := testOrderedConsumer(202, streamID)
-		c.Start = ConsumerStartLatest
-		e := newConsumerEnv(newTestSet().add(c))
-		t1 := emit(e, "e1")
-		e.clk.add(2 * time.Second)
-		t2 := emit(e, "e2")
-		e.clk.add(2 * time.Second)
-		t3 := emit(e, "e3")
-		e.backfillAll(t, c)
-
-		// SEEK TO EARLIEST while e4 becomes visible during backfill.
-		e.mustCommit(t, commitrequest.ConsumerSeek{Stream: streamID, Consumer: c.ID, To: commitrequest.SeekEarliest})
-		emit(e, "e4")
-		e.backfillAll(t, c)
-		got := drainAll(t, e, c)
-		if !slices.Equal(got, []string{"e1", "e2", "e3", "e4"}) {
-			t.Fatalf("seek earliest got %v, want [e1 e2 e3 e4]", got)
-		}
-
-		// SEEK TO TIMESTAMP (past T = t2) while e5 becomes visible during backfill.
-		e.mustCommit(t, commitrequest.ConsumerSeek{Stream: streamID, Consumer: c.ID, To: commitrequest.SeekTime, TimeMicros: t2})
-		checkSeekFloor := func(label string, want consumerkey.ConsumerSeekFloor) {
-			t.Helper()
-			key, err := consumerkey.ConsumerTenantStatsKey(c.ID, keyspace.NoTenant())
-			if err != nil {
-				t.Fatal(err)
-			}
-			e.cs.mu.Lock()
-			e.cs.applyLocked()
-			val, found := e.cs.chunks[string(key)]
-			e.cs.mu.Unlock()
-			if !found {
-				t.Fatalf("%s: stats key missing", label)
-			}
-			st, err := consumerkey.DecodeConsumerTenantStats(val)
-			if err != nil {
-				t.Fatalf("%s: decode stats: %v", label, err)
-			}
-			if st.SeekFloor != want {
-				t.Fatalf("%s: SeekFloor = %d, want %d", label, st.SeekFloor, want)
-			}
-		}
-		checkSeekFloor("past T", consumerkey.SeekFloorTimePast)
-		emit(e, "e5")
-		e.backfillAll(t, c)
-		got = drainAll(t, e, c)
-		if !slices.Equal(got, []string{"e2", "e3", "e4", "e5"}) {
-			t.Fatalf("seek past timestamp (t1=%d t2=%d t3=%d) got %v, want [e2 e3 e4 e5]", t1, t2, t3, got)
-		}
-
-		// Exact boundary T == commit saves SeekFloorTimePast.
-		exactT := e.peekDate()
-		e.mustCommit(t, commitrequest.ConsumerSeek{Stream: streamID, Consumer: c.ID, To: commitrequest.SeekTime, TimeMicros: exactT})
-		checkSeekFloor("exact T == commit", consumerkey.SeekFloorTimePast)
-
-		// SEEK TO TIMESTAMP (future T = now + 10s): events before T are excluded;
-		// events at or after T are delivered once.
-		futureT := e.a.clock.Now().Add(ids.DurationMicrosOf(10 * time.Second))
-		e.mustCommit(t, commitrequest.ConsumerSeek{Stream: streamID, Consumer: c.ID, To: commitrequest.SeekTime, TimeMicros: futureT})
-		checkSeekFloor("future T", consumerkey.SeekFloorTime)
-		e.clk.add(5 * time.Second)
-		emit(e, "before-T")
-		e.clk.add(6 * time.Second)
-		emit(e, "after-T")
-		e.backfillAll(t, c)
-		got = drainAll(t, e, c)
-		if !slices.Equal(got, []string{"after-T"}) {
-			t.Fatalf("seek future timestamp got %v, want [after-T]", got)
-		}
-	})
 
 	t.Run("start_at_timestamp_past_and_future", func(t *testing.T) {
 		e := newConsumerEnv(newTestSet())

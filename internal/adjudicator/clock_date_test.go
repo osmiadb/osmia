@@ -389,20 +389,17 @@ func TestStreamDropOldestAndMaxAgeUseDate(t *testing.T) {
 	})
 }
 
-func TestSeekAndStartAtTimestampAfterClockStepBack(t *testing.T) {
+func TestStartAtTimestampAfterClockStepBack(t *testing.T) {
 	base := time.Date(2026, time.December, 1, 9, 0, 0, 0, time.UTC)
-	cSeek := testOrderedConsumer(301, 1)
-	cSeek.Start = ConsumerStartEarliest
-	e := newConsumerEnv(newTestSet().add(cSeek))
+	e := newConsumerEnv(newTestSet())
 	e.clk.set(base)
-	// Seek and start at 2s ago before stepping W back 1h and emitting 9 events.
+	// Start at 2s ago before stepping W back 1h and emitting 9 events.
 	twoSecAgo := ids.EpochMicrosOf(base.Add(-2 * time.Second))
 	cStart := testOrderedConsumer(302, 1)
 	cStart.Start = ConsumerStartTime
 	cStart.StartAtMicros = twoSecAgo
 	cStart.StartTakesLater = true
 	e.changeCatalog(t, e.set.add(cStart))
-	e.mustCommit(t, commitrequest.ConsumerSeek{Stream: 1, Consumer: cSeek.ID, To: commitrequest.SeekTime, TimeMicros: twoSecAgo})
 	e.clk.set(base.Add(-time.Hour))
 	var want []ids.StreamSeq
 	for i := range 9 {
@@ -411,7 +408,6 @@ func TestSeekAndStartAtTimestampAfterClockStepBack(t *testing.T) {
 		ans := e.mustCommit(t, ev)
 		want = append(want, ans.Emits[0].Seq)
 	}
-	e.backfillAll(t, cSeek)
 	e.backfillAll(t, cStart)
 	collect := func(c Consumer) []ids.StreamSeq {
 		t.Helper()
@@ -423,9 +419,6 @@ func TestSeekAndStartAtTimestampAfterClockStepBack(t *testing.T) {
 			}
 		}
 		return got
-	}
-	if got := collect(cSeek); !slices.Equal(got, want) {
-		t.Fatalf("SEEK CONSUMER got %v, want %v", got, want)
 	}
 	if got := collect(cStart); !slices.Equal(got, want) {
 		t.Fatalf("START AT TIMESTAMP got %v, want %v", got, want)

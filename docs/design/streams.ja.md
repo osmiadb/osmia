@@ -24,7 +24,7 @@ ALTER STREAM <stream> <操作>;
 -- 0 列かつすべての設定項目が既定値のグローバル Stream（Global Shard）
 CREATE STREAM system_events;
 
--- テナント分割された 1 対多の型付きドメインイベント配信用 Stream（Seek / Replay 対応）
+-- テナント分割された 1 対多の型付きドメインイベント配信用 Stream（Replay 対応）
 CREATE TENANT TYPE billing.workspace_id AS UUID;
 CREATE TYPE        billing.invoice_id   AS UUID;
 
@@ -57,7 +57,7 @@ CREATE STREAM directory.plan_catalog_changed (
 | `on_full` | `'REJECT'` | 上限に達したときの挙動。`'REJECT'` はその同期 `EMIT INTO` を含むトランザクションをアボートする（`BUFFER_FULL`。テナントごとの上限では `TENANT_QUOTA_EXCEEDED`）。`'DROP_OLDEST'` は対象範囲の古い可視イベントから削除する |
 
 * **役割と保持モデル：**
-  * Stream は起きた出来事を保持する 1 対多の不変イベントログであり、`0` 個以上の [Consumer](consumers.ja.md) がそれぞれ独立したカーソルと `SEEK CONSUMER` を持って全体を購読できる。消費と同時に破棄する 1 対 1 の競合ワークキューには、Stream の設定ではなく [`CREATE QUEUE`](queues.ja.md#create-queue) を使う（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。
+  * Stream は起きた出来事を保持する 1 対多の不変イベントログであり、`0` 個以上の [Consumer](consumers.ja.md) がそれぞれ独立したカーソルを持って全体を購読できる。消費と同時に破棄する 1 対 1 の競合ワークキューには、Stream の設定ではなく [`CREATE QUEUE`](queues.ja.md#create-queue) を使う（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。
 * **列・テナント分割・制約：**
   * Stream は `0` 個以上の型付き列、`CHECK` 制約、非強制 `LINK`、および閉じ括弧 `)` の直後の後置句として最大 `1` つの `TENANT KEY (<列>)` を持つ（`0` 列で `(...)` を省いた Stream には文法上 `TENANT KEY` を書けない）。列に使える型（[`defs/sqltypes.txtpb`](../../defs/sqltypes.txtpb) の全スカラー型、`Nullable`、`Array`、`Struct`、`Map`、`JSON`、`BYTES`、および[名目型](types.ja.md#名目型)）、`DEFAULT <式>`、[生成列](tables.ja.md#生成列)（`AS (<式>) STORED`）、[`CHECK` 制約](tables.ja.md#check-制約)、名前を省略した制約への自動命名（`_..._check` / `_check`。[制約](tables.ja.md#制約)）は、テーブルと同じ規則に従う。空の `()` と空の `SET` は文法外（`SQL_SYNTAX`）とする。
   * 列・リンク・制約の名前の予約（`_` で始まる名前の禁止、`INVALID_VALUE`）と一意性の範囲、ならびに列数と `CHECK` 制約数の上限は、[名前の一意性](objects.ja.md#名前の一意性)と[大きさと時間の上限](limits.ja.md#大きさと時間の上限)にある。
@@ -316,7 +316,7 @@ Schedule のティックも、`unsettled_events(<schedule>)`、`dead_letters(<sc
 * `SELECT` は読むだけで、配信や決着の状態には影響しない。
 * **書き込みトランザクションで読める面と読み取り専用の観測面：** `FROM <stream>`、`scheduled_events(<stream|queue>)`、`dead_letters(<consumer|queue>)` は、並行ワーカーの通常の配信・`EXTEND`・`ACK` で変化せず、予約の取り消しや DLQ の再投入・順序キー検査など書き込みトランザクション内で原子的に参照する用途を持つため、`Query`・`ExecuteTx`・`Transaction`・`Watch` のいずれからも読める。一方、並行ワーカーの稼働やリングバッファ回収によって絶えず変化する消費進行の観測面（`unsettled_events(<consumer|queue>)`、`completed_events(<consumer|queue>)`）は、読み書きトランザクションとの `TX_CONFLICT` や有界リングバッファを用いた誤った冪等判定を構造的に防ぐため、**読み取り専用の `Query` RPC および `read_only = true` の[読み取り専用のトランザクション](transactions.ja.md#読み取り専用のトランザクション)（`ExecuteTx` および `Transaction`）専用**とする（`read_only = false` の `ExecuteTx` / `Transaction` または `Watch` の文の中で参照した場合はサブクエリや `WITH` 内を含め `INVALID_REQUEST` とする。[未決着イベントを読む](consumers.ja.md#未決着イベントを読む)）。
 * トランザクションの中の `FROM <stream>`、`scheduled_events()`、`dead_letters()`（ならびに `Query` および読み取り専用トランザクションのすべての読み取り面）は、スナップショットの時点の状態（およびそのスナップショットのカタログ版の列定義）を読む。スナップショットの後に見えるようになったイベント（スナップショット後に Outbox から到着したイベントを含む）は、その読み取りには現れない。
-* イベントと消費窓口への操作（`EMIT`、`CANCEL`、決着、`INSERT INTO dead_letters()`、`REDRIVE`、`DELETE FROM dead_letters()`、`SEEK CONSUMER`、`TRUNCATE STREAM`、`TRUNCATE QUEUE`、`PURGE TENANT`）の結果は、コミットのときに効く。同じトランザクションの中の読み取りには現れない。イベントの `_seq`、`_emitted_at`、`_visible_at`、`_dead_lettered_at` が、コミット（または Outbox 配送確定）のときに決まるためである。
+* イベントと消費窓口への操作（`EMIT`、`CANCEL`、決着、`INSERT INTO dead_letters()`、`REDRIVE`、`DELETE FROM dead_letters()`、`TRUNCATE STREAM`、`TRUNCATE QUEUE`、`PURGE TENANT`）の結果は、コミットのときに効く。同じトランザクションの中の読み取りには現れない。イベントの `_seq`、`_emitted_at`、`_visible_at`、`_dead_lettered_at` が、コミット（または Outbox 配送確定）のときに決まるためである。
 * ただし、`NAMED` の衝突の判定と `CANCEL` の対象には、同じトランザクションで同期 `EMIT INTO` したイベントを含める。
 * `unsettled_events(<consumer|queue>)` は基本システム列 8 列の直後に配送状態のシステム列 7 列を（[未決着イベントを読む](consumers.ja.md#未決着イベントを読む)）、`dead_letters(<consumer|queue>)` は DLQ 固有のシステム列 6 列を返す（[DLQ のイベントの列](consumers.ja.md#dlq-のイベントの列)）。
 * `scheduled_events(<stream|queue>)` は、基本システム列 8 列の直後（定義列の前）に、未可視イベントの `_receipt`（`STRING`）を返す（[未可視イベントの `receipt` と `EXTEND`](#未可視イベントの-receipt-と-extend)）。他のイベント読み取り面は `_receipt` 列を持たない。どの読み取り面も、必要な読み取り権限は文が名指しした対象オブジェクト（`STREAM`、`QUEUE`、または `CONSUMER`）自身の `SELECT` 権限に統一される（`scheduled_events()` で取得した `_receipt` で `CANCEL` や `EXTEND` を行うには、対象の `EMIT` 権限とテナント一致が要る。[権限](security.ja.md#権限)、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)）。

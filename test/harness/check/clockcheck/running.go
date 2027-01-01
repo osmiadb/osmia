@@ -123,7 +123,6 @@ var settleActions = statements.NewTable(statements.Cases[string]{
 	InsertIntoDeadLetters:  "",
 	RedriveFromDeadLetters: "",
 	DeleteFromDeadLetters:  "",
-	SeekConsumer:           "",
 	TruncateStream:         "",
 	TruncateQueue:          "",
 	TriggerSchedule:        "",

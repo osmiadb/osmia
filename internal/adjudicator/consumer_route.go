@@ -58,7 +58,7 @@ func (rt *consumerRouter) routeVisible(sid logentry.StreamID, tn keyspace.Tenant
 			}
 			continue
 		}
-		if c.takesVisible(ct, ev) {
+		if c.takesVisible(ev) {
 			if _, ab, ok := kvstage.Gather(&g, rt.core.addPending(c, ct, v.EventID, ev)); !ok && ab.IsFault() {
 				return ab.Into[struct{}]()
 			}
@@ -400,11 +400,6 @@ func (rt *consumerRouter) deleteCTenant(c *runConsumer, t *runCTenant) kvstage.S
 		}
 		if st.HeldCount > 0 {
 			rt.core.kv.DelConflict(streamkey.StreamShardMinPosKey(c.def.Stream, st.MinHeldPos, streamkey.StreamOwnerConsumer(c.id)))
-		}
-		if st.SeekBackfill.IsSome() {
-			if err := delSeekKey(rt.core.kv, c, t); err != nil {
-				return kvstage.Fault[struct{}](err)
-			}
 		}
 	}
 	span := t.keys.StateSpan()

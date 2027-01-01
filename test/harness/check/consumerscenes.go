@@ -19,12 +19,9 @@ const (
 	SceneOrderingKeyBlockedByNak    = consumercheck.SceneOrderingKeyBlockedByNak
 	SceneOrderingKeyResumedAfterDLQ = consumercheck.SceneOrderingKeyResumedAfterDLQ
 	SceneStreamSegmentCompacted     = consumercheck.SceneStreamSegmentCompacted
-	SceneSeekStaleSettleRejected    = consumercheck.SceneSeekStaleSettleRejected
 	SceneRedriveWhileDelivering     = consumercheck.SceneRedriveWhileDelivering
 	SceneRedriveRepeatedWithLimit   = consumercheck.SceneRedriveRepeatedWithLimit
 	SceneDLQCLIInterrupted          = consumercheck.SceneDLQCLIInterrupted
-	SceneSeekBackfilled             = consumercheck.SceneSeekBackfilled
-	SceneSeekKeptOutOfStream        = consumercheck.SceneSeekKeptOutOfStream
 	SceneDLQInserted                = consumercheck.SceneDLQInserted
 	SceneDLQMaxDefer                = consumercheck.SceneDLQMaxDefer
 	SceneQueueDelivered             = consumercheck.SceneQueueDelivered

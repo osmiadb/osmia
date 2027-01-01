@@ -218,9 +218,7 @@ func (d *consumerDLQ) evictTenantDLQ(c *runConsumer, t *runCTenant) kvstage.Step
 
 // leaveDLQ deletes the event of the DLQ of t, a tenant of c, with the key and
 // the value of kv, and returns its record. It moves the key of the oldest
-// event of the DLQ of t when the event was the oldest. The last SEEK of t
-// left the event in the DLQ, so when that SEEK gives the event in a later
-// entry, it records that the event is not to be given. The caller writes
+// event of the DLQ of t when the event was the oldest. The caller writes
 // the counts of c and of t.
 func (d *consumerDLQ) leaveDLQ(c *runConsumer, t *runCTenant, kv commitrequest.KeyValue) kvstage.Step[consumerkey.ConsumerDeadLetter] {
 	_, _, at, id, err := consumerkey.DecodeConsumerDLQKey(kv.Key)
@@ -248,13 +246,6 @@ func (d *consumerDLQ) leaveDLQ(c *runConsumer, t *runCTenant, kv commitrequest.K
 			return kvstage.Fault[consumerkey.ConsumerDeadLetter](err)
 		}
 		d.core.kv.DelConflict(byOrd)
-	}
-	if t.stats.SeekAhead(rec.Event.Stamp, rec.Event.VisibleAt, rec.Event.Seq) {
-		skip, err := consumerkey.ConsumerSeekSkipKey(c.id, t.tenant, rec.Event.Stamp, rec.Event.VisibleAt, rec.Event.Seq)
-		if err != nil {
-			return kvstage.Fault[consumerkey.ConsumerDeadLetter](err)
-		}
-		d.core.kv.PutConflict(skip, []byte{}, false)
 	}
 	t.stats.DLQCount--
 	t.stats.DLQBytes -= size
@@ -437,9 +428,8 @@ func (d *consumerDLQ) deadLetters(c *runConsumer, t *runCTenant, items []commitr
 // later, with the next enqueue_seqs after the places at that time. Their
 // deliveries and DEFERs start again from 0, and they keep the last reason.
 //
-// An event whose Stream still has it goes to the band in the Stream, which
-// a SEEK replaces, and the key of its position among the events that came
-// back from the DLQ says so. An event that the Stream no longer has, or that
+// An event whose Stream still has it goes to the band in the Stream, and the
+// key of its position among the events that came back from the DLQ says so. An event that the Stream no longer has, or that
 // the DLQ took with no delivery, goes to the band out of the Stream, and
 // holds its position. Both kinds of events of a Consumer stay in the bytes
 // that the limits of its DLQ count until they are settled, so a REDRIVE does
@@ -583,7 +573,7 @@ func (d *consumerDLQ) redriveBand(c *runConsumer, t *runCTenant, ev consumerkey.
 // INSERT INTO dead_letters() does: the event gets the next sequence number
 // and the next position of the Stream, the commit time as its times, and
 // the DLQ alone holds its position. No index of the Stream has it, so no
-// Consumer delivers it, a SEEK does not give it, and a Queue does not count
+// Consumer delivers it, and a Queue does not count
 // it in its size limits. It fails with VALUE_OUT_OF_RANGE when the stream
 // has given every sequence number.
 func (d *consumerDLQ) insertDLQ(op commitrequest.ConsumerInsertDLQ) kvstage.Step[struct{}] {

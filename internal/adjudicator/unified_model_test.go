@@ -113,7 +113,6 @@ type uInflight struct {
 	deliverCount uint64
 	deadline     int64
 	token        uint64
-	seekEpoch    uint64
 	receipt      string
 }
 
@@ -495,7 +494,6 @@ func (m *unifiedAdjModel) recordDeliveries(cid uint64, ds []commitrequest.Delive
 			deliverCount: d.DeliverCount,
 			deadline:     int64(ids.DurationMicros(m.clk.now.UnixMicro()) + d.AckWaitMicros),
 			token:        r.Token.Raw(),
-			seekEpoch:    uint64(r.SeekEpoch),
 			receipt:      d.Receipt,
 		}
 	}
@@ -868,7 +866,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 					}
 					op := commitrequest.ConsumerSettle{
 						Stream: mc.def.Stream, Consumer: ids.ObjectID(cid), Tenant: tenantOfParts(target.ev.hasTenant, testTenantType, target.ev.tenant),
-						EventID: target.ev.eventID, SeekEpoch: target.seekEpoch, Token: target.token,
+						EventID: target.ev.eventID, Token: target.token,
 						Action: action, Delay: delayWhen(action == commitrequest.SettleNak, time.Second), LatestMicros: ids.EpochMicros(latestMicros),
 					}
 					ans, err := m.a.Commit(t.Context(), Request{Snapshot: m.j.last, StreamOps: []commitrequest.StreamOp{op}, BaseCatalogVersion: ids.CatalogVersion(m.a.catalog)})
@@ -1150,7 +1148,7 @@ func TestMultiConsumerSchedulerBudgetPingPong(t *testing.T) {
 					Snapshot: m.j.last,
 					StreamOps: []commitrequest.StreamOp{commitrequest.ConsumerSettle{
 						Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant,
-						EventID: d.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(), Action: commitrequest.SettleAck,
+						EventID: d.EventID, Token: r.Token.Raw(), Action: commitrequest.SettleAck,
 					}},
 					BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 				})
@@ -1291,7 +1289,7 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 			Snapshot: m.j.last,
 			StreamOps: []commitrequest.StreamOp{commitrequest.ConsumerSettle{
 				Stream: sid, Consumer: c.ID, Tenant: d.Tenant,
-				EventID: d.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(),
+				EventID: d.EventID, Token: r.Token.Raw(),
 				Action: commitrequest.SettleNak, Delay: opt.Some[ids.DurationMicros](2_000_000),
 			}},
 			BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
@@ -1381,7 +1379,7 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 					Snapshot: m.j.last,
 					StreamOps: []commitrequest.StreamOp{commitrequest.ConsumerSettle{
 						Stream: sid, Consumer: c.ID, Tenant: d.Tenant,
-						EventID: d.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(), Action: commitrequest.SettleAck,
+						EventID: d.EventID, Token: r.Token.Raw(), Action: commitrequest.SettleAck,
 					}},
 					BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 				})
@@ -1457,7 +1455,7 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 			r, _ := streamkey.DecodeReceipt(d.Receipt)
 			ackOps = append(ackOps, commitrequest.ConsumerSettle{
 				Stream: sid, Consumer: c.ID, Tenant: d.Tenant,
-				EventID: d.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(), Action: commitrequest.SettleAck,
+				EventID: d.EventID, Token: r.Token.Raw(), Action: commitrequest.SettleAck,
 			})
 			delete(m.consumers[uint64(c.ID)].inflight, d.EventID)
 			acked[d.EventID] = true

@@ -543,19 +543,6 @@ func (t *runCTenant) dlq() *kvcache.Window     { return t.window(dlqWindow) }
 func (t *runCTenant) dlqHeld() *kvcache.Window { return t.window(dlqHeldWindow) }
 func (t *runCTenant) outHeld() *kvcache.Window { return t.window(outHeldWindow) }
 
-// truncateBand forgets the windows of the band b of t, whose keys the run
-// deleted.
-func (t *runCTenant) truncateBand(b consumerkey.ConsumerBand) {
-	kinds := []int{pendingWindow + int(b), activeWindow + int(b), unsettledWindow + int(b)}
-	for _, s := range []consumerkey.ConsumerDeliveryState{consumerkey.StateDelivering, consumerkey.StateRetryWaiting, consumerkey.StateDeferred} {
-		kinds = append(kinds, stateKind(b, s))
-	}
-	for _, k := range kinds {
-		t.window(k).Truncate()
-		t.scans[k] = nil
-	}
-}
-
 // putMeta writes the state of c on the shard.
 func (r *consumerDecider) putMeta(c *runConsumer) {
 	c.metaHas = true
@@ -563,14 +550,13 @@ func (r *consumerDecider) putMeta(c *runConsumer) {
 }
 
 // putCStats writes the counts of t, a tenant of c, or deletes them when t
-// has no state left. The counts of a tenant that had a SEEK stay: they
-// keep the number of its SEEKs, which the receipts name, and its place. So
-// do the counts that still hold the bytes of an event that came back from
-// the DLQ, which its settlement takes out after it deletes the event.
+// has no state left. The counts that still hold the bytes of an event that
+// came back from the DLQ stay, because its settlement takes them out after
+// it deletes the event.
 func (r *consumerDecider) putCStats(c *runConsumer, t *runCTenant) {
 	c.changes.touched[string(t.part)] = true
 	st := t.stats
-	if st.PendingCount() == 0 && st.InProcess() == 0 && st.DLQCount == 0 && st.HeldCount == 0 && st.SeekEpoch == 0 && st.InStreamRedrivenBytes == 0 {
+	if st.PendingCount() == 0 && st.InProcess() == 0 && st.DLQCount == 0 && st.HeldCount == 0 && st.InStreamRedrivenBytes == 0 {
 		t.has, t.stats = false, consumerkey.ConsumerTenantStats{}
 		r.kv.DelConflict(t.statsKey)
 		return

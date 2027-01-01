@@ -24,8 +24,8 @@ const (
 )
 
 // A transaction counts in its writes what the entry of its commit writes for
-// each of its CANCELs, settlements, REDRIVEs, deletions from a DLQ,
-// insertions in a DLQ, and SEEKs: the key and the value of each put, the
+// each of its CANCELs, settlements, REDRIVEs, deletions from a DLQ, and
+// insertions in a DLQ: the key and the value of each put, the
 // two keys of each range that it deletes, the key of each delete, the
 // record of each event that it appends to the Stream layer, and, for the
 // positions that the Stream layer deletes, StreamDeleteBytes. The Adjudicator decides what such an operation
@@ -62,13 +62,11 @@ const (
 )
 
 // The sizes of the largest records of an event that the operations write:
-// in process, in the DLQ, and waiting for a delivery after a REDRIVE and
-// after a SEEK.
+// in process, in the DLQ, and waiting for a delivery after a REDRIVE.
 var (
 	maxInflightBytes        = consumerkey.ConsumerInflightSize(largestKey, longestReason)
 	maxDeadLetterBytes      = consumerkey.ConsumerDeadLetterSize(largestKey, longestReason)
 	maxPendingBytes         = consumerkey.ConsumerPendingSize(largestKey, longestReason, false)
-	maxVisibleBytes         = consumerkey.ConsumerPendingSize(largestKey, opt.None[int](), false)
 	maxCompletedRecordBytes = consumerkey.CompletedRecordSize(longestReason)
 )
 
@@ -323,9 +321,8 @@ func (c StreamCancel) MaxWrites() (int, error) {
 // removal of the events items from the DLQ of the Consumer c, of the tenant
 // tenant, for the caller to add to: for each event, the deletion of its key,
 // of its keys by event ID and by ordering key, and of the key of the oldest
-// event of the DLQ of the tenant, which the next event replaces, the count
-// of the position that the DLQ holds, and the key of the event among the
-// events that the last SEEK does not give; and once, the key of the oldest
+// event of the DLQ of the tenant, which the next event replaces, and the count
+// of the position that the DLQ holds; and once, the key of the oldest
 // event that remains, the counts of the tenant, and the state of the
 // Consumer on the shard. It returns part, the size of the tenant in a key,
 // too.
@@ -341,7 +338,6 @@ func dlqBound(c ids.ObjectID, tenant keyspace.Tenant, items []DeadLetter) (b wri
 		b.add(consumerkey.ConsumerDLQAgeKey(c, it.DeadLetteredAt, tenant))
 		b.add(consumerkey.ConsumerHeldPosKey(c, tenant, consumerkey.HeldByDLQ, 0))
 		b.n += consumerHeldBytes
-		b.add(consumerkey.ConsumerSeekSkipKey(c, tenant, 0, 0, 0))
 	}
 	b.add(consumerkey.ConsumerDLQAgeKey(c, 0, tenant))
 	b.add(consumerkey.ConsumerTenantStatsKey(c, tenant))
@@ -400,47 +396,6 @@ func (d ConsumerDeleteDLQ) MaxWrites() (int, error) {
 	}
 	b.add(held, nil)
 	b.n += part
-	return b.n, b.err
-}
-
-// MaxWrites returns the most bytes that the entry of a request writes for
-// the SEEK s, as a transaction counts its writes. It fails when a key cannot
-// hold the tenant of s. The SEEK deletes the range of the keys of the
-// tenant that it replaces, writes the counts of the tenant and the state of
-// the Consumer on the shard, moves the key of the tenant among the earliest
-// waiting events to the band out of the Stream, and puts or deletes the key
-// that says that its events go on in later entries. It gives at most
-// MaxSeekEvents events, each with its key and its record, which counts the
-// largest event, and its keys among the events that are not settled: a
-// SEEK gives an event that is in the Stream, with no reason of an earlier
-// NAK, DEFER, or TERM.
-func (s ConsumerSeek) MaxWrites() (int, error) {
-	tenant := s.Tenant
-	_, err := tenantPart(tenant)
-	if err != nil {
-		return 0, err
-	}
-	span, err := consumerkey.ConsumerTransientSpan(s.Consumer, tenant)
-	if err != nil {
-		return 0, err
-	}
-	b := writeBound{n: len(span.Start) + len(span.End)}
-	b.add(consumerkey.ConsumerTenantStatsKey(s.Consumer, tenant))
-	b.n += consumerStatsBytes
-	b.add(consumerkey.ConsumerShardMetaKey(s.Consumer), nil)
-	b.n += consumerMetaBytes
-	wait, err := consumerkey.ConsumerWaitDueKey(s.Consumer, 0, tenant)
-	b.add(wait, err)
-	b.add(wait, nil)
-	b.add(consumerkey.ConsumerSeekKey(s.Consumer, tenant))
-	var event writeBound
-	event.add(consumerkey.ConsumerPendingKey(s.Consumer, tenant, consumerkey.BandInStream, consumerkey.ConsumerQueuePos{}, [16]byte{}))
-	event.n += maxVisibleBytes
-	unsettledBound(&event, s.Consumer, tenant, true)
-	if event.err != nil {
-		return 0, event.err
-	}
-	b.n += MaxSeekEvents() * event.n
 	return b.n, b.err
 }
 

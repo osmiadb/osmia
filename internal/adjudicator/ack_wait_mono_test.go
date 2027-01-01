@@ -435,7 +435,7 @@ func TestMigrateTimerPreservesEndAndCreatesNoTimerBeforeWalk(t *testing.T) {
 	})
 }
 
-func TestMigrateAndSeekInSameEntryKeepsOutOfStreamTimer(t *testing.T) {
+func TestMigrateInStreamExpireKeepsOutOfStreamTimer(t *testing.T) {
 	c := testConsumer(10, 1)
 	c.AckWaitMicros = ids.DurationMicrosOf(30 * time.Second)
 	c.MaxDeliver = 3
@@ -445,22 +445,16 @@ func TestMigrateAndSeekInSameEntryKeepsOutOfStreamTimer(t *testing.T) {
 	e.dclk.advanceBoth(10 * time.Second)
 	emit := e.event(1, "a", "")
 	emit.Limits.MaxAge = opt.Some(ids.DurationMicrosOf(time.Second))
-	seek := commitrequest.ConsumerSeek{
-		Stream:   c.Stream,
-		Consumer: c.ID,
-		Tenant:   d.Tenant,
-		To:       commitrequest.SeekLatest,
-	}
-	e.mustCommitDual(t, emit, seek)
+	e.mustCommitDual(t, emit)
 
 	f, b := e.checkConsumer(t, c).stateOf(t, d.EventID)
 	if b != consumerkey.BandOutOfStream || !f.Delivering() {
-		t.Fatalf("after emit+seek: band=%d state=%d, want OutOfStream Delivering", b, f.State)
+		t.Fatalf("after emit: band=%d state=%d, want OutOfStream Delivering", b, f.State)
 	}
 	wantDue := clock.MonoFromElapsed(0).Add(30 * time.Second)
 	tm := e.a.streams.cons.scheds[c.ID].timers[d.EventID]
 	if tm == nil || tm.band != consumerkey.BandOutOfStream || tm.due != wantDue {
-		t.Fatalf("after emit+seek: timer=%+v, want band=%d due=%v", tm, consumerkey.BandOutOfStream, wantDue)
+		t.Fatalf("after emit: timer=%+v, want band=%d due=%v", tm, consumerkey.BandOutOfStream, wantDue)
 	}
 
 	e.dclk.advanceMono(60 * time.Second)

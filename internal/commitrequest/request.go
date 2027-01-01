@@ -9,10 +9,9 @@
 // Adjudicator fills, and the sequence numbers and the times of the events of
 // the Streams, which the Adjudicator gives.
 //
-// The small thresholds of the test-only build give fewer events in the
-// entry of a SEEK and in a step of a backfill (MaxSeekEvents,
-// MaxBackfilledEvents), so that the SEEKs and the new Consumers of its
-// tests, which have tens of events, take several entries.
+// The small thresholds of the test-only build give fewer events in a step of a
+// backfill (MaxBackfilledEvents), so that the new Consumers of its tests,
+// which have tens of events, take several entries.
 //
 // # Names for errors and logs
 //
@@ -117,8 +116,8 @@ type Request struct {
 	// order in which the transaction ran them: each a StreamEmit, a
 	// StreamTruncate, a StreamPurgeTenant, a StreamExpire, a StreamPromote,
 	// a StreamCancel, or a StreamExtend, or an operation on a Consumer: a
-	// ConsumerSettle, a ConsumerRedrive, a ConsumerDeleteDLQ, a
-	// ConsumerInsertDLQ, or a ConsumerSeek, or the one
+	// ConsumerSettle, a ConsumerRedrive, a ConsumerDeleteDLQ, or a
+	// ConsumerInsertDLQ, or the one
 	// operation of its request on a Consumer: a ConsumerDeliver, a
 	// ConsumerExpire, or a ConsumerBackfill, or an operation on a Schedule:
 	// the one ScheduleFire of its request, or the ScheduleLiquidates of a
@@ -185,8 +184,8 @@ func (r Request) NoWrite() bool {
 // StreamTruncate, a StreamPurgeTenant, a StreamExpire, a StreamPromote, a
 // StreamCancel, a StreamExtend, or an operation on a Consumer of a Stream or
 // on a Queue: a ConsumerDeliver, a ConsumerSettle, a ConsumerExpire, a
-// ConsumerBackfill, a ConsumerRedrive, a ConsumerDeleteDLQ, a
-// ConsumerInsertDLQ, or a ConsumerSeek, or an operation on the automatic
+// ConsumerBackfill, a ConsumerRedrive, a ConsumerDeleteDLQ, or a
+// ConsumerInsertDLQ, or an operation on the automatic
 // firing of a Schedule: a ScheduleFire or a ScheduleLiquidate, or an
 // operation of EMIT ASYNC INTO: an OutboxEmit, an OutboxDeliver, an
 // OutboxAck, an OutboxRetireDedup, an OutboxClearPendingRetire, an
@@ -458,19 +457,18 @@ const (
 // ConsumerSettle settles the delivery of the event with the event ID
 // EventID, of the tenant Tenant, or with no tenant when Tenant is NoTenant,
 // to the Consumer Consumer of the Stream Stream: the delivery that the
-// receipt with SeekEpoch and Token names. When that delivery is not in
+// receipt with Token names. When that delivery is not in
 // progress at the leader time of the entry, the request fails with
 // RECEIPT_INVALID carrying the objectType and objectName metadata of Target.
 // When the new deadline of a SettleExtend is after LatestMicros, the end of
 // the range of TIMESTAMP, it fails with VALUE_OUT_OF_RANGE.
 type ConsumerSettle struct {
-	Stream    logentry.StreamID
-	Consumer  ids.ObjectID
-	Tenant    keyspace.Tenant
-	EventID   [16]byte
-	SeekEpoch uint64
-	Token     uint64
-	Action    SettleAction
+	Stream   logentry.StreamID
+	Consumer ids.ObjectID
+	Tenant   keyspace.Tenant
+	EventID  [16]byte
+	Token    uint64
+	Action   SettleAction
 	// Delay is the delay of a NAK or a DEFER, from 0 up to
 	// MaxNakDelayMicros. A NAK with no delay waits for the backoff of the
 	// Consumer. A DEFER has a delay.
@@ -507,11 +505,10 @@ type ConsumerExpire struct {
 
 // ConsumerBackfill gives the Consumer Consumer of the Stream Stream the
 // events of the shard that were visible before the Consumer was on the
-// shard and that it takes: the events from its start_at. After that, it gives each tenant the rest of the events of its last
-// ConsumerSeek. One entry gives at most MaxBackfilledEvents events, and the
-// answer has More until the Consumer took every such event. A request of
-// ConsumerBackfill has no other operation, and makes no entry when it
-// changes nothing.
+// shard and that it takes: the events from its start_at. One entry gives at
+// most MaxBackfilledEvents events, and the answer has More until the Consumer
+// took every such event. A request of ConsumerBackfill has no other operation,
+// and makes no entry when it changes nothing.
 type ConsumerBackfill struct {
 	Stream   logentry.StreamID
 	Consumer ids.ObjectID
@@ -560,45 +557,6 @@ type ConsumerDeleteDLQ struct {
 	Consumer ids.ObjectID
 	Tenant   keyspace.Tenant
 	Items    []DeadLetter
-}
-
-// SeekTo is where a ConsumerSeek moves a Consumer.
-type SeekTo uint8
-
-// The places of a ConsumerSeek.
-const (
-	// SeekEarliest takes again every event that the Stream keeps.
-	SeekEarliest SeekTo = iota + 1
-	// SeekLatest takes only the events that become visible after the
-	// commit.
-	SeekLatest
-	// SeekTime takes again the events whose visible_at is
-	// ConsumerSeek.TimeMicros or after it.
-	SeekTime
-	// SeekSeq takes again the events whose sequence number is
-	// ConsumerSeek.Seq or more.
-	SeekSeq
-)
-
-// ConsumerSeek moves the Consumer Consumer of the Stream Stream,
-// for the tenant Tenant, or for the events with no tenant when Tenant is
-// NoTenant, to the place To, as one SEEK CONSUMER does. At the commit, the
-// Consumer forgets the events of the tenant in process and that wait for a
-// delivery, and the receipts of their deliveries become invalid. Then the
-// visible events of the tenant from the place, of the filter of the
-// Consumer, and not in its DLQ, wait for a delivery, and the events that
-// become visible later wait when they are at the place or after it. The
-// entry of the commit gives at most MaxSeekEvents events, and the
-// ConsumerBackfills of the Consumer give the rest. The DLQ does not change.
-type ConsumerSeek struct {
-	Stream   logentry.StreamID
-	Consumer ids.ObjectID
-	Tenant   keyspace.Tenant
-	To       SeekTo
-	// TimeMicros is the visible_at of SeekTime, in microseconds since the
-	// Unix epoch, and Seq the sequence number of SeekSeq.
-	TimeMicros ids.EpochMicros
-	Seq        ids.StreamSeq
 }
 
 // ConsumerInsertDLQ puts the event Event in the DLQ of the Consumer

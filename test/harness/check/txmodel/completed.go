@@ -31,7 +31,6 @@ var settleWritesCompleted = statements.NewTable(statements.Cases[bool]{
 	InsertIntoDeadLetters:  false,
 	RedriveFromDeadLetters: false,
 	DeleteFromDeadLetters:  false,
-	SeekConsumer:           false,
 	TruncateStream:         false,
 	TruncateQueue:          false,
 	TriggerSchedule:        false,

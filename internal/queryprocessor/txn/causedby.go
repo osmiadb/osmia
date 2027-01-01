@@ -134,7 +134,6 @@ func collectCausedBy(ops []eventOp, capacity int) [][16]byte {
 		redrive:   func(*opRedrive) struct{} { return struct{}{} },
 		deleteDLQ: func(*opDeleteDLQ) struct{} { return struct{}{} },
 		insertDLQ: func(*opInsertDLQ) struct{} { return struct{}{} },
-		seek:      func(opSeek) struct{} { return struct{}{} },
 	}
 	for _, op := range ops {
 		matchEventOp(op, cases)
@@ -159,7 +158,6 @@ func countCausedEmits(ops []eventOp) int {
 		redrive:   func(*opRedrive) struct{} { return struct{}{} },
 		deleteDLQ: func(*opDeleteDLQ) struct{} { return struct{}{} },
 		insertDLQ: func(*opInsertDLQ) struct{} { n++; return struct{}{} },
-		seek:      func(opSeek) struct{} { return struct{}{} },
 	}
 	for _, op := range ops {
 		matchEventOp(op, cases)

@@ -232,11 +232,6 @@ func (w *walker) stmt(s Statement) {
 		w.expr(n.Where)
 		w.expr(n.Limit)
 		w.selectItems(n.Returning)
-	case *SeekConsumer:
-		if n == nil || !w.visit(n) {
-			return
-		}
-		w.expr(n.Value)
 	case *CreateSchedule:
 		if n == nil || !w.visit(n) {
 			return

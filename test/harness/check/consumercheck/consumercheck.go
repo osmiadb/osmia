@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"fmt"
 	"maps"
-	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -41,7 +40,7 @@ import (
 // of them. The checks find the cause of each move in the entry: the
 // settlements of the batch of the entry, the lone settlements that
 // succeeded, which name the delivery by its receipt, the REDRIVEs, the
-// deletes from a DLQ, and the SEEKs of the batch, the times of the entry,
+// deletes from a DLQ of the batch, the times of the entry,
 // and the deletions of the events.
 //
 //   - EV-1: each delivery that a worker got has the receipt of a delivery
@@ -51,37 +50,27 @@ import (
 //     the ack_wait, and the redrive_count of that delivery. So a delivery
 //     comes from its entry, and the checks of the entries below order it
 //     against the ACK, the TERM, and the PURGE TENANT of its event. A first
-//     delivery, also after a REDRIVE or a SEEK, has the deliver_count 1, and
+//     delivery, also after a REDRIVE, has the deliver_count 1, and
 //     a redelivery one more than the delivery before it, but a delivery
 //     after a DEFER, which keeps it. The redrive_count
 //     counts the committed REDRIVEs of the event: a REDRIVE counts one more,
 //     and a delivery and a move to the DLQ keep it. An event that its Stream
-//     or a SEEK gives has the redrive_count 0, and counts the REDRIVEs after
-//     it.
+//     gives has the redrive_count 0, and counts the REDRIVEs after it.
 //   - EV-2: an event leaves the state of a Consumer only with an ACK of its
 //     delivery, a move to the DLQ, or a deletion: of the event, by a limit of
-//     its Stream, by TRUNCATE STREAM, by PURGE TENANT, or by a SEEK of its
-//     tenant. A delivery that ends without a settlement ends because its
-//     ack_wait passed, and waits for a redelivery.
+//     its Stream, by TRUNCATE STREAM, or by PURGE TENANT. A delivery that ends
+//     without a settlement ends because its ack_wait passed, and waits for a
+//     redelivery.
 //   - EV-3: an event whose ACK committed does not wait for a delivery or come
-//     into process again until a SEEK of its tenant commits, a transaction
-//     that ACKs an event commits at most once for the event, and an event
-//     that went to the DLQ is not delivered again but after a REDRIVE of
-//     its tenant moved it back, or after it left the DLQ, by a delete or a
-//     limit of the DLQ, and a SEEK of its tenant gave it again. No event is
-//     in the DLQ and waits or is in process too. Once its tenant has a SEEK,
-//     an event comes into the state of the Consumer from its Stream only
-//     when the last SEEK takes it: TO LATEST takes the events that became
-//     visible after it, TO TIMESTAMP those whose visible_at is at its time
-//     or after it, and TO SEQ those whose sequence number is its number or
-//     more.
+//     into process again, a transaction that ACKs an event commits at most
+//     once for the event, and an event that went to the DLQ is not delivered
+//     again except after a REDRIVE of its tenant moved it back. No event is
+//     in the DLQ and waits or is in process too.
 //   - EV-4: each settlement that committed names a delivery in process at
 //     the leader time of its entry: with the token of its receipt, not
-//     waiting for a redelivery, before its deadline, and with no SEEK of its
-//     tenant after the delivery started. A lone settlement that succeeded
-//     settled its delivery in a committed entry. The receipt of a delivery
-//     names the epoch of the SEEKs of its tenant after the entry that
-//     started it. Each Consume stream receives at most one SubscribeResult
+//     waiting for a redelivery, and before its deadline. A lone settlement
+//     that succeeded settled its delivery in a committed entry. Each Consume
+//     stream receives at most one SubscribeResult
 //     handshake before any delivery, with a canonical <namespace>.<name>
 //     target matching the subscribed target and max_deliver in [1, 1000]
 //     matching a committed catalog policy reachable during [Invoked, At]
@@ -112,7 +101,7 @@ import (
 //     its dead_letter_max_bytes bytes of events, and the DLQ of each tenant
 //     with events in it at most its dead_letter_max_bytes_per_tenant bytes,
 //     with the events that a REDRIVE moved back and that are not settled:
-//     out of its Stream, which no SEEK deletes (EV-2), and, for a Consumer
+//     out of its Stream, and, for a Consumer
 //     that is not a Queue, in its Stream. The limit of a tenant holds once
 //     the bound of the bytes of each tenant that the shard records is at
 //     most the limit, which an ALTER that lowers the limit leaves above it
@@ -158,9 +147,8 @@ func IsConsumerRange(r logentry.TableDeleteRange) bool { return checkcore.IsCons
 // purgeConsumerWrites bounds the writes of the state of one Consumer that
 // the entry of a PURGE TENANT makes: the range of the tenant, the state of
 // the Consumer on the shard, and the keys of the tenant among the oldest
-// events of the DLQs, the earliest waiting events, and the tenants whose
-// SEEK goes on.
-const purgeConsumerWrites = 6
+// events of the DLQs and the earliest waiting events.
+const purgeConsumerWrites = 5
 
 // cevent is an event of a Consumer.
 type cevent struct {
@@ -185,7 +173,6 @@ const (
 	ckInflight
 	ckDLQ
 	ckLock
-	ckSeek
 )
 
 // cval is a key of the state of a Consumer, decoded.
@@ -325,17 +312,8 @@ type Checker struct {
 	deliveries map[deliveryKey]*deliveryStart
 	dead       map[cevent]logentry.LSN
 	purged     map[string][]logentry.LSN
-	// seeks holds the committed SEEKs of each tenant of each Consumer, in
-	// the commit order, and seekEnded the deliveries that the entry of a
-	// SEEK of their tenant ended, by the LSN of that entry.
-	seeks     map[cgroup][]seekAt
-	seekEnded map[deliveryKey]logentry.LSN
-	// deadLeft holds the LSN at which each event of dead left the DLQ with
-	// no REDRIVE: by a delete from the DLQ, by the limits of the DLQ, or by
-	// a deletion of its tenant.
-	deadLeft map[cevent]logentry.LSN
 	// redriven holds the number of the committed REDRIVEs of each event of
-	// each Consumer since its Stream or the last SEEK gave it.
+	// each Consumer since its Stream gave it.
 	redriven map[cevent]uint64
 	// gaveBack holds the events in delivery that the entry of a FENCE
 	// TENANT gave back, until their next delivery.
@@ -343,10 +321,6 @@ type Checker struct {
 	// waitedFenced holds the events that waited for a redelivery when the
 	// entry of a FENCE TENANT committed, until their next delivery.
 	waitedFenced map[cevent]bool
-	// owed holds, for each tenant of each Consumer, the events that its last
-	// SEEK gives and that did not wait for a delivery or come into process
-	// since.
-	owed map[cgroup]*seekOwed
 	// dlqCounts holds the REDRIVEs and the deletes from a DLQ of the
 	// committed entries, with the number of the events that each took, for
 	// checkDLQCounts.
@@ -372,17 +346,6 @@ type dlqCount struct {
 	moved int
 }
 
-// seekOwed is the events that the SEEK seek gives, by their event IDs: the
-// events of its tenant that its Stream held as visible at its entry, that the
-// filter of the Consumer and the place of the SEEK take, and that were not in
-// the DLQ then. later counts those that waited for a delivery or came into
-// process in an entry after the entry of the SEEK: its backfill gave them.
-type seekOwed struct {
-	seek  seekAt
-	ids   map[[16]byte]bool
-	later int
-}
-
 // policyBinding is the object ID and max_deliver bound to a canonical target
 // name at a committed catalog entry.
 type policyBinding struct {
@@ -400,74 +363,28 @@ type policyEntry struct {
 }
 
 // deliveryStart is a delivery that the committed entry at lsn started, with
-// its record f, whose deadline an EXTEND moves, the epoch of the SEEKs of its
-// tenant after that entry, the max_deliver of its Consumer, Queue, or
-// Schedule at that entry, and end the LSN of the entry that ended it, or 0.
+// its record f, whose deadline an EXTEND moves, the max_deliver of its
+// Consumer, Queue, or Schedule at that entry, and end the LSN of the entry
+// that ended it, or 0.
 type deliveryStart struct {
 	lsn, end   logentry.LSN
 	f          consumerkey.ConsumerInflight
-	epoch      uint64
 	maxDeliver uint64
 }
 
-// seekAt is a committed SEEK of a tenant of a Consumer: the LSN of its
-// entry, its place, and for TO TIMESTAMP and TO SEQ, the visible_at and the
-// sequence number from which it takes the events. The visible_at comes from
-// the counts of the tenant that the entry writes, as the statement computes
-// it from NOW().
-type seekAt struct {
-	lsn  logentry.LSN
-	to   syntax.SeekTo
-	at   ids.EpochMicros
-	seq  uint64
-	past bool
-}
-
-// takes reports whether the SEEK k takes the event e, whose Stream held it
-// as visible from the LSN heldAt: TO LATEST takes only the events that
-// became visible after its entry. A SeekTimestamp committed at or before the
-// commit time (past == true) takes every event that becomes visible after it.
-func (k seekAt) takes(e consumerkey.ConsumerEvent, heldAt logentry.LSN) bool {
-	switch k.to {
-	case syntax.SeekLatest:
-		return heldAt > k.lsn
-	case syntax.SeekTimestamp:
-		return (k.past && heldAt > k.lsn) || e.VisibleAt >= k.at
-	case syntax.SeekSeq:
-		return e.Seq >= ids.StreamSeq(k.seq)
-	case syntax.SeekEarliest:
-	}
-	return true
-}
-
-// describe describes the place of the SEEK k for a message.
-func (k seekAt) describe() string {
-	switch k.to {
-	case syntax.SeekLatest:
-		return "TO LATEST"
-	case syntax.SeekTimestamp:
-		return fmt.Sprintf("TO TIMESTAMP at %d microseconds", k.at)
-	case syntax.SeekSeq:
-		return fmt.Sprintf("TO SEQ %d", k.seq)
-	case syntax.SeekEarliest:
-	}
-	return "TO EARLIEST"
-}
-
-// dlqStmt is a REDRIVE, a delete from a DLQ, or a SEEK of the batch of an
-// entry, with the tenant of the batch: its step, the Consumer that it names,
-// and for a REDRIVE and a delete, its selection.
+// dlqStmt is a REDRIVE or a delete from a DLQ of the batch of an entry, with
+// the tenant of the batch: its step, the Consumer that it names, and its
+// selection.
 type dlqStmt struct {
 	step  int
 	group cgroup
 	sel   dlqSel
-	seek  *syntax.SeekConsumer
 }
 
-// entryDLQStmts holds the REDRIVEs, the deletes from a DLQ, and the SEEKs of
-// the batch of an entry.
+// entryDLQStmts holds the REDRIVEs and the deletes from a DLQ of the batch of
+// an entry.
 type entryDLQStmts struct {
-	redrives, deletes, seeks []dlqStmt
+	redrives, deletes []dlqStmt
 }
 
 // has reports whether stmts holds a statement of the tenant g.
@@ -543,8 +460,8 @@ func deadLetterReasonName(r consumerkey.DeadLetterReason) string {
 	return "MAX_DELIVER"
 }
 
-// dlqStatements returns the REDRIVEs, the deletes from a DLQ, and the SEEKs
-// of the batch of operation i, or none when i is -1.
+// dlqStatements returns the REDRIVEs and the deletes from a DLQ of the batch
+// of operation i, or none when i is -1.
 func (cc *Checker) dlqStatements(env Env, i int) entryDLQStmts {
 	var out entryDLQStmts
 	if i < 0 {
@@ -579,10 +496,6 @@ func (cc *Checker) dlqStatements(env Env, i int) entryDLQStmts {
 			}
 			if g, ok := group(col.Parts[0].Name); ok {
 				out.deletes = append(out.deletes, dlqStmt{step: j, group: g, sel: dlqSelectionOf(st.Where, st.Limit)})
-			}
-		case *syntax.SeekConsumer:
-			if g, ok := group(st.Consumer.Name.Name); ok {
-				out.seeks = append(out.seeks, dlqStmt{step: j, group: g, seek: st})
 			}
 		}
 	}
@@ -895,12 +808,11 @@ func NewChecker() Checker {
 		expired: map[deliveryKey]logentry.LSN{}, dlqHeld: map[cevent][]lsnSpan{}, settled: map[deliveryKey]bool{},
 		lastExpired: map[cevent]bool{}, resume: map[orderingScope]bool{},
 		deliveries: map[deliveryKey]*deliveryStart{}, dead: map[cevent]logentry.LSN{}, purged: map[string][]logentry.LSN{},
-		seeks: map[cgroup][]seekAt{}, seekEnded: map[deliveryKey]logentry.LSN{}, deadLeft: map[cevent]logentry.LSN{},
-		redriven: map[cevent]uint64{}, gaveBack: map[cevent]bool{}, waitedFenced: map[cevent]bool{}, owed: map[cgroup]*seekOwed{}, oneTenant: map[string]bool{},
+		redriven: map[cevent]uint64{}, gaveBack: map[cevent]bool{}, waitedFenced: map[cevent]bool{}, oneTenant: map[string]bool{},
 		scenes: checkcore.Scenes{
 			SceneRedeliveredAfterExpiry: 0, SceneDLQMaxDeliver: 0, SceneDLQLimitDeleted: 0, SceneAlterWhileDelivering: 0, SceneTenantFlood: 0,
 			SceneTenantAtMaxInflight: 0, SceneOrderingKeyBlockedByNak: 0, SceneOrderingKeyResumedAfterDLQ: 0, SceneRedriveWhileDelivering: 0,
-			SceneSeekKeptOutOfStream: 0, SceneDLQInserted: 0, SceneDLQMaxDefer: 0, SceneQueueDelivered: 0, SceneTenantSubscription: 0,
+			SceneDLQInserted: 0, SceneDLQMaxDefer: 0, SceneQueueDelivered: 0, SceneTenantSubscription: 0,
 			SceneDeferredHoldsKey: 0, SceneBackoffAfterExpiry: 0,
 		},
 	}
@@ -1005,9 +917,6 @@ func decodeConsumerKey(key, value []byte) (cval, error) {
 			v.dlq, v.event = d, d.Event
 		}
 		return v, nil
-	}
-	if c, tn, err := consumerkey.DecodeConsumerSeekKey(key); err == nil {
-		return cval{kind: ckSeek, group: cgroup{consumer: c, tenant: tn}}, nil
 	}
 	if c, tn, _, ok, err := consumerkey.DecodeConsumerOrderingKey(key); err == nil {
 		v := cval{kind: ckLock, group: cgroup{consumer: c, tenant: tn}, orderingKey: ok}
@@ -1205,11 +1114,6 @@ func (cc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 		dlqBefore.add(g, cc.heldBytes(g, s.groups[g]))
 	}
 	touched := map[cgroup]bool{}
-	// counted holds the tenants whose counts the entry deletes or writes, and
-	// seekLeft those whose key among the tenants whose SEEK goes on it
-	// deletes or writes.
-	counted := map[cgroup]bool{}
-	seekLeft := map[cgroup]bool{}
 	note := func(v *cval) {
 		if v.kind != ckPending && v.kind != ckInflight && v.kind != ckDLQ {
 			return
@@ -1227,13 +1131,6 @@ func (cc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 		}
 		note(v)
 		touched[v.group] = true
-		switch v.kind {
-		case ckStats:
-			counted[v.group] = true
-		case ckSeek:
-			seekLeft[v.group] = true
-		case ckOther, ckMeta, ckPending, ckInflight, ckDLQ, ckLock:
-		}
 		delete(s.kv, key)
 		st := s.groups[v.group]
 		if st == nil {
@@ -1248,7 +1145,7 @@ func (cc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 			delete(st.dlq, v.id)
 		case ckLock:
 			delete(st.locks, v.orderingKey)
-		case ckOther, ckMeta, ckStats, ckSeek:
+		case ckOther, ckMeta, ckStats:
 		}
 	}
 	writes := map[ids.ObjectID]int{}
@@ -1276,7 +1173,7 @@ func (cc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 				st.dlq[v.id] = &nv
 			case ckLock:
 				st.locks[v.orderingKey] = v.id
-			case ckOther, ckMeta, ckStats, ckSeek:
+			case ckOther, ckMeta, ckStats:
 			}
 		case logentry.TableDelete:
 			if v, err := decodeConsumerKey(m.Key, nil); err == nil {
@@ -1310,13 +1207,6 @@ func (cc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 			cc.life = entryLife
 		}
 	}
-	cc.addSeeks(env, lsn, entryLife, s, stmts, counted, func(g cgroup, id [16]byte) bool {
-		if b, ok := before[cevent{consumer: g.consumer, id: id}]; ok {
-			return b.kind == ckDLQ
-		}
-		st := s.groups[g]
-		return st != nil && st.dlq[id] != nil
-	})
 	// The events that leave delivery for the DLQ, or out of the state, and
 	// those that INSERT INTO dead_letters() puts in the DLQ, in the entry go
 	// to the DLQ before it deletes its oldest events for its limit. An event
@@ -1343,7 +1233,6 @@ func (cc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 	for _, ev := range slices.SortedFunc(maps.Keys(before), compareCEvents) {
 		g := groupOf[ev]
 		b, a := before[ev], s.StateOf(g, ev.id)
-		cc.checkSeekPlace(env, lsn, g, ev, b, a, ranged[ev])
 		cc.consumerMove(env, lsn, i, entryLife, shard, g, ev, b, a, ranged[ev], dlqBefore, acts, stmts, ids.EpochMicros(now))
 		switch {
 		case b.kind == ckPending && a.kind == ckInflight, b.kind == ckOther && a.kind == ckInflight:
@@ -1364,15 +1253,7 @@ func (cc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 		if ranged[ev] {
 			shrunk[g] = true
 		}
-		if owed := cc.owed[g]; owed != nil && (a.kind == ckPending || a.kind == ckInflight) {
-			if owed.ids[ev.id] && lsn > owed.seek.lsn {
-				owed.later++
-			}
-			delete(owed.ids, ev.id)
-		}
 	}
-	cc.countSeekBackfillScene(env, s, stmts, seekLeft)
-	cc.countSeekKeptScene(env, s, stmts)
 	cc.checkDLQOverlap(env, lsn, s, before, groupOf)
 	cc.checkDLQStatements(env, lsn, i, s, stmts, fromDLQ)
 	for k := range acts {
@@ -1421,43 +1302,6 @@ func (cc *Checker) checkFencedDeliveries(env Env, lsn logentry.LSN, s *cshard) {
 			}
 			cc.waitedFenced[cevent{consumer: g.consumer, id: id}] = true
 			cc.scenes[checkcore.SceneFenceKeptWaiting]++
-		}
-	}
-}
-
-// clearsTenant reports whether the batch of operation i deletes the events
-// of its tenant or of a Stream: TRUNCATE STREAM or PURGE TENANT, which
-// delete every band of the state of the tenant.
-func (cc *Checker) clearsTenant(env Env, i int) bool {
-	if i < 0 {
-		return false
-	}
-	return slices.ContainsFunc(env.History.Statements[i], func(s syntax.Statement) bool {
-		switch s.(type) {
-		case *syntax.TruncateStream, *syntax.PurgeTenant:
-			return true
-		}
-		return false
-	})
-}
-
-// countSeekKeptScene counts SceneSeekKeptOutOfStream for each SEEK of stmts
-// after whose entry its tenant on the shard s still has an event that a
-// REDRIVE moved back out of the Stream.
-func (cc *Checker) countSeekKeptScene(env Env, s *cshard, stmts entryDLQStmts) {
-	for _, d := range stmts.seeks {
-		st := s.groups[d.group]
-		if st == nil {
-			continue
-		}
-		kept := false
-		for _, m := range []map[[16]byte]*cval{st.pending, st.inflight} {
-			for _, id := range slices.SortedFunc(maps.Keys(m), checkcore.CompareEventID) {
-				kept = kept || m[id].band == consumerkey.BandOutOfStream
-			}
-		}
-		if kept {
-			cc.scenes[SceneSeekKeptOutOfStream]++
 		}
 	}
 }
@@ -1533,7 +1377,7 @@ func (cc *Checker) consumerMove(env Env, lsn logentry.LSN, i, life int, shard id
 		return
 	}
 	cc.holdSpans(env, lsn, ev, b, a)
-	cc.trackDelivery(env, lsn, cc.shards[shard], g, ev, b, a, has(stmts.seeks, g))
+	cc.trackDelivery(env, lsn, ev, b, a)
 	if starts := a.kind == ckInflight && a.val.inflight.Delivering() && (b.kind != ckInflight || !b.val.inflight.Delivering() || b.val.inflight.Token != a.val.inflight.Token); starts {
 		if fenceBlocks(env.History.TenantLayout, env.Fences, g.tenant) {
 			env.Findings.AddViolation("TN-4", "the committed entry at LSN %d delivers the event %s to the Consumer %s %s, which has a fence", lsn, tag, name, describeGroupTenant(g))
@@ -1551,39 +1395,24 @@ func (cc *Checker) consumerMove(env Env, lsn logentry.LSN, i, life int, shard id
 		cc.checkGiveBack(env, lsn, g, ev, b.val.inflight, a.val.pending)
 		return
 	}
-	if (b.kind == ckPending || b.kind == ckInflight) && b.val.band == consumerkey.BandOutOfStream && a.kind == ckOther && ranged && has(stmts.seeks, g) && !cc.clearsTenant(env, i) {
-		env.Findings.AddViolation("EV-2", "the committed entry at LSN %d of a SEEK of the Consumer %s %s deletes the event %s, which a REDRIVE moved back out of its Stream, and a SEEK keeps such events until they are settled", lsn, name, describeGroupTenant(g), tag)
-	}
 	action := ""
 	defer func() { cc.countMoveScenes(env, shard, g, ev, b, a, action) }()
 	if at, ok := cc.acked[ev]; ok && (a.kind == ckPending || a.kind == ckInflight) {
-		if cc.seekSince(env, g, at, lsn) {
-			delete(cc.acked, ev)
-			delete(cc.batchAcks, ev)
-		} else {
-			env.Findings.AddViolation("EV-3", "the ACK of the event %s to the Consumer %s committed at LSN %d, and the committed entry at LSN %d makes the event %s for the Consumer again with no SEEK of its tenant between them", tag, name, at, lsn, describeCState(a))
-		}
+		env.Findings.AddViolation("EV-3", "the ACK of the event %s to the Consumer %s committed at LSN %d, and the committed entry at LSN %d makes the event %s for the Consumer again", tag, name, at, lsn, describeCState(a))
 	}
 	if at, ok := cc.dead[ev]; ok && b.kind != ckDLQ && (a.kind == ckPending || a.kind == ckInflight) {
-		if left, ok := cc.deadLeft[ev]; ok && cc.seekSince(env, g, left-1, lsn) {
-			delete(cc.dead, ev)
-			delete(cc.deadLeft, ev)
-		} else {
-			env.Findings.AddViolation("EV-3", "the event %s went to the DLQ of the Consumer %s at LSN %d, and the committed entry at LSN %d makes it %s again with no REDRIVE, and with no SEEK of its tenant after it left the DLQ", tag, name, at, lsn, describeCState(a))
-		}
+		env.Findings.AddViolation("EV-3", "the event %s went to the DLQ of the Consumer %s at LSN %d, and the committed entry at LSN %d makes it %s again with no REDRIVE", tag, name, at, lsn, describeCState(a))
 	}
 	if b.kind == ckOther && a.kind == ckDLQ {
 		cc.checkDLQInsert(env, lsn, i, ev, a)
 	}
 	if a.kind == ckDLQ {
 		cc.dead[ev] = lsn
-		delete(cc.deadLeft, ev)
 	}
 	cc.checkEntering(env, lsn, g, ev, b, a, now)
 	switch {
 	case redrive:
 		delete(cc.dead, ev)
-		delete(cc.deadLeft, ev)
 	case b.kind == ckDLQ && (a.kind == ckPending || a.kind == ckInflight):
 		env.Findings.AddViolation("EV-3", "the committed entry at LSN %d makes the event %s, in the DLQ of the Consumer %s, %s with no REDRIVE", lsn, tag, name, describeCState(a))
 	}
@@ -1635,7 +1464,7 @@ func (cc *Checker) consumerMove(env Env, lsn logentry.LSN, i, life int, shard id
 			// The event moved to the DLQ, which deleted it for its
 			// dead_letter_max_bytes in the same entry.
 			cc.scenes[SceneDLQLimitDeleted]++
-			cc.dead[ev], cc.deadLeft[ev] = lsn, lsn
+			cc.dead[ev] = lsn
 		case a.kind == ckOther && settled && action == history.SettleAck:
 			cc.acked[ev] = lsn
 			if !fromSettle {
@@ -1695,7 +1524,6 @@ func (cc *Checker) consumerMove(env Env, lsn logentry.LSN, i, life int, shard id
 		if a.kind != ckOther {
 			break
 		}
-		cc.deadLeft[ev] = lsn
 		d := cc.def(ev.consumer)
 		maxAge, hasAge := ids.DurationMicros(0), false
 		if d != nil {
@@ -1711,7 +1539,7 @@ func (cc *Checker) consumerMove(env Env, lsn logentry.LSN, i, life int, shard id
 		default:
 			env.Findings.AddViolation("EV-2", "the committed entry at LSN %d deletes the event %s from the DLQ of the Consumer %s with no delete from the DLQ of its tenant, no deletion of the state of its tenant, and no limit of the DLQ that it passes", lsn, tag, name)
 		}
-	case ckOther, ckMeta, ckStats, ckLock, ckSeek:
+	case ckOther, ckMeta, ckStats, ckLock:
 	}
 }
 
@@ -1802,22 +1630,17 @@ func (cc *Checker) holdSpans(env Env, lsn logentry.LSN, ev cevent, b, a cstate) 
 	}
 }
 
-// trackDelivery records the deliveries that the move of the event ev of the
-// tenant g on the shard s from b to a at lsn starts and ends: a delivery
-// starts when the event comes into process with a token that it was not in
-// process with before, and ends when the event leaves process with that
-// token. An EXTEND moves its deadline. seeking says that the entry SEEKs the
-// tenant.
-func (cc *Checker) trackDelivery(env Env, lsn logentry.LSN, s *cshard, g cgroup, ev cevent, b, a cstate, seeking bool) {
+// trackDelivery records the deliveries that the move of the event ev from b
+// to a at lsn starts and ends: a delivery starts when the event comes into
+// process with a token that it was not in process with before, and ends when
+// the event leaves process with that token. An EXTEND moves its deadline.
+func (cc *Checker) trackDelivery(env Env, lsn logentry.LSN, ev cevent, b, a cstate) {
 	active := func(st cstate) bool { return st.kind == ckInflight && st.val.inflight.Delivering() }
 	same := active(b) && active(a) && b.val.inflight.Token == a.val.inflight.Token
 	if active(b) && !same {
 		key := deliveryKey{ev: ev, token: b.val.inflight.Token}
 		if d := cc.deliveries[key]; d != nil && d.end == 0 {
 			d.end = lsn
-		}
-		if seeking {
-			cc.seekEnded[key] = lsn
 		}
 	}
 	switch {
@@ -1831,162 +1654,17 @@ func (cc *Checker) trackDelivery(env Env, lsn logentry.LSN, s *cshard, g cgroup,
 			maxDeliver = d.MaxDeliver
 		}
 		cc.deliveries[deliveryKey{ev: ev, token: a.val.inflight.Token}] = &deliveryStart{
-			lsn: lsn, f: a.val.inflight, epoch: s.seekEpoch(g), maxDeliver: maxDeliver,
+			lsn: lsn, f: a.val.inflight, maxDeliver: maxDeliver,
 		}
-	}
-}
-
-// seekEpoch returns the epoch of the SEEKs of the tenant g on the shard, as
-// the counts of the tenant hold it, or 0 when the shard has no counts of the
-// tenant.
-func (s *cshard) seekEpoch(g cgroup) uint64 {
-	key, err := consumerkey.ConsumerTenantStatsKey(g.consumer, g.tenant)
-	if err != nil {
-		return 0
-	}
-	if v := s.kv[string(key)]; v != nil {
-		return uint64(v.stats.SeekEpoch)
-	}
-	return 0
-}
-
-// addSeeks records the SEEKs of stmts, whose entry at lsn committed on the
-// shard s. A SEEK TO TIMESTAMP takes the events from the visible_at that the
-// counts of its tenant hold after the entry, which the statement computes
-// from NOW(): at most the leader time of the entry. A tenant of counted
-// whose counts the entry deleted, as TRUNCATE STREAM and PURGE TENANT do,
-// forgets its SEEKs: its events come back as with no SEEK. The counts of a
-// tenant are on the shard of the tenant, so an entry of another shard, which
-// writes the state of the Consumer on its own shard with the prefix of no
-// tenant, keeps the SEEKs of the events with no tenant.
-func (cc *Checker) addSeeks(env Env, lsn logentry.LSN, life int, s *cshard, stmts entryDLQStmts, counted map[cgroup]bool, inDLQ func(cgroup, [16]byte) bool) {
-	for _, g := range slices.SortedFunc(maps.Keys(counted), compareCGroups) {
-		if !s.hasStats(g) && !has(stmts.seeks, g) {
-			delete(cc.seeks, g)
-			delete(cc.owed, g)
-		}
-	}
-	for _, d := range stmts.seeks {
-		k := seekAt{lsn: lsn, to: d.seek.To, at: math.MinInt64}
-		switch k.to {
-		case syntax.SeekTimestamp:
-			key, err := consumerkey.ConsumerTenantStatsKey(d.group.consumer, d.group.tenant)
-			v := s.kv[string(key)]
-			if err != nil || v == nil || (v.stats.SeekFloor != consumerkey.SeekFloorTime && v.stats.SeekFloor != consumerkey.SeekFloorTimePast) {
-				break
-			}
-			k.at = v.stats.SeekFloorAt
-			k.past = v.stats.SeekFloor == consumerkey.SeekFloorTimePast
-			now := env.History.LeaderTime[lsn].UnixMicro()
-			if wantPast := k.at <= ids.EpochMicros(now); k.past != wantPast {
-				env.Findings.AddViolation("TX-3", "the committed entry at LSN %d of a SEEK TO TIMESTAMP of the Consumer %s %s saved SeekFloor %d for target %d microseconds at leader time %d, want past=%t", lsn, cc.consumerName(d.group.consumer), describeGroupTenant(d.group), v.stats.SeekFloor, k.at, now, wantPast)
-			}
-			// Under a backward wall-clock jump in the life, NOW() evaluated
-			// during SQL execution can exceed the entry's commit wall time.
-			if k.at > ids.EpochMicros(now) && !env.History.WallClockBackLives[life] {
-				env.Findings.AddViolation("TX-3", "the committed entry at LSN %d of a SEEK TO TIMESTAMP of the Consumer %s %s takes the events from %d microseconds, after its leader time %d, and the place of the load is before NOW()", lsn, cc.consumerName(d.group.consumer), describeGroupTenant(d.group), k.at, now)
-			}
-		case syntax.SeekSeq:
-			lit, ok := d.seek.Value.(*syntax.Literal)
-			if !ok {
-				k.to = syntax.SeekEarliest
-				break
-			}
-			n, err := strconv.ParseUint(lit.Text.Raw(), 10, 64)
-			if err != nil {
-				k.to = syntax.SeekEarliest
-				break
-			}
-			k.seq = n
-		case syntax.SeekEarliest, syntax.SeekLatest:
-		}
-		cc.seeks[d.group] = append(cc.seeks[d.group], k)
-		cc.owed[d.group] = cc.seekGives(env, lsn, d.group, k, inDLQ)
 	}
 }
 
 // hasStats reports whether the shard s holds the counts of the tenant g: the
 // deletion of the state of a tenant, by TRUNCATE STREAM, PURGE TENANT, or the
-// drop of its Consumer, deletes them, and a SEEK writes them.
+// drop of its Consumer, deletes them.
 func (s *cshard) hasStats(g cgroup) bool {
 	key, err := consumerkey.ConsumerTenantStatsKey(g.consumer, g.tenant)
 	return err == nil && s.kv[string(key)] != nil
-}
-
-// seekGives returns the events that the SEEK k of the tenant g, whose entry
-// committed at lsn, gives: the events of the tenant that the Stream of the
-// Consumer held as visible at lsn, that its filter and k take, and that
-// inDLQ does not hold in the DLQ of the tenant at the SEEK.
-func (cc *Checker) seekGives(env Env, lsn logentry.LSN, g cgroup, k seekAt, inDLQ func(cgroup, [16]byte) bool) *seekOwed {
-	owed := &seekOwed{seek: k, ids: map[[16]byte]bool{}}
-	d := cc.def(g.consumer)
-	if d == nil {
-		return owed
-	}
-	tn, has := tenantOfGroup(env.History.TenantLayout, g)
-	for ce := range env.Streams.Events() {
-		evTn, evHasTn := ce.Tenant.Get()
-		heldAt, hasHeld := ce.HeldAt.Get()
-		if uint64(ce.Stream) != uint64(d.Stream) || evHasTn != has || evTn != tn || !hasHeld || !ce.HeldIn(lsn, lsn) {
-			continue
-		}
-		if !k.takes(consumerkey.ConsumerEvent{VisibleAt: ids.EpochMicros(ce.VisibleAt), Seq: ids.StreamSeq(ce.Seq)}, heldAt) || inDLQ(g, ce.ID) {
-			continue
-		}
-		owed.ids[ce.ID] = true
-	}
-	return owed
-}
-
-// checkSeeksGave checks EV-2 on the SEEKs after every commit: each event
-// that the last SEEK of a tenant gives waited for a delivery or came into
-// process after the SEEK, or left its Stream. A tenant whose SEEK still
-// gives events in later entries, which its key among the tenants whose SEEK
-// goes on says, is not checked.
-func (cc *Checker) checkSeeksGave(env Env) {
-	for _, g := range slices.SortedFunc(maps.Keys(cc.owed), compareCGroups) {
-		owed := cc.owed[g]
-		key, err := consumerkey.ConsumerSeekKey(g.consumer, g.tenant)
-		if err != nil || slices.ContainsFunc(slices.Sorted(maps.Keys(cc.shards)), func(sh ids.ShardID) bool { return cc.shards[sh].kv[string(key)] != nil }) {
-			continue
-		}
-		for _, id := range slices.SortedFunc(maps.Keys(owed.ids), checkcore.CompareEventID) {
-			if ce, ok := env.Streams.EventByID(id); !ok || ce.RemovedAt.IsSome() {
-				continue
-			}
-			env.Findings.AddViolation("EV-2", "the SEEK %s of the Consumer %s %s committed at LSN %d, and the event %s, which its Stream held as visible then and which the SEEK takes, did not wait for a delivery after it", owed.seek.describe(), cc.consumerName(g.consumer), describeGroupTenant(g), owed.seek.lsn, eventTagOf(env.Streams, id))
-		}
-	}
-}
-
-// seekSince reports whether a SEEK of the tenant g committed after the LSN
-// after, up to the LSN upTo.
-func (cc *Checker) seekSince(env Env, g cgroup, after, upTo logentry.LSN) bool {
-	return slices.ContainsFunc(cc.seeks[g], func(k seekAt) bool { return after < k.lsn && k.lsn <= upTo })
-}
-
-// checkSeekPlace checks EV-3 on the event ev of the tenant g that the entry
-// at lsn moves from b to a: once its tenant has a SEEK, an event comes into
-// waiting or into process from its Stream only when the last SEEK takes it,
-// also when the SEEK gives it again. An event before the place of the SEEK
-// is done, and is not delivered. A REDRIVE moves the events of the DLQ
-// whatever the place.
-func (cc *Checker) checkSeekPlace(env Env, lsn logentry.LSN, g cgroup, ev cevent, b, a cstate, ranged bool) {
-	entering := a.kind == ckPending && !a.val.pending.FromRedrive && (b.kind == ckOther || ranged) || a.kind == ckInflight && b.kind == ckOther
-	seeks := cc.seeks[g]
-	if !entering || len(seeks) == 0 {
-		return
-	}
-	ce, ok := env.Streams.EventByID(ev.id)
-	if !ok {
-		return
-	}
-	heldAt, _ := ce.HeldAt.Get()
-	tag, _ := env.Streams.EventTag(ev.id)
-	k := seeks[len(seeks)-1]
-	if !k.takes(a.val.event, heldAt) {
-		env.Findings.AddViolation("EV-3", "the committed entry at LSN %d makes the event %s %s for the Consumer %s, and the SEEK %s of its tenant at LSN %d does not take it: its visible_at is %d, its sequence number %d, and its Stream holds it from LSN %d", lsn, tag, describeCState(a), cc.consumerName(ev.consumer), k.describe(), k.lsn, a.val.event.VisibleAt, a.val.event.Seq, heldAt)
-	}
 }
 
 // checkCounts checks EV-1 on the deliver_count, the redrive_count, and the
@@ -1997,13 +1675,13 @@ func (cc *Checker) checkSeekPlace(env Env, lsn logentry.LSN, g cgroup, ev cevent
 // A DEFER keeps the deliver_count and the redrive_count, counts one more
 // DEFER, and comes below max_defer. The redrive_count counts the committed
 // REDRIVEs of the event: a REDRIVE counts one more, and a delivery and a
-// move to the DLQ keep it. An event that its Stream or a SEEK gives, waiting
-// for a delivery or in process, starts again from 0.
+// move to the DLQ keep it. An event that its Stream gives, waiting for a
+// delivery or in process, starts again from 0.
 func (cc *Checker) checkCounts(env Env, lsn logentry.LSN, ev cevent, b, a cstate, redrive bool) {
 	name, tag := cc.consumerName(ev.consumer), eventTagOf(env.Streams, ev.id)
 	known := func(got uint64, what string) {
 		if n := cc.redriven[ev]; got != n {
-			env.Findings.AddViolation("EV-1", "the committed entry at LSN %d %s the event %s with the redrive_count %d for the Consumer %s, and %d committed REDRIVEs moved it back from its DLQ since its Stream or a SEEK gave it", lsn, what, tag, got, name, n)
+			env.Findings.AddViolation("EV-1", "the committed entry at LSN %d %s the event %s with the redrive_count %d for the Consumer %s, and %d committed REDRIVEs moved it back from its DLQ since its Stream gave it", lsn, what, tag, got, name, n)
 		}
 	}
 	active := a.kind == ckInflight && a.val.inflight.Delivering()
@@ -2318,15 +1996,14 @@ func describeCState(st cstate) string {
 		return fmt.Sprintf("in delivery %d", st.val.inflight.DeliverCount)
 	case ckDLQ:
 		return "in the DLQ"
-	case ckOther, ckMeta, ckStats, ckLock, ckSeek:
+	case ckOther, ckMeta, ckStats, ckLock:
 	}
 	return "in no state"
 }
 
 // checkSettleValid checks EV-4 on the settlement of the delivery f of ev, of
 // the tenant g, that the entry at lsn of operation i committed: the committed
-// record is INFLIGHT, and no SEEK of the tenant committed after the delivery
-// started, unless the event is in the band out of the Stream.
+// record is INFLIGHT.
 func (cc *Checker) checkSettleValid(env Env, lsn logentry.LSN, i int, g cgroup, ev cevent, f consumerkey.ConsumerInflight, band consumerkey.ConsumerBand, fromSettle bool) {
 	by := "a lone settlement"
 	if !fromSettle && i >= 0 {
@@ -2334,18 +2011,6 @@ func (cc *Checker) checkSettleValid(env Env, lsn logentry.LSN, i int, g cgroup, 
 	}
 	if !f.Delivering() {
 		env.Findings.AddViolation("EV-4", "%s settles the event %s of the Consumer %s at LSN %d while its committed state is %s, not INFLIGHT", by, eventTagOf(env.Streams, ev.id), cc.consumerName(ev.consumer), lsn, describeCState(cstate{kind: ckInflight, val: cval{inflight: f}}))
-	}
-	d := cc.deliveries[deliveryKey{ev: ev, token: f.Token}]
-	if d == nil || band == consumerkey.BandOutOfStream {
-		// A SEEK leaves the events that a REDRIVE moved back out of the
-		// Stream, with their deliveries.
-		return
-	}
-	for _, k := range cc.seeks[g] {
-		if d.lsn < k.lsn && k.lsn < lsn {
-			env.Findings.AddViolation("EV-4", "%s settles the delivery %d of the event %s to the Consumer %s at LSN %d, and the delivery started at LSN %d, before the SEEK of its tenant at LSN %d made its receipt invalid", by, f.DeliverCount, eventTagOf(env.Streams, ev.id), cc.consumerName(ev.consumer), lsn, d.lsn, k.lsn)
-			return
-		}
 	}
 }
 
@@ -2591,9 +2256,8 @@ func (cc *Checker) checkQueueSizes(env Env, lsn logentry.LSN, shard ids.ShardID,
 // capacity returns the number of the deliveries that the tenant g of a
 // Consumer on the shard can take at the leader time now, with no change but
 // its deliveries: each redelivery that is due, and the first deliveries of
-// the events that wait, before the gate of the backfill of a SEEK
-// (seekGate), one for each ordering key that no event in process holds, up
-// to the max_delivering_per_tenant of the Consumer.
+// the events that wait, one for each ordering key that no event in process
+// holds, up to the max_delivering_per_tenant of the Consumer.
 func (cc *Checker) capacity(env Env, shard ids.ShardID, g cgroup, now ids.EpochMicros) int {
 	st := cc.shards[shard].groups[g]
 	if st == nil || fenceBlocks(env.History.TenantLayout, env.Fences, g.tenant) {
@@ -2607,11 +2271,9 @@ func (cc *Checker) capacity(env Env, shard ids.ShardID, g cgroup, now ids.EpochM
 	}
 	firsts := 0
 	keys := map[string]bool{}
-	gate, gated := cc.seekGate(env, shard, g)
 	for _, id := range slices.SortedFunc(maps.Keys(st.pending), checkcore.CompareEventID) {
 		key, hasKey := st.pending[id].event.OrderingKey.Get()
 		switch _, held := st.locks[key]; {
-		case gated && compareQueuePlaces(st.pending[id].placeOf(), gate) > 0:
 		case st.inflight[id] != nil:
 		case !hasKey:
 			firsts++
@@ -2637,33 +2299,6 @@ func (cc *Checker) capacity(env Env, shard ids.ShardID, g cgroup, now ids.EpochM
 		firsts = min(firsts, room)
 	}
 	return due + firsts
-}
-
-// seekGate returns the last place in the queue of the tenant g on the shard
-// that a first delivery takes while the backfill of the last SEEK of the
-// tenant goes on: the place of the cursor of the backfill. The backfill
-// still gives events up to the commit time of the SEEK, whose places come
-// before the places of the events that wait after the cursor, so a delivery
-// of such an event would break the order of the places. gated is false when
-// the tenant has no such backfill.
-func (cc *Checker) seekGate(env Env, shard ids.ShardID, g cgroup) (gate queuePlace, gated bool) {
-	key, err := consumerkey.ConsumerTenantStatsKey(g.consumer, g.tenant)
-	if err != nil {
-		return queuePlace{}, false
-	}
-	v := cc.shards[shard].kv[string(key)]
-	if v == nil {
-		return queuePlace{}, false
-	}
-	backfill, ok := v.stats.SeekBackfill.Get()
-	if !ok {
-		return queuePlace{}, false
-	}
-	gate.pos = consumerkey.ConsumerQueuePos{QueuedAt: backfill.At, EnqueueSeq: consumerkey.EnqueueSeq(backfill.Seq)}
-	for i := range gate.id {
-		gate.id[i] = 0xff
-	}
-	return gate, true
 }
 
 // deliverable reports whether the tenant g of a Consumer on the shard can
@@ -2809,7 +2444,6 @@ func (cc *Checker) CheckEnds(env Env) {
 	cc.checkDeliveries(env)
 	cc.checkProbes(env)
 	cc.checkUnsettled(env)
-	cc.checkSeeksGave(env)
 	cc.checkPauses(env)
 	effects := map[[2]string]int{}
 	for _, name := range []string{workload.CwTable, workload.CwTenantTable} {
@@ -3006,7 +2640,7 @@ func (cc *Checker) checkSubscriptions(env Env) {
 // checkDeliveries checks EV-1 and EV-4 on each delivery of the record of
 // the Consumers: its receipt names a delivery of its event to its Consumer
 // that a committed entry started, with its deliver_count, its ack_wait, its
-// max_deliver, its redrive_count, and the epoch of the SEEKs of its tenant
+// max_deliver, and its redrive_count
 // after that entry, and it has the sequence number, the type, the tenant,
 // the ordering key, and the tag of the payload of the committed event.
 func (cc *Checker) checkDeliveries(env Env) {
@@ -3072,8 +2706,6 @@ func (cc *Checker) checkDeliveries(env Env) {
 			env.Findings.AddViolation("EV-4", "record %d of the Consumers is a delivery of the event %s to the Consumer %s with the max_deliver %d, outside [%d, %d]", rc.Index, tag, rc.Consumer, d.MaxDeliver, catalog.ConsumerMaxDeliverMin, catalog.ConsumerMaxDeliverMax)
 		case start.maxDeliver != d.MaxDeliver:
 			env.Findings.AddViolation("EV-4", "record %d of the Consumers is a delivery of the event %s to the Consumer %s with the max_deliver %d, and the committed entry at LSN %d started that delivery with %d", rc.Index, tag, rc.Consumer, d.MaxDeliver, start.lsn, start.maxDeliver)
-		case uint64(r.SeekEpoch) != start.epoch:
-			env.Findings.AddViolation("EV-4", "record %d of the Consumers is a delivery of the event %s to the Consumer %s whose receipt names the SEEK epoch %d of its tenant, and the tenant had the epoch %d after the committed entry at LSN %d that started the delivery", rc.Index, tag, rc.Consumer, r.SeekEpoch, start.epoch, start.lsn)
 		case start.f.RedriveCount != d.RedriveCount:
 			env.Findings.AddViolation("EV-1", "record %d of the Consumers is a delivery of the event %s to the Consumer %s with the redrive_count %d, and the committed entry at LSN %d started that delivery with %d", rc.Index, tag, rc.Consumer, d.RedriveCount, start.lsn, start.f.RedriveCount)
 		}

@@ -9,7 +9,6 @@ import (
 	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -65,10 +64,6 @@ const (
 	// SceneStreamSegmentCompacted is a rewrite of a segment of a Stream
 	// without its deleted events, which a server process counts.
 	SceneStreamSegmentCompacted = "stream_segment_compacted"
-	// SceneSeekStaleSettleRejected is a settlement that failed with
-	// RECEIPT_INVALID, of a delivery that the entry of a SEEK of its tenant
-	// ended: the SEEK committed while the worker held the delivery.
-	SceneSeekStaleSettleRejected = "consumer_seek_stale_settle_rejected"
 	// SceneRedriveWhileDelivering is a REDRIVE that moved events back from
 	// a DLQ while its Consumer had an event in delivery.
 	SceneRedriveWhileDelivering = "consumer_redrive_while_delivering"
@@ -83,16 +78,6 @@ const (
 	// the exit code 1, and a run of the command after it that ended with the
 	// exit code 0 (test/harness/dlqcli.go).
 	SceneDLQCLIInterrupted = "consumer_dlq_cli_interrupted"
-	// SceneSeekBackfilled is a SEEK whose entry gave a part of the events
-	// that it gives, and whose backfill gave others in later entries and
-	// ended: an entry that is not a SEEK of the tenant and keeps the counts
-	// of the tenant deleted the key of the tenant among the tenants whose
-	// SEEK goes on.
-	SceneSeekBackfilled = "consumer_seek_backfilled"
-	// SceneSeekKeptOutOfStream is a SEEK after whose entry its tenant still
-	// has an event that a REDRIVE moved back out of the Stream: an event
-	// that INSERT INTO dead_letters() put in the DLQ.
-	SceneSeekKeptOutOfStream = "consumer_seek_kept_out_of_stream"
 	// SceneDLQInserted is an event that INSERT INTO dead_letters() put in
 	// the DLQ of a Consumer or a Queue.
 	SceneDLQInserted = "consumer_dlq_inserted"
@@ -146,8 +131,8 @@ var ConsumerSceneNames = []string{
 	SceneRedeliveredAfterExpiry, SceneStaleSettleRejected, SceneSettleAborted, SceneDLQMaxDeliver, SceneKillAfterDelivery,
 	SceneConsumeCut, SceneDLQLimitDeleted, SceneAlterWhileDelivering, SceneTenantFlood, SceneTenantAtMaxInflight,
 	SceneOrderingKeyBlockedByNak, SceneOrderingKeyResumedAfterDLQ, SceneStreamSegmentCompacted,
-	SceneSeekStaleSettleRejected, SceneRedriveWhileDelivering, SceneRedriveRepeatedWithLimit, SceneDLQCLIInterrupted,
-	SceneSeekBackfilled, SceneSeekKeptOutOfStream, SceneDLQInserted, SceneDLQMaxDefer, SceneQueueDelivered,
+	SceneRedriveWhileDelivering, SceneRedriveRepeatedWithLimit, SceneDLQCLIInterrupted,
+	SceneDLQInserted, SceneDLQMaxDefer, SceneQueueDelivered,
 	SceneTenantSubscription, SceneDeferredHoldsKey, SceneBackoffAfterExpiry,
 	ScenePauseHeld, ScenePauseUnchanged, SceneSettleWhilePaused, SceneRedriveWhilePaused, SceneRedeliveredAfterPause,
 	ScenePausedAcrossRestart,
@@ -200,22 +185,6 @@ func (cc *Checker) countGroupScenes(env Env, shard ids.ShardID, delivered map[cg
 		st := s.groups[g]
 		if d := cc.def(g.consumer); g.tenant.HasTenant() && d != nil && d.MaxInflightPerTenant == opt.Some(uint64(len(st.inflight))) && len(st.pending) > 0 {
 			cc.scenes[SceneTenantAtMaxInflight]++
-		}
-	}
-}
-
-// countSeekBackfillScene counts SceneSeekBackfilled for each tenant of
-// seekLeft, whose key among the tenants whose SEEK goes on the entry of stmts
-// on the shard s deleted or wrote, when the entry ended the backfill of the
-// last SEEK of the tenant after that backfill gave events.
-func (cc *Checker) countSeekBackfillScene(env Env, s *cshard, stmts entryDLQStmts, seekLeft map[cgroup]bool) {
-	for _, g := range slices.SortedFunc(maps.Keys(seekLeft), compareCGroups) {
-		key, err := consumerkey.ConsumerSeekKey(g.consumer, g.tenant)
-		if err != nil || s.kv[string(key)] != nil || has(stmts.seeks, g) || !s.hasStats(g) {
-			continue
-		}
-		if owed := cc.owed[g]; owed != nil && owed.later > 0 {
-			cc.scenes[SceneSeekBackfilled]++
 		}
 	}
 }
@@ -278,7 +247,7 @@ type orderingScope struct {
 // commit, and adds the scenes of the Consumers to the scenes of c.
 func (cc *Checker) CountScenes(env Env) {
 	s := cc.scenes
-	for _, name := range []string{SceneStaleSettleRejected, SceneSettleAborted, SceneConsumeCut, SceneSeekStaleSettleRejected} {
+	for _, name := range []string{SceneStaleSettleRejected, SceneSettleAborted, SceneConsumeCut} {
 		s[name] += 0
 	}
 	stale := func(receipt string) bool {
@@ -287,14 +256,6 @@ func (cc *Checker) CountScenes(env Env) {
 			return false
 		}
 		_, ok = cc.expired[d]
-		return ok
-	}
-	seekStale := func(receipt string) bool {
-		d, ok := deliveryOf(receipt)
-		if !ok {
-			return false
-		}
-		_, ok = cc.seekEnded[d]
 		return ok
 	}
 	receiptsOf := func(op history.Op) []string {
@@ -323,9 +284,6 @@ func (cc *Checker) CountScenes(env Env) {
 			if slices.ContainsFunc(receiptsOf(op), stale) {
 				s[SceneStaleSettleRejected]++
 			}
-			if slices.ContainsFunc(receiptsOf(op), seekStale) {
-				s[SceneSeekStaleSettleRejected]++
-			}
 		case op.Outcome == history.Fail, op.Finish == history.FinishRollback:
 			s[SceneSettleAborted]++
 		}
@@ -336,9 +294,6 @@ func (cc *Checker) CountScenes(env Env) {
 			for j, a := range rc.Settle.Actions {
 				if j < len(rc.Settle.Reasons) && isReceiptInvalid(rc.Settle.Reasons[j]) && stale(a.Receipt) {
 					s[SceneStaleSettleRejected]++
-				}
-				if j < len(rc.Settle.Reasons) && isReceiptInvalid(rc.Settle.Reasons[j]) && seekStale(a.Receipt) {
-					s[SceneSeekStaleSettleRejected]++
 				}
 			}
 		case history.ConsumeDisconnect:

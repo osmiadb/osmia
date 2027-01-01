@@ -33,7 +33,6 @@ var settleActionNames = statements.NewTable(statements.Cases[string]{
 	InsertIntoDeadLetters:  history.SettleTerm,
 	RedriveFromDeadLetters: history.SettleTerm,
 	DeleteFromDeadLetters:  history.SettleTerm,
-	SeekConsumer:           history.SettleTerm,
 	TruncateStream:         history.SettleTerm,
 	TruncateQueue:          history.SettleTerm,
 	TriggerSchedule:        history.SettleTerm,

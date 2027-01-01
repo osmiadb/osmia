@@ -138,12 +138,12 @@ func wantConsumerExpire(l *kvstage.Loads, op commitrequest.ConsumerExpire) {
 // receiptInvalid is the failure of a settlement whose receipt names no
 // delivery in progress.
 func receiptInvalid(target commitrequest.ReceiptTarget) error {
-	return target.ReceiptInvalid(dberr.Const("the receipt names no delivery in progress: the delivery was settled, its expiry committed, a SEEK or a FENCE TENANT of its tenant came after it, its event or its Consumer was deleted, or the receipt is not a receipt of a delivery"))
+	return target.ReceiptInvalid(dberr.Const("the receipt names no delivery in progress: the delivery was settled, its expiry committed, a FENCE TENANT of its tenant came after it, its event or its Consumer was deleted, or the receipt is not a receipt of a delivery"))
 }
 
 // settle settles the delivery that op names. It fails with RECEIPT_INVALID
 // when the delivery is not in progress: the record of the event is not in
-// delivery, or has another token or another SEEK epoch than the receipt. An
+// delivery, or has another token than the receipt. An
 // extension fails with VALUE_OUT_OF_RANGE when the new deadline is after
 // op.LatestMicros.
 func (s *consumerSettler) settle(op commitrequest.ConsumerSettle) kvstage.Step[struct{}] {
@@ -173,7 +173,7 @@ func (s *consumerSettler) settle(op commitrequest.ConsumerSettle) kvstage.Step[s
 		return ab.Into[struct{}]()
 	}
 	switch {
-	case !found || f.Token != op.Token || uint64(f.ReceiptSeekEpoch) != op.SeekEpoch:
+	case !found || f.Token != op.Token:
 		return kvstage.Fault[struct{}](receiptInvalid(op.Target))
 	case !f.Delivering() && (f.State != consumerkey.StateRetryWaiting || !defectOn(defectAckAfterExpiry)):
 		return kvstage.Fault[struct{}](receiptInvalid(op.Target))

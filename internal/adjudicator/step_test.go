@@ -384,7 +384,7 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 			sid := logentry.StreamID(20 + i)
 			set = set.add(stepConsumer(cid, sid))
 			store.data[string(consumerkey.ConsumerShardMetaKey(cid))] = consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{BackfillDone: true})
-			store.data[string(stepMust(consumerkey.ConsumerTenantStatsKey(cid, tn)))] = consumerkey.EncodeConsumerTenantStats(consumerkey.ConsumerTenantStats{SeekEpoch: 1})
+			store.data[string(stepMust(consumerkey.ConsumerTenantStatsKey(cid, tn)))] = consumerkey.EncodeConsumerTenantStats(consumerkey.ConsumerTenantStats{DLQCount: 1})
 		}
 		c := newStepCache(set)
 		loads := newStreamLoads()
@@ -433,53 +433,6 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 				return ab.Into[struct{}]()
 			}
 			return r.con.fence.giveBack(rc, ct, consumerkey.BandInStream)
-		})
-	})
-
-	t.Run("seek/seekFill", func(t *testing.T) {
-		store := newStepMapStore()
-		const cid, sid = ids.ObjectID(40), logentry.StreamID(40)
-		set := newTestSet().add(stepConsumer(cid, sid))
-		tn := testStepTenant(1)
-		at := ids.EpochMicrosOf(t0)
-		store.data[string(consumerkey.ConsumerShardMetaKey(cid))] = consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{BackfillDone: true})
-		store.data[string(stepMust(consumerkey.ConsumerTenantStatsKey(cid, tn)))] = consumerkey.EncodeConsumerTenantStats(consumerkey.ConsumerTenantStats{
-			SeekEpoch: 1, SeekBackfill: opt.Some(consumerkey.ConsumerSeekBackfill{Stamp: ids.Stamp(at), At: at - 1, Until: ids.Stamp(at + 100)}),
-		})
-		store.data[string(stepMust(streamkey.StreamTenantStatsKey(sid, tn)))] = streamkey.EncodeStreamTenantStats(streamkey.StreamTenantStats{VisibleCount: batchN})
-		for i := range batchN {
-			seq := uint64(i + 1)
-			vk := stepMust(streamkey.StreamByVisibleAtKey(sid, tn, ids.Stamp(at), at, ids.StreamSeq(seq)))
-			vv := streamkey.EncodeStreamByVisibleAtValue(streamkey.StreamByVisibleAtValue{
-				StreamEventRef: streamkey.StreamEventRef{Pos: ids.StreamPos(i), Size: 4}, EmittedAt: at, EventID: stepEventID(byte(seq)),
-			})
-			store.data[string(vk)] = vv
-		}
-		c := newStepCache(set)
-		loads := newStreamLoads()
-		loads.kv.WantPoint(consumerkey.ConsumerShardMetaKey(cid))
-		loads.kv.WantPoint(stepMust(consumerkey.ConsumerTenantStatsKey(cid, tn)))
-		loads.kv.WantPoint(stepMust(streamkey.StreamTenantStatsKey(sid, tn)))
-		loads.kv.WantWindow(stepMust(streamkey.StreamByVisibleAtSpan(sid, tn)), streamWindow)
-		if err := c.preload(t.Context(), loads, store.read); err != nil {
-			t.Fatal(err)
-		}
-		store.rounds = 0
-		assertOneRound(t, store, c, loads, func(r *runCoord) kvstage.Step[struct{}] {
-			rc, step := r.con.decider.consumerOf(cid, sid)
-			found, ab, ok := step.Unwrap()
-			if !ok || !found {
-				return ab.Into[struct{}]()
-			}
-			ct, ab, ok := r.con.decider.ctenant(rc, tn).Unwrap()
-			if !ok {
-				return ab.Into[struct{}]()
-			}
-			_, ab, ok = r.con.seek.seekFill(rc, ct, batchN).Unwrap()
-			if !ok {
-				return ab.Into[struct{}]()
-			}
-			return kvstage.Ready(struct{}{})
 		})
 	})
 
@@ -634,7 +587,7 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 			if !ok || !found {
 				return ab.Into[struct{}]()
 			}
-			_, _, st := r.con.seek.backfillEntries(rc, sid, tn, entries, batchN)
+			_, _, st := r.con.backfill.backfillEntries(rc, sid, tn, entries, batchN)
 			return st
 		})
 	})
@@ -907,7 +860,7 @@ func TestDecodeFaultNeverMasksAsPreloadMiss(t *testing.T) {
 		}
 		vk := stepMust(streamkey.StreamByVisibleAtKey(sid, tn, ids.StampOf(t0), ids.EpochMicrosOf(t0), 1))
 		entries := []commitrequest.KeyValue{{Key: vk, Value: corrupt}}
-		if _, _, st := r.con.seek.backfillEntries(rc, sid, tn, entries, 1); !isFaultForTest(st) {
+		if _, _, st := r.con.backfill.backfillEntries(rc, sid, tn, entries, 1); !isFaultForTest(st) {
 			_, ab, ok := st.Unwrap()
 			t.Fatalf("backfillEntries = (ok=%v, abort=%v), want immediate Fault", ok, ab.Err())
 		}
@@ -1109,7 +1062,7 @@ func runBackfillUntilReady(t *testing.T, store *stepMapStore, c *streamCache, lo
 	t.Helper()
 	for range 10 {
 		r := newStepTestRun(c, loads, t0)
-		_, ab, ok := r.con.seek.backfill(op).Unwrap()
+		_, ab, ok := r.con.backfill.backfill(op).Unwrap()
 		if ok {
 			return r
 		}

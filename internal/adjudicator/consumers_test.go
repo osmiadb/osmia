@@ -273,7 +273,7 @@ func (e *consumerEnv) settle(t *testing.T, c Consumer, d commitrequest.Delivery,
 	}
 	target := mustReceiptTarget(t, kind, "public", name)
 	_, err = e.commitOps(t, commitrequest.ConsumerSettle{
-		Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(),
+		Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, Token: r.Token.Raw(),
 		Action: action, Delay: delayWhen(hasDelay, delay), LatestMicros: latestMicros, Target: target,
 	})
 	return err
@@ -288,8 +288,6 @@ type consumerState struct {
 	ages    map[string]int64
 	waits   map[string]int64
 	owners  map[string]uint64
-	// seeking holds the tenants whose SEEK goes on in later entries.
-	seeking map[string]bool
 }
 
 // stateRef is a key of an event in process by state: its state, its time,
@@ -319,13 +317,10 @@ type tenantState struct {
 	dlqAt     map[[16]byte]int64
 	dlqByOrd  map[string]bool
 	// held and outHeld are the positions that the DLQ and the band out of
-	// the Stream hold, redrivePos the positions of the events that came
-	// back from the DLQ while the Stream has them, and skips the events
-	// that the last SEEK does not give.
+	// the Stream hold, and redrivePos the positions of the events that came
 	held       map[uint64]uint64
 	outHeld    map[uint64]uint64
 	redrivePos map[uint64]bool
-	skips      map[[3]int64]bool
 }
 
 func (s *consumerState) tenant(part []byte) *tenantState {
@@ -338,7 +333,7 @@ func (s *consumerState) tenant(part []byte) *tenantState {
 			unsettled: [2]map[uint64]consumerkey.ConsumerUnsettled{{}, {}},
 			byOrd:     [2]map[string][16]byte{{}, {}},
 			dlq:       map[[16]byte]consumerkey.ConsumerDeadLetter{}, dlqByID: map[[16]byte]int64{}, dlqAt: map[[16]byte]int64{}, dlqByOrd: map[string]bool{},
-			held: map[uint64]uint64{}, outHeld: map[uint64]uint64{}, redrivePos: map[uint64]bool{}, skips: map[[3]int64]bool{},
+			held: map[uint64]uint64{}, outHeld: map[uint64]uint64{}, redrivePos: map[uint64]bool{},
 		}
 		s.tenants[string(part)] = t
 	}
@@ -353,7 +348,7 @@ func (e *consumerEnv) readConsumer(t *testing.T, c Consumer) *consumerState {
 	e.cs.applyLocked()
 	chunks := maps.Clone(e.cs.chunks)
 	e.cs.mu.Unlock()
-	st := &consumerState{tenants: map[string]*tenantState{}, ages: map[string]int64{}, waits: map[string]int64{}, owners: map[string]uint64{}, seeking: map[string]bool{}}
+	st := &consumerState{tenants: map[string]*tenantState{}, ages: map[string]int64{}, waits: map[string]int64{}, owners: map[string]uint64{}}
 	group := consumerkey.ConsumerStateGroupSpan(c.ID)
 	must := func(err error) {
 		t.Helper()
@@ -440,10 +435,6 @@ func (e *consumerEnv) readConsumer(t *testing.T, c Consumer) *consumerState {
 			_, _, pos, derr := consumerkey.DecodeConsumerRedrivePosKey(key)
 			must(derr)
 			st.tenant(part).redrivePos[uint64(pos)] = true
-		case 0x29:
-			_, _, stamp, at, seq, derr := consumerkey.DecodeConsumerSeekSkipKey(key)
-			must(derr)
-			st.tenant(part).skips[[3]int64{int64(stamp), int64(at), int64(seq)}] = true
 		case 0x2A:
 			_, _, at, id, derr := consumerkey.DecodeConsumerDLQKey(key)
 			must(derr)
@@ -474,12 +465,6 @@ func (e *consumerEnv) readConsumer(t *testing.T, c Consumer) *consumerState {
 			tp, perr := streamkey.EncodeStreamTenantPart(ten)
 			must(perr)
 			st.ages[string(tp)] = int64(at)
-		case 0x38:
-			_, ten, derr := consumerkey.DecodeConsumerSeekKey(key)
-			must(derr)
-			tp, perr := streamkey.EncodeStreamTenantPart(ten)
-			must(perr)
-			st.seeking[string(tp)] = true
 		case 0x39:
 			_, at, ten, derr := consumerkey.DecodeConsumerWaitDueKey(key)
 			must(derr)
@@ -520,14 +505,8 @@ func (e *consumerEnv) checkConsumer(t *testing.T, c Consumer) *consumerState {
 			stats = ts.stats
 		}
 		empty := len(ts.pending)+len(ts.inflight)+len(ts.dlq) == 0
-		if ts.hasStats == (empty && stats.SeekEpoch == 0) {
-			t.Fatalf("consumer %d: a tenant with %d pending, %d in process, %d in the DLQ, and %d SEEKs has counts: %v", c.ID, len(ts.pending), len(ts.inflight), len(ts.dlq), stats.SeekEpoch, ts.hasStats)
-		}
-		if stats.SeekEpoch == 0 && (stats.SeekFloor != consumerkey.SeekFloorNone || stats.SeekBackfill.IsSome()) {
-			t.Fatalf("consumer %d: a tenant with no SEEK has the place of a SEEK in its counts %+v", c.ID, stats)
-		}
-		if st.seeking[part] != stats.SeekBackfill.IsSome() || (!stats.SeekBackfill.IsSome() && len(ts.skips) > 0) {
-			t.Fatalf("consumer %d: a tenant with the backfill of a SEEK %v has the key of the SEEK %v and %d events that it does not give", c.ID, stats.SeekBackfill.IsSome(), st.seeking[part], len(ts.skips))
+		if ts.hasStats == empty {
+			t.Fatalf("consumer %d: a tenant with %d pending, %d in process, and %d in the DLQ has counts: %v", c.ID, len(ts.pending), len(ts.inflight), len(ts.dlq), ts.hasStats)
 		}
 		var counts [2]consumerkey.ConsumerBandCounts
 		var unsettled [2]map[uint64]consumerkey.ConsumerUnsettled
@@ -689,11 +668,6 @@ func (e *consumerEnv) checkConsumer(t *testing.T, c Consumer) *consumerState {
 	for part := range st.owners {
 		if ts, ok := st.tenants[part]; !ok || len(ts.held)+len(ts.outHeld) == 0 {
 			t.Fatalf("consumer %d: a tenant with no held position has an owner key", c.ID)
-		}
-	}
-	for part := range st.seeking {
-		if ts, ok := st.tenants[part]; !ok || !ts.stats.SeekBackfill.IsSome() {
-			t.Fatalf("consumer %d: a tenant with no backfill of a SEEK has the key of a SEEK", c.ID)
 		}
 	}
 	m := st.meta
@@ -2620,7 +2594,7 @@ func TestARedriveSkipsAnEventThatTheRequestRemovedFromTheDLQ(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	term := commitrequest.ConsumerSettle{Stream: 1, Consumer: c.ID, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "a"), EventID: r.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(), Action: commitrequest.SettleTerm}
+	term := commitrequest.ConsumerSettle{Stream: 1, Consumer: c.ID, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "a"), EventID: r.EventID, Token: r.Token.Raw(), Action: commitrequest.SettleTerm}
 	e.mustCommit(t, term, e.redriveOf(t, c, ds[0]), e.deleteOf(t, c, ds[0]))
 	st := e.checkConsumer(t, c)
 	if st.meta.ShardDLQCount != 1 || st.meta.DLQDroppedCount != 1 || st.meta.RedrivenCount != 0 {
@@ -2668,7 +2642,7 @@ func TestARedriveKeepsTheLastError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.mustCommit(t, commitrequest.ConsumerSettle{Stream: 1, Consumer: c.ID, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "a"), EventID: r.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(),
+	e.mustCommit(t, commitrequest.ConsumerSettle{Stream: 1, Consumer: c.ID, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "a"), EventID: r.EventID, Token: r.Token.Raw(),
 		Action: commitrequest.SettleTerm, Reason: opt.Some("boom")})
 	lastError := func() (bool, string) {
 		part, _ := streamkey.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
@@ -2688,12 +2662,6 @@ func TestARedriveKeepsTheLastError(t *testing.T) {
 	if has, le := lastError(); !has || le != "boom" {
 		t.Fatalf("after a REDRIVE and a NAK with no reason the last_error is %v %q, want boom", has, le)
 	}
-}
-
-// seekOf returns the SEEK of the Consumer c for the tenant to the place to,
-// with the time at or the sequence number seq of its place.
-func seekOf(c Consumer, tenant string, to commitrequest.SeekTo, at int64, seq ids.StreamSeq) commitrequest.ConsumerSeek {
-	return commitrequest.ConsumerSeek{Stream: c.Stream, Consumer: c.ID, Tenant: tenantOfParts(tenant != "", testTenantType, tenant), To: to, TimeMicros: ids.EpochMicros(at), Seq: seq}
 }
 
 // backfillAll runs the backfills of the Consumer c until they end.
@@ -2720,59 +2688,6 @@ func emitIDs(ops ...commitrequest.StreamOp) [][16]byte {
 	return out
 }
 
-// A SEEK of a tenant makes the receipts of its deliveries invalid at once,
-// also for an EXTEND, and its events leave the events in process. The
-// receipts of the other tenants stay valid. TO EARLIEST gives the tenant
-// every event that the Stream keeps again, in the order of visible_at and
-// seq, also the events that its deliveries settled before.
-func TestASeekMakesTheReceiptsOfItsTenantInvalid(t *testing.T) {
-	c := testConsumer(10, 1)
-	e := newConsumerEnv(newTestSet().add(c))
-	var a []commitrequest.StreamOp
-	for range 4 {
-		a = append(a, e.event(1, "a", ""))
-	}
-	b := e.event(1, "b", "")
-	e.mustCommit(t, append(slices.Clone(a), b)...)
-	ds := e.deliver(t, c, 5)
-	if len(ds) != 5 {
-		t.Fatalf("got %d deliveries, want 5", len(ds))
-	}
-	byTenant := map[string][]commitrequest.Delivery{}
-	for _, d := range ds {
-		byTenant[tenantID(d.Tenant)] = append(byTenant[tenantID(d.Tenant)], d)
-	}
-	e.settleAll(t, c, commitrequest.SettleAck, byTenant["a"][0])
-	e.settleAll(t, c, commitrequest.SettleNak, byTenant["a"][1])
-	e.mustCommit(t, seekOf(c, "a", commitrequest.SeekEarliest, 0, 0))
-	e.run(t, commitrequest.ConsumerBackfill{Stream: 1, Consumer: c.ID})
-	st := e.checkConsumer(t, c)
-	if st.meta.ShardInProcessCount != 1 {
-		t.Fatalf("after the SEEK the shard has %d events in process, want the event of b", st.meta.ShardInProcessCount)
-	}
-	for _, d := range byTenant["a"][2:] {
-		for _, action := range []commitrequest.SettleAction{commitrequest.SettleAck, commitrequest.SettleNak, commitrequest.SettleTerm, commitrequest.SettleExtend} {
-			if err := e.settle(t, c, d, action, 0, action == commitrequest.SettleNak); !hasReason(err, reasons.ReceiptInvalid) {
-				t.Fatalf("a settlement %d of a receipt from before the SEEK = %v, want RECEIPT_INVALID", action, err)
-			}
-		}
-	}
-	e.settleAll(t, c, commitrequest.SettleExtend, byTenant["b"]...)
-	got := e.deliver(t, c, 10)
-	if want := emitIDs(a...); !slices.Equal(idList(got), want) {
-		t.Fatalf("after the SEEK the deliveries are %x, want every event of a in order %x", idList(got), want)
-	}
-	e.settleAll(t, c, commitrequest.SettleAck, byTenant["b"]...)
-	e.settleAll(t, c, commitrequest.SettleAck, got...)
-	if st := e.checkConsumer(t, c); st.meta.ShardInProcessCount != 0 || len(e.deliver(t, c, 10)) != 0 {
-		t.Fatalf("after the ACKs the counts are %+v, want nothing in process and nothing to deliver", st.meta)
-	}
-}
-
-// An extension fails with VALUE_OUT_OF_RANGE when its time plus the ack_wait
-// of the delivery is after LatestMicros, the end of the range of TIMESTAMP,
-// and leaves the delivery as it was. An extension up to LatestMicros moves
-// the deadline there.
 func TestAnExtensionPastTheEndOfTimestampFails(t *testing.T) {
 	c := testConsumer(10, 1)
 	e := newConsumerEnv(newTestSet().add(c))
@@ -2784,7 +2699,7 @@ func TestAnExtensionPastTheEndOfTimestampFails(t *testing.T) {
 	}
 	extend := func(latest int64) error {
 		_, err := e.commitOps(t, commitrequest.ConsumerSettle{
-			Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(),
+			Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, Token: r.Token.Raw(),
 			Action: commitrequest.SettleExtend, LatestMicros: ids.EpochMicros(latest),
 		})
 		return err
@@ -2814,162 +2729,6 @@ func TestAnExtensionPastTheEndOfTimestampFails(t *testing.T) {
 	}
 }
 
-// TO LATEST skips the visible events, in the order of the operations of a
-// request: an EMIT before the SEEK is skipped, and an EMIT after it is
-// delivered.
-func TestASeekToLatestSkipsTheVisibleEvents(t *testing.T) {
-	c := testConsumer(10, 1)
-	e := newConsumerEnv(newTestSet().add(c))
-	e.mustCommit(t, e.event(1, "a", ""), e.event(1, "a", ""))
-	before, after := e.event(1, "a", ""), e.event(1, "a", "")
-	e.mustCommit(t, before, seekOf(c, "a", commitrequest.SeekLatest, 0, 0), after)
-	if got := e.deliver(t, c, 10); !slices.Equal(idList(got), emitIDs(after)) {
-		t.Fatalf("the deliveries after the SEEK are %x, want the EMIT after it alone", idList(got))
-	}
-	e.checkConsumer(t, c)
-}
-
-// TO TIMESTAMP gives again the events whose visible_at is at the time or
-// after it, and TO SEQ the events whose sequence number is the number or
-// more, at the exact bound too. A place after the visible events skips the
-// events before it that become visible later, also a scheduled event that
-// was emitted before the SEEK, and takes the events after it.
-func TestASeekToATimeOrASequenceNumberTakesTheEventsFromIt(t *testing.T) {
-	for _, bySeq := range []bool{false, true} {
-		c := testConsumer(10, 1)
-		e := newConsumerEnv(newTestSet().add(c))
-		var evs []commitrequest.StreamOp
-		var as []Answer
-		for range 4 {
-			ev := e.event(1, "a", "")
-			evs = append(evs, ev)
-			as = append(as, e.mustCommit(t, ev))
-			e.clk.add(time.Second)
-		}
-		place := func(i int) commitrequest.ConsumerSeek {
-			if bySeq {
-				return seekOf(c, "a", commitrequest.SeekSeq, 0, as[i].Emits[0].Seq)
-			}
-			return seekOf(c, "a", commitrequest.SeekTime, as[i].Emits[0].VisibleAt.UnixMicro(), 0)
-		}
-		e.mustCommit(t, place(2))
-		if got := e.deliver(t, c, 10); !slices.Equal(idList(got), emitIDs(evs[2:]...)) {
-			t.Fatalf("bySeq %v: after a SEEK to the third event the deliveries are %x, want the last two", bySeq, idList(got))
-		}
-		// A place ahead of every event: a scheduled event emitted before it
-		// and the event after it are below it, and the next ones are not.
-		sched := after(e.event(1, "a", ""), 2*time.Second, 1)
-		e.mustCommit(t, sched)
-		ahead := seekOf(c, "a", commitrequest.SeekTime, e.clk.now.Add(3*time.Second).UnixMicro(), 0)
-		if bySeq {
-			ahead = seekOf(c, "a", commitrequest.SeekSeq, 0, as[3].Emits[0].Seq+3)
-		}
-		e.mustCommit(t, ahead)
-		skipped := e.event(1, "a", "")
-		e.mustCommit(t, skipped)
-		e.clk.add(3 * time.Second)
-		taken := e.event(1, "a", "")
-		e.mustCommit(t, taken)
-		if got := e.deliver(t, c, 10); !slices.Equal(idList(got), emitIDs(taken)) {
-			t.Fatalf("bySeq %v: after a SEEK ahead of the events the deliveries are %x, want the event at the place alone", bySeq, idList(got))
-		}
-		e.checkConsumer(t, c)
-	}
-}
-
-// A SEEK does not change the DLQ: an event in it is not given again, and
-// stays there with its position. An event that a deletion removed from the
-// DLQ is given again when the Stream keeps it. The events that came back
-// from the DLQ while the Stream has them are forgotten with the keys of
-// their positions, and the SEEK gives them again as the Stream has them.
-func TestASeekKeepsTheDLQAndForgetsTheRedrivenEvents(t *testing.T) {
-	c := testConsumer(10, 1)
-	e := newConsumerEnv(newTestSet().add(c))
-	var evs []commitrequest.StreamOp
-	for range 4 {
-		evs = append(evs, e.event(1, "a", ""))
-	}
-	e.mustCommit(t, evs...)
-	ds := e.deliver(t, c, 4)
-	e.settleAll(t, c, commitrequest.SettleTerm, ds...)
-	e.mustCommit(t, e.redriveOf(t, c, ds[0]), e.deleteOf(t, c, ds[1]))
-	redelivered := e.deliver(t, c, 1)
-	if len(redelivered) != 1 || redelivered[0].RedriveCount != 1 {
-		t.Fatalf("the delivery after the REDRIVE = %+v, want the redriven event", redelivered)
-	}
-	st := e.checkConsumer(t, c)
-	part, _ := streamkey.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
-	if ts := st.tenants[string(part)]; ts.stats.HeldCount != 2 || len(ts.redrivePos) != 1 {
-		t.Fatalf("before the SEEK the counts are %+v, want the 2 events of the DLQ held, and the key of the redriven position", ts.stats)
-	}
-	e.mustCommit(t, seekOf(c, "a", commitrequest.SeekEarliest, 0, 0))
-	st = e.checkConsumer(t, c)
-	ts := st.tenants[string(part)]
-	if ts.stats.HeldCount != 2 || len(ts.redrivePos) != 0 || uint64(ts.stats.MinHeldPos) != ds[2].Pos || st.owners[string(part)] != ds[2].Pos {
-		t.Fatalf("after the SEEK the counts are %+v and the owner key %d, want the 2 events of the DLQ from %d", ts.stats, st.owners[string(part)], ds[2].Pos)
-	}
-	if err := e.settle(t, c, redelivered[0], commitrequest.SettleAck, 0, false); !hasReason(err, reasons.ReceiptInvalid) {
-		t.Fatalf("the ACK of the redriven event after the SEEK = %v, want RECEIPT_INVALID", err)
-	}
-	got := e.deliver(t, c, 10)
-	if want := emitIDs(evs[0], evs[1]); !slices.Equal(idList(got), want) {
-		t.Fatalf("after the SEEK the deliveries are %x, want the redriven and the deleted events %x", idList(got), want)
-	}
-	if got[0].RedriveCount != 0 || got[0].DeliverCount != 1 {
-		t.Fatalf("the event given again by the SEEK has %d redrives and %d deliveries, want 0 and 1", got[0].RedriveCount, got[0].DeliverCount)
-	}
-	if deleted := e.deletedPositions(1); len(deleted) != 0 {
-		t.Fatalf("the SEEK deleted the positions %v of events that the Stream keeps", deleted)
-	}
-}
-
-// A redriven event whose Stream deleted it is out of the Stream: it holds
-// its position, and a SEEK keeps it with its state and the receipt of its
-// delivery, while the SEEK gives the events that the Stream keeps. Its ACK
-// then deletes its position.
-func TestASeekKeepsAnEventOutOfTheStreamWithItsReceipt(t *testing.T) {
-	c := testConsumer(10, 1)
-	c.AckWaitMicros = ids.DurationMicros(2 * time.Hour.Microseconds())
-	e := newConsumerEnv(newTestSet().add(c))
-	first := e.event(1, "a", "k")
-	e.mustCommit(t, first)
-	ds := e.deliver(t, c, 1)
-	e.settleAll(t, c, commitrequest.SettleTerm, ds...)
-	e.mustCommit(t, e.redriveOf(t, c, ds...))
-	re := e.deliver(t, c, 1)
-	if len(re) != 1 || re[0].RedriveCount != 1 {
-		t.Fatalf("the delivery after the REDRIVE = %+v, want the redriven event", re)
-	}
-	e.clk.add(time.Hour)
-	e.mustCommit(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: ids.DurationMicros(time.Minute.Microseconds())})
-	later := e.event(1, "a", "k")
-	e.mustCommit(t, later)
-	if lowest, ok := e.lowestLivePos(t, 1); !ok || lowest != ds[0].Pos {
-		t.Fatalf("before the SEEK the lowest live position is %d, %v, want the redriven event at %d", lowest, ok, ds[0].Pos)
-	}
-	e.mustCommit(t, seekOf(c, "a", commitrequest.SeekEarliest, 0, 0))
-	part, _ := streamkey.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
-	st := e.checkConsumer(t, c)
-	if ts := st.tenants[string(part)]; len(st.owners) != 1 || ts.stats.OutOfStream.DeliveringCount != 1 || ts.stats.OutOfStream.BlockedKeyCount != 1 {
-		t.Fatalf("after the SEEK the Consumer has %d owner keys and the counts %+v, want the event out of the Stream in delivery with its ordering key", len(st.owners), ts.stats)
-	}
-	if got := e.deliver(t, c, 10); len(got) != 0 {
-		t.Fatalf("after the SEEK the deliveries are %x, want none while the event out of the Stream holds the ordering key", idList(got))
-	}
-	if err := e.settle(t, c, re[0], commitrequest.SettleAck, 0, false); err != nil {
-		t.Fatalf("the ACK of the event out of the Stream after the SEEK = %v", err)
-	}
-	if !e.deletedPositions(1)[ds[0].Pos] {
-		t.Fatalf("the ACK of the event out of the Stream did not delete its position %d", ds[0].Pos)
-	}
-	if got := e.deliver(t, c, 10); !slices.Equal(idList(got), emitIDs(later)) {
-		t.Fatalf("after the ACK the deliveries are %x, want the event that the Stream keeps", idList(got))
-	}
-	e.checkConsumer(t, c)
-}
-
-// lowestLivePos returns the lowest position that a key among the lowest
-// positions of the live events of the stream holds, or false when none does.
 func (e *consumerEnv) lowestLivePos(t *testing.T, stream logentry.StreamID) (uint64, bool) {
 	t.Helper()
 	e.cs.mu.Lock()
@@ -2989,122 +2748,6 @@ func (e *consumerEnv) lowestLivePos(t *testing.T, stream logentry.StreamID) (uin
 	return 0, false
 }
 
-// A SEEK of more events than its entry gives goes on in the ConsumerBackfills
-// of the Consumer, and the tenant delivers meanwhile. Each event is given
-// once: an event that becomes visible ahead of the cursor waits for the
-// backfill, an event after the SEEK is taken as it becomes visible, and an
-// event that was in the DLQ at the SEEK is not given, also when a REDRIVE
-// or a deletion takes it from the DLQ before the backfill reaches it.
-func TestASeekGivesTheRestOfItsEventsInBackfillSteps(t *testing.T) {
-	useSmallThresholds(t)
-	c := testConsumer(10, 1)
-	c.MaxInflightPerTenant, c.MaxInflight = 5000, 5000
-	c.AckWaitMicros = ids.DurationMicros((2 * time.Hour).Microseconds())
-	e := newConsumerEnv(newTestSet().add(c))
-	var all [][16]byte
-	var ops []commitrequest.StreamOp
-	n := commitrequest.MaxSeekEvents() + commitrequest.MaxBackfilledEvents() + 10
-	for range n {
-		ops = append(ops, e.event(1, "a", ""))
-	}
-	sched := after(e.event(1, "a", ""), time.Minute, 1)
-	e.commitMany(t, append(ops, sched))
-	all = emitIDs(ops...)
-	first := e.deliverAll(t, c, 2, commitrequest.MaxDeliveredEvents)
-	if len(first) != n {
-		t.Fatalf("got %d deliveries, want %d", len(first), n)
-	}
-	dead := first[n-3:]
-	e.settleAll(t, c, commitrequest.SettleAck, first[:n-3]...)
-	e.settleAll(t, c, commitrequest.SettleTerm, dead...)
-	e.mustCommit(t, seekOf(c, "a", commitrequest.SeekEarliest, 0, 0))
-	st := e.checkConsumer(t, c)
-	part, _ := streamkey.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
-	if ts := st.tenants[string(part)]; len(ts.pending) != commitrequest.MaxSeekEvents() || !ts.stats.SeekBackfill.IsSome() {
-		t.Fatalf("the entry of the SEEK gave %d events and a backfill %v, want %d and a backfill", len(ts.pending), ts.stats.SeekBackfill.IsSome(), commitrequest.MaxSeekEvents())
-	}
-	// An event of the same microsecond as the SEEK is ahead of the cursor.
-	same := e.event(1, "a", "")
-	e.mustCommit(t, same)
-	// The last events, in the DLQ, leave it ahead of the cursor: one comes
-	// back and is completed, one is deleted, and one stays.
-	e.mustCommit(t, e.redriveOf(t, c, dead[2]), e.deleteOf(t, c, dead[1]))
-	back := e.deliverAll(t, c, 100, 1000)
-	e.settleAll(t, c, commitrequest.SettleAck, back...)
-	e.clk.add(2 * time.Minute)
-	newer := e.event(1, "a", "")
-	e.mustCommit(t, newer)
-	e.checkConsumer(t, c)
-	e.backfillAll(t, c)
-	if st := e.checkConsumer(t, c); st.tenants[string(part)].stats.SeekBackfill.IsSome() || len(st.seeking) != 0 {
-		t.Fatal("the backfill of the SEEK did not end")
-	}
-	rest := e.deliverAll(t, c, 100, 1000)
-	got := map[[16]byte]int{}
-	for _, d := range append(back, rest...) {
-		got[d.EventID]++
-	}
-	want := map[[16]byte]int{sched.Event.EventID: 1, newer.Event.EventID: 1, same.Event.EventID: 1}
-	for _, id := range all[:n-3] {
-		want[id] = 1
-	}
-	want[dead[2].EventID] = 1
-	if !maps.Equal(got, want) {
-		t.Fatalf("the deliveries after the SEEK give %d events, want %d events once each, with no event of the DLQ at the SEEK but the redriven one", len(got), len(want))
-	}
-}
-
-// The backfill of the start_at of a Consumer skips a tenant that had a SEEK
-// before it reached the tenant, and gives the other tenants their events.
-func TestTheBackfillOfTheStartSkipsATenantWithASeek(t *testing.T) {
-	c := testConsumer(10, 1)
-	c.Start = ConsumerStartEarliest
-	e := newConsumerEnv(newTestSet())
-	a, b := e.event(1, "a", ""), e.event(1, "b", "")
-	e.mustCommit(t, a, b)
-	e.changeCatalog(t, e.set.add(c))
-	e.mustCommit(t, seekOf(c, "a", commitrequest.SeekLatest, 0, 0))
-	e.backfillAll(t, c)
-	if got := e.deliver(t, c, 10); !slices.Equal(idList(got), emitIDs(b)) {
-		t.Fatalf("after the backfill the deliveries are %x, want the event of b alone", idList(got))
-	}
-	e.checkConsumer(t, c)
-}
-
-// TRUNCATE STREAM ends the backfill of a SEEK of the tenant with the state
-// of the tenant, and a second SEEK replaces the backfill of the first.
-func TestTruncateAndASecondSeekEndTheBackfillOfASeek(t *testing.T) {
-	useSmallThresholds(t)
-	c := testConsumer(10, 1)
-	e := newConsumerEnv(newTestSet().add(c))
-	var ops []commitrequest.StreamOp
-	for range commitrequest.MaxSeekEvents() + 5 {
-		ops = append(ops, e.event(1, "a", ""))
-	}
-	e.commitMany(t, ops)
-	e.mustCommit(t, seekOf(c, "a", commitrequest.SeekEarliest, 0, 0))
-	if st := e.checkConsumer(t, c); len(st.seeking) != 1 {
-		t.Fatalf("after the SEEK %d tenants have a backfill, want 1", len(st.seeking))
-	}
-	e.mustCommit(t, seekOf(c, "a", commitrequest.SeekLatest, 0, 0))
-	if st := e.checkConsumer(t, c); len(st.seeking) != 0 || len(e.deliver(t, c, 10)) != 0 {
-		t.Fatal("a SEEK TO LATEST kept the backfill of the SEEK before it")
-	}
-	e.mustCommit(t, seekOf(c, "a", commitrequest.SeekEarliest, 0, 0))
-	e.mustCommit(t, commitrequest.StreamTruncate{Stream: 1, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "a")})
-	if st := e.checkConsumer(t, c); len(st.seeking) != 0 || len(st.tenants) != 0 {
-		t.Fatalf("after the TRUNCATE %d tenants have a backfill and %d have state, want none", len(st.seeking), len(st.tenants))
-	}
-	e.backfillAll(t, c)
-	if got := e.deliver(t, c, 10); len(got) != 0 {
-		t.Fatalf("after the TRUNCATE the Consumer delivered %d events", len(got))
-	}
-}
-
-// neededPositions returns the positions of the events of the stream that
-// the state needs: the events in the DLQs of the Consumers cs, the events
-// that wait for a delivery by them or are in process, and the visible
-// events of the Stream.
 func (e *consumerEnv) neededPositions(t *testing.T, stream logentry.StreamID, cs []Consumer) map[uint64]bool {
 	t.Helper()
 	need := map[uint64]bool{}
@@ -3143,15 +2786,14 @@ func (e *consumerEnv) neededPositions(t *testing.T, stream logentry.StreamID, cs
 }
 
 // A seeded random run of EMITs, deliveries, ACKs, NAKs, TERMs, EXTENDs,
-// REDRIVEs, deletions from the DLQ, SEEKs, backfills, the expiry of the
-// deliveries, the limits of the DLQ and of the Stream, TRUNCATE STREAM,
-// PURGE TENANT, and the drop of a Consumer keeps the positions that the
+// REDRIVEs, deletions from the DLQ, backfills, the expiry of the DLQs and
+// of the Stream, TRUNCATE STREAM, PURGE TENANT, and the drop of a Consumer keeps the positions that the
 // state needs: after each step, no position of an event in a DLQ, waiting
 // for a delivery, in process, or visible in the Stream is deleted, and each
 // is at or above the lowest key among the lowest positions of the live
 // events of the Stream, below which the node retires the positions. The
 // rules of the state of each Consumer hold after each step too.
-func TestTheSeeksAndTheDLQsKeepTheNeededPositions(t *testing.T) {
+func TestTheDLQsKeepTheNeededPositions(t *testing.T) {
 	useSmallThresholds(t)
 	seen := map[string]int{}
 	for seed := range uint64(6) {
@@ -3203,50 +2845,7 @@ func TestTheSeeksAndTheDLQsKeepTheNeededPositions(t *testing.T) {
 			}
 			return with[pick(len(with))], true
 		}
-		var lastSeq ids.StreamSeq
-		// outHeld returns the first Consumer and tenant with redriven events
-		// whose positions the band out of the Stream holds. A SEEK takes them
-		// in one of two steps, so that it finds events that came back from
-		// the DLQ.
-		outHeld := func() (Consumer, string, bool) {
-			for _, c := range live {
-				for _, tenant := range tenants {
-					part, _ := streamkey.EncodeStreamTenantPart(tenantOf(tenant != "", testTenantType, tenant))
-					if ts := e.readConsumer(t, c).tenants[string(part)]; ts != nil && len(ts.outHeld) > 0 {
-						return c, tenant, true
-					}
-				}
-			}
-			return Consumer{}, "", false
-		}
-		// seek moves the Consumer c for the tenant tenant to a random place.
-		seek := func(c Consumer, tenant string) {
-			part, _ := streamkey.EncodeStreamTenantPart(tenantOf(tenant != "", testTenantType, tenant))
-			if ts := e.readConsumer(t, c).tenants[string(part)]; ts != nil && len(ts.outHeld) > 0 {
-				seen["a SEEK of a tenant with redriven events"]++
-			}
-			to := commitrequest.SeekTo(1 + pick(4))
-			at := e.clk.now.Add(time.Duration(pick(20)-15) * time.Second).UnixMicro()
-			e.mustCommit(t, seekOf(c, tenant, to, at, ids.StreamSeq(pick(int(lastSeq)+3))))
-			if len(e.readConsumer(t, c).seeking) > 0 {
-				seen["a SEEK with a backfill"]++
-			}
-		}
 		for step := range 400 {
-			if step == 50 {
-				// A burst that a SEEK gives in more than one entry.
-				var ops []commitrequest.StreamOp
-				for range commitrequest.MaxSeekEvents() + 20 {
-					ev := e.event(1, "x", "")
-					ev.Limits = commitrequest.StreamLimits{MaxAge: opt.Some[ids.DurationMicros](ids.DurationMicros((10 * time.Second).Microseconds()))}
-					ops = append(ops, ev)
-				}
-				e.commitMany(t, ops)
-				e.mustCommit(t, seekOf(c2, "x", commitrequest.SeekEarliest, 0, 0))
-				if len(e.readConsumer(t, c2).seeking) > 0 {
-					seen["a SEEK with a backfill"]++
-				}
-			}
 			switch k := pick(14); {
 			case k < 3:
 				var ops []commitrequest.StreamOp
@@ -3258,10 +2857,7 @@ func TestTheSeeksAndTheDLQsKeepTheNeededPositions(t *testing.T) {
 					}
 					ops = append(ops, ev)
 				}
-				ans := e.mustCommit(t, ops...)
-				for _, em := range ans.Emits {
-					lastSeq = max(lastSeq, em.Seq)
-				}
+				e.mustCommit(t, ops...)
 			case k < 5:
 				c := consumer()
 				held = append(held, e.deliver(t, c, 1+pick(5))...)
@@ -3291,20 +2887,12 @@ func TestTheSeeksAndTheDLQsKeepTheNeededPositions(t *testing.T) {
 					if pick(2) == 0 {
 						seen["a REDRIVE"]++
 						e.mustCommit(t, op)
-						if hc, ht, ok := outHeld(); ok {
-							seek(hc, ht)
-						}
 					} else {
 						seen["a deletion from a DLQ"]++
 						e.mustCommit(t, commitrequest.ConsumerDeleteDLQ{Stream: 1, Consumer: c.ID, Tenant: tenantOfParts(tenant != "", testTenantType, tenant), Items: items})
 					}
 				}
 			case k == 9:
-				c, tenant := consumer(), tenants[pick(3)]
-				if hc, ht, ok := outHeld(); ok && pick(2) == 0 {
-					c, tenant = hc, ht
-				}
-				seek(c, tenant)
 			case k == 10:
 				c := consumer()
 				if pick(2) == 0 {
@@ -3349,7 +2937,7 @@ func TestTheSeeksAndTheDLQsKeepTheNeededPositions(t *testing.T) {
 			}
 		}
 	}
-	for _, scene := range []string{"a SEEK of a tenant with redriven events", "a SEEK with a backfill", "a REDRIVE", "a deletion from a DLQ", "the drop of a Consumer", "a deleted position", "a deletion by a limit of the DLQ"} {
+	for _, scene := range []string{"a REDRIVE", "a deletion from a DLQ", "the drop of a Consumer", "a deleted position", "a deletion by a limit of the DLQ"} {
 		if seen[scene] == 0 {
 			t.Errorf("no seed ran %s", scene)
 		}
@@ -3364,172 +2952,6 @@ func consumerOfReceipt(t *testing.T, d commitrequest.Delivery) uint64 {
 		t.Fatal(err)
 	}
 	return uint64(r.ObjectID)
-}
-
-// After a SEEK TO EARLIEST of more events than its entry gives, the events
-// of one ordering key are delivered again in the order in which they became
-// visible: an event of the key that becomes visible after the SEEK comes
-// after every event that the SEEK gives.
-func TestASeekKeepsTheOrderOfAnOrderingKey(t *testing.T) {
-	useSmallThresholds(t)
-	c := testConsumer(10, 1)
-	c.MaxInflightPerTenant, c.MaxInflight = 5000, 5000
-	e := newConsumerEnv(newTestSet().add(c))
-	n := commitrequest.MaxSeekEvents() + 10
-	var ops []commitrequest.StreamOp
-	for range n {
-		ops = append(ops, e.event(1, "a", "k"))
-	}
-	e.commitMany(t, ops)
-	for range n {
-		e.settleAll(t, c, commitrequest.SettleAck, e.deliver(t, c, 1)...)
-	}
-	e.clk.add(time.Second)
-	e.mustCommit(t, seekOf(c, "a", commitrequest.SeekEarliest, 0, 0))
-	e.clk.add(time.Second)
-	newer := e.event(1, "a", "k")
-	e.mustCommit(t, newer)
-	// A worker takes and settles the deliveries as they come, and the
-	// ConsumerBackfill of the transitions runs later.
-	var order [][16]byte
-	take := func() {
-		for {
-			ds := e.deliver(t, c, 10)
-			if len(ds) == 0 {
-				return
-			}
-			order = append(order, idList(ds)...)
-			e.settleAll(t, c, commitrequest.SettleAck, ds...)
-		}
-	}
-	take()
-	e.backfillAll(t, c)
-	take()
-	if want := append(emitIDs(ops...), newer.Event.EventID); !slices.Equal(order, want) {
-		t.Fatalf("after the SEEK the ordering key gives %d deliveries, the newer event at %d, want %d in the order of the events", len(order), slices.Index(order, newer.Event.EventID), len(want))
-	}
-	e.checkConsumer(t, c)
-}
-
-// After a SEEK TO EARLIEST, the tenant delivers in the order of visible_at
-// and seq: an event that becomes visible after the SEEK, and an event that
-// a REDRIVE after the SEEK moves back, wait for the events that the SEEK
-// gives in later entries. A redelivery of an event that the SEEK gave does
-// not wait. The tenant delivers again once a step of the backfill gives it
-// more events.
-func TestASeekKeepsTheOrderOfItsTenant(t *testing.T) {
-	useSmallThresholds(t)
-	c := testConsumer(10, 1)
-	c.MaxInflightPerTenant, c.MaxInflight = 5000, 5000
-	e := newConsumerEnv(newTestSet().add(c))
-	n := commitrequest.MaxSeekEvents() + 10
-	var ops []commitrequest.StreamOp
-	for range n {
-		ops = append(ops, e.event(1, "a", ""))
-	}
-	e.commitMany(t, ops)
-	ds := e.deliverAll(t, c, 2, commitrequest.MaxDeliveredEvents)
-	e.settleAll(t, c, commitrequest.SettleAck, ds[:n-1]...)
-	e.settleAll(t, c, commitrequest.SettleTerm, ds[n-1])
-	e.clk.add(time.Second)
-	e.mustCommit(t, seekOf(c, "a", commitrequest.SeekEarliest, 0, 0))
-	e.clk.add(time.Second)
-	newer := e.event(1, "a", "")
-	e.mustCommit(t, newer, e.redriveOf(t, c, ds[n-1]))
-	first := e.deliverAll(t, c, 2, commitrequest.MaxDeliveredEvents)
-	if want := emitIDs(ops[:commitrequest.MaxSeekEvents()]...); !slices.Equal(idList(first), want) {
-		t.Fatalf("before the backfill the tenant gave %d deliveries, want the %d events of the entry of the SEEK in order", len(first), len(want))
-	}
-	e.settleAll(t, c, commitrequest.SettleNak, first[0])
-	if again := e.deliver(t, c, 10); len(again) != 1 || again[0].EventID != first[0].EventID {
-		t.Fatalf("the redelivery after a NAK = %x, want the event of the NAK alone", idList(again))
-	}
-	ready := e.ready[c.ID]
-	e.backfillAll(t, c)
-	if e.ready[c.ID] == ready {
-		t.Fatal("the backfill of the SEEK did not say that the Consumer can deliver more")
-	}
-	rest := e.deliverAll(t, c, 2, commitrequest.MaxDeliveredEvents)
-	want := append(emitIDs(ops[commitrequest.MaxSeekEvents():n-1]...), newer.Event.EventID, ds[n-1].EventID)
-	if !slices.Equal(idList(rest), want) {
-		t.Fatalf("after the backfill the tenant gave %d deliveries, want the rest of the SEEK, the newer event, and the redriven event: %d", len(rest), len(want))
-	}
-	e.checkConsumer(t, c)
-}
-
-// A new leader in the middle of the backfill of a SEEK reads the keys of the
-// events that left the DLQ ahead of the cursor, and does not give them.
-func TestANewLeaderGoesOnWithTheBackfillOfASeek(t *testing.T) {
-	useSmallThresholds(t)
-	c := testConsumer(10, 1)
-	c.MaxInflightPerTenant, c.MaxInflight = 5000, 5000
-	c.AckWaitMicros = ids.DurationMicros((2 * time.Hour).Microseconds())
-	e := newConsumerEnv(newTestSet().add(c))
-	n := commitrequest.MaxSeekEvents() + 20
-	var ops []commitrequest.StreamOp
-	for range n {
-		ops = append(ops, e.event(1, "a", ""))
-	}
-	e.commitMany(t, ops)
-	ds := e.deliverAll(t, c, 2, commitrequest.MaxDeliveredEvents)
-	e.settleAll(t, c, commitrequest.SettleAck, ds[:n-3]...)
-	e.settleAll(t, c, commitrequest.SettleTerm, ds[n-3:]...)
-	e.mustCommit(t, seekOf(c, "a", commitrequest.SeekEarliest, 0, 0))
-	e.mustCommit(t, e.redriveOf(t, c, ds[n-1]), e.deleteOf(t, c, ds[n-2]))
-	part, err := streamkey.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if st := e.checkConsumer(t, c); len(st.tenants[string(part)].skips) != 2 {
-		t.Fatalf("the REDRIVE and the deletion ahead of the backfill left %d keys of the events that it skips, want 2", len(st.tenants[string(part)].skips))
-	}
-	e.a = Start(Config{Journal: e.j, Clock: e.clk, ReadChunk: e.cs.read, ReadState: e.cs.readState, Floor: e.j.last, CatalogVersion: e.set.catalog, LeaderTime: opt.Some(ids.StampOf(e.clk.now)),
-		Consumers:     consumersOf(func(context.Context, logentry.LSN) (ConsumerSet, error) { return e.set, nil }),
-		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(e.clk.WallNow().Time()) }})
-	e.backfillAll(t, c)
-	got := map[[16]byte]int{}
-	for _, d := range e.deliverAll(t, c, 4, commitrequest.MaxDeliveredEvents) {
-		got[d.EventID]++
-	}
-	want := map[[16]byte]int{ds[n-1].EventID: 1}
-	for _, d := range ds[:n-3] {
-		want[d.EventID] = 1
-	}
-	if !maps.Equal(got, want) {
-		t.Fatalf("after the new leader the deliveries give %d events, want %d once each, with no event of the DLQ at the SEEK but the redriven one", len(got), len(want))
-	}
-	e.checkConsumer(t, c)
-}
-
-// A REDRIVE after a SEEK puts its event at the end of the queue of the
-// tenant, after the events that the SEEK gives in later entries.
-func TestARedriveAfterASeekGoesToTheEndOfTheQueue(t *testing.T) {
-	useSmallThresholds(t)
-	c := testConsumer(10, 1)
-	c.MaxInflightPerTenant, c.MaxInflight = 5000, 5000
-	e := newConsumerEnv(newTestSet().add(c))
-	n := commitrequest.MaxSeekEvents() + 10
-	var ops []commitrequest.StreamOp
-	for range n {
-		ops = append(ops, e.event(1, "a", ""))
-	}
-	e.commitMany(t, ops)
-	ds := e.deliverAll(t, c, 2, commitrequest.MaxDeliveredEvents)
-	e.settleAll(t, c, commitrequest.SettleAck, ds[:n-1]...)
-	e.settleAll(t, c, commitrequest.SettleTerm, ds[n-1])
-	e.clk.add(time.Second)
-	e.mustCommit(t, seekOf(c, "a", commitrequest.SeekEarliest, 0, 0))
-	e.clk.add(time.Second)
-	e.mustCommit(t, e.redriveOf(t, c, ds[n-1]))
-	var order [][16]byte
-	for _, d := range e.deliverAll(t, c, 2, commitrequest.MaxDeliveredEvents) {
-		order = append(order, d.EventID)
-	}
-	e.backfillAll(t, c)
-	order = append(order, idList(e.deliverAll(t, c, 2, commitrequest.MaxDeliveredEvents))...)
-	if want := append(emitIDs(ops[:n-1]...), ds[n-1].EventID); !slices.Equal(order, want) {
-		t.Fatalf("after the SEEK and the REDRIVE the tenant gave %d deliveries, the redriven event at %d, want %d with the redriven event last", len(order), slices.Index(order, ds[n-1].EventID), len(want))
-	}
 }
 
 // pausedConsumer returns an env with the Consumer c of the Stream 1, which
@@ -3596,7 +3018,7 @@ func TestAPausedConsumerDeliversNothing(t *testing.T) {
 }
 
 // useSmallThresholds turns on the small thresholds of the test-only build
-// for the test t, so that a SEEK and a backfill of tens of events take
+// for the test t, so that a backfill of tens of events takes
 // several entries, and at the end of t turns them back to what they were.
 func useSmallThresholds(t *testing.T) {
 	t.Helper()

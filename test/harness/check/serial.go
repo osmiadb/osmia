@@ -47,7 +47,7 @@ import (
 // those of the run, and become visible at other times, and its Consumers
 // deliver nothing. So the serial run leaves out each CANCEL, ACK, NAK, and
 // TERM, and each structured Settlement, whose receipt names an event of the
-// run, each REDRIVE, delete from a DLQ, and SEEK, each EMIT to a Queue of the
+// run, each REDRIVE and delete from a DLQ, each EMIT to a Queue of the
 // load, whose limits count the events that its deliveries did not settle,
 // and each read of a Stream
 // or of the Consumers, and the checks do not compare the result of an EMIT
@@ -219,7 +219,7 @@ func describeSerialError(s SerialStep) string {
 
 // serialLeftOut reports whether the serial run leaves out the statement sql:
 // a CANCEL, an ACK, a NAK, or a TERM, whose receipt names an event of the
-// run, a REDRIVE, a delete from a DLQ, or a SEEK, whose results depend on
+// run, a REDRIVE or a delete from a DLQ, whose results depend on
 // the deliveries of the run, or a read of a Stream or of the Consumers.
 func serialLeftOut(sql string) bool {
 	p, err := syntax.Parse(sql)
@@ -227,7 +227,7 @@ func serialLeftOut(sql string) bool {
 		return false
 	}
 	switch s := p.Statement.(type) {
-	case *syntax.Cancel, *syntax.Settle, *syntax.Redrive, *syntax.SeekConsumer, *syntax.StartJob, *syntax.JobControl:
+	case *syntax.Cancel, *syntax.Settle, *syntax.Redrive, *syntax.StartJob, *syntax.JobControl:
 		return true
 	case *syntax.Delete:
 		return s.DeadLetters != nil

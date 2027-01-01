@@ -152,7 +152,7 @@ Meta Shard のカタログに定義された [`TASK`](tasks.ja.md) ごとに 1 �
 
 `TENANT KEY` を宣言した [`TASK`](tasks.ja.md) とテナントの組ごとに 1 行を返す（テナント別パーティションビュー：モード ① の `tenant = (T, id)` 指定、またはモード ③ の `CROSS TENANT <query>` で読む。グローバル `TASK` の全体集計は [`system.task_stats`](#systemtask_stats) で返すため `tenant IS NULL` の行は持たず、実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
 
-* `schema_name`、`task_name`、`tenant_type`、`tenant` ごとに、状態別件数、元の期限切れ待ち件数、稼働枠・失敗保護枠のテナント別保持バイト数と使用率、`blocked_reason`、最も古い待機・`'FAILED'`・`'DEAD'` の経過時間、止まっている `ORDERING KEY` の数、探り配信中の範囲の数、`skipped_count`、および `ON EVENT` 写しの遅れと理由別（`max_age` 期限切れと `TRUNCATE EVENT`）の欠け件数・`_seq` 範囲を返す（[設定と容量](tasks.ja.md#設定と容量)、[`ON EVENT` の写し方](tasks.ja.md#create-task)）。
+* `schema_name`、`task_name`、`tenant_type`、`tenant` ごとに、状態別件数、元の期限切れ待ち件数、稼働枠・失敗保護枠のテナント別保持バイト数と使用率、`blocked_reason`、最も古い待機・`'FAILED'`・`'DEAD'` の経過時間、止まっている `ORDERING KEY` の数、探り配信中の範囲の数、`skipped_count`、および `ON EVENT` 写しの遅れと理由別（`max_age` 期限切れと `TRUNCATE EVENT`）の欠け件数・`_seq` 範囲を返す（[設定と容量](tasks.ja.md#設定と容量)、[`ON EVENT` の写し方](tasks.ja.md#on-event-の写し方)）。
 
 ### `system.streams`
 

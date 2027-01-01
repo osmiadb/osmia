@@ -43,6 +43,8 @@
 | `REDRIVE`、`DELETE FROM dead_letters()` | `WHERE` で読んだ DLQ の範囲 |
 | 決着、`RECEIPT` を指定した `CANCEL` | 含めない。`receipt` が有効であることを、コミットのときに確かめる |
 | `NAMED` を指定した `CANCEL` | その名前。その名前の、まだ見えていないイベントを読んだとみなす。その名前のイベントが、足される、取り消される、見えるようになる、`Extend` で延ばされることを、書き込みとして数える |
+| `FROM <event>`（[`EVENT` を読む](events.ja.md#event-を読む)） | 走査したイベントの範囲（`_seq` または `_emitted_at` で狭めた範囲）。その範囲への並行 `EMIT INTO` および削除と競合する |
+| `TASK` の読み書き・依頼・専用 3 文（[物理キーの分け方と競合](tasks.ja.md#物理キーの分け方と競合)） | 探索に使った主キー・利用者索引・未終結行索引の範囲と、節目の列が結果に関わる候補行の節目キー（主キー 1 件の点読み取りで定義列を読まず節目の列だけを読む文は節目キーのみ）。ワーカーの貸出・`Renew`・`NAK`・`DEFER`・期限切れは節目が変わらない限り競合履歴に積まない（一括の依頼・専用 3 文はコミット時点の貸出状態に適用し、対話型のみ仮結果と確定結果が食い違ったときに `TX_CONFLICT` となる） |
 | `TRUNCATE`、`PURGE TENANT` | 含めない。コミットの時点の状態に対して働く |
 | `FENCE TENANT`、`UNFENCE TENANT` | そのテナントの Fence 状態のキー |
 | DDL、認証・権限の文 | 変える定義と、実行のときに確かめた条件。条件とは、名前が使われていないこと、依存するものが残っていないこと、`DROP` 対象のテーブルに未完了のジョブがないこと（[削除](schema-changes.ja.md#削除)）、などである |
@@ -73,7 +75,7 @@
 
 ### 読み取り専用のトランザクション
 
-* **書き込みトランザクションからの非 OCC 読み取り面の完全排除（`TX-3`）：** 書き込み可能なトランザクション（`read_only = false` の `ExecuteTx` および `Transaction`、`dry_run = true` を含む）の中で参照できる読み取り対象は、OCC の競合履歴を持つ対象（テーブル、`FROM <stream>`、`scheduled_events()`、`dead_letters()`）だけとする。競合履歴を持たない [`unsettled_events()`](consumers.ja.md#未決着イベントを読む)、および [`system.auto_increments`](system-views.ja.md#systemauto_increments) を含むすべての `system.*` システムビューを書き込み可能なトランザクション内で参照した場合は、例外なくエラー（`INVALID_REQUEST`）とする。
+* **書き込みトランザクションからの非 OCC 読み取り面の完全排除（`TX-3`）：** 書き込み可能なトランザクション（`read_only = false` の `ExecuteTx` および `Transaction`、`dry_run = true` を含む）の中で参照できる読み取り対象は、OCC の競合履歴を持つ対象（テーブル、[`FROM <event>`](events.ja.md#event-を読む)、[`TASK`](tasks.ja.md#システム列) の定義列と節目のシステム列、`FROM <stream>`、`scheduled_events()`、`dead_letters()`）だけとする（`TASK` の貸出のシステム列は `Query` と `read_only = true` 専用であり、書き込み可能なトランザクションでは `INVALID_REQUEST` とする）。競合履歴を持たない [`unsettled_events()`](consumers.ja.md#未決着イベントを読む)、および [`system.auto_increments`](system-views.ja.md#systemauto_increments) を含むすべての `system.*` システムビューを書き込み可能なトランザクション内で参照した場合は、例外なくエラー（`INVALID_REQUEST`）とする。
 * **一括と対話型の完全同型な読み取り専用スナップショット（`ExecuteTxRequest.read_only = true` ≅ `BeginTx.read_only = true`）：** `ExecuteTxRequest.read_only = true` の一括トランザクション、および `BeginTx.read_only = true`（[`osmia sql`](cli.ja.md#osmia-sql) の `BEGIN READ ONLY [FOR TENANT <型名> '<テナント ID>']`）の対話型 `Transaction` は、担当データシャード（`tenant` 指定時は担当 Tenant Shard、省略時は Global Shard）の単一スナップショット（`SHARED` テーブルを読む場合は同じ `catalog_version` に揃えたローカル `RefKV` スナップショットを含む）を固定したまま、複数の `SELECT`（`SqlStep` の[ページング](api.ja.md#ページング)および [`assert`](sql.ja.md#assert) を含む）および `EXPLAIN <SELECT>` を実行し、応答ヘッダにそのスナップショットの `x-osmia-catalog-version` を、応答メッセージにスナップショットの [`watermark`](api.ja.md#watch-とウォーターマーク) を返す。
 * 書き込みを行わないことが開始時点で確定しているため、単一パーティションの `unsettled_events(<consumer|queue>)`、およびモード ①・② の [`system.auto_increments`](system-views.ja.md#systemauto_increments)（モード ① とモード ② の双方で単一データシャードの KV MVCC スナップショット上に同一 `LSN` の永続論理状態として完結し、論理書き出しで行と同一スナップショット保全を要する唯一の状態ビュー）も同じスナップショット上で読み取れる（`CROSS TENANT` クエリおよび他の `system.*` ビューは `Query` RPC 専用であり `INVALID_REQUEST` とする）。`SELECT` と `EXPLAIN <SELECT>` 以外の文（`EXPLAIN <DML>` を含む）、ならびに `read_only = true` と `dry_run = true` または空でない `idempotency_key`・`idempotency_ttl`・`idempotency_fingerprint` の併用は、エラー（`INVALID_REQUEST`）とする。
 * 読んだ範囲の記録（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)の `4 MiB` 上限）を一切持たず、並行する書き込みやワーカーの配信・`EXTEND`・決着と競合しない（唯一の例外は、対話型の `BeginTx.read_only = true` において `BeginTx` 時に記録した `local_ref_floor` より後に参照対象の `SHARED` テーブルが更新されていた場合、または `catalog_version` が変化していた場合の直列化順序保護による `TX_CONFLICT` のみである。開始時点で全ステップが揃う `ExecuteTxRequest.read_only = true` では `TX_CONFLICT` は起きない）。対話型の `CommitTx`、`RollbackTx`、またはストリーム切断（ならびに一括の `ExecuteTxRequest.read_only = true` 完了）では Journal へ何も書き込まずにスナップショットを解放する。高可用性構成でのレプリカ振り分けは、[読み取りの一貫性](high-availability.ja.md#読み取りの一貫性)にある。
@@ -99,9 +101,9 @@
 OS の時計は、狂ったり、後ろへ動いたりする。そのため DB は、時計を次の 5 つの規則で使い分ける。
 
 1. **順序は、戻らない番号で決める。** 各シャードは、コミットのたびに、前より大きい番号を付ける。この番号を、論理時刻（HLC）と呼ぶ。値は、ふだんは OS の時計の時刻とほぼ同じである。時計が後ろへ動いても、再起動しても、リーダーが替わっても、番号は戻らない。別のシャードのコミットを受けて行うコミット（[`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) の格納など）の番号は、元のコミットの番号より大きい。イベントを配信する順、`uuidv7()`、バックアップの切り口に使う。
-2. **時刻は、OS の時計の時刻である。** 時計を直すと、すぐに正しい時刻になる。`NOW()`、コミット時刻、`VISIBLE AT` と `VISIBLE AFTER`、`NAK` と `DEFER` の遅延、Schedule、トークンの期限、復元する時点が、これに当たる。
-3. **動いている処理の制限時間は、実際に過ぎた時間（経過時間）で数える。** OS の時計を変えても、長さは変わらない。配信中のイベントの `ack_wait` と、スナップショットを保持できる時間が、これに当たる。サーバーの定期の仕事の間隔も、経過時間で数える。再起動した後と、リーダーが替わった後は、`ack_wait` を、はじめから数え直す。
-4. **期限による削除は、OS の時計だけでは決めない。** 時計が誤って何日も進んだときに、データを一度に消さないためである。各ノードは、削除のために、もう 1 つの時刻 `D` を持つ。`D` は OS の時計を追いかけるが、サーバーが 1 時間動く間に、最大 25 時間しか進まない。期限が来たとするのは、OS の時計と `D` の両方が期限を過ぎたときである。ふだんは、`D` は OS の時計と同じなので、削除は遅れない。行の `TTL`、Stream の `max_age`、冪等キー、DLQ のイベント、ジョブの記録、統計、バックアップの保持の期間が、これに当たる。新しい DB と、復元または複製した DB の `D` は、最初に起動したときの OS の時計から始まる。
+2. **時刻は、OS の時計の時刻である。** 時計を直すと、すぐに正しい時刻になる。`NOW()`、コミット時刻、`VISIBLE AT` と `VISIBLE AFTER`、`NAK` と `DEFER` の遅延、[`TASK`](tasks.ja.md#配り方と親の不在確認) の `DELIVER AT` と定期の予定、Schedule、トークンの期限、復元する時点が、これに当たる。
+3. **動いている処理の制限時間は、実際に過ぎた時間（経過時間）で数える。** OS の時計を変えても、長さは変わらない。配信中のイベントの `ack_wait`、`TASK` の貸出の `ack_wait` と `pace_*`、およびスナップショットを保持できる時間が、これに当たる。サーバーの定期の仕事の間隔も、経過時間で数える。再起動した後と、リーダーが替わった後は、`ack_wait` を、はじめから数え直す。
+4. **期限による削除は、OS の時計だけでは決めない。** 時計が誤って何日も進んだときに、データを一度に消さないためである。各ノードは、削除のために、もう 1 つの時刻 `D` を持つ。`D` は OS の時計を追いかけるが、サーバーが 1 時間動く間に、最大 25 時間しか進まない。期限が来たとするのは、OS の時計と `D` の両方が期限を過ぎたときである。ふだんは、`D` は OS の時計と同じなので、削除は遅れない。行の `TTL`、[`EVENT`](events.ja.md#容量と保持期間) の `max_age`、[`TASK`](tasks.ja.md#設定と容量) の `dead_max_age` と `settled_max_age`、Stream の `max_age`、冪等キー、DLQ のイベント、ジョブの記録、統計、バックアップの保持の期間が、これに当たる。新しい DB と、復元または複製した DB の `D` は、最初に起動したときの OS の時計から始まる。
 5. **ほかの動作は、OS の時計に頼らない。** 時計の指す時刻が 1970 年から 2262 年の間なら、狂っていても、サーバーは起動し、動く。
 
 ### 時刻の限界
@@ -136,7 +138,26 @@ DB は、次のことを防がない。時計を直しても、すでに起き�
 
 * 対話型トランザクションの `TransactionRequest.execute` にも、一括と同じ `SqlStep`（任意の `assert` および `page_size` / `page_token` を含む。ただし `step_params` は指定できず、`INVALID_REQUEST` とする）を 1 つずつ送れる。ステップが 1 つでも失敗したら、トランザクション全体をアボートする（[`ON ROW ERROR SKIP`](sql.ja.md#行単位エラーの捕捉とスキップon-row-error-skip) を付けた文で行単位エラーが `StepResult.row_errors` に捕捉され、`assert` も満たした場合はステップ自体は成功としてトランザクションを維持するため、アプリが `row_errors` を見て続行・コミット・ロールバックを判断できる）。SAVEPOINT は持たない。
 * コミットのときに決まる項目（`_seq`、`_emitted_at`、`_visible_at`、`_caused_by`、`INSERT INTO dead_letters()` の `_dead_lettered_at`、`AT` を省略した `TRIGGER SCHEDULE` の `_scheduled_at`、およびそれらを含む `RETURNING *`）は、対話型トランザクション（`TransactionRequest.execute`）の `EMIT ... RETURNING`、`TRIGGER SCHEDULE ... RETURNING`、および `INSERT INTO dead_letters(<consumer|queue>) ... RETURNING` では返せない（`INVALID_REQUEST`。これらを返すには一括トランザクション `ExecuteTx` を使う。[`EMIT`](streams.ja.md#emit)、[直接投入](consumers.ja.md#直接投入)）。`_event_id`、`_receipt`、その他のシステム列、および Stream・Queue の定義列は対話型トランザクションでもそのまま返せる。
-* `CommitTx` はフィールドを持たず、`CommitTxResult` は `{ bool replayed; string watermark; }` を返す（ステップの結果は持たない）。クライアントは 1 本のストリーム上で、先行する応答を待たずに `BeginTx`、0 個以上の `TransactionRequest.execute`、および `CommitTx` または `RollbackTx` を続けて送信できる。サーバーはそれらを到着した順に実行する。`BeginTx` が記録済みの `idempotency_key` を再生したとき、エラーが発生したとき（`BeginTx` やいずれかのステップでのエラーを含む）、または `CommitTx` もしくは `RollbackTx` でトランザクションが終わったとき、サーバーはそのストリーム上ですでに送られている後続のメッセージ（失敗したステップの後に続けて送られた `CommitTx` を含む）を読まず、実行せずにストリームを閉じる。クライアントが応答を読まずに大きな結果を返すステップを多数送った場合は、標準の gRPC のフロー制御が働く。
+* `CommitTx` はフィールドを持たず、`CommitTxResult` は `{ bool replayed; string watermark; }` を返す（ステップの結果は持たない。なお、次の節の `stamp` を実装する Milestone 以降は `CommitTx` が `after_stamp` を、`CommitTxResult` が `stamp` を持ち、`TASK` の証明を実装する Milestone 以降は `CommitTxResult` が `optional bool guards_held` も持つ）。クライアントは 1 本のストリーム上で、先行する応答を待たずに `BeginTx`、0 個以上の `TransactionRequest.execute`、および `CommitTx` または `RollbackTx` を続けて送信できる。サーバーはそれらを到着した順に実行する。`BeginTx` が記録済みの `idempotency_key` を再生したとき、エラーが発生したとき（`BeginTx` やいずれかのステップでのエラーを含む）、または `CommitTx` もしくは `RollbackTx` でトランザクションが終わったとき、サーバーはそのストリーム上ですでに送られている後続のメッセージ（失敗したステップの後に続けて送られた `CommitTx` を含む）を読まず、実行せずにストリームを閉じる。クライアントが応答を読まずに大きな結果を返すステップを多数送った場合は、標準の gRPC のフロー制御が働く。
+
+## シャードを跨ぐ順序（`stamp` と `after_stamp`）
+
+バックアップからの PITR 復元は全データシャードを 1 つの論理時刻（HLC）で切り出す。アプリケーションのワーカーがシャード A を読んで（または書いて）から別のシャード B に書き込むとき、シャード間の時計のずれで B のコミット論理時刻が A より小さくなると、復元した切り口で「B の結果だけが存在し、原因となった A の状態が巻き戻っている」（または「仕事は完了したのに相手シャードの更新が欠けている」）逆転が生じうる。これを 2 相コミットなしで防ぐため、署名付きの因果順序番号 `stamp` を応答で返し、後続の書き込み要求に `after_stamp` として渡せるようにする（実装する Milestone で [`proto/osmia/v1/database_service.proto`](../../proto/osmia/v1/database_service.proto) と [`defs/keys.txtpb`](../../defs/keys.txtpb) に加える）。
+
+* **応答に付ける `stamp`（書き込みと読み取りの双方）：**
+  * コミットした書き込み（`ExecuteTxResponse`・`CommitTxResult`）は、そのコミットが確定した論理時刻の `stamp` を返す。
+  * 読み取り（`Query`、`read_only = true` の `ExecuteTx` / `Transaction`、フォロワーおよび Read-only Learner での読み取り）、`0` 行だった書き込み、および `dry_run = true` の実行は、実際に読んだ各スナップショット（Tenant Shard のトランザクションが `SHARED` テーブルを読んだときの Global Shard 側 `RefKV` スナップショットを含む）までに適用済みの論理時刻の**最大値**の `stamp` を返す（`CROSS TENANT` の `Query` は読んだ全シャードの最大値を返し、`SHARED` テーブルを読んだ書き込みコミットも読んだ `SHARED` 側の番号より大きい論理時刻で確定する）。[`Pull` と `Consume`](tasks.ja.md#pullconsumerenew) の配信メッセージは、その貸出コミットの `stamp` を返す。
+  * 読み取り応答にも `stamp` を返すのは、「シャード A を読んでシャード B に書く」処理でも切り口の因果逆転を防ぐためである。
+* **要求に付ける `after_stamp`：**
+  * `ExecuteTxRequest` と対話型 `CommitTx`（今はフィールドを持たない空メッセージであり、この項目を加えて拡張する）に任意の `after_stamp` を指定できる。受け取ったデータシャードは、`after_stamp` が表す論理時刻より**厳密に大きい**論理時刻でコミットする（[時刻](#時刻)の規則 1、`TX-7`）。
+  * `read_only = true` または `dry_run = true` のリクエストに空でない `after_stamp` を指定した場合は `INVALID_REQUEST` とする。`1 µs` 進めるとバックアップ切り口のナノ秒時刻で表せなくなる端の番号は `INVALID_VALUE` で拒否する。
+* **辞書順比較の約束と SDK の伝播：**
+  * `stamp` は ASCII 文字列であり、先頭の `83` バイトが DB の身元と歴史、その次が順序を保つ番号、最後が署名である。利用者は中身を解釈せず、先頭 `83` バイトの一致と文字列の大小だけを使う。**先頭 `83` バイト（DB の身元と歴史）が一致する 2 つの `stamp` は、ASCII 文字列としての辞書順（`<` / `>`）の大小が論理時刻番号の大小と厳密に一致する。**
+  * 公式 SDK の `TASK` ワーカーは、ハンドラの中で観測した最大の `stamp` を文字列比較で保持して次の書き込みの `after_stamp` に自動添付する（並列に得た複数の応答も大きい方を残すだけでよい。先頭 `83` バイトの歴史プレフィックスが異なる新しい `stamp` を受け取ったときは、`max` を取らず古い `stamp` を新しい `stamp` で置き換える）。
+* **署名鍵と異常値に対する検証順序：**
+  * 署名鍵はインスタンス作成時に Meta Shard で生成して永続化し、外部には公開しない。署名の鍵はデータディレクトリとバックアップの送り先にそのまま含まれるため、どちらも読める権限は管理者に限る。鍵を作り直すのは [`osmia restore`](operations.ja.md#バックアップと復元)・[`osmia clone`](cli.ja.md#osmia-clone)・[`osmia takeover`](operations.ja.md#引き継ぎ) によって DB の歴史が変わるときだけであり、同じ歴史の中では回転しないため長時間待機したワーカーの `stamp` も有効なまま通る。
+  * `after_stamp` の検証は、**① 形式（不正なら `INVALID_VALUE`）→ ② DB の身元と歴史（不一致なら `WATERMARK_INVALID`）→ ③ 署名（不一致なら `INVALID_VALUE`）→ ④ 範囲（`1 µs` 進めるとナノ秒時刻で表せなくなる端の番号なら `INVALID_VALUE`）** の固定順で行い、いずれかで失敗した場合はシャードの論理時計を一切進めない（「現在の OS 時計から離れすぎた値を断る」検査は行わない。一度時計が進んだシャードでは正当な `stamp` も進んでいるためである）。
+* **冪等キー記録との統合：** 冪等キーの記録には署名前の生の論理時刻番号を保存し、[`osmia restore`](operations.ja.md#バックアップと復元)・[`osmia clone`](cli.ja.md#osmia-clone)・[`osmia takeover`](operations.ja.md#引き継ぎ) で歴史が変わった後の再生（`replayed = true`）では元のコミット番号を現在の歴史の署名鍵で再署名した `stamp` として返す（`watermark` と同じ扱いであり、後から見た番号は混ぜない）。`stamp` の番号は因果順序にのみ使い、TTL 等の期限判定とは比較しない。
 
 ## 冪等キー（`idempotency_key`）
 
@@ -147,8 +168,8 @@ DB は、次のことを防がない。時計を直しても、すでに起き�
   * 記録の照合は、`min_watermark` の検査より前に行う。記録済みのキーの再送は、前の歴史の `min_watermark` が付いていても、最初の応答を返す。記録のないキーに前の歴史の `min_watermark` が付いている場合は、何も実行せずに `WATERMARK_INVALID` とする。
   * 最初の応答の中の `next_page_token` と `prev_page_token` は、記録したままで返す。DB の身元が変わった後にそれを送ると `INVALID_VALUE` になるので、最初のページから読み直す。
 * 記録は RPC の種類（`ExecuteTx`、`Transaction`、`ExecuteCatalogTx`、`StartJob`）を区別して保持する。記録済みのキーを異なる種類の RPC で使った場合、または同じ種類の RPC で中身の違う開始リクエストを送った場合は、実行せずに `IDEMPOTENCY_KEY_REUSED` のエラーとする（一括で記録したキーを対話型で再生する変換や、その逆は行わない）。同じ開始リクエストとは、次のとおりである。
-  * 単一 RPC（`ExecuteTxRequest`、`ExecuteCatalogTxRequest`、または `StartJobRequest`）：`tag` および因果読取下限 `min_watermark` を除くすべての項目（ステップ配列の順序と内容、`params` マップのキーの UTF-8 バイト順正規化と未指定／`null_value` の区別、`step_params` マップのキーの UTF-8 バイト順正規化と `step` / `column` / `columns.names` 順序、`assert` の `CountBound`（`op` および `count` / `param` / `param_len`）、`idempotency_ttl`、ならびに `ExecuteTxRequest.fence_token` と `StartJobRequest.fence_token` の SHA-256 ダイジェスト（未指定は空））が等しいリクエスト。
-  * 対話型トランザクション（`BeginTx`）：`BeginTx` の `tag` および `min_watermark` を除くすべての開始項目（`tenant`、`idempotency_key`、`idempotency_ttl`、`fence_token` の SHA-256 ダイジェスト、および任意の操作識別子 `idempotency_fingerprint`）が等しいリクエスト。各ステップ（`TransactionRequest.execute`）の文は比べない（やり直すたびに送る文が変わりうるためである）。
+  * 単一 RPC（`ExecuteTxRequest`、`ExecuteCatalogTxRequest`、または `StartJobRequest`）：`tag`、因果読取下限 `min_watermark`、因果書込下限 [`after_stamp`](#シャードを跨ぐ順序stamp-と-after_stamp)、ならびに [`TASK` の `guards` と決着文の単独 `<receipt>` パラメータ値](tasks.ja.md#冪等キーとの関係)を除くすべての項目（ステップ配列の順序と内容、`params` マップのキーの UTF-8 バイト順正規化と未指定／`null_value` の区別、`step_params` マップのキーの UTF-8 バイト順正規化と `step` / `column` / `columns.names` 順序、`assert` の `CountBound`（`op` および `count` / `param` / `param_len`）、`idempotency_ttl`、ならびに `ExecuteTxRequest.fence_token` と `StartJobRequest.fence_token` の SHA-256 ダイジェスト（未指定は空））が等しいリクエスト。
+  * 対話型トランザクション（`BeginTx`）：`BeginTx` の `tag`、`min_watermark`、および [`guards`](tasks.ja.md#冪等キーとの関係) を除くすべての開始項目（`CommitTx` の `after_stamp` も照合に含めない）（`tenant`、`idempotency_key`、`idempotency_ttl`、`fence_token` の SHA-256 ダイジェスト、および任意の操作識別子 `idempotency_fingerprint`）が等しいリクエスト。各ステップ（`TransactionRequest.execute`）の文は比べない（やり直すたびに送る文が変わりうるためである）。
 * 対話型トランザクションの `BeginTx` には、同じテナントまたは Global Shard の中で複数の Consumer や異なる対話型処理が同じ業務 ID（`_event_id` や注文 ID など）を `idempotency_key` に使ったときの衝突を `IDEMPOTENCY_KEY_REUSED` で検出するため、任意のバイト列 `idempotency_fingerprint`（0〜64 バイト。[名前の規則](limits.ja.md#名前の規則)）を指定できる。`idempotency_key` が空のリクエストに `idempotency_ttl` または空でない `idempotency_fingerprint` を指定した場合は `INVALID_REQUEST`、`idempotency_fingerprint` が 64 バイトを超える場合は `INVALID_VALUE` とする。観測用の [`tag`](api.ja.md#tag) とは独立した項目であるため、`tag` の名前を変えても記録済みのキーの再送は壊れない。
 * 同じキーのリクエストが同時に届いた場合は、どちらか一方だけを実行する。もう一方は確定後に上の記録済みのキーと同じ照合を行い、権限・遮断検査と開始リクエストの照合を通過すれば最初の応答（`replayed` 付き）を返し、満たさなければ対応するエラーを返す。
 * TTL の既定値は 1 時間とする。指定できる範囲は、1 秒以上、7 日以下である。範囲の外の値は、エラー（`INVALID_VALUE`）とする。1 時間は、SDK のやり直しやデプロイ・再起動の後にクライアントが再送するまでをまかなえる長さである。外部サービスからの数日後の再送のように長く重複を防ぎたい場合は、利用者が TTL を指定する。上限の 7 日は、数日間にわたる Webhook の再送にも余裕をもって対応できる長さとして決める。
@@ -163,7 +184,7 @@ DB は、次のことを防がない。時計を直しても、すでに起き�
 * 記録の量の上限と、それを示す指標は、[大きさと時間の上限](limits.ja.md#大きさと時間の上限)にある。
 * 一括トランザクション（`ExecuteTx`）で、すべてのステップが読み取りだけ（`SELECT` または `EXPLAIN`）のときに空でない `idempotency_key` を指定した場合は、`read_only = false` であっても実行前にエラー（`INVALID_REQUEST`）とし、記録を残さない。この判定は実行前の文の区分（`SELECT`・`EXPLAIN`）だけで行い、各ステップが一致・変更した行数には依存しない（書き込み区分の文を 1 つ以上含む一括は、その文が 0 行にしか一致しなくても記録と再生を保つ）。
 * 対話型トランザクションでは、開始のとき（`BeginTx`）にキーを指定する。次の点が、一括トランザクションと異なる。
-  * 開始のときにキーが記録済みであり、上の権限・遮断検査と `BeginTx` の開始項目（`tag` および `min_watermark` を除く）の照合を通過した場合は、文を実行せずに（ストリーム上ですでに送られている後続のメッセージも読まずに）、最初のコミットの応答（`CommitTxResult`：`replayed` と `watermark` を持ち、ステップの結果は持たない）を返してストリームを閉じる（[対話型トランザクションの結果](#対話型トランザクションの結果)）。
+  * 開始のときにキーが記録済みであり、上の権限・遮断検査と `BeginTx` の開始項目（`tag`、`min_watermark`、および `guards` を除く）の照合を通過した場合は、文を実行せずに（ストリーム上ですでに送られている後続のメッセージも読まずに）、最初のコミットの応答（`CommitTxResult`：`replayed` と `watermark` を持ち、ステップの結果は持たない）を返してストリームを閉じる（[対話型トランザクションの結果](#対話型トランザクションの結果)）。
   * `read_only = false` の対話型トランザクションに `idempotency_key` を付けた場合は、読み取りだけのステップや 0 ステップで `CommitTx` しても、空の `CommitTxResult`（行を含まない）の記録を残す。開始時点（`BeginTx`）では後続の文が分からず、読み取り結果に応じて書き込みを行わずに正常コミットする経路もあるため、一括のような実行前の文区分検査は行わない（読み取り専用の対話型トランザクションには `BeginTx.read_only = true` を使う）。
   * 同じキーのトランザクションが進行中なら、それが終わるまで開始を待つ。進行中のコミットが成功したかどうかを、確かめてから答えるためである。待つ時間は、長くても、スナップショットを保持できる時間までである（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
 

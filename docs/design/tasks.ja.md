@@ -152,7 +152,7 @@ CREATE TASK billing.fetch_rates
 | `_last_error` | `Nullable(STRING)` | 貸出 | 直近の失敗・先送り・親不在の理由（上限 `1 KiB`）。終結後も残る |
 
 * 書き込みで値を指定できるシステム列は、`_headers`（`INSERT` および `ON CONFLICT ... DO UPDATE`）と、定期 `TASK` への手動 `INSERT` における `_scheduled_at` だけである。それ以外のシステム列への代入、および `UPDATE` 文での `_headers` への代入は `INVALID_REQUEST` とする。システム列に `INDEX` は張れず、`CREATE TASK` の列リストにも書かない。
-* **`SELECT *` の列範囲：** `TASK` に対する `SELECT *`（および `RETURNING *`）は**利用者定義の列だけ**を返す。システム列は列名を明示したときだけ読み取り対象になる。文が定義列と節目の列のどちらを読んで何と競合するかを、SQL 文の字面だけで一意に決めるためである。DB が付与する主キー `_seq` は、ページングで補う一意キー、`Watch` が求める決定論的順序、および `EXPLAIN` の主キー表示において利用者定義の主キーと同一に扱う。
+* **`SELECT *` の列範囲：** `TASK` に対する `SELECT *`（および `RETURNING *`）は**利用者定義の列だけ**を返す。システム列は列名を明示したときだけ読み取り対象になる。文が定義列と節目の列のどちらを読んで何と競合するかを、SQL 文の字面だけで一意に決めるためである（[物理キーの分け方と競合](#物理キーの分け方と競合)）。DB が付与する主キー `_seq` は、ページングで補う一意キー、`Watch` が求める決定論的順序、および `EXPLAIN` の主キー表示において利用者定義の主キーと同一に扱う。
 
 ## 状態と打ち切りの規則
 
@@ -297,6 +297,40 @@ INSERT INTO billing.build_report (report_id, format, _scheduled_at)
 * 指定できるリンクは、同じシャード内のテーブルの主キーを指す既定の `LINK` に限る（`TENANT KEY` 付き `TASK` から `SHARED` テーブルへのリンクや、ユニーク制約を指すリンクは `INVALID_REQUEST`）。リンク元の構成列に `NULL` が含まれる行ではそのリンクの親確認を行わない。
 * 親行が `DELETE` されても、その仕事の貸出順が回ってくるまでは `SELECT` 上 `_state = 'PENDING'` のまま見える（親が不在の行は `WHERE t.ord.order_id IS NULL` で検索できる。親を消して同じ主キーで作り直した場合は新しい親が存在するため仕事も渡される）。
 
+## `ON EVENT` の写し方と定期の自動発火
+
+### `ON EVENT` の写し方
+
+* `EMIT INTO <event>` は [`EVENT`](events.ja.md) に追記して直ちに完了し、購読側 `TASK` の件数や容量を一切読まない。購読側が一時停止中でも稼働枠満杯でも `EMIT INTO` は失敗しない。
+* DB は背景処理で、区画ごとに `_seq` の昇順でイベントを読み、`TASK` の行へ値を写す。行の挿入と「どこまで写したか」の位置の前進は同じコミットで原子的に確定し、1 つのイベントは 1 つの `TASK` に高々 1 行だけ写される。手動の `DELETE` や `TRUNCATE TASK` で `TASK` の行を消しても写しの位置は巻き戻らない。写した後の `TASK` 行は上流 `EVENT` の `max_age` 削除の影響を受けない（背景写しであるため、`EMIT` 直後の `SELECT` ではまだ `TASK` に現れていないことがある。そのため、まだ写していない仕事は `CANCEL TASK` の対象にならない）。
+* `START AT` は `CREATE TASK` の時点でのみ働く。`LATEST`（既定）は `CREATE TASK` のコミットより後に発行されたイベントから、`EARLIEST` は保持されている最初のイベントから、`TIMESTAMP <リテラル>` は `_emitted_at` が指定時刻以降である最初のイベントから `_seq` 順に写す（`START AT TIMESTAMP` に `CREATE TASK` のコミット時刻以前を指定した場合は、そのコミットより後に `EMIT` されたイベントは OS の時計が後ろへ動いて `_emitted_at` が指定時刻より前になってもすべて写す）。
+* `TASK` の稼働枠が満杯の間、写しは止まって待機する（[`system.task_stats`](system-views.ja.md#systemtask_stats) / [`system.task_tenants`](system-views.ja.md#systemtask_tenants) の `blocked_reason` と未写し件数・最古時刻で観測できる）。
+* **`max_age` または `TRUNCATE EVENT` による追い越しと欠け記録：** 待機中などに上流 `EVENT` の背景 `max_age` 削除または `TRUNCATE EVENT` が未写しのイベントを消した場合は、写しを止めずに**残っている最初のイベントから継続し、欠けを記録する**。背景 `max_age` 削除および `TRUNCATE EVENT` は写しの位置と直列に、開始位置以降で未写しのまま消去された実件数を理由別（期限切れと `TRUNCATE EVENT`）に数え、欠けた `_seq` の範囲とともに消去時点で `system.task_tenants`（Global では `system.task_stats`）、監視指標、および `warn` ログに出力する。欠損が許されない業務上の義務は、`EVENT` 経由ではなく元のトランザクションで直接 `TASK` に `INSERT` する。
+* 過去の保持イベントを最初から読み直す場合は新しい `TASK` を `START AT EARLIEST` で作成して追いついた後に切り替え、特定条件の一部だけを補う場合は `INSERT INTO <task> ... SELECT ... FROM <event>` で手動投入する。
+
+### 定期の自動発火（`ON SCHEDULE` と `ON TABLE ... SCHEDULE`）
+
+DB は `TASK` と親テーブルの行の組ごと（`ON SCHEDULE` ではその `TASK` 全体で 1 つ）に「最後に数えた予定の時刻」を持ち、OS の時計（[時刻](transactions.ja.md#時刻)の規則 2）が次の予定時刻を過ぎたら `TASK` に行を 1 行挿入してその時刻を同じコミットで進める。
+
+| 出来事 | 扱い |
+| --- | --- |
+| 既存の行があるテーブルに `CREATE TASK ... ON TABLE ... SCHEDULE` を作成した | `START JOB` 不要の**即時の DDL** として確定する。既存の行は `CREATE TASK` のコミット時刻より後の最初の予定から背景で数え始める（作成前の予定は出さず、`'MISSED'` にも数えない） |
+| 親行を `INSERT` した、または親行の [`SCHEDULE`](types.ja.md#schedule) 列（または `ON SCHEDULE` の `SET schedule`）の値が変わった | そのコミットより後の最初の予定から数え始める。積めずに待っていた古い予定は新しい値では出さず `'MISSED'` に数える（同値の `UPDATE` や他列のみの `UPDATE` では変わらない） |
+| サーバー停止、または稼働枠満杯・`DISK_FULL` で待っている間に複数の予定時刻が過ぎた | 過ぎた予定のうち**最新の 1 回だけ**を出し、残りは `skipped_count`（理由 `'MISSED'`）に数える |
+| 意図して止めていた（`PAUSED` の `SCHEDULE` 値、`PAUSE TASK`、`FENCE TENANT`、`PAUSE BACKGROUND`） | 停止中に過ぎた予定は出さず `skipped_count` にも数えない。再開コミット時刻より後の最初の予定から出す |
+| 前回の自動投入行が終わっていない（`overlap = 'SKIP'`、既定） | 今回は出さず、`skipped_count`（理由 `'STILL_RUNNING'`）に数える |
+| 写す列が大きすぎて行（`1 MiB`）またはキー（`4 KiB`）の上限を超える | 今回は出さず、`skipped_count`（理由 `'TOO_LARGE'`）に数えて `warn` ログを出す |
+| 親の行を `DELETE` した、または親テーブルを `TRUNCATE` / `PURGE TENANT` した | 「最後に数えた予定の時刻」も同じコミットで消え、以降は発火しない（すでに入った `TASK` の行は残る。連動して閉じる場合は [`CANCEL IF ABSENT`](#親がないときcancel-if-absent) を併用する） |
+| OS の時計が後ろへ動いた | 現在の時刻から数え直す（すでに発火した予定時刻の行がもう 1 行入ることがある。[時刻の限界](transactions.ja.md#時刻の限界)） |
+
+* **`overlap = 'SKIP'` における「前回」の判定：** その親の行（`ON SCHEDULE` ではその `TASK`）について**最後に自動発火で入れた行**を見る。
+  * その行が `'PENDING'`・`'CANCELLING'`・`'FAILED'`（補償中を含む）であれば、補償と次回発火が並行しないよう今回は出さない（`'STILL_RUNNING'`）。
+  * その行が終結済み（4 状態）または `'DEAD'` であれば、過去の失敗で翌回以降を止め続けないよう今回を出す。
+  * 手動 `INSERT` の行は判定に含めない（また `'DEAD'` になった前回を後から `REDRIVE TASK` した行と新しい自動発火行が並行することはあるため、常に直列にする場合は `ORDERING KEY` に親の主キーを指定する）。`overlap = 'ALLOW'` は前回状態を見ずに毎回出す。
+* **`every(<期間>)` の固定格子：** `every` の予定時刻は、単調経過時間（再起動や定期デプロイでリセットされる規則 3）ではなく、OS の時計（規則 2）上の次の UTC 固定格子で決める。
+  * 予定の時刻 ＝ `1970-01-01T00:00:00Z + k × 間隔 + ずれ`（`k` は整数、`ずれ` ＝ `hash(TASK の内部 ID, テナント, 親行の主キー) mod 間隔`）。
+  * 再起動・リーダー交代・デプロイ・`ALTER TASK ... RENAME TO` を挟んでも格子は動かず、多数の親行が同じ間隔（`every(15m)` など）を持っても発火時刻が自動的に分散する。作成・変更後の初回は `(0, 間隔]` 以内に到来し、その後は厳密に `間隔` ごとになる（前完了からの相対間隔ではない。夏時間のある地域で現地時刻を固定したい場合は `every(24h)` ではなく [`cron`](types.ja.md#schedule) を使う）。
+
 ## 設定と容量
 
 | 項目 | 既定値 | 範囲 | 内容 |
@@ -326,3 +360,88 @@ INSERT INTO billing.build_report (report_id, format, _scheduled_at)
 * `dead_max_age` と `settled_max_age` は OS の時計と削除時計 `D` の両方で判定する（[時刻](transactions.ja.md#時刻)の規則 4）。`dead_max_age` は次の依頼が待っている行（`_rerequested = TRUE`）を削除しない。`settled_max_bytes` を設定すると終結行が期間前に追い出され、`INSERT ... DO NOTHING` で重複を防げる期間が短くなりうる。
 * 1 つの `TASK` が 1 シャードで同時に貸出中にできる行数は、本処理と補償のそれぞれで固定上限 `10,000` 件までとする（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
 * **観測：** 宣言と設定は [`system.tasks`](system-views.ja.md#systemtasks)、シャード集約の稼働統計は [`system.task_stats`](system-views.ja.md#systemtask_stats)、テナント別の稼働統計は [`system.task_tenants`](system-views.ja.md#systemtask_tenants) で確認できる。
+
+## 物理キーの分け方と競合
+
+`TASK` は利用者の文による台帳更新とワーカーへの貸出遷移が同じ行に重なるため、書き手ごとに物理キー空間を分け、ワーカーの貸出遷移が通常の読み書きと偽に競合しない構造にする。
+
+| 層 | キー空間の役割 | 保持する内容 | 書き込む操作 | 競合履歴（`CommitHistory`） |
+| --- | --- | --- | --- | --- |
+| **台帳** | 行本体・Row ID 対応表・利用者索引・一意制約 | 利用者定義列 | 利用者の DML、`ON EVENT` の写し、定期発火、期限削除 | 積む |
+| **節目** | 行ごとの節目状態（1 行 1 キー） | 節目のシステム列 | 依頼、専用 3 文、節目の列が 1 つでも変わる遷移（次の依頼が待つ行で次世代を始める決着・期限切れを含む） | 積む |
+| **節目（未終結索引）** | 未終結行索引（`(_state, 主キー)` 順、1 行 1 キー） | 終結していない 4 状態（`'PENDING'`・`'CANCELLING'`・`'FAILED'`・`'DEAD'`）の行一覧 | `_state` が変わるとき（旧状態のキーを消し、新状態のキーを足す） | 両方を積む |
+| **貸出** | 貸出状態・待ち順・同時枠数・値の控え | 貸出のシステム列、`receipt`、期限 | 貸出、`NAK`、`DEFER`、期限切れ | **積まない** |
+| **背景** | `ON EVENT` の写し位置、定期の「最後に数えた予定の時刻」 | 背景進行カーソル | `ON EVENT` の写し、定期発火 | 積まない（コミットの直列化点で検査） |
+
+* `Pull`・`Consume` の貸出、`Renew`、`NAK`、`DEFER`、および `ack_wait` 期限切れが競合履歴（`CommitHistory`）へ積むバイト数は、節目のシステム列が変化しない限り **0 バイト**である（次の依頼が待っている行で次世代へ進む決着・期限切れでは `_task_id` と `_rerequested` が変化するため、節目キーを書いて競合履歴に積む）。状態列に対する 4,096 行単位のビットマップ索引は作らない。
+* `WHERE` に `_settled_at IS NULL` または未終結の `_state` に対する等値条件（主キー先頭列の絞り込みとの組み合わせを含む）があるクエリは未終結行索引を使い、大量の終結済み履歴行を走査しない。
+* **読んだ範囲と競合行列：** 書き込み可能なトランザクションが `TASK` を読むときは、探索に使った主キー・利用者索引・未終結行索引の範囲を `TABLE` と同じ規則で読んだ範囲に入れ、節目の列が結果に関わる候補行の節目キーを加える。ただし、**主キー 1 件の点読み取りで利用者定義列を一切読まず節目の列だけを読む文**では、台帳の行キーを読まずに節目キーだけを読む（そのため、同じ行に対する定義列の並行 `UPDATE` と競合しない）。`0` 件だった探索範囲も記録するため、「未終結行が `0` 件であることを確かめてから挿入する」2 つの並行トランザクションは片方が競合する。
+* **背景処理の直列確認：** `ON EVENT` の写しと定期の自動発火は、コミットの直列化点でカーソル位置・`TASK` と上流オブジェクトの同一性・元イベントまたは親行の存在を一度に確かめ、`TRUNCATE`・`PURGE TENANT`・親行変更と重なった準備結果は破棄して読み直す（同じイベントの二重写しや消去後の書き戻しは起きない）。初回貸出時の控え読み取りも `UPDATE` と直列に扱う。
+
+| 書き込みトランザクションが読んだもの | 貸出・`Renew`・`NAK`・`DEFER`（節目不変） | 同じ行の節目の列の変化（次世代開始を含む） | 同じ行の `UPDATE` | 同じ行への依頼 | 別の行への書き込み |
+| --- | --- | --- | --- | --- | --- |
+| **定義列のみ（主キー 1 件）** | 競合しない | 競合しない | **競合する** | **競合する** | 競合しない |
+| **節目の列のみ（主キー 1 件）** | 競合しない | **競合する** | 競合しない（定義列も読んだときだけ競合） | **競合する** | 競合しない |
+| **範囲や条件での探索** | 競合しない | 節目の列も読んだときだけ競合 | **競合する** | **競合する** | 探索範囲に出入りする行、使用索引値、読んだ行の定義列変更と競合 |
+| **貸出の列** | 参照不可（`INVALID_REQUEST`） | 同左 | 同左 | 同左 | 同左 |
+
+`Query` および `read_only = true` の読み取り専用トランザクションは、上のいずれとも競合しない。
+
+## `receipt` と `guards`
+
+ワーカーが決着の前に業務テーブルへ途中経過を書くトランザクションにも、「この貸出がまだ自分に属している」ことの証明（`guards`）を添付できる（実装する Milestone で [`proto/osmia/v1/database_service.proto`](../../proto/osmia/v1/database_service.proto) に加える）。
+
+* `ExecuteTxRequest` と対話型 `BeginTx` は `repeated Guard guards`（各要素は `{ string task; string receipt; }`）を受け付け、`ExecuteTxResponse` と `CommitTxResult` は `optional bool guards_held` を返す。
+* `guards` に含まれる `receipt` が 1 つでも無効であれば、コミットの直列化点でトランザクション全体を `RECEIPT_INVALID` によりアボートする。各 `task` に対する `CONSUME` 権限を要し、`100` 件を超える指定は `SIZE_LIMIT_EXCEEDED`、存在しない `TASK` 名は `OBJECT_NOT_FOUND`、別区画の `receipt` は `TENANT_MISMATCH`、`read_only = true` との併用は `INVALID_REQUEST` とする。
+* **書き込みのないトランザクションでも必ず検査する：** `0` 行にしか一致しなかった `UPDATE` や確認用の `SELECT` だけからなる `ExecuteTx` に `guards` を付けた場合も、「書き込みがなければ検証を省略する」短絡より前に直列化点で `guards` を検査する（期限切れワーカーの確認読み取りに成功を返さないためである。読み取りのみの `ExecuteTx` にも `guards` を付けられる一方、`idempotency_key` は付けられない）。
+* 決着の SQL 文は `ACK ON <task> $receipt`、`NAK ON <task> $receipt [DELAY <式>] [REASON <式>]`、`DEFER ON <task> $receipt DELAY <式> [REASON <式>]`、`TERM ON <task> $receipt [REASON <式>]` の 4 つとし、`DELAY` は `0` 以上 `24 時間` 以下、`REASON` は `1 KiB` までとする。決着の `receipt` も `guards` と同じ直列化点で検査する。
+* `TASK` の `receipt` は、DB の歴史（DB ID と歴史 ID）、行、世代（`_task_id`）、貸出、およびテナントの遮断番号（`fence_epoch`）に結び付く。`DELETE` 後に同じ主キーで再挿入された行、次の世代、遮断後のテナント、および `osmia restore`・`osmia clone`・`osmia takeover` 後の DB には前の `receipt` は通用しない。`ack_wait` の予定時刻を過ぎていても、期限切れ遷移のエントリが確定する前であれば有効とする。
+* `'CANCELLING'` の行に対する `ACK`・`guards`・`Renew` は `RECEIPT_INVALID`（`metadata` の `receiptCause = "cancel_requested"`、`guards_held = false`）で拒否し、`NAK`・`DEFER`・`TERM` はワーカーからの返却として受け付けて直ちに打ち切り規則へ進める。
+
+### 冪等キーとの関係
+
+`idempotency_key` を伴うトランザクションの検査順序は、**① 権限 → ② 遮断状態（`Fence`）→ ③ 冪等キーの記録照合 → ④ `guards` と決着の `receipt`** とする（[冪等キー](transactions.ja.md#冪等キーidempotency_key)）。
+
+* 冪等キーの記録を `receipt` より先に照合するのは、応答を失った `ACK` の再送に対して自身の `ACK` で消費済みになった `receipt` を `RECEIPT_INVALID` にせず「すでに成功していた（`replayed = true`）」と返すためである。
+* 記録が見つかった場合は文を再実行せず最初の応答を `replayed = true` で返し、リクエストに `guards` または `TASK` の決着が含まれていたときは、リーダーの現在の確定状態（取消・遮断・歴史変更を含む。期限切れ遷移の確定前なら有効）に照らしてすべての証明が今も有効なら `guards_held = true`、1 つでも無効なら `guards_held = false` を応答に付ける（`guards` も決着もないリクエストでは `guards_held` を付けない）。`guards_held` は応答時点の事実であり、次の書き込みでは改めて検査する。
+* **冪等キーのリクエスト照合からの除外と単独パラメータ規則：** リクエスト内容の照合ハッシュには、`guards`、`TASK` 決着文の `<receipt>` パラメータ値、および [`after_stamp`](transactions.ja.md#シャードを跨ぐ順序stamp-と-after_stamp) を含めない（再配信で `receipt` が変わっても `IDEMPOTENCY_KEY_REUSED` にならないようにするため）。`TASK` 決着文の `<receipt>` は単独の `$<名前>` パラメータで書かなければならず、**そのパラメータ名を同じリクエストの他の箇所（他の文や列への代入など）で参照した場合は `INVALID_REQUEST`** とする（照合対象外の値が業務列に書き込まれるのを構造で防ぐ）。
+
+| 冪等キー記録 | 現在の証明 | サーバーの応答 | 公式 SDK（`TASK` ワーカー）の動き |
+| --- | --- | --- | --- |
+| なし | 有効 / 無効 | 実行して確定 / `RECEIPT_INVALID` で無副作用に拒否 | ハンドラを継続 / ハンドラを停止 |
+| あり（途中の書き込み `t.Tx`） | 有効 / 無効 | 最初の応答（`replayed = true`）と `guards_held`（`true` / `false`） | `true` なら継続、`false` ならハンドラを停止 |
+| あり（決着 `t.AckTx` 等） | どちらでも | 最初の応答（`replayed = true`）と `guards_held` | その決着は完了済みとして扱い、**別の決着を追加送信しない** |
+
+* **公式 SDK の `TASK` ワーカー契約：** `NewTaskWorker` / `NewFailedTaskWorker` のハンドラに渡すハンドル `t` は、同一区画の読み取り（`QueryOne` など）にも渡せ、同一区画の途中書き込み `t.Tx`、完了書き込み `t.AckTx`（補償では `f.CompensateTx`）、待ち時間・理由を指定できる失敗 `t.Nak`、先送り `t.Defer`、および再試行しない失敗（理由指定可）の `t.Term` を提供し、すべて自動で `guards` または決着を添付する（`t.Tx`・`t.AckTx`・`f.CompensateTx` はいずれも文 `Step` を並べて 1 回の `ExecuteTx` で送る形に統一し、途中の `SELECT` 結果で分岐したい場合だけ `guards` を付けた対話型トランザクションを使う。証明なしで同一区画に書く `Scope()` は `TASK` ハンドラには設けない）。SDK が自動生成する冪等キーには操作種別・`_task_id`・向き（`WORK` / `COMPENSATE`）を含め、決着および無名の途中書き込みには貸出ごとの識別子も含める（1 回目の `NAK` 記録が 2 回目の `NAK` を短絡しないため）。再試行を跨いで 1 回にしたい途中書き込みには手順名を付けて `_task_id` と手順名から冪等キーを導出する（冪等キーは既定で 1 時間、長くても 7 日で切れる。それより長く、または `REDRIVE` を越えて 1 回だけにするなら、業務 `TABLE` に一意な記録を書く）。
+
+## `Pull`・`Consume`・`Renew`
+
+`TASK` の受信と期限延長には、単発取得の `Pull` RPC、双方向ストリームの `Consume` RPC、および WAL に書かない一括延長の `Renew` RPC を使う（実装する Milestone で [`proto/osmia/v1/database_service.proto`](../../proto/osmia/v1/database_service.proto) に加える）。
+
+* **`Pull` と `Consume`：**
+  * `Pull(PullRequest) returns (PullResponse)` は 1 回の RPC で仕事を取得する（サーバーレス等の非常駐ワーカー向け）。`task`、任意の `tenant`、`role`（`WORK` または `COMPENSATE`）、`max_tasks`（`1`〜`100`）、`max_wait`（`0s`〜`30s`）、および任意の `fence_token` を受け付ける。常駐ワーカー向けの `Consume`（`SubscribeInit`）も `TASK` に対して同じ `role`（`WORK` / `COMPENSATE`）と任意の `fence_token`（`tenant` 指定必須、当該遮断が解除されればストリーム終了）を受け付ける。範囲外の引数はどちらも `INVALID_VALUE` とする。
+  * どちらも同じ 7 つの配り方の門を通り、同じ配信情報（`receipt`・`_task_id`・`_gen`・`_seq`［`ON EVENT` と定期の `TASK`］・`_scheduled_at`［定期の `TASK`］・`role`・各種回数・`ack_wait`・利用者定義列・`_headers`・`_caused_by`・および貸出コミットの [`stamp`](transactions.ja.md#シャードを跨ぐ順序stamp-と-after_stamp)）を返す。
+  * `max_tasks` は上限であり、`Pull` も `Consume` も 1 回の貸出コミットの書き込み全体（初回貸出時の値の控えを含む）がトランザクション書き込み上限 `64 MiB` に収まる範囲（`Pull` では応答サイズ上限 `64 MiB` にも収まる範囲）で区切って貸し出し、見送った行の回数やクレジットは次の貸出コミットへ残す。`tenant` を指定しない `Pull` は `max_tasks` を要求クレジットとしてシャード間の公平配分に参加し、シャードの巡回開始位置を要求ごとにリセットしないことで偏りを防ぐ。通信断で応答が失われた貸出は `ack_wait` 経過後に再試行となり配信回数を `1` 消費する（応答の喪失が繰り返されると、ワーカーが一度も受け取らないまま試行上限に達して `'DEAD'` になりうる）。
+* **`Renew` と `_due_at` の限界：**
+  * `Renew(RenewRequest) returns (RenewResponse)` は `{ task, tenant, receipt, fence_token }` を `1`〜`1,000` 件まとめて受け付け、項目ごとの成否を返す。受け付けた時点からその貸出の `ack_wait` だけリーダーのメモリ上の期限を延ばし、**WAL には書き込まない**（リーダー交代時は単調経過時間の規則 3 により貸出時の `ack_wait` を最初から数え直すため、メモリ上の延長が消えても元の `ack_wait` より早く切れることはない）。
+  * **`_due_at` の限界：** `Renew` は WAL と KV を書き換えないため、`SELECT` で見える貸出中の `_due_at` は貸出開始時点で決めた時刻のまま動かず、`_due_at < NOW()` は期限切れを意味しない。貸出が切れたかどうかは `_delivery_state` で判定する。
+
+## `FENCE TENANT`・`PURGE TENANT`・復元と引き継ぎ
+
+### `FENCE TENANT` と `PURGE TENANT`
+
+* **減らない遮断番号 `fence_epoch`：** DB はテナントごとに単調増加する番号 `fence_epoch` を、現在遮断中の一覧（[`system.tenant_fences`](system-views.ja.md#systemtenant_fences)）とは独立した小さな永続記録として保持する。新しい遮断のたびに `1` 増やすだけ（同一 `fence_token` の再送では増えない）なので、貸出中の件数によらず $O(1)$ で確定し、`UNFENCE TENANT` や `PURGE TENANT` の後も消さずに残す。
+* **`TASK` に対する遮断の振る舞い（無効化と元の期限までの待機）：** `TASK` に対して `FENCE TENANT` が行うことは、古い `fence_epoch` の `receipt` を無効にすること（`ACK`・`guards`・`Renew` を拒否）と、その貸出を**元の期限までの期限待ち**にすることの 2 つであり、仕事の向き（本処理か補償か）は変えない。
+  * **元の期限が過ぎるまで次の貸出を始めない：** `receipt` を無効にしても古いワーカーが外部で期限まで動いている可能性があるため、元の期限が過ぎるまでその行の次の貸出（本処理も補償も）を始めない。
+  * 期限待ちの間もその行は**貸出中と同一**に扱う（`_delivery_state` は `'RUNNING'` または `'COMPENSATING'` のまま、新規依頼は次として待ち、本処理への `CANCEL TASK` は `'CANCELLING'` にし、`DISMISS TASK` は `INVALID_STATE` で拒否し、`ORDERING KEY` も解放しない）。
+  * 元の期限（同一リーダー中は最後の `Renew` 期限、リーダー交代・再起動時は貸出時の `ack_wait` の再計測、`PAUSE BACKGROUND` 中は停止）が過ぎたら通常の期限切れ規則に従って遷移し、このとき配信または補償の回数を **`1` だけ戻す**（同一貸出が複数回遮断されても戻すのは 1 回限り）。
+* **遮断して空にしてから `PURGE TENANT` で消す手順：**
+  1. `FENCE TENANT` で通常の読み書き、新規貸出、`ON EVENT` の写し、定期発火を止める。
+  2. 残っている仕事を `TASK` ごとに片付ける。(a) 最後まで処理する場合は有効な `fence_token` を付けた保守の `Pull` / `Consume` で処理する（`ON EVENT` の `TASK` では保守受信中だけその区画の写しも進む）。(b) 引き継いで閉じる場合は残すべき義務を業務 `TABLE` から別区画へ引き継いだうえで `DISMISS TASK` で閉じ、不要なイベントは `TRUNCATE EVENT` で消す。
+  3. `PURGE TENANT` で消す。`FORCE` なしでは未完了の `TASK`・未写しの `EVENT` が残っていれば `TENANT_NOT_DRAINED` で拒否し、`TASK` と `EVENT` に関する `pendingCategory` は **`'active'`（`'PENDING'`・`'CANCELLING'`・`'FAILED'`）→ `'dead'`（`'DEAD'`）→ `'unexpanded'`（`ON EVENT` でまだ写していないイベント）** の固定順で検査する（[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)）。`PURGE TENANT FORCE` は検査を行わず、`TASK` の行・控え・写し位置・発火カーソルおよび `EVENT` を一括消去する（`fence_epoch` は保持する）。
+  4. `UNFENCE TENANT` で遮断を解く（3 と同じトランザクションに並べられる）。
+
+### 復元、複製、引き継ぎ
+
+* [`osmia restore`](operations.ja.md#バックアップと復元) は既定で背景処理を静止した状態（`background_paused = TRUE`）のデータディレクトリを作成し（`osmia clone` と同じ）、状態確認後に `RESUME BACKGROUND` で再開する。[`osmia takeover`](operations.ja.md#引き継ぎ) は既定では静止起動にしない。
+* `osmia restore`・`osmia clone`・`osmia takeover` のいずれでも DB の歴史が切り替わるため、前の歴史の [`stamp`](transactions.ja.md#シャードを跨ぐ順序stamp-と-after_stamp) と **`TASK` の `receipt` はすべて無効になる**。切り口時点で貸出中だった `TASK` の行は、上の遮断時と同じ期限待ちとして扱い（起動時から貸出時の `ack_wait` を数え直し、配信・補償の回数を 1 回だけ `1` 戻す）、定期発火は再開コミットより後の予定から出す。切り口より後に外部システムで完了していた仕事は再実行されうる。

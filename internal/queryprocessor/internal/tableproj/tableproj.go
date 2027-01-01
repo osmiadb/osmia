@@ -59,6 +59,8 @@ var (
 
 // ReadError is the sealed set of catalog decode and structural consistency
 // failures returned by Projection.
+//
+//sumtype:decl
 type ReadError interface {
 	error
 	// Msg names the record with typed identifiers only.

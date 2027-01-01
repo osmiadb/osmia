@@ -6,6 +6,8 @@ import (
 )
 
 // EnqueueResult is the sealed outcome of Enqueue.
+//
+//sumtype:decl
 type EnqueueResult interface {
 	enqueueResult()
 }

@@ -21,6 +21,8 @@ type selectScanRequest struct {
 }
 
 // accessPath is the sealed choice of access path for a base-table Scan.
+//
+//sumtype:decl
 type accessPath interface {
 	accessPath()
 	accept(v accessPathVisitor)

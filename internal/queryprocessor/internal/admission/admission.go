@@ -31,6 +31,8 @@ import (
 // ReplayAuthOutcome is the sealed outcome of verifying a caller against a
 // valid recorded idempotency entry. I/O, snapshot, and internal errors are
 // returned separately as error.
+//
+//sumtype:decl
 type ReplayAuthOutcome interface {
 	replayAuthOutcome()
 	accept(replayAuthVisitor)
@@ -97,6 +99,8 @@ func ErrRecordedReplayDenied() error {
 
 // KeyLookup is the sealed outcome of peeking an idempotency key without
 // recording an OCC read.
+//
+//sumtype:decl
 type KeyLookup interface{ keyLookup() }
 
 // NoRecord indicates no valid or expired record exists (including keyless
@@ -180,6 +184,8 @@ const (
 )
 
 // Decision is the sealed output of Decide, BeforeFenceStep, and Finish.
+//
+//sumtype:decl
 type Decision interface{ decision() }
 
 // NeedProbe instructs the caller to proceed to the next admission stage.

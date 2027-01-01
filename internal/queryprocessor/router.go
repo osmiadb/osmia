@@ -64,6 +64,8 @@ type ShardRouter interface {
 
 // StopBarrierTarget names the chunk executions that a job stop barrier stops.
 // It is StopOneJob, StopTenantJobs, or StopAllJobs.
+//
+//sumtype:decl
 type StopBarrierTarget interface{ stopBarrierTarget() }
 
 // StopOneJob stops the active chunks of JobID that run with a StopSeq below

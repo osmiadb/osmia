@@ -248,6 +248,8 @@ func (m *bitmapPredicateMatcher[R]) link(p LinkPred)                 { m.out = m
 
 // KeyMatch is a sealed sum interface describing the 3-valued result shape of
 // a primary-key or UNIQUE-constraint range predicate.
+//
+//sumtype:decl
 type KeyMatch interface {
 	keyMatch()
 	acceptKeyMatch(v keyMatchVisitor)

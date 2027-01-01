@@ -50,6 +50,8 @@ type deltaItem struct {
 // chunkState is the sealed lifecycle of a shard's single active flush chunk.
 // Moving swapped -> chunkBuilding -> chunkInFlight happens atomically under
 // s.mu so readers never observe a gap while a chunk is being prepared.
+//
+//sumtype:decl
 type chunkState interface{ chunkState() }
 
 type chunkIdle struct{}

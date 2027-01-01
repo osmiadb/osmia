@@ -29,6 +29,8 @@ import (
 
 // applyGate selects how shardApplier.apply interacts with the node's WAL and
 // memory gate for one entry.
+//
+//sumtype:decl
 type applyGate interface {
 	isApplyGate()
 }

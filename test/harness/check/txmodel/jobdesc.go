@@ -125,6 +125,8 @@ func splitPeerDescriptors(primary *catalog.Table, peers []catalog.Descriptor) (
 			streams[d.ID] = d
 		case *catalog.Queue:
 			queues[d.ID] = d
+		case *catalog.Namespace, *catalog.NominalType, *catalog.Consumer, *catalog.Schedule:
+			return nil, nil, nil, fmt.Errorf("unexpected online DDL peer descriptor %T", p)
 		default:
 			return nil, nil, nil, fmt.Errorf("unexpected online DDL peer descriptor %T", p)
 		}
@@ -207,6 +209,8 @@ func expectedRegisterTypes(m *Model, newTbl *catalog.Table, jid ids.JobID, table
 			cp := orig.Clone()
 			cp.AddUser(catalog.TypeUser{UserKind: catalog.KindTable, Table: newTbl.ID, Column: op.ColumnID, TableName: tableFull})
 			want[tid] = cp
+		case catalog.PendingAddIndex, catalog.PendingAddUnique, catalog.PendingAddCheck,
+			catalog.PendingAddLink, catalog.PendingSetNotNull, catalog.PendingRebuildKey:
 		}
 	}
 	return want, nil
@@ -248,6 +252,8 @@ func expectedAbortTypes(m *Model, oldTbl *catalog.Table, jid ids.JobID) (map[ids
 					return nil, err
 				}
 			}
+		case catalog.PendingAddIndex, catalog.PendingAddUnique, catalog.PendingAddCheck,
+			catalog.PendingAddLink, catalog.PendingSetNotNull, catalog.PendingRebuildKey:
 		}
 	}
 	return want, nil

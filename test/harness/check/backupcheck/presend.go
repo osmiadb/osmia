@@ -185,6 +185,7 @@ func (c *preSendCatalog) putKV(key, val []byte) error {
 			c.streamByID[id] = d
 		case *catalog.Schedule:
 			c.scheduleByID[id] = d
+		case *catalog.Namespace, *catalog.NominalType, *catalog.Queue, *catalog.Consumer:
 		}
 		for _, name := range slices.Sorted(maps.Keys(c.names)) {
 			target := c.names[name]

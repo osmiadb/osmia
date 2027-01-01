@@ -22,6 +22,8 @@ func requireUnboundForGlobal(lp auth.LivePrincipal, hasTenant bool) error {
 
 // StreamBinding is the sealed binding passed to Service.Subscribe. Its zero
 // value fails closed with INTERNAL.
+//
+//sumtype:decl
 type StreamBinding interface {
 	streamBinding()
 }

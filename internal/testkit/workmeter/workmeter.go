@@ -18,6 +18,8 @@ type Sizes struct {
 
 // Bound is a sealed scaling constraint between the work measured at Sizes.Small
 // and Sizes.Large.
+//
+//sumtype:decl
 type Bound interface {
 	workBound()
 }

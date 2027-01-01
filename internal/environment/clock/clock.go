@@ -313,6 +313,8 @@ var maxTime = time.Date(9999, time.December, 31, 23, 59, 59, 999_999_999, time.U
 
 // AdvanceError is the sealed error returned by Virtual.Advance when it refuses
 // to move the clock.
+//
+//sumtype:decl
 type AdvanceError interface {
 	error
 	Msg() dberr.Msg

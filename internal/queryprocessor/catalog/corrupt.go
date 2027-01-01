@@ -8,6 +8,8 @@ import (
 
 // CorruptFailure is the sealed set of structural catalog corruption details
 // carried by CorruptObjectError.
+//
+//sumtype:decl
 type CorruptFailure interface {
 	corruptFailure()
 	msg() dberr.Msg

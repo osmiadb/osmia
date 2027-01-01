@@ -84,6 +84,8 @@ func buildBitmapPageBoundary(pp *plan.PagePlan, tok decodedPageToken) *access.Bi
 }
 
 // pageScanOutcome is the sealed result of preparing a key-ordered table page scan.
+//
+//sumtype:decl
 type pageScanOutcome interface {
 	pageScanOutcome()
 }

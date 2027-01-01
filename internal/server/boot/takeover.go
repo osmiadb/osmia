@@ -36,6 +36,8 @@ const (
 
 // TakeoverParent is the sealed parent of the new history: TakeoverParentCut or
 // TakeoverNoParent.
+//
+//sumtype:decl
 type TakeoverParent interface {
 	isTakeoverParent()
 }
@@ -80,6 +82,8 @@ const (
 )
 
 // TakeoverRunState is the sealed record takeover state observed during a run.
+//
+//sumtype:decl
 type TakeoverRunState interface {
 	isTakeoverRunState()
 }

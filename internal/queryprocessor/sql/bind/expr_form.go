@@ -141,6 +141,8 @@ func MatchHasKind[R any](k HasKind, c HasKindCases[R]) R {
 
 // ExprForm is the sealed set of mutually exclusive expression shapes that the
 // binder exposes to the planner and executor.
+//
+//sumtype:decl
 type ExprForm interface {
 	exprForm()
 	accept(v exprFormVisitor)

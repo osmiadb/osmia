@@ -240,6 +240,8 @@ func (op *opInsertDLQ) acceptEvent(v eventOpVisitor) { v.insertDLQ(op) }
 
 // DrainOp is a read-only value projection of an uncommitted event operation
 // used to check whether a tenant is drained before PURGE TENANT.
+//
+//sumtype:decl
 type DrainOp interface {
 	drainOp()
 	acceptDrain(v drainOpVisitor)
@@ -1150,6 +1152,7 @@ func objects(view State, c catalog.Reader) (catalogObjects, error) {
 			o.queues = append(o.queues, d)
 		case *catalog.Consumer:
 			o.consumers = append(o.consumers, d)
+		case *catalog.Namespace, *catalog.NominalType, *catalog.Schedule:
 		}
 	}
 	return o, nil

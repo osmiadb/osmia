@@ -196,6 +196,8 @@ type JobRole struct {
 }
 
 // JobOrigin is the sealed set of ownership origins stored on a JobOwner.
+//
+//sumtype:decl
 type JobOrigin interface {
 	jobOrigin()
 	Kind() JobOwnerKind
@@ -223,6 +225,8 @@ func (OriginMigration) Kind() JobOwnerKind { return JobOwnerMigration }
 
 // JobCredential is the sealed set of caller credential identities stored on a
 // JobOwner.
+//
+//sumtype:decl
 type JobCredential interface {
 	jobCredential()
 }
@@ -277,6 +281,8 @@ type JobFailure struct {
 
 // JobStatus is the sealed set of lifecycle states and their associated fields
 // carried by a JobRecord.
+//
+//sumtype:decl
 type JobStatus interface {
 	jobStatus()
 	State() JobState
@@ -339,6 +345,8 @@ func (StatusKilled) jobStatus() {}
 func (StatusKilled) State() JobState { return JobStateKilled }
 
 // JobSpec is the sealed set of job specifications carried by a JobRecord.
+//
+//sumtype:decl
 type JobSpec interface {
 	jobSpec()
 	Kind() JobKind
@@ -489,8 +497,8 @@ func EncodeJobRecord(rec JobRecord) ([]byte, error) {
 			return nil, fmt.Errorf("encode job record: %w", err)
 		}
 		msg.Spec = &internalv1.JobRecord_DmlSpec{DmlSpec: pbDML}
-	default:
-		return nil, fmt.Errorf("encode job record: unsupported spec %T", rec.Spec)
+	case nil:
+		return nil, errors.New("encode job record: spec is nil")
 	}
 
 	b, err := (proto.MarshalOptions{Deterministic: true}).Marshal(msg)

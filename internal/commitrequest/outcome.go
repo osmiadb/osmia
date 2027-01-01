@@ -7,6 +7,8 @@ import (
 
 // CommitOutcome reports whether the requested write entry committed, has an
 // unknown fate after entering the commit call, or never commits.
+//
+//sumtype:decl
 type CommitOutcome interface {
 	commitOutcome()
 }

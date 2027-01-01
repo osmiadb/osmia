@@ -56,6 +56,8 @@ func (e *Engine) HoldCopy() (*manifest.Copy, error) {
 var ErrHoldCanceled = errors.New("the flush hold was canceled")
 
 // HoldAttempt is the sealed result of ArmHoldAtFlush.
+//
+//sumtype:decl
 type HoldAttempt interface {
 	isHoldAttempt()
 }
@@ -130,6 +132,8 @@ func (h *FlushHold) Cancel() error {
 
 // engineHoldState is the sealed lifecycle state of a holdWaiter under
 // versionState.mu.
+//
+//sumtype:decl
 type engineHoldState interface {
 	isWaiterState()
 }

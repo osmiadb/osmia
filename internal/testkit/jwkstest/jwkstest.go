@@ -40,6 +40,8 @@ import (
 )
 
 // Fault describes the response behavior of a Server for incoming requests.
+//
+//sumtype:decl
 type Fault interface {
 	sealedFault()
 	serve(w http.ResponseWriter, r *http.Request, s *Server)

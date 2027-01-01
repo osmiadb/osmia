@@ -128,6 +128,7 @@ type ValueOrEnv struct {
 	impl valueOrEnvKind
 }
 
+//sumtype:decl
 type valueOrEnvKind interface {
 	acceptValueOrEnv(valueOrEnvVisitor)
 }

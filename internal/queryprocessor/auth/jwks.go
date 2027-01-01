@@ -22,6 +22,7 @@ type KeyLookupResult struct {
 	impl keyLookupKind
 }
 
+//sumtype:decl
 type keyLookupKind interface {
 	acceptKeyLookup(keyLookupVisitor)
 }

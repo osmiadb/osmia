@@ -36,6 +36,8 @@ const (
 )
 
 // jobListScope is the sealed set of scoping modes accepted by osmia jobs.
+//
+//sumtype:decl
 type jobListScope interface {
 	isJobListScope()
 	queryRequest(sql string, params map[string]*osmiav1.Value, tag string) *osmiav1.QueryRequest
@@ -43,6 +45,8 @@ type jobListScope interface {
 
 // jobWaitScope restricts osmia jobs wait to single-tenant or non-tenant scope;
 // cross-tenant queries are excluded at compile time.
+//
+//sumtype:decl
 type jobWaitScope interface {
 	jobListScope
 	isJobWaitScope()

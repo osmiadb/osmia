@@ -93,6 +93,7 @@ func (r nodeWatchRegistry) RecordEvent(shardID ids.ShardID, outcome queryprocess
 		r.n.watches.RecordEvent(shardID, watchreg.OutcomeHistoryOverflow{})
 	case queryprocessor.WatchOutcomeSnapshotRestored:
 		r.n.watches.RecordEvent(shardID, watchreg.OutcomeSnapshotRestored{})
+	case queryprocessor.WatchOutcomeFenced, queryprocessor.WatchOutcomeKilled, queryprocessor.WatchOutcomeClosed:
 	}
 }
 

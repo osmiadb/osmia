@@ -111,6 +111,8 @@ type PendingDDLHeader struct {
 // PendingDDL is the closed set of in-progress staged ALTER TABLE operations
 // attached to a Table descriptor. MatchPendingDDL dispatches exhaustively over
 // all 9 variants.
+//
+//sumtype:decl
 type PendingDDL interface {
 	DDLHeader() PendingDDLHeader
 	withHeader(PendingDDLHeader) PendingDDL
@@ -282,6 +284,8 @@ type PendingBackfillColumn struct {
 
 // RebuildKeyTarget is the closed set of targets for PendingRebuildKey and
 // StartRebuildKey.
+//
+//sumtype:decl
 type RebuildKeyTarget interface {
 	acceptRebuildKeyTarget(rebuildKeyTargetVisitor)
 }

@@ -20,6 +20,7 @@ const (
 	backoffMax  = time.Minute
 )
 
+//sumtype:decl
 type backoffKey interface{ backoffKey() }
 
 type listKind uint8

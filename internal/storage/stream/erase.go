@@ -90,6 +90,8 @@ func (e *stampEmitter) drain() {
 // TimelineMode configures whether a Store tracks range-delete erasure uptime
 // timestamps, rotates tail segments at TailRotateAge, and rewrites mixed
 // segments at EraseRewriteAge.
+//
+//sumtype:decl
 type TimelineMode interface {
 	isTimelineMode()
 }

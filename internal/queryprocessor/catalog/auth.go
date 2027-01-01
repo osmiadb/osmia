@@ -303,6 +303,7 @@ type GrantTarget struct {
 	impl grantTargetImpl
 }
 
+//sumtype:decl
 type grantTargetImpl interface {
 	acceptGrantTarget(grantTargetVisitor)
 }
@@ -548,6 +549,8 @@ func (g GrantRecord) validate() error {
 
 // TokenExpiry is the sealed set of updates ALTER TOKEN may apply to
 // expires_at.
+//
+//sumtype:decl
 type TokenExpiry interface {
 	tokenExpiry()
 }

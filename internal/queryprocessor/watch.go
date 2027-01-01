@@ -294,6 +294,8 @@ func resolveWatchTargetShard(p *Processor, tn tenant.Key) (*Processor, ids.Shard
 
 // watchPhase1Outcome is the sealed outcome of one completed Phase 1 snapshot
 // evaluation.
+//
+//sumtype:decl
 type watchPhase1Outcome interface {
 	watchPhase1Step
 	watchPhase1Outcome()
@@ -301,6 +303,8 @@ type watchPhase1Outcome interface {
 
 // watchPhase1Step is the sealed result of a single finishWatchPhase1On call,
 // including watchPhase1Reopen which runWatchPhase1 handles internally.
+//
+//sumtype:decl
 type watchPhase1Step interface {
 	watchPhase1Step()
 }

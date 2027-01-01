@@ -406,6 +406,7 @@ func TestCheckStateDetectsNominalTypeAndSharedSchemaViolations(t *testing.T) {
 			if len(d.PrimaryKey.Columns) == 2 && d.HasTenant() {
 				cpTableKey, cpTableID, cpColID = k, id, d.Columns[0].ID
 			}
+		case *catalog.Namespace, *catalog.Stream, *catalog.Queue, *catalog.Consumer, *catalog.Schedule:
 		}
 	}
 	if nomTypeKey == "" || cpTableKey == "" || origNT == nil {

@@ -183,6 +183,8 @@ type PendingRotation struct {
 func (r PendingRotation) Wait() error { return <-r.done }
 
 // CutStep is the sealed result of RequestCut.
+//
+//sumtype:decl
 type CutStep interface {
 	cutStep()
 }
@@ -209,6 +211,8 @@ type CutPending struct{ Rotation PendingRotation }
 func (CutPending) cutStep() {}
 
 // CheckpointStep is the sealed result of AdvanceCheckpoint.
+//
+//sumtype:decl
 type CheckpointStep interface {
 	checkpointStep()
 }
@@ -240,6 +244,8 @@ type CheckpointAdvanced struct{}
 func (CheckpointAdvanced) checkpointStep() {}
 
 // WaitResult is the sealed result of CheckWaitCommitted.
+//
+//sumtype:decl
 type WaitResult interface {
 	waitResult()
 }
@@ -270,6 +276,8 @@ type WaitFailed struct{ Err error }
 func (WaitFailed) waitResult() {}
 
 // RunDecision is the sealed result of CheckRunPosition.
+//
+//sumtype:decl
 type RunDecision interface {
 	runDecision()
 }
@@ -305,6 +313,8 @@ type RunFailed struct{ Err error }
 func (RunFailed) runDecision() {}
 
 // WriteStep is the sealed next action returned by NextWrite to the writer loop.
+//
+//sumtype:decl
 type WriteStep interface {
 	writeStep()
 }

@@ -47,6 +47,7 @@ type PrivilegeEntry struct {
 	target privTarget
 }
 
+//sumtype:decl
 type privTarget interface {
 	acceptPrivTarget(privTargetVisitor)
 }

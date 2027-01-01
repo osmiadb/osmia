@@ -55,6 +55,8 @@ func (ConsumerGrantTarget) grantTarget()   {}
 func (ScheduleGrantTarget) grantTarget()   {}
 
 // GrantSpec is the sealed clause shared by GRANT and REVOKE.
+//
+//sumtype:decl
 type GrantSpec interface {
 	grantSpec()
 }

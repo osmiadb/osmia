@@ -14,6 +14,7 @@ var (
 	directiveRoots       = []string{"cmd", "internal", "tools", "test"}
 	bannedDirectiveNames = []string{
 		"exhaustive:ignore",
+		"sumtype:ignore",
 		"nolint",
 		"archcheck",
 	}

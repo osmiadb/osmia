@@ -366,6 +366,7 @@ func TestTenantStatsOverflow5000(t *testing.T) {
 			otherCount += r.Value.QueryCount
 		case keyspace.TenantStatsTenantRow:
 			individual++
+		case keyspace.TenantStatsTenantlessRow:
 		}
 	}
 	if individual != MaxTenantsPerPeriod || otherCount != 5 {
@@ -835,6 +836,7 @@ func TestTenantStatsPersistedCapRestartAndChunkLimit(t *testing.T) {
 			}
 		case keyspace.TenantStatsOtherRow:
 			otherCount += r.Value.QueryCount
+		case keyspace.TenantStatsTenantlessRow:
 		}
 	}
 	if otherCount != 1 {

@@ -23,6 +23,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 )
 
+//sumtype:decl
 type admitEntry interface{ admitEntry() }
 
 //exhaustruct:enforce

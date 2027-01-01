@@ -145,6 +145,8 @@ type connection struct {
 
 // requestState is the sealed state of one tracked HTTP request. Reads and
 // transitions of request.state happen under Conns.mu.
+//
+//sumtype:decl
 type requestState interface {
 	isRequestState()
 }
@@ -163,6 +165,8 @@ func (doneState) isRequestState() {}
 
 // streamKind is the sealed kind of a Stream, implemented only by *txState,
 // *consumeState, *cloneState, and *watchState.
+//
+//sumtype:decl
 type streamKind interface {
 	isStreamKind()
 	stopErr(consumesDone, clonesDone, watchesDone bool) error

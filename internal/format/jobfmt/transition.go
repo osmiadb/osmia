@@ -20,6 +20,8 @@ const defaultFailureMessage = "job failed"
 
 // JobEvent is the sealed set of structured event descriptors emitted when a
 // job transition commits.
+//
+//sumtype:decl
 type JobEvent interface {
 	jobEvent()
 }
@@ -53,6 +55,8 @@ func (EventFailed) jobEvent() {}
 // ReservationEffect is the sealed set of cross-tenant DML slot reservation
 // mutations that the caller must apply. It can be non-empty even when
 // Effects.WriteRecord is false (for example, StopCrossTenantDML on FAILED).
+//
+//sumtype:decl
 type ReservationEffect interface {
 	reservationEffect()
 }
@@ -81,6 +85,8 @@ func (ClearReservation) reservationEffect() {}
 
 // CommitTimeFill is the sealed set of timestamp placeholders that
 // FillCommitTime replaces with the committed timestamp.
+//
+//sumtype:decl
 type CommitTimeFill interface {
 	commitTimeFill()
 }
@@ -107,6 +113,8 @@ type FillFinishedAt struct{}
 func (FillFinishedAt) commitTimeFill() {}
 
 // Command is the sealed set of state transitions applied by Next.
+//
+//sumtype:decl
 type Command interface {
 	jobCommand()
 }
@@ -775,7 +783,7 @@ func applyFailDML(rec JobRecord, cmd FailDML) (JobRecord, Effects, error) {
 	case DMLSingleTenant, DMLGlobal:
 	case DMLCrossTenant:
 		return JobRecord{}, Effects{}, errors.New("FailDML does not apply to cross-tenant DML jobs")
-	default:
+	case nil:
 		return JobRecord{}, Effects{}, fmt.Errorf("unsupported DML job scope %T", dml.Scope)
 	}
 	switch rec.Status.(type) {
@@ -902,7 +910,7 @@ func applyRestorePause(rec JobRecord) (JobRecord, Effects, error) {
 		if rerr != nil {
 			return JobRecord{}, Effects{}, fmt.Errorf("job %s: %w", rec.ID, rerr)
 		}
-	default:
+	case nil:
 		return JobRecord{}, Effects{}, fmt.Errorf("job %s: unsupported job spec %T", rec.ID, rec.Spec)
 	}
 	return finishWrite(out, Effects{
@@ -993,9 +1001,9 @@ func dmlReservationEffect(scope DMLScope, paused bool, stopSeq uint64) (Reservat
 		return SetReservation{Paused: paused, StopSeq: stopSeq}, nil
 	case DMLSingleTenant, DMLGlobal:
 		return NoReservationEffect{}, nil
-	default:
-		return nil, fmt.Errorf("unsupported DML job scope %T", scope)
+	case nil:
 	}
+	return nil, fmt.Errorf("unsupported DML job scope %T", scope)
 }
 
 func terminalDMLEffects(spec JobSpec) (ReservationEffect, bool, error) {
@@ -1008,12 +1016,12 @@ func terminalDMLEffects(spec JobSpec) (ReservationEffect, bool, error) {
 			return ClearReservation{}, false, nil
 		case DMLSingleTenant, DMLGlobal:
 			return NoReservationEffect{}, true, nil
-		default:
+		case nil:
 			return nil, false, fmt.Errorf("unsupported DML job scope %T", sp.Scope)
 		}
-	default:
-		return nil, false, fmt.Errorf("unsupported job spec %T", spec)
+	case nil:
 	}
+	return nil, false, fmt.Errorf("unsupported job spec %T", spec)
 }
 
 func requireDDL(spec JobSpec) error {

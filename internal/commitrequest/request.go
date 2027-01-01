@@ -959,6 +959,8 @@ type CounterTake struct {
 }
 
 // CounterTakeOutcome is the sealed outcome of TakeNumbersIfMatch.
+//
+//sumtype:decl
 type CounterTakeOutcome interface {
 	counterTakeOutcome()
 }

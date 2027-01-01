@@ -169,6 +169,8 @@ func enforceMinWatermark(ctx context.Context, p *Processor, targetID ids.ShardID
 
 // historyRelation is the sealed outcome of comparing a token's
 // DatabaseHistory against the current server's DatabaseHistory.
+//
+//sumtype:decl
 type historyRelation interface{ historyRelation() }
 
 type historySame struct{}

@@ -27,6 +27,8 @@ import (
 )
 
 // PendingDDLTarget is the sealed set of Data Shard backfill targets.
+//
+//sumtype:decl
 type PendingDDLTarget interface {
 	pendingDDLTarget()
 }
@@ -522,6 +524,9 @@ func (c *JobCoordinator) CheckDDLJobPrivilege(ctx context.Context, jobID ids.Job
 								return false, nil
 							}
 						}
+					case catalog.PendingAddIndex, catalog.PendingAddUnique, catalog.PendingAddCheck,
+						catalog.PendingSetNotNull, catalog.PendingSetColumnTenantType, catalog.PendingBackfillColumn,
+						catalog.PendingRebuildKey:
 					}
 				}
 			}

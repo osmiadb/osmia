@@ -130,6 +130,7 @@ type semiScope struct {
 // without mutating any statement state or capturing a binder.
 type semiMaker func() (semiDraft, bool)
 
+//sumtype:decl
 type semiDraft interface {
 	semiDraft()
 	accept(v semiDraftVisitor)

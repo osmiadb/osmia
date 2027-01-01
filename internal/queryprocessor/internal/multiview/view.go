@@ -61,6 +61,8 @@ type Router interface {
 
 // QueryScope selects which shard groups a scatter query reads. Only
 // TenantScope, GlobalScope, and CrossScope construct valid values.
+//
+//sumtype:decl
 type QueryScope interface {
 	sealedQueryScope()
 	isCross() bool

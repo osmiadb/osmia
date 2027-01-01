@@ -28,6 +28,8 @@ func (*DDLJobPlan) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLin
 
 // DDLJobOp is the sealed set of bound online ALTER TABLE operations supported
 // by StartJob.
+//
+//sumtype:decl
 type DDLJobOp interface {
 	ddlJobOp()
 }

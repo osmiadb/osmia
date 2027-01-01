@@ -244,6 +244,8 @@ func (p *Processor) Control(ctx context.Context, sql string, params ParamMap, ca
 
 // ControlAction is the sealed set of operational control statements executed
 // by Control.
+//
+//sumtype:decl
 type ControlAction interface{ controlAction() }
 
 type controlPauseOutbox struct{}
@@ -661,6 +663,9 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, class bind
 			}
 			return s
 		}
+	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Stream:
+		kind := controlObjectKind(t.object)
+		return ControlResult{}, nil, 0, abort(tx, fmt.Errorf("the name of the %s %d names no definition of a %s", kind, d.Object().ID, kind))
 	}
 	shards := []ids.ShardID{shardmap.GlobalID}
 	if tenanted {
@@ -827,12 +832,17 @@ func controlTarget(get catalog.Get, t pauseTarget) (catalog.Descriptor, dberr.Id
 	if err != nil {
 		return nil, dberr.Ident{}, err
 	}
+	if !found {
+		return nil, dberr.Ident{}, fmt.Errorf("the name of the %s %d names no definition of a %s", kind, target.ID, kind)
+	}
 	switch d.(type) {
 	case *catalog.Consumer, *catalog.Queue, *catalog.Schedule:
+	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Stream:
+		return nil, dberr.Ident{}, fmt.Errorf("the name of the %s %d names no definition of a %s", kind, target.ID, kind)
 	default:
 		return nil, dberr.Ident{}, fmt.Errorf("the name of the %s %d names no definition of a %s", kind, target.ID, kind)
 	}
-	if !found || d.Object().Kind != kind {
+	if d.Object().Kind != kind {
 		return nil, dberr.Ident{}, fmt.Errorf("the name of the %s %d names no definition of a %s", kind, target.ID, kind)
 	}
 	return d, full, nil

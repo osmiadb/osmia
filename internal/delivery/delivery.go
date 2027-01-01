@@ -375,6 +375,8 @@ func descriptorMaxDeliver(d catalog.Descriptor, kind catalog.ObjectKind) (uint64
 		return d.MaxDeliver, kind == catalog.KindQueue
 	case *catalog.Schedule:
 		return d.MaxDeliver, kind == catalog.KindSchedule
+	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Stream:
+		return 0, false
 	default:
 		return 0, false
 	}
@@ -898,6 +900,9 @@ func (s *Service) eventTarget(name string, notFound catalog.ObjectKind, kinds ..
 	if err != nil {
 		return eventTarget{}, err
 	}
+	if !found {
+		return eventTarget{}, fmt.Errorf("the name of the object %d names no definition of a consumer, a queue, a stream, or a schedule", target.ID)
+	}
 	out := eventTarget{kind: target.Kind, id: target.ID, stream: target.ID, schemaName: schema, objectName: object, qualified: qualified, version: v.CatalogVersion()}
 	switch d := d.(type) {
 	case *catalog.Consumer:
@@ -905,25 +910,20 @@ func (s *Service) eventTarget(name string, notFound catalog.ObjectKind, kinds ..
 		if err != nil {
 			return eventTarget{}, err
 		}
-		if s, isStream := st.(*catalog.Stream); ok && isStream && found {
+		if s, isStream := st.(*catalog.Stream); ok && isStream {
 			out.stream, out.schema, out.maxDeliver = d.Stream, &s.Schema, d.MaxDeliver
 			return out, nil
 		}
 	case *catalog.Queue:
-		if found {
-			out.schema, out.maxDeliver = &d.Schema, d.MaxDeliver
-			return out, nil
-		}
+		out.schema, out.maxDeliver = &d.Schema, d.MaxDeliver
+		return out, nil
 	case *catalog.Stream:
-		if found {
-			out.schema = &d.Schema
-			return out, nil
-		}
+		out.schema = &d.Schema
+		return out, nil
 	case *catalog.Schedule:
-		if found {
-			out.schema, out.maxDeliver = d.Events(), d.MaxDeliver
-			return out, nil
-		}
+		out.schema, out.maxDeliver = d.Events(), d.MaxDeliver
+		return out, nil
+	case *catalog.Namespace, *catalog.NominalType, *catalog.Table:
 	}
 	return eventTarget{}, fmt.Errorf("the name of the object %d names no definition of a consumer, a queue, a stream, or a schedule", target.ID)
 }

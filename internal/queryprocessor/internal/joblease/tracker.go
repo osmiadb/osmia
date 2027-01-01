@@ -1164,7 +1164,7 @@ func dmlSpecAndEpoch(spec jobfmt.JobSpec, tn keyspace.Tenant, isGlobal bool) (jo
 			return jobfmt.DMLJobSpec{}, 0, errors.New("global DML job has zero lease epoch")
 		}
 		return dml, sc.LeaseEpoch, nil
-	default:
-		return jobfmt.DMLJobSpec{}, 0, fmt.Errorf("unsupported active_dml_job scope %T", dml.Scope)
+	case jobfmt.DMLCrossTenant, nil:
 	}
+	return jobfmt.DMLJobSpec{}, 0, fmt.Errorf("unsupported active_dml_job scope %T", dml.Scope)
 }

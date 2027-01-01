@@ -845,6 +845,7 @@ func verifyCloneAgainstSourceAtCut(clonedDir, srcData string, plan workload.Back
 				tablesByID[id] = d
 			case *catalog.Stream:
 				streamsByID[id] = d
+			case *catalog.Namespace, *catalog.NominalType, *catalog.Queue, *catalog.Consumer, *catalog.Schedule:
 			}
 		}
 		return nil

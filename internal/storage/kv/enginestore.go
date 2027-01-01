@@ -706,6 +706,8 @@ func IsManifestName(name string) bool {
 }
 
 // HoldAttempt is the sealed result of EngineStore.FreezeHold.
+//
+//sumtype:decl
 type HoldAttempt interface {
 	isHoldAttempt()
 }

@@ -41,6 +41,8 @@ const (
 
 // DMLScope is the sealed set of partition ownership scopes carried by a
 // DMLJobSpec.
+//
+//sumtype:decl
 type DMLScope interface {
 	dmlScope()
 }
@@ -77,6 +79,8 @@ func (DMLCrossTenant) dmlScope() {}
 
 // DMLStatement is the sealed set of SQL statement shapes executed by a DML
 // job.
+//
+//sumtype:decl
 type DMLStatement interface {
 	dmlStatement()
 }
@@ -107,6 +111,8 @@ func (DMLInsertSelect) dmlStatement() {}
 
 // DMLRegistrationScope is the sealed set of fence-binding states recorded on
 // a DMLSingleTenant scope.
+//
+//sumtype:decl
 type DMLRegistrationScope interface {
 	dmlRegistrationScope()
 }
@@ -297,8 +303,6 @@ func dmlSpecToProto(sp DMLJobSpec) (*internalv1.DMLJobSpec, error) {
 		pbReg = internalv1.DMLRegistrationScope_DML_REGISTRATION_SCOPE_UNBOUND
 	case nil:
 		return nil, errors.New("DML job scope is nil")
-	default:
-		return nil, fmt.Errorf("unsupported DML job scope %T", sp.Scope)
 	}
 
 	return &internalv1.DMLJobSpec{

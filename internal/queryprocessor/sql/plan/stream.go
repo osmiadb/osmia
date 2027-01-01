@@ -384,6 +384,8 @@ type TruncateQueue struct{ bind.TruncateQueue }
 
 // EmitInput is the sealed input shape of an Emit: either literal VALUES tuples
 // or a query plan node.
+//
+//sumtype:decl
 type EmitInput interface {
 	acceptEmitInput(emitInputVisitor)
 }
@@ -437,6 +439,8 @@ type EmitName struct {
 
 // EmitVisibility is the sealed visibility schedule of a synchronous EMIT
 // statement.
+//
+//sumtype:decl
 type EmitVisibility interface {
 	acceptEmitVisibility(emitVisibilityVisitor)
 }
@@ -493,6 +497,8 @@ func (m *emitVisibilityMatcher[R]) after(a EmitAfter) { m.out = m.cases.After(a)
 
 // EmitMode is the sealed delivery mode of an Emit: synchronous EMIT INTO or
 // asynchronous EMIT ASYNC INTO.
+//
+//sumtype:decl
 type EmitMode interface {
 	acceptEmitMode(emitModeVisitor)
 }

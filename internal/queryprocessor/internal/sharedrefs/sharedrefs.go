@@ -110,6 +110,8 @@ type TenantRef struct {
 
 // ShardRole is the closed union of shard topology roles. Only SingleShard,
 // MetaShard, GlobalShard, and TenantShard construct valid values.
+//
+//sumtype:decl
 type ShardRole interface {
 	sealedShardRole()
 	isMultiShard() bool
@@ -556,6 +558,7 @@ func (r *refs) object(id catalog.ObjectID) (sharedObject, error) {
 			o.links = d.Schema.Links
 		case *catalog.Queue:
 			o.links = d.Schema.Links
+		case *catalog.Namespace, *catalog.NominalType, *catalog.Consumer, *catalog.Schedule:
 		}
 	}
 	r.objects[id] = o

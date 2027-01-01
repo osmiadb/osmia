@@ -80,6 +80,8 @@ const (
 // DiskSpaceRequest describes a simulated disk-space transition.
 // The types DiskSpaceAvail, DiskSpaceCap, and DiskSpaceClear are the only
 // implementations.
+//
+//sumtype:decl
 type DiskSpaceRequest interface {
 	isDiskSpaceRequest()
 }

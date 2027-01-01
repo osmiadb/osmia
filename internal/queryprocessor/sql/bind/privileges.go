@@ -478,6 +478,7 @@ func (b binder) recordStartJobCrossTenant(stmt syntax.Statement) error {
 	return dberr.Internal(fmt.Errorf("unexpected START JOB CROSS TENANT statement %T", stmt))
 }
 
+//sumtype:decl
 type ttlLinkTarget interface {
 	ttlLinkTarget()
 }

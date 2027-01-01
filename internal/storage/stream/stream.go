@@ -786,6 +786,8 @@ func (s *Store) Append(id logentry.StreamID, position logentry.StreamPos, events
 
 // appendTarget is the stream that an Append which passed checkAppend writes
 // to.
+//
+//sumtype:decl
 type appendTarget interface{ isAppendTarget() }
 
 // appendExisting is a stream that the Store has.

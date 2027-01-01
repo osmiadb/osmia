@@ -705,6 +705,8 @@ func ArithExpect(op syntax.BinaryOp, known types.Type, knownFirst bool) Expect {
 
 // ArithParamResult is the sealed outcome of inferring candidate operand types
 // for a parameter operand of a binary arithmetic operator.
+//
+//sumtype:decl
 type ArithParamResult interface {
 	arithParamResult()
 	accept(v arithParamResultVisitor)

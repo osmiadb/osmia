@@ -666,6 +666,9 @@ func (b binder) eventOwner(name *syntax.ObjectName, pos int) (*EventOwner, error
 	if err != nil {
 		return nil, err
 	}
+	if !found {
+		return nil, fmt.Errorf("the name of the object %d names no definition of a consumer, a queue, or a schedule with events", target.ID)
+	}
 	dl := catalog.DeadLetters{Kind: target.Kind, ID: target.ID, EventsObjectID: target.ID}
 	var events *catalog.EventSchema
 	eventsSchema, eventsObject := nsName, name.Name.Name
@@ -683,8 +686,9 @@ func (b binder) eventOwner(name *syntax.ObjectName, pos int) (*EventOwner, error
 		events = &d.Schema
 	case *catalog.Schedule:
 		events = d.Events()
+	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Stream:
 	}
-	if !found || events == nil {
+	if events == nil {
 		return nil, fmt.Errorf("the name of the object %d names no definition of a consumer, a queue, or a schedule with events", target.ID)
 	}
 	dl.Events = events

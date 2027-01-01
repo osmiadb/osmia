@@ -1230,14 +1230,14 @@ func TestCheckBannedDirectives(t *testing.T) {
 	rootDir := t.TempDir()
 	// Banned directives across line and block comments, including spaced and
 	// extra-slash nolint forms that golangci-lint honors.
-	write(t, rootDir, "cmd/a/main.go", "package a\n"+line+"exhaustive:ignore\nfunc f() {}\n")
+	write(t, rootDir, "cmd/a/main.go", "package a\n"+line+"exhaustive:ignore\n"+line+"sumtype:ignore\nfunc f() {}\n")
 	write(t, rootDir, "internal/b/b.go", "package b\nfunc f() { _ = 1 } "+line+"nolint:errcheck "+line+" reason\n")
 	write(t, rootDir, "internal/b/spaced.go", "package b\n"+line+" nolint\n"+line+" nolint:errorlint\n"+line+"  nolint:errcheck\n"+line+"/nolint:x\n"+line+"\tnolint:y\nfunc g() {}\n")
 	write(t, rootDir, "tools/c/c.go", "package c\n"+line+"archcheck:allow\nfunc f() {}\n")
-	write(t, rootDir, "test/d/d.go", "package d\n/*exhaustive:ignore*/\n/*nolint:staticcheck*/\n/*archcheck:skip*/\nfunc f() {}\n")
-	// Allowed: prose comments, string literals, and files under testdata/.
-	write(t, rootDir, "internal/ok/ok.go", "package ok\n"+line+" archcheck inspects imports.\n"+line+" we forbid "+line+"nolint and "+line+"exhaustive:ignore.\n"+line+" nolinting prose.\n/* nolint prose */\nvar s = \""+line+"nolint\"\nvar raw = `"+line+"exhaustive:ignore "+line+"archcheck`\n")
-	write(t, rootDir, "internal/ok/testdata/skip.go", "package skip\n"+line+"nolint:errcheck\n"+line+"exhaustive:ignore\n"+line+"archcheck\n")
+	write(t, rootDir, "test/d/d.go", "package d\n/*exhaustive:ignore*/\n/*sumtype:ignore*/\n/*nolint:staticcheck*/\n/*archcheck:skip*/\nfunc f() {}\n")
+	// Allowed: prose comments, sumtype declarations, string literals, and files under testdata/.
+	write(t, rootDir, "internal/ok/ok.go", "package ok\n"+line+"sumtype:decl\ntype S interface{}\n"+line+" archcheck inspects imports.\n"+line+" we forbid "+line+"nolint, "+line+"exhaustive:ignore, and "+line+"sumtype:ignore.\n"+line+" nolinting prose.\n/* nolint prose */\nvar s = \""+line+"nolint\"\nvar raw = `"+line+"exhaustive:ignore "+line+"sumtype:ignore "+line+"archcheck`\n")
+	write(t, rootDir, "internal/ok/testdata/skip.go", "package skip\n"+line+"nolint:errcheck\n"+line+"exhaustive:ignore\n"+line+"sumtype:ignore\n"+line+"archcheck\n")
 
 	got, err := checkBannedDirectives(rootDir, directiveRoots)
 	if err != nil {
@@ -1245,6 +1245,7 @@ func TestCheckBannedDirectives(t *testing.T) {
 	}
 	want := []string{
 		"cmd/a/main.go:2: forbidden directive " + line + "exhaustive:ignore",
+		"cmd/a/main.go:3: forbidden directive " + line + "sumtype:ignore",
 		"internal/b/b.go:2: forbidden directive " + line + "nolint",
 		"internal/b/spaced.go:2: forbidden directive " + line + "nolint",
 		"internal/b/spaced.go:3: forbidden directive " + line + "nolint",
@@ -1252,8 +1253,9 @@ func TestCheckBannedDirectives(t *testing.T) {
 		"internal/b/spaced.go:5: forbidden directive " + line + "nolint",
 		"internal/b/spaced.go:6: forbidden directive " + line + "nolint",
 		"test/d/d.go:2: forbidden directive /*exhaustive:ignore",
-		"test/d/d.go:3: forbidden directive /*nolint",
-		"test/d/d.go:4: forbidden directive /*archcheck",
+		"test/d/d.go:3: forbidden directive /*sumtype:ignore",
+		"test/d/d.go:4: forbidden directive /*nolint",
+		"test/d/d.go:5: forbidden directive /*archcheck",
 		"tools/c/c.go:2: forbidden directive " + line + "archcheck",
 	}
 	if !slices.Equal(got, want) {

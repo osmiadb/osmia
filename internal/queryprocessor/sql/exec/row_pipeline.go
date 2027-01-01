@@ -16,6 +16,8 @@ import (
 
 // rowInputSource is a sealed sum describing where a DML rowPipeline reads its
 // input rows: literal VALUES tuples or a planned query node.
+//
+//sumtype:decl
 type rowInputSource interface {
 	rowInputSource()
 }
@@ -33,6 +35,8 @@ func (queryRowSource) rowInputSource()  {}
 
 // rowErrorMode is a sealed sum selecting how a rowPipeline handles row-level
 // evaluation and apply failures.
+//
+//sumtype:decl
 type rowErrorMode interface {
 	rowErrorMode()
 }

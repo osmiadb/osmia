@@ -116,7 +116,25 @@ Meta Shard のカタログに定義されたテーブルごとに 1 行を返す
 
 * 列は、`schema_name`（`STRING`）、`object_type`（`STRING`：`'TABLE'`、`'STREAM'`、または `'QUEUE'`）、`object_name`（`STRING`）、`constraint_name`（`STRING`）、`constraint_type`（`STRING`：`'PRIMARY_KEY'`、`'UNIQUE'`、または `'CHECK'`）、`column_names`（`Array(STRING)`：`'PRIMARY_KEY'` と `'UNIQUE'` では構成列の定義順の配列、`'CHECK'` では空配列 `[]`）、`check_expr`（`Nullable(STRING)`：`'CHECK'` では条件式、`'PRIMARY_KEY'` と `'UNIQUE'` では `NULL`）、`key_encoding_version`（`Nullable(UINT64)`：`'PRIMARY_KEY'` と `'UNIQUE'` の[キーの符号化の版](architecture.ja.md#キーの符号化の版)、`'CHECK'` では `NULL`）である（旧 `table_name`・`definition` の廃止と `object_type`・`object_name`・`column_names`・`check_expr` の追加は、実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に反映する）。
 
-## Stream・Queue・Consumer・Schedule
+## EVENT・TASK・Stream・Queue・Consumer・Schedule
+
+### `system.events`
+
+Meta Shard のカタログに定義された [`EVENT`](events.ja.md) ごとに 1 行を返す（データシャードへの問い合わせを行わない静的な定義ビューである。稼働集計は [`system.event_stats`](#systemevent_stats) で返し、実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
+
+* 列は、`schema_name`（`STRING`）、`event_name`（`STRING`）、`scope`（`STRING`：`'TENANT'` または `'GLOBAL'`）、`tenant_type`（`Nullable(STRING)`、`<schema>.<type>`、グローバル `EVENT` では `NULL`）、`tenant_key_column`（`Nullable(STRING)`、グローバル `EVENT` では `NULL`）、`max_age`（`Nullable(INTERVAL)`）、`max_bytes`（`Nullable(UINT64)`）、`max_bytes_per_tenant`（`Nullable(UINT64)`）である。
+
+### `system.event_stats`
+
+[`EVENT`](events.ja.md) ごとの全体稼働集計を 1 行ずつ返す（クラスタ・全体稼働ビュー。実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
+
+* 列は、`schema_name`（`STRING`）、`event_name`（`STRING`）、`scope`（`STRING`：`'TENANT'` または `'GLOBAL'`）、`event_count`（`UINT64`）、`size_bytes`（`UINT64`）、`utilization_pct`（`Nullable(FLOAT64)`：`max_bytes` に対する使用率で、上限なしなら `NULL`）である。
+
+### `system.event_tenants`
+
+`TENANT KEY` を宣言した [`EVENT`](events.ja.md) とテナントの組ごとに 1 行を返す（テナント別パーティションビュー：モード ① の `tenant = (T, id)` 指定、またはモード ③ の `CROSS TENANT <query>` で読む。グローバル `EVENT` の全体集計は [`system.event_stats`](#systemevent_stats) で返すため `tenant IS NULL` の行は持たず、実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
+
+* 列は、`schema_name`（`STRING`）、`event_name`（`STRING`）、`tenant_type`（`STRING`、`<schema>.<type>`）、`tenant`（`STRING`）、`event_count`（`UINT64`）、`size_bytes`（`UINT64`）、`utilization_pct`（`Nullable(FLOAT64)`：`max_bytes_per_tenant` に対する使用率で、上限なしなら `NULL`）である。
 
 ### `system.streams`
 

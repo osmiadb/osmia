@@ -1,6 +1,6 @@
 # 型
 
-この文書は、テーブルの列、SQL の式、Stream の列のすべてに共通する型システムを定める。Protobuf と HTTP/JSON での表現は[型の Protobuf 表現](api.ja.md#型の-protobuf-表現)に、桁数や入れ子の深さなどの上限は[型の上限](limits.ja.md#型の上限)にある。
+この文書は、テーブルの列、SQL の式、Stream・Queue・[`EVENT`](events.ja.md)・`TASK` の列のすべてに共通する型システムを定める。Protobuf と HTTP/JSON での表現は[型の Protobuf 表現](api.ja.md#型の-protobuf-表現)に、桁数や入れ子の深さなどの上限は[型の上限](limits.ja.md#型の上限)にある。
 
 ## 型の一覧と能力
 
@@ -15,7 +15,7 @@
 
 * `Nullable` でないすべての型 `T`（`Array(T)`、`Map(K, V)`、`Struct(...)`、`JSON`、および[名目型](#名目型)を含む）は、`Nullable(T)` で包んで値がないこと（`NULL`）を表せる（実装する Milestone で [`defs/sqltypes.txtpb`](../../defs/sqltypes.txtpb) に反映する）。
 * `Nullable(Nullable(T))`、`Array(Nullable(T))`、`Map(K, Nullable(V))` は作れない。これらの型を書いた文は、エラー（`SQL_SYNTAX`）とする。DB が持たない型であり、文法にないためである（[エラー](api.ja.md#エラー)）。
-* **保存スキーマにおける非 `Nullable` コレクション不変条件：** テーブル、Stream、および Queue の列の型、ならびに列の型の内部に現れるすべての `Struct` のフィールドの型には、`Nullable(Array(T))` と `Nullable(Map(K, V))` を使えない（宣言または変更した文はエラー `INVALID_REQUEST` とする）。実在する行・イベント・`Struct` の上で要素が 0 個であることは、常に空の配列 `ARRAY[]` または空の `Map` `MAP[]` の 1 通りだけで表し、`NULL` と空コレクションの二重状態を保存データに持ち込まないためである（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)、[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。これに対し、式の評価結果・パラメータ・`CAST` では、親の `Struct` や[`LINK`](tables.ja.md#リンク)先の行・スカラーサブクエリの行・`Map` のキー自体が存在しないことと、存在したうえで要素が 0 個であることを混同しないよう、`Nullable(Array(T))` と `Nullable(Map(K, V))` をそのまま扱う（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。
+* **保存スキーマにおける非 `Nullable` コレクション不変条件：** テーブル、Stream、Queue、[`EVENT`](events.ja.md)、および `TASK` の列の型、ならびに列の型の内部に現れるすべての `Struct` のフィールドの型には、`Nullable(Array(T))` と `Nullable(Map(K, V))` を使えない（宣言または変更した文はエラー `INVALID_REQUEST` とする）。実在する行・イベント・`Struct` の上で要素が 0 個であることは、常に空の配列 `ARRAY[]` または空の `Map` `MAP[]` の 1 通りだけで表し、`NULL` と空コレクションの二重状態を保存データに持ち込まないためである（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)、[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。これに対し、式の評価結果・パラメータ・`CAST` では、親の `Struct` や[`LINK`](tables.ja.md#リンク)先の行・スカラーサブクエリの行・`Map` のキー自体が存在しないことと、存在したうえで要素が 0 個であることを混同しないよう、`Nullable(Array(T))` と `Nullable(Map(K, V))` をそのまま扱う（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。
 * 列は既定で `NULL` を許さない。`NULL` を許す列は、`Nullable(STRING)` のように型を包んで宣言する。`NULL` を許さない列に `NULL` を入れようとした場合は、エラー（`NOT_NULL_VIOLATION`）とする。
 
 `NULL` が関わる操作は、次の規則に従う。
@@ -81,13 +81,13 @@
 | `DECIMAL` | `INT64` / `UINT64` | 小数部が 0 でない場合と、範囲外の場合はエラー（`VALUE_OUT_OF_RANGE`） |
 | `FLOAT64` | `INT64` / `UINT64` | 0 に近い方へ切り捨てる。範囲外はエラー（`VALUE_OUT_OF_RANGE`） |
 | `FLOAT64` | `DECIMAL(p, s)` | 収まらない場合と、小数点以下の桁数が `s` を超える場合はエラー（`VALUE_OUT_OF_RANGE`） |
-| `BOOL`・数値・`UUID`・`TIMESTAMP`・`DATE`・`INTERVAL` | `STRING` | [文字列との変換](#文字列との変換)の形に変換する |
-| `STRING` | `BOOL`・数値・`UUID`・`TIMESTAMP`・`DATE`・`INTERVAL` | [文字列との変換](#文字列との変換)の形として解釈する。形式不正は `INVALID_VALUE`、範囲外は `VALUE_OUT_OF_RANGE` |
+| `BOOL`・数値・`UUID`・`TIMESTAMP`・`DATE`・`INTERVAL`・`SCHEDULE` | `STRING` | [文字列との変換](#文字列との変換)の形に変換する |
+| `STRING` | `BOOL`・数値・`UUID`・`TIMESTAMP`・`DATE`・`INTERVAL`・`SCHEDULE` | [文字列との変換](#文字列との変換)の形として解釈する。形式不正は `INVALID_VALUE`、範囲外は `VALUE_OUT_OF_RANGE`（`SCHEDULE` の範囲外・未知のタイムゾーンは `INVALID_VALUE`） |
 | `STRING` | `BYTES` | UTF-8 バイト列としてそのまま変換する |
 | `BYTES` | `STRING` | 正しい UTF-8 であれば変換する。不正なバイト列はエラー（`INVALID_VALUE`） |
 | `STRING` / `BYTES` | `JSON` | 正しい JSON 文書（`BYTES` は UTF-8）であれば変換する。不正ならエラー（`INVALID_VALUE`） |
 | `JSON` | `STRING` / `BYTES` | [`JSON`](#json) に定めた形の文字列（またはその UTF-8 バイト列）に変換する。JSON 文字列の値自体を取り出すには `json_value` / `->>` を使う |
-| `JSON` | `BOOL`・数値・`UUID`・`TIMESTAMP`・`DATE`・`INTERVAL`・`Array(T)`・`Struct(...)`・`Map(STRING, V)` | 下記の規則で変換する。JSON の `null` は `NULL` にする。そのため、結果の型は `Nullable` である。ただし、`Nullable` でない `Struct(...)` への変換は JSON オブジェクトだけを受け付け、`null` はエラー（`INVALID_VALUE`）とする。その結果の型は `Nullable` でない `Struct(...)` である。`Nullable(Struct(...))` への変換では、`null` を `NULL` にする |
+| `JSON` | `BOOL`・数値・`UUID`・`TIMESTAMP`・`DATE`・`INTERVAL`・`SCHEDULE`・`Array(T)`・`Struct(...)`・`Map(STRING, V)` | 下記の規則で変換する。JSON の `null` は `NULL` にする。そのため、結果の型は `Nullable` である。ただし、`Nullable` でない `Struct(...)` への変換は JSON オブジェクトだけを受け付け、`null` はエラー（`INVALID_VALUE`）とする。その結果の型は `Nullable` でない `Struct(...)` である。`Nullable(Struct(...))` への変換では、`null` を `NULL` にする |
 | `Struct(...)`、`Map(STRING, V)` | `JSON` | JSON オブジェクトにする。値を JSON にする対応は、`json_object` と同じである（[JSON](expressions.ja.md#json)） |
 | `Array(T)` | `JSON` | JSON 配列にする。要素を JSON にする対応は、`json_array` と同じである（[JSON](expressions.ja.md#json)） |
 
@@ -104,7 +104,7 @@
 | `INT64`、`UINT64`、`DECIMAL(p, s)` | 数値 | 数値の表す値が `T` で正確に表せれば、その値にする。表せなければエラー（`VALUE_OUT_OF_RANGE`） |
 | `FLOAT64` | 数値 | IEEE 754 の最寄りの値にする。範囲外はエラー（`VALUE_OUT_OF_RANGE`） |
 | `STRING` | 文字列 | 文字列の中身 |
-| `UUID`、`TIMESTAMP`、`DATE`、`INTERVAL` | 文字列 | 文字列の中身を、[文字列との変換](#文字列との変換)の「文字列から読むとき」の規則で読む |
+| `UUID`、`TIMESTAMP`、`DATE`、`INTERVAL`、`SCHEDULE` | 文字列 | 文字列の中身を、[文字列との変換](#文字列との変換)の「文字列から読むとき」の規則で読む |
 | `BYTES` | 文字列 | Base64 として読む（RFC 4648 の標準の文字と、`=` の詰め物） |
 | `Array(T)` | 配列 | 要素を、1 つずつ `T` に変換する。空の配列は、空の配列になる |
 | `Struct(...)` | オブジェクト | キーとフィールドを、名前で対応させる。オブジェクトにないフィールドは、`Nullable` なら `NULL` にし、そうでなければエラー（`INVALID_VALUE`）とする。どのフィールドにも当たらないキーは、エラー（`INVALID_VALUE`）とする |
@@ -130,6 +130,7 @@
 | `TIMESTAMP` | UTC の RFC 3339 の形（`YYYY-MM-DDTHH:MM:SS.ffffffZ`）。小数点以下は常に 6 桁書き、オフセットは `Z` と書く | RFC 3339 の形。オフセット（`Z` か `±hh:mm`）を必須とする。小数点以下は 9 桁まで書ける |
 | `DATE` | `YYYY-MM-DD` | `YYYY-MM-DD` だけを受け付ける |
 | `INTERVAL` | `d`、`h`、`m`、`s`、`ms`、`us` の項を空白なしで並べた正規形（[`INTERVAL`](#interval)） | 単位の降順（`d`、`h`、`m`、`s`、`ms`、`us`）に `<数字>[.<数字>]<単位>` を空白なしで並べた形（[`INTERVAL`](#interval)） |
+| `SCHEDULE` | `CRON_TZ=<tz> <5欄のcron式>` または `@every <INTERVALの正規形>`（停止中は先頭に `PAUSED ` を付ける。[`SCHEDULE`](#schedule)） | 左の正規形のみを受け付ける（形式不正・範囲外・未知のタイムゾーンは `INVALID_VALUE`） |
 
 * 文字列から読むとき、前後の空白と桁区切りは受け付けない。数値の先頭の 0 は受け付ける（`007` は 7 になる）。
 * `FLOAT64` を文字列にする規則は、ECMAScript が数値を文字列にする規則と同じである。JSON の正規化を定める RFC 8785 が使う方式である。たとえば `150.0` は `150` に、`1e21` は `1e+21` になる。
@@ -215,6 +216,64 @@
 #### 日時と期間の演算
 
 演算と結果の型・規則は [`defs/operators.txtpb`](../../defs/operators.txtpb)（`time`）にある。
+
+### `SCHEDULE`
+
+`SCHEDULE` は、「繰り返しの規則」と「動かすか止めるか」を 1 つに持つ不変のスカラー値である（実装する Milestone で [`defs/sqltypes.txtpb`](../../defs/sqltypes.txtpb) に加える）。テーブルの列（または `CREATE TASK ... ON SCHEDULE SET schedule = ...`）に置くことで定期発火の規則を表す。
+
+| 書き方 | 意味 | `STRING` に変換した正規形 |
+| --- | --- | --- |
+| `cron('0 9 * * 1', 'Asia/Tokyo')` | 暦の時刻。タイムゾーンは必須 | `CRON_TZ=Asia/Tokyo 0 9 * * 1` |
+| `every(90s)` | 一定の間隔 | `@every 1m30s` |
+| `schedule_pause(<SCHEDULE>)` | 規則を保ったまま止める | 先頭に `PAUSED ` を付ける（すでに停止中ならそのまま） |
+| `schedule_resume(<SCHEDULE>)` | 停止を解いて動かす | 先頭の `PAUSED ` を外す（すでに稼働中ならそのまま） |
+| `NULL`（`Nullable(SCHEDULE)`） | 規則がない（発火しない） | — |
+
+```sql
+CREATE TABLE billing.report_settings (
+  workspace_id billing.workspace_id,
+  report_id    UUID DEFAULT uuidv7(),
+  sched        Nullable(SCHEDULE),
+  PRIMARY KEY (report_id)
+) TENANT KEY (workspace_id);
+```
+
+* `cron`、`every`、`schedule_pause`、`schedule_resume` の引数には、定数、パラメータ（`$<名前>`）、列参照、任意の式を書ける。
+* `cron` の 5 つの欄、夏時間、および日と曜日を同時に絞れない規則は、[cron 式](#cron-式)に従う。
+* 最小の間隔は `cron` と `every` のどちらも `1 分`（`1m`）であり、`every` の最大の間隔は `365 日`（`365d`）とする。範囲の外の間隔、書けない cron 式、知らないタイムゾーン名は、エラー（`INVALID_VALUE`）とする。
+* `every` の間隔の正規形は、[`INTERVAL`](#interval) と同じく大きい単位から空白なしで並べる（`every(60s)` と `every(1m)` はどちらも `@every 1m` になる）。`CAST`、`JSON`、Protobuf `Value`、および公式 SDK は、すべてこの正規形の文字列で往復する。
+* **使える演算と関数：**
+  * 使える演算は `=`、`!=`、`IS [NOT] DISTINCT FROM`、`IS [NOT] NULL`、`CAST`（`STRING` および `JSON` との相互変換）、ならびに純粋関数 `cron`・`every`・`schedule_pause`・`schedule_resume`・`schedule_is_paused`・`schedule_kind`・`schedule_next` だけである（[スカラー関数](expressions.ja.md#schedule)）。
+  * `schedule_is_paused(s)`（`SCHEDULE` → `BOOL`）は停止中かどうかを、`schedule_kind(s)`（`SCHEDULE` → `STRING`）は `'CRON'` または `'EVERY'` を返す。
+  * `schedule_next(s, <時刻>)`（`SCHEDULE, TIMESTAMP` → `Nullable(TIMESTAMP)`）は、稼働中の `'CRON'` 値について `<時刻>` より後の最初の予定時刻を返し、停止中の値または `'EVERY'` 値では `NULL` を返す（`'EVERY'` の発火格子は `TASK` の内部 ID・テナント・親行の主キーとの組で決まり、`SCHEDULE` 値単独では定まらないためである）。いずれの関数も引数が `NULL` なら `NULL` を返す。
+  * 2 つの `SCHEDULE` 値が等しい（`=`）とは、正規形の文字列が一致することをいう。たとえば `*/30` と `0,30` は等しくない。
+  * 大小の比較（`<`、`<=`、`>`、`>=`、`[NOT] BETWEEN`）、`ORDER BY`、単一列索引（`INDEX`）、主キー、`UNIQUE` 制約、`TASK` の `ORDERING KEY` と `DELIVERING KEY`、および `CREATE TYPE` の基底型には使えない（`INVALID_REQUEST`）。
+
+#### cron 式
+
+| 欄 | 範囲 |
+| --- | --- |
+| 分 | 0〜59 |
+| 時 | 0〜23 |
+| 日 | 1〜31 |
+| 月 | 1〜12 |
+| 曜日 | 0〜6（0 が日曜） |
+
+* 5 つの欄を、この順に、空白で区切って書く。
+* 欄には、`*`、数、範囲（`a-b`）、リスト（`a,b`）、間隔（`*/n`、`a-b/n`）を書ける。
+* 日と曜日の両方を絞った式は、書けない。片方を `*` にする。同じ式が、実装によって違う日を表すためである。
+* 秒と年の欄、月と曜日の名前、`@daily` などの別名、`?`、`L`、`W`、`#`、曜日の `7` は、持たない。
+* 予定の時刻が 1 つもない式（2 月 30 日など）は、書けない。
+* タイムゾーンは、IANA Time Zone Database の名前で書く。規則は、バイナリに含めたものを使う（[組み込みのデータ](operations.ja.md#組み込みのデータ)）。
+* 書けない式と、知らないタイムゾーンの名前は、エラー（`INVALID_VALUE`）とする。
+
+##### 夏時間
+
+* 予定の時刻は、指定したタイムゾーンの現地の時刻で決める。
+* 現地の時刻が存在しない場合は、時計が進んだ直後の瞬間を、予定の時刻とする。
+* 現地の時刻が 2 回ある場合は、1 回目だけを、予定の時刻とする。
+* 同じ瞬間に重なった予定の時刻は、1 つとして数える。
+* そのため、毎日 1 回の式は、どの日もちょうど 1 回になる。1 時間以下の間隔の式は、時計が戻る日に 1 時間あく。そうした式は、UTC で書く。
 
 ### `JSON`
 

@@ -307,3 +307,24 @@ func TestAddPendingTypeUserEnforcesDefinitionAndCatalogLimits(t *testing.T) {
 		}
 	})
 }
+
+func TestObjectColumnsEvent(t *testing.T) {
+	tx := &memTxn{keys: map[string][]byte{}}
+	ev := catalog.NewEvent(88)
+	ev.MaxColumnID = 1
+	ev.Columns = []catalog.Column{{ID: 1, Name: "amount", Type: int64Type, Stage: catalog.StagePublic}}
+	raw, err := catalog.EncodeDescriptor(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Put(catalog.DescriptorKey(ev.ID), raw); err != nil {
+		t.Fatal(err)
+	}
+	cols, err := objectColumns(tx, ev.ID)
+	if err != nil {
+		t.Fatalf("objectColumns(Event): %v", err)
+	}
+	if len(cols) != 1 || cols[0].ID != 1 || cols[0].Name != "amount" {
+		t.Fatalf("objectColumns(Event) = %+v, want [amount]", cols)
+	}
+}

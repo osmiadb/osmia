@@ -13,23 +13,13 @@ import (
 
 // eventLogSystemColumns holds the five system columns of every EVENT log read,
 // in fixed SELECT * order before user-defined columns.
-var eventLogSystemColumns = func() []StreamColumn {
-	headers, err := types.MapOf(types.Of(types.String), types.Of(types.String))
-	if err != nil {
-		panic("catalog: a Map cannot have STRING keys and values: " + err.Error()) // unreachable: constant valid key/value types
-	}
-	causedBy, err := types.ArrayOf(types.Of(types.UUID))
-	if err != nil {
-		panic("catalog: an Array cannot have UUID elements: " + err.Error()) // unreachable: constant valid element type
-	}
-	return []StreamColumn{
-		{Name: "_event_id", Type: types.Of(types.UUID)},
-		{Name: "_seq", Type: types.Of(types.Uint64)},
-		{Name: "_emitted_at", Type: types.Of(types.Timestamp)},
-		{Name: "_headers", Type: headers},
-		{Name: "_caused_by", Type: causedBy},
-	}
-}()
+var eventLogSystemColumns = []StreamColumn{
+	{Name: "_event_id", Type: types.Of(types.UUID)},
+	{Name: "_seq", Type: types.Of(types.Uint64)},
+	{Name: "_emitted_at", Type: types.Of(types.Timestamp)},
+	{Name: "_headers", Type: eventHeadersType},
+	{Name: "_caused_by", Type: eventCausedByType},
+}
 
 // EventLogSystemColumns returns the five system columns of an EVENT log:
 // _event_id, _seq, _emitted_at, _headers, and _caused_by. The caller must not

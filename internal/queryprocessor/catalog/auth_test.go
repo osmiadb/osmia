@@ -433,6 +433,7 @@ func TestAuthSnapshotObjectIdentityAcrossVersionsAndSingleNamespaceScan(t *testi
 		queueID    ObjectID = 12
 		consumerID ObjectID = 13
 		scheduleID ObjectID = 14
+		eventID    ObjectID = 17
 		plainType  ObjectID = 15
 		tenantType ObjectID = 16
 	)
@@ -445,6 +446,7 @@ func TestAuthSnapshotObjectIdentityAcrossVersionsAndSingleNamespaceScan(t *testi
 	put(kv1, NameKey(nsID, "jobs"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindQueue, ID: queueID})))
 	put(kv1, NameKey(nsID, "worker"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindConsumer, ID: consumerID})))
 	put(kv1, NameKey(nsID, "daily"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindSchedule, ID: scheduleID})))
+	put(kv1, NameKey(nsID, "audit_ev"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindEvent, ID: eventID})))
 	put(kv1, NameKey(nsID, "currency"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindType, ID: plainType})))
 	put(kv1, NameKey(nsID, "workspace_id"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindType, ID: tenantType})))
 	put(kv1, DescriptorKey(tenantType), mustEnc(EncodeDescriptor(&NominalType{ID: tenantType, Base: types.Of(types.String), IsTenant: true})))
@@ -476,6 +478,7 @@ func TestAuthSnapshotObjectIdentityAcrossVersionsAndSingleNamespaceScan(t *testi
 		{queueID, "jobs", authz.TargetKindQueue},
 		{consumerID, "worker", authz.TargetKindConsumer},
 		{scheduleID, "daily", authz.TargetKindSchedule},
+		{eventID, "audit_ev", authz.TargetKindEvent},
 	}
 	for _, tc := range wantV1 {
 		got, ok := snap1.ObjectIdentityByID(tc.id)
@@ -573,6 +576,7 @@ func TestAuthSnapshotObjectIdentityAcrossVersionsAndSingleNamespaceScan(t *testi
 	put(kv2, NameKey(nsID, "queue_v2"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindQueue, ID: queueID})))
 	put(kv2, NameKey(nsID, "consumer_v2"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindConsumer, ID: consumerID})))
 	put(kv2, NameKey(nsID, "schedule_v2"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindSchedule, ID: scheduleID})))
+	put(kv2, NameKey(nsID, "event_v2"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindEvent, ID: eventID})))
 	sc2, _, _, _ := makeCountingScan(kv2)
 	snap2, err := versions.Take(2).Auth(sc2)
 	if err != nil {
@@ -592,6 +596,7 @@ func TestAuthSnapshotObjectIdentityAcrossVersionsAndSingleNamespaceScan(t *testi
 		{queueID, "queue_v2", authz.TargetKindQueue},
 		{consumerID, "consumer_v2", authz.TargetKindConsumer},
 		{scheduleID, "schedule_v2", authz.TargetKindSchedule},
+		{eventID, "event_v2", authz.TargetKindEvent},
 	} {
 		got, ok := snap2.ObjectIdentityByID(tc.id)
 		want := authz.CatalogObjectIdentity{
@@ -622,7 +627,7 @@ func TestAuthSnapshotObjectIdentityAcrossVersionsAndSingleNamespaceScan(t *testi
 	if _, ok := snap3.SchemaTargetByID(nsID); ok {
 		t.Fatal("v3 SchemaTargetByID returned dropped namespace")
 	}
-	for _, id := range []ObjectID{tableID, streamID, queueID, consumerID, scheduleID} {
+	for _, id := range []ObjectID{tableID, streamID, queueID, consumerID, scheduleID, eventID} {
 		if _, ok := snap3.ObjectIdentityByID(id); ok {
 			t.Fatalf("v3 ObjectIdentityByID(%d) returned dropped object", id)
 		}

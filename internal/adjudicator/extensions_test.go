@@ -336,18 +336,65 @@ func TestDomainExtensionGatesAndFailClosedTypeChecks(t *testing.T) {
 		t.Fatal("expected typed-nil *commitrequest.EventEmit to fail closed")
 	}
 
-	// Raw 0x2e mutation alongside DomainOps without CatalogChange is rejected.
-	rawEvKey := eventkey.EventShardStatsKey(77)
+	// Raw 0x2f mutation alongside DomainOps without CatalogChange is rejected.
+	rawMetaKey := eventkey.EventShardStatsKey(77)
 	if _, err := e.a.Commit(t.Context(), commitrequest.Request{
 		DomainOps: []commitrequest.DomainOp{commitrequest.EventEmit{Event: 77}},
-		Mutations: []logentry.Mutation{logentry.TablePut{Key: rawEvKey, Value: []byte("x")}},
+		Mutations: []logentry.Mutation{logentry.TablePut{Key: rawMetaKey, Value: []byte("x")}},
 	}); err == nil {
 		t.Fatal("expected raw 0x2f mutation with DomainOps to fail")
 	}
 
+	// Raw 0x2e TablePut and CommitFill alongside DomainOps without CatalogChange are rejected.
+	rawEntryKey, err := eventkey.EventBySeqKey(77, keyspace.NoTenant(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.a.Commit(t.Context(), commitrequest.Request{
+		DomainOps: []commitrequest.DomainOp{commitrequest.EventEmit{Event: 77}},
+		Mutations: []logentry.Mutation{logentry.TablePut{Key: rawEntryKey, Value: []byte("x")}},
+	}); err == nil {
+		t.Fatal("expected raw 0x2e TablePut with DomainOps to fail")
+	}
+	tmpl, err := commitrequest.NewValueTemplate(make([]byte, 8), commitrequest.FillSpan{Offset: 0, Len: 8, Value: commitrequest.FillCommitTimeMicrosLE64})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.a.Commit(t.Context(), commitrequest.Request{
+		DomainOps:   []commitrequest.DomainOp{commitrequest.EventEmit{Event: 77}},
+		CommitFills: []commitrequest.CommitFill{{Key: rawEntryKey, Template: tmpl}},
+	}); err == nil {
+		t.Fatal("expected raw 0x2e CommitFill with DomainOps to fail")
+	}
+
+	// DROP EVENT TableDeleteRange must invalidate cached 0x2e and 0x2f items.
+	entrySpan := eventkey.EventEntryGroupSpan(77)
+	metaSpan := eventkey.EventMetaGroupSpan(77)
+	e.a.streams.cache.PutPoint(rawEntryKey, []byte("cached-entry"), 0)
+	e.a.streams.cache.PutPoint(rawMetaKey, []byte("cached-meta"), 0)
+	if !e.a.streams.cache.HasPoint(rawEntryKey) || !e.a.streams.cache.HasPoint(rawMetaKey) {
+		t.Fatal("expected 0x2e and 0x2f items to be cached before DROP EVENT")
+	}
+	dropAns, err := e.a.Commit(t.Context(), commitrequest.Request{
+		Mutations: []logentry.Mutation{
+			logentry.TableDeleteRange{Lower: entrySpan.Start, Upper: entrySpan.End},
+			logentry.TableDeleteRange{Lower: metaSpan.Start, Upper: metaSpan.End},
+		},
+	})
+	if err != nil || dropAns.Kind != commitrequest.Committed {
+		t.Fatalf("DROP EVENT range delete = (%+v, %v), want Committed", dropAns, err)
+	}
+	e.a.Release(dropAns.Ticket)
+	if e.a.streams.cache.HasPoint(rawEntryKey) {
+		t.Fatal("DROP EVENT TableDeleteRange did not evict cached 0x2e item")
+	}
+	if e.a.streams.cache.HasPoint(rawMetaKey) {
+		t.Fatal("DROP EVENT TableDeleteRange did not evict cached 0x2f item")
+	}
+
 	// DiskFullPolicy defaults reject EventEmit and admit EventTruncate/EventPurgeTenant/EventExpire.
 	full = true
-	_, err := e.a.Commit(t.Context(), commitrequest.Request{
+	_, err = e.a.Commit(t.Context(), commitrequest.Request{
 		DomainOps: []commitrequest.DomainOp{commitrequest.EventEmit{Event: 77}},
 	})
 	if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.DiskFull {

@@ -658,7 +658,7 @@ var privilegeSpecs = []privilegeSpec{
 	{authz.PrivCrossTenantSelect, targetMask(GrantTargetTenantType)},
 	{authz.PrivFence, targetMask(GrantTargetTenantType)},
 	{authz.PrivPurge, targetMask(GrantTargetTenantType)},
-	{authz.PrivSelect, targetMask(GrantTargetTable, GrantTargetStream, GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule)},
+	{authz.PrivSelect, targetMask(GrantTargetTable, GrantTargetStream, GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule, GrantTargetEvent)},
 	{authz.PrivInsert, targetMask(GrantTargetTable, GrantTargetQueue, GrantTargetConsumer)},
 	{authz.PrivUpdate, targetMask(GrantTargetTable)},
 	{authz.PrivDelete, targetMask(GrantTargetTable, GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule)},

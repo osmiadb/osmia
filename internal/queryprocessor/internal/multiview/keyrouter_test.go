@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/eventkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -666,5 +667,97 @@ func TestDMLJobKeyAndScanRouting(t *testing.T) {
 	}
 	if len(scan) != 1 || scan[0] != point || point == metaSnap {
 		t.Fatalf("point/scan mismatch on 0x2a_notenant: point=%v scan=%v", point, scan)
+	}
+}
+
+func TestEventEntryAndEventMetaRouting(t *testing.T) {
+	meta := stubShard{id: shardmap.MetaID}
+	global := stubShard{id: shardmap.GlobalID}
+	sh1 := stubShard{id: shardmap.DataShardID(1)}
+	sh2 := stubShard{id: shardmap.DataShardID(2)}
+	router := stubRouter{
+		meta:   meta,
+		global: global,
+		data:   []Shard{sh1, sh2},
+		route:  map[string]Shard{"t1": sh1, "t2": sh2},
+	}
+	metaSnap := &shardSnap{id: meta.id, shard: meta}
+	globalSnap := &shardSnap{id: global.id, shard: global}
+	sh1Snap := &shardSnap{id: sh1.id, shard: sh1}
+	sh2Snap := &shardSnap{id: sh2.id, shard: sh2}
+	mv := &MultiView{
+		router:     router,
+		meta:       metaSnap,
+		global:     globalSnap,
+		dataShards: []*shardSnap{sh1Snap, sh2Snap},
+		byID: map[ids.ShardID]*shardSnap{
+			meta.id:   metaSnap,
+			global.id: globalSnap,
+			sh1.id:    sh1Snap,
+			sh2.id:    sh2Snap,
+		},
+	}
+	const evID ids.ObjectID = 77
+	tn1 := keyspace.ForTenant(7, "t1")
+	noTn := keyspace.NoTenant()
+
+	kTn1, err := eventkey.EventBySeqKey(evID, tn1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kNoTn, err := eventkey.EventBySeqKey(evID, noTn, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spTn1, err := eventkey.EventBySeqSpan(evID, tn1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spNoTn, err := eventkey.EventBySeqSpan(evID, noTn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spAll := eventkey.EventEntryGroupSpan(evID)
+
+	// Point reads route tenant keys to the tenant's Data Shard, no-tenant keys
+	// to Global, and fail closed on EventMeta.
+	if sn, err := mv.shardForKey(kTn1); err != nil || sn != sh1Snap {
+		t.Fatalf("shardForKey(0x2e_t1) = (%v, %v), want %s", sn, err, sh1.id)
+	}
+	if sn, err := mv.shardForKey(kNoTn); err != nil || sn != globalSnap {
+		t.Fatalf("shardForKey(0x2e_notenant) = (%v, %v), want %s", sn, err, global.id)
+	}
+	metaKey := eventkey.EventShardStatsKey(evID)
+	if sn, err := mv.shardForKey(metaKey); err == nil || sn != nil || !strings.Contains(err.Error(), "belongs to each shard") {
+		t.Fatalf("shardForKey(0x2f) = (%v, %v), want shard-local error", sn, err)
+	}
+
+	// Range scans route bounded single-tenant and no-tenant spans narrowly,
+	// and fall back to global+data on unbounded group spans.
+	wantScan := func(name string, sp keyspace.Span, want ...ids.ShardID) {
+		t.Helper()
+		got, err := mv.scanShards(sp.Start, sp.End)
+		if err != nil {
+			t.Fatalf("scanShards(%s): %v", name, err)
+		}
+		gotIDs := make([]ids.ShardID, len(got))
+		for i, sn := range got {
+			gotIDs[i] = sn.id
+		}
+		if !slices.Equal(gotIDs, want) {
+			t.Fatalf("scanShards(%s) = %v, want %v", name, gotIDs, want)
+		}
+	}
+	wantScan("0x2e_t1_span", spTn1, sh1.id)
+	wantScan("0x2e_notenant_span", spNoTn, global.id)
+	wantScan("0x2e_all_span", spAll, global.id, sh1.id, sh2.id)
+	if _, single := singleTenantRange(keys.EventEntry, spTn1.Start, spTn1.End, 0); !single {
+		t.Fatal("singleTenantRange(0x2e_t1_span) = false, want true")
+	}
+	if !noTenantEventRange(spNoTn.Start, spNoTn.End) {
+		t.Fatal("noTenantEventRange(0x2e_notenant_span) = false, want true")
+	}
+	if noTenantEventRange(spNoTn.Start, nil) || noTenantEventRange(spTn1.Start, spTn1.End) {
+		t.Fatal("noTenantEventRange accepted unbounded or tenant span")
 	}
 }

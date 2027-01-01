@@ -17,7 +17,9 @@
 // Only declarative Marks and CommitFills, and a bounded request-local
 // EmitCompletion callback, execute. EmitCompletion receives the assigned event
 // results and, for CompleteEmitRecord, returns the suffix of one record put.
-// It does a bounded amount of work and reads no state.
+// It does a bounded amount of work and reads no state. Domain operations
+// outside the built-in Stream engine run through registered
+// kvstage.DomainExtension implementations on the shared kvstage.Cache.
 //
 // Its state lives for one term. A new leader starts a new Adjudicator. Its
 // history starts empty, with its floor at the last entry before the term.

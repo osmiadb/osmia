@@ -102,24 +102,28 @@ func TestWorkWindowNeedFillUnderConcurrentEmits(t *testing.T) {
 		cache := NewCache(0, 16<<20)
 		ms := &memState{}
 		ms.appendTail(cache, 200)
+		var appends int
 		if warm {
 			l := NewLoads()
 			l.WantWindowFill(sp, 1, DefaultWindow)
 			if err := cache.Preload(t.Context(), l, ms.readState); err != nil {
 				t.Fatalf("warm preload: %v", err)
 			}
-			// Simulate 63 consecutive First deletions leaving 1 cached entry.
-			for range 63 {
+			ms.reads.Store(0)
+			// Simulate 63 consecutive First deletions leaving 1 cached entry,
+			// interleaving all concurrent tail appends across the deletions
+			// and ensuring the final append hits the 1-entry window.
+			for i := range 63 {
 				lDel := NewLoads()
 				st := cache.NewStage(lDel)
 				w := kvcache.NewWindow(sp)
 				fkv, ab, ok := st.First(w).Unwrap()
 				if !ok {
-					t.Fatalf("warm First failed: %v", ab.Err())
+					t.Fatalf("warm First[%d] failed: %v", i, ab.Err())
 				}
 				kv, found := fkv.Get()
 				if !found {
-					t.Fatal("warm First returned empty")
+					t.Fatalf("warm First[%d] returned empty", i)
 				}
 				w.Remove(kv.Key)
 				ms.mu.Lock()
@@ -128,15 +132,31 @@ func TestWorkWindowNeedFillUnderConcurrentEmits(t *testing.T) {
 				ms.entries = ms.entries[1:]
 				ms.mu.Unlock()
 				cache.ApplyCommit(kvcache.Commit{LSN: lsn, Windows: []*kvcache.Window{w}})
+				target := (i + 1) * commits / 63
+				for appends < target {
+					ms.appendTail(cache, rowsPerCommit)
+					appends++
+				}
+			}
+			if appends != commits {
+				t.Fatalf("warm appends = %d, want %d", appends, commits)
 			}
 		} else {
 			cache.Reset(ms.lsn)
-		}
-		ms.reads.Store(0)
-		ms.onScan = func() {
-			for range commits {
-				ms.appendTail(cache, rowsPerCommit)
+			ms.reads.Store(0)
+			remaining := commits
+			var hook func()
+			hook = func() {
+				if remaining > 0 {
+					remaining--
+					appends++
+					ms.appendTail(cache, rowsPerCommit)
+					ms.mu.Lock()
+					ms.onScan = hook
+					ms.mu.Unlock()
+				}
 			}
+			ms.onScan = hook
 		}
 		l := NewLoads()
 		l.WantWindowFill(sp, 1, DefaultWindow)
@@ -151,10 +171,13 @@ func TestWorkWindowNeedFillUnderConcurrentEmits(t *testing.T) {
 		}
 		got := ms.reads.Load()
 		if warm && got != 0 {
-			t.Fatalf("warm mode performed %d scans across 63 consecutive First deletions, want 0", got)
+			t.Fatalf("warm mode performed %d scans across %d tail appends and 63 First deletions, want 0", got, appends)
 		}
-		if !warm && got == 0 {
-			t.Fatal("cold mode performed 0 scans, want > 0")
+		if !warm && got != 1 {
+			t.Fatalf("cold mode performed %d scans (appends=%d), want 1", got, appends)
+		}
+		if !warm && appends != 1 {
+			t.Fatalf("cold mode executed %d interleaved appends, want 1", appends)
 		}
 		return got
 	}
@@ -229,5 +252,130 @@ func TestStageFirstEscalatesWhenBaseExhausted(t *testing.T) {
 	wantKey := fmt.Appendf(nil, "k%07d", DefaultWindow)
 	if !found || !bytes.Equal(kv.Key, wantKey) {
 		t.Fatalf("First[64] = (%q, %v), want %q", kv.Key, found, wantKey)
+	}
+}
+
+func TestPreloadUnderfilledAfterPutWindowAtTruncation(t *testing.T) {
+	sp := keyspace.Span{Start: []byte("k"), End: []byte("l")}
+	cache := NewCache(0, 1<<20)
+	ms := &memState{}
+	ms.appendTail(cache, 10)
+	cache.Reset(ms.lsn)
+
+	// WantWindow(sp, 4): during readState at LSN 1, commit at LSN 2 removes k0000001
+	// and inserts k0000099 (mixed op with minKey=k0000001, firstPut=None).
+	// PutWindowAt replays to [k0000000] (len=1, complete=false, ok=true).
+	ms.onScan = func() {
+		ms.mu.Lock()
+		ms.lsn++
+		lsn := ms.lsn
+		delKey := ms.entries[1].Key
+		ms.entries = append(ms.entries[:1], ms.entries[2:]...)
+		addKV := commitrequest.KeyValue{Key: []byte("k0000099"), Value: []byte("v")}
+		ms.entries = append(ms.entries, addKV)
+		ms.mu.Unlock()
+		w := kvcache.NewWindow(sp)
+		w.Remove(delKey)
+		w.Insert(addKV.Key, addKV.Value)
+		cache.ApplyCommit(kvcache.Commit{LSN: lsn, Windows: []*kvcache.Window{w}})
+	}
+
+	l := NewLoads()
+	l.WantWindow(sp, 4)
+	if err := cache.Preload(t.Context(), l, ms.readState); err != nil {
+		t.Fatalf("Preload: %v", err)
+	}
+	st := cache.NewStage(l)
+	w := kvcache.NewWindow(sp)
+	if _, ab, ok := st.Load(w).Unwrap(); !ok {
+		t.Fatalf("Stage.Load missed immediately after Preload returned nil (ab=%v)", ab)
+	}
+	if len(w.Base()) != 4 {
+		t.Fatalf("len(w.Base()) = %d, want 4", len(w.Base()))
+	}
+}
+
+func TestEscalationUnderConcurrentTailAppends(t *testing.T) {
+	sp := keyspace.Span{Start: []byte("k"), End: []byte("l")}
+	cache := NewCache(0, 16<<20)
+	ms := &memState{}
+	ms.appendTail(cache, 200)
+
+	// Warm head-64 window (it.known == true, len == 64).
+	l := NewLoads()
+	l.WantWindowFill(sp, 1, DefaultWindow)
+	if err := cache.Preload(t.Context(), l, ms.readState); err != nil {
+		t.Fatal(err)
+	}
+	// Escalate need to 65 via 64 intra-run removals.
+	st := cache.NewStage(l)
+	w := kvcache.NewWindow(sp)
+	for range DefaultWindow {
+		fkv, _, ok := st.First(w).Unwrap()
+		if !ok {
+			t.Fatal("unexpected miss")
+		}
+		kv, _ := fkv.Get()
+		w.Remove(kv.Key)
+	}
+	if _, _, ok := st.First(w).Unwrap(); ok {
+		t.Fatal("expected escalation miss")
+	}
+
+	// During escalation Preload, fire 1 tail append on each scan (up to 10).
+	remaining := 10
+	ms.reads.Store(0)
+	var hook func()
+	hook = func() {
+		if remaining > 0 {
+			remaining--
+			ms.appendTail(cache, 1)
+			ms.mu.Lock()
+			ms.onScan = hook
+			ms.mu.Unlock()
+		}
+	}
+	ms.onScan = hook
+
+	if err := cache.Preload(t.Context(), l, ms.readState); err != nil {
+		t.Fatalf("escalation Preload: %v", err)
+	}
+	if got := ms.reads.Load(); got != 1 {
+		t.Fatalf("escalation Preload took %d scans under concurrent tail appends, want 1", got)
+	}
+}
+
+func TestPreloadWritesBackReplayedLSN(t *testing.T) {
+	sp := keyspace.Span{Start: []byte("k"), End: []byte("l")}
+	cache := NewCache(0, 16<<10)
+	ms := &memState{}
+	ms.appendTail(cache, 10)
+	cache.Reset(ms.lsn)
+
+	// During readState at LSN 1, append a tail key at LSN 2 so PutWindowAt
+	// replays and returns replayedLSN=2.
+	ms.onScan = func() {
+		ms.appendTail(cache, 1)
+	}
+	l := NewLoads()
+	l.WantWindow(sp, 2)
+	if err := cache.Preload(t.Context(), l, ms.readState); err != nil {
+		t.Fatalf("Preload: %v", err)
+	}
+	if got := l.loaded[kvcache.WindowID(sp)].at; got != 2 {
+		t.Fatalf("loads.loaded.at = %d, want 2 (replayedLSN)", got)
+	}
+	// Evict the cached window via LRU pressure so Floor rises to 2; Stage.Load
+	// must still satisfy from loads.loaded because its written-back at == 2.
+	bigVal := bytes.Repeat([]byte("p"), 12<<10)
+	cache.PutPoint([]byte("evict-1"), bigVal, 1)
+	cache.PutPoint([]byte("evict-2"), bigVal, 1)
+	if cache.Floor() < 2 {
+		t.Fatalf("Floor() after eviction = %d, want >= 2", cache.Floor())
+	}
+	st := cache.NewStage(l)
+	w := kvcache.NewWindow(sp)
+	if _, ab, ok := st.Load(w).Unwrap(); !ok {
+		t.Fatalf("Stage.Load missed after eviction despite replayedLSN=2 >= Floor (ab=%v)", ab)
 	}
 }

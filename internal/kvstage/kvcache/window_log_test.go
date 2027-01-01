@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/process/memlimit"
 )
 
 func kvEntry(k, v string) commitrequest.KeyValue {
@@ -151,10 +152,155 @@ func TestWindowLogRespectsOpsLimitAndAdvancesWindowFloor(t *testing.T) {
 	if len(c.windowLog) != 4 {
 		t.Fatalf("len(windowLog) = %d, want 4", len(c.windowLog))
 	}
-	if c.WindowFloor() < 2 {
-		t.Fatalf("WindowFloor() = %d, want >= 2", c.WindowFloor())
+	if c.windowFloor < 2 {
+		t.Fatalf("windowFloor = %d, want >= 2", c.windowFloor)
 	}
 	if _, _, _, ok := c.PutWindowAt(sp, []commitrequest.KeyValue{kvEntry("k00", "v")}, false, 1); ok {
-		t.Fatal("PutWindowAt accepted snapshot behind WindowFloor")
+		t.Fatal("PutWindowAt accepted snapshot behind windowFloor")
+	}
+}
+
+func TestOversizedWindowLogEntryRaisesWindowFloor(t *testing.T) {
+	sp := span("a", "z")
+	c := New(10, 4096)
+	w := NewWindow(sp)
+	w.Insert([]byte("b"), bytes.Repeat([]byte("x"), 1500))
+	c.ApplyCommit(Commit{LSN: 11, Windows: []*Window{w}})
+	w = NewWindow(sp)
+	w.Insert([]byte("c"), []byte("v"))
+	c.ApplyCommit(Commit{LSN: 12, Windows: []*Window{w}})
+	if c.windowFloor < 11 {
+		t.Fatalf("windowFloor = %d, want >= 11", c.windowFloor)
+	}
+	if got, _, _, ok := c.PutWindowAt(sp, nil, true, 10); ok {
+		t.Fatalf("PutWindowAt accepted snapshot at 10 missing write of b at 11: %d entries", len(got))
+	}
+}
+
+func TestSharedPoolPressureTrimsWindowLogAndRaisesWindowFloor(t *testing.T) {
+	sp := span("a", "z")
+	b := memlimit.NewBudget(64 << 20)
+	pool := b.Caches()
+	acct := b.Account(memlimit.AdjudicatorCaches)
+	defer acct.Close()
+	filler := b.Account(memlimit.AdjudicatorCaches)
+	defer filler.Close()
+	idle1 := b.Account(memlimit.AdjudicatorCaches)
+	defer idle1.Close()
+	idle2 := b.Account(memlimit.AdjudicatorCaches)
+	defer idle2.Close()
+
+	// With 4 open accounts on an 8 MiB pool, part = 2 MiB and part/4 = 512 KiB.
+	c := New(10, 16<<20)
+	c.Share(pool, acct, func(logentry.LSN) bool { return true })
+	for lsn := logentry.LSN(11); lsn <= 20; lsn++ {
+		w := NewWindow(sp)
+		w.Insert([]byte(fmt.Sprintf("k%02d", lsn)), bytes.Repeat([]byte("x"), 256<<10))
+		c.ApplyCommit(Commit{LSN: lsn, Windows: []*Window{w}})
+	}
+	beforeOps := len(c.windowLog)
+	if beforeOps != 10 {
+		t.Fatalf("len(windowLog) before pressure = %d, want 10", beforeOps)
+	}
+
+	// Step 1: pool pressure trims windowLog down to <= part (2 MiB) via the
+	// part/4 loop and raises windowFloor past 10.
+	filler.Add(pool.Limit())
+	c.PutPoint([]byte("trigger"), bytes.Repeat([]byte("y"), 1024), 20)
+	if len(c.windowLog) >= beforeOps || len(c.windowLog) == 0 {
+		t.Fatalf("after part/4 trim: len(windowLog) = %d (before=%d), want in (0, %d)", len(c.windowLog), beforeOps, beforeOps)
+	}
+	firstFloor := c.windowFloor
+	if firstFloor <= 10 {
+		t.Fatalf("windowFloor = %d, want > 10 after part/4 shared pool trim", firstFloor)
+	}
+	if _, _, _, ok := c.PutWindowAt(sp, []commitrequest.KeyValue{kvEntry("k00", "v")}, false, 10); ok {
+		t.Fatal("PutWindowAt accepted snapshot behind windowFloor after shared pool trim")
+	}
+
+	// Step 2: a protected item larger than part forces the post-eviction loop
+	// to drain the remaining windowLog entries and advance windowFloor further.
+	c.PutPoint([]byte("big"), bytes.Repeat([]byte("z"), 2<<20), 20)
+	if len(c.windowLog) != 0 {
+		t.Fatalf("after post-eviction trim: len(windowLog) = %d, want 0", len(c.windowLog))
+	}
+	if c.windowFloor <= firstFloor {
+		t.Fatalf("windowFloor = %d, want > %d after draining remaining windowLog", c.windowFloor, firstFloor)
+	}
+}
+
+func TestPutWindowAtReplaysEscalationWithoutShrinkingWarmWindow(t *testing.T) {
+	sp := keyspace.Span{Start: []byte("k"), End: []byte("l")}
+	c := New(1, 1<<20)
+	full := make([]commitrequest.KeyValue, 100)
+	for i := range full {
+		full[i] = kvEntry(fmt.Sprintf("k%03d", i), "v")
+	}
+	// Seed a warm 64-entry prefix at LSN 1, then append at the tail at LSN 2.
+	c.PutWindow(sp, full[:64], false, 1, false)
+	w := NewWindow(sp)
+	w.Insert([]byte("k200"), []byte("tail"))
+	c.ApplyCommit(Commit{LSN: 2, Windows: []*Window{w}})
+
+	// Escalating read (80 entries) from LSN 1 must replay LSN 2 and install 80 entries.
+	got, complete, lsn, ok := c.PutWindowAt(sp, full[:80], false, 1)
+	if !ok || complete || lsn != 2 || len(got) != 80 {
+		t.Fatalf("PutWindowAt(80@1) = (len=%d, complete=%v, lsn=%d, ok=%v), want (80, false, 2, true)", len(got), complete, lsn, ok)
+	}
+	if it := c.Get(WindowID(sp)); it == nil || len(it.Entries()) != 80 || it.LSN() != 2 {
+		t.Fatalf("cached item after escalation = %+v, want 80 entries at LSN 2", it)
+	}
+
+	// A narrower read (64 entries) at the same LSN 2 (at == c.last) must not
+	// shrink the cached 80-entry window.
+	got, complete, lsn, ok = c.PutWindowAt(sp, full[:64], false, 2)
+	if !ok || complete || lsn != 2 || len(got) != 80 {
+		t.Fatalf("PutWindowAt(64@2 at last) = (len=%d, complete=%v, lsn=%d, ok=%v), want preserved (80, false, 2, true)", len(got), complete, lsn, ok)
+	}
+	if it := c.Get(WindowID(sp)); it == nil || len(it.Entries()) != 80 {
+		t.Fatalf("cached item shrank to %v, want 80 entries", it)
+	}
+
+	// An unrelated commit at LSN 3 puts at=2 < c.last; a narrower read (64 entries)
+	// taking the post-replay path must still preserve the cached 80-entry window.
+	other := NewWindow(span("x", "z"))
+	other.Insert([]byte("x1"), []byte("v"))
+	c.ApplyCommit(Commit{LSN: 3, Windows: []*Window{other}})
+	got, complete, lsn, ok = c.PutWindowAt(sp, full[:64], false, 2)
+	if !ok || complete || lsn != 2 || len(got) != 80 {
+		t.Fatalf("PutWindowAt(64@2 post-replay) = (len=%d, complete=%v, lsn=%d, ok=%v), want preserved (80, false, 2, true)", len(got), complete, lsn, ok)
+	}
+	if it := c.Get(WindowID(sp)); it == nil || len(it.Entries()) != 80 {
+		t.Fatalf("cached item shrank on post-replay path to %v, want 80 entries", it)
+	}
+}
+
+func TestCoalesceWindowLogKeepsLastOpAtMinKey(t *testing.T) {
+	id := WindowID(span("a", "z"))
+	ops := []windowOp{
+		{key: []byte("c"), value: []byte("3")},
+		{key: []byte("a"), value: []byte("first")},
+		{key: []byte("b"), del: true},
+		{key: []byte("a"), value: []byte("second")},
+		{key: []byte("d"), del: true},
+	}
+	got := coalesceWindowLog(id, 7, ops)
+	if got.truncated || got.singlePut || !bytes.Equal(got.minKey, []byte("a")) {
+		t.Fatalf("coalesceWindowLog = %+v, want minKey=a, truncated=false, singlePut=false", got)
+	}
+	kv, ok := got.firstPut.Get()
+	if !ok || !bytes.Equal(kv.Key, []byte("a")) || !bytes.Equal(kv.Value, []byte("second")) {
+		t.Fatalf("firstPut = (%+v, %v), want (a, second, true)", kv, ok)
+	}
+	// If the last op at minKey is a deletion, firstPut must be None.
+	ops = append(ops, windowOp{key: []byte("a"), del: true})
+	got = coalesceWindowLog(id, 8, ops)
+	if got.firstPut.IsSome() || !bytes.Equal(got.minKey, []byte("a")) {
+		t.Fatalf("coalesceWindowLog with final delete = %+v, want minKey=a and no firstPut", got)
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		_ = coalesceWindowLog(id, 9, ops)
+	}); allocs > 2 {
+		t.Fatalf("coalesceWindowLog allocs = %v, want <= 2 (no map allocation)", allocs)
 	}
 }

@@ -70,28 +70,32 @@ const (
 // columns of the EventSchema in the order of their definition. The names of
 // the system columns begin with "_", which no column of an EventSchema has.
 var (
-	// eventSystemColumns are the eight system columns of every read of
-	// events with their payload.
-	eventSystemColumns = func() []StreamColumn {
-		headers, err := types.MapOf(types.Of(types.String), types.Of(types.String))
+	eventHeadersType = func() types.Type {
+		t, err := types.MapOf(types.Of(types.String), types.Of(types.String))
 		if err != nil {
 			panic("catalog: a Map cannot have STRING keys and values: " + err.Error()) // unreachable: constant valid key/value types
 		}
-		causedBy, err := types.ArrayOf(types.Of(types.UUID))
+		return t
+	}()
+	eventCausedByType = func() types.Type {
+		t, err := types.ArrayOf(types.Of(types.UUID))
 		if err != nil {
 			panic("catalog: an Array cannot have UUID elements: " + err.Error()) // unreachable: constant valid element type
 		}
-		return []StreamColumn{
-			{Name: "_event_id", Type: types.Of(types.UUID)},
-			{Name: "_seq", Type: types.Of(types.Uint64)},
-			{Name: "_emitted_at", Type: types.Of(types.Timestamp)},
-			{Name: "_visible_at", Type: types.Of(types.Timestamp)},
-			{Name: "_ordering_key", Type: mustNullable(types.Of(types.String))},
-			{Name: "_name", Type: mustNullable(types.Of(types.String))},
-			{Name: "_headers", Type: headers},
-			{Name: "_caused_by", Type: causedBy},
-		}
+		return t
 	}()
+	// eventSystemColumns are the eight system columns of every read of
+	// events with their payload.
+	eventSystemColumns = []StreamColumn{
+		{Name: "_event_id", Type: types.Of(types.UUID)},
+		{Name: "_seq", Type: types.Of(types.Uint64)},
+		{Name: "_emitted_at", Type: types.Of(types.Timestamp)},
+		{Name: "_visible_at", Type: types.Of(types.Timestamp)},
+		{Name: "_ordering_key", Type: mustNullable(types.Of(types.String))},
+		{Name: "_name", Type: mustNullable(types.Of(types.String))},
+		{Name: "_headers", Type: eventHeadersType},
+		{Name: "_caused_by", Type: eventCausedByType},
+	}
 	// scheduledSystemColumns are eventSystemColumns and then _receipt, for
 	// a read of the scheduled events.
 	scheduledSystemColumns = append(slices.Clip(eventSystemColumns), StreamColumn{Name: "_receipt", Type: types.Of(types.String)})

@@ -26,16 +26,13 @@ func TestEventKeyTagsAndRoundTrips(t *testing.T) {
 		keyspace.ForTenant(testTenantType, "beta"),
 	}
 	for _, tn := range tenants {
-		tk, err := eventkey.NewEventTenantKeys(42, tn)
+		entrySpan, err := eventkey.EventEntrySpan(42, tn.Scope())
 		if err != nil {
-			t.Fatalf("NewEventTenantKeys(%v): %v", tn, err)
+			t.Fatalf("EventEntrySpan(%v): %v", tn, err)
 		}
 		statsKey, err := eventkey.EventTenantStatsKey(42, tn)
 		if err != nil {
 			t.Fatalf("EventTenantStatsKey: %v", err)
-		}
-		if !bytes.Equal(statsKey, tk.StatsKey()) {
-			t.Fatalf("StatsKey mismatch: %x != %x", statsKey, tk.StatsKey())
 		}
 		if !eventkey.IsEventTenantStatsKey(statsKey) {
 			t.Fatalf("IsEventTenantStatsKey(%x) = false, want true", statsKey)
@@ -51,25 +48,33 @@ func TestEventKeyTagsAndRoundTrips(t *testing.T) {
 		if err != nil {
 			t.Fatalf("EventBySeqKey: %v", err)
 		}
+		bySeqSpan, err := eventkey.EventBySeqSpan(42, tn)
+		if err != nil {
+			t.Fatalf("EventBySeqSpan: %v", err)
+		}
 		if eventkey.IsEventTenantStatsKey(bySeq) {
 			t.Fatal("IsEventTenantStatsKey accepted by_seq key")
 		}
 		if id, gotTn, seq, err := eventkey.DecodeEventBySeqKey(bySeq); err != nil || id != 42 || gotTn != tn || seq != 99 {
 			t.Fatalf("DecodeEventBySeqKey = (%d, %v, %d, %v)", id, gotTn, seq, err)
 		}
-		if !tk.BySeqSpan().Contains(bySeq) || !tk.Span().Contains(bySeq) {
-			t.Fatal("BySeqSpan or Span does not contain EventBySeqKey")
+		if !bySeqSpan.Contains(bySeq) || !entrySpan.Contains(bySeq) {
+			t.Fatal("BySeqSpan or EventEntrySpan does not contain EventBySeqKey")
 		}
 
 		byEmit, err := eventkey.EventByEmittedAtKey(42, tn, -123, 77)
 		if err != nil {
 			t.Fatalf("EventByEmittedAtKey: %v", err)
 		}
+		byEmitSpan, err := eventkey.EventByEmittedAtSpan(42, tn)
+		if err != nil {
+			t.Fatalf("EventByEmittedAtSpan: %v", err)
+		}
 		if id, gotTn, at, seq, err := eventkey.DecodeEventByEmittedAtKey(byEmit); err != nil || id != 42 || gotTn != tn || at != -123 || seq != 77 {
 			t.Fatalf("DecodeEventByEmittedAtKey = (%d, %v, %d, %d, %v)", id, gotTn, at, seq, err)
 		}
-		if !tk.ByEmittedAtSpan().Contains(byEmit) || !tk.Span().Contains(byEmit) {
-			t.Fatal("ByEmittedAtSpan or Span does not contain EventByEmittedAtKey")
+		if !byEmitSpan.Contains(byEmit) || !entrySpan.Contains(byEmit) {
+			t.Fatal("ByEmittedAtSpan or EventEntrySpan does not contain EventByEmittedAtKey")
 		}
 
 		minPos, err := eventkey.EventShardMinPosKey(42, 12345, tn)
@@ -317,14 +322,4 @@ func TestEventDiffPendingAndNextEventDiffPending(t *testing.T) {
 			t.Errorf("%s: NextEventDiffPending = %+v, want %+v", tc.name, got, tc.want)
 		}
 	}
-}
-
-func TestEventTenantKeysZeroPanics(t *testing.T) {
-	defer func() {
-		if recover() == nil {
-			t.Fatal("zero EventTenantKeys.StatsKey did not panic")
-		}
-	}()
-	var zero eventkey.EventTenantKeys
-	_ = zero.StatsKey()
 }

@@ -967,11 +967,12 @@ const (
 	TargetKindQueue
 	TargetKindConsumer
 	TargetKindSchedule
+	TargetKindEvent
 )
 
 // Valid reports whether k is a defined schema-scoped object target kind.
 func (k TargetKind) Valid() bool {
-	return k >= TargetKindTable && k <= TargetKindSchedule
+	return k >= TargetKindTable && k <= TargetKindEvent
 }
 
 // Target returns the PrivilegeTarget for schema.name with kind k, or the zero
@@ -988,6 +989,8 @@ func (k TargetKind) Target(schema, name types.ValidName) PrivilegeTarget {
 		return ConsumerTarget(schema, name)
 	case TargetKindSchedule:
 		return ScheduleTarget(schema, name)
+	case TargetKindEvent:
+		return EventTarget(schema, name)
 	case TargetKindUnspecified:
 	}
 	return PrivilegeTarget{}

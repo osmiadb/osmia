@@ -55,33 +55,41 @@
 // # Memory
 //
 // The cache counts the bytes of each item (the size of the item, its ID, its
-// keys and values, and the size of each entry of a window) and of each entry
-// in the recent write log (the entry struct, one string header per unique key,
-// and the key bytes). Allocator rounding and the spare capacity of the outer
-// log slice are not counted; that spare capacity stays bounded by the entry
-// limit. Bytes is the sum of the item sizes and the log sizes, and stays at
-// maxBytes or below when an operation returns. The log is bounded by entry
-// count, key count, and maxBytes / 4.
+// keys and values, and the size of each entry of a window), of each entry in
+// the recent write log (the entry struct, one string header per unique key,
+// and the key bytes), and of each entry in windowLog (the entry struct, window
+// ID, minimum key, and optional firstPut key and value). Allocator rounding
+// and the spare capacity of the outer log slices are not counted; their spare
+// capacity stays bounded by their entry limits. Bytes is the sum of the item
+// sizes, the recent write log sizes, and the windowLog sizes, and stays at
+// maxBytes or below when an operation returns. The recent write log is bounded
+// by entry count, key count, and maxBytes / 4. windowLog is bounded by
+// defaultMaxWindowLogOps (4096 entries) and maxBytes / 4; an entry larger than
+// maxBytes / 4 clears windowLog and raises windowFloor to that entry's LSN.
 //
 // A put lets go of the least recently used items (other than the item that it
-// puts) while the cache is over maxBytes, and removes the oldest log entries
-// only if it is still over maxBytes, so on a full cache the log can take up
-// to maxBytes / 4 from items. A put holds no item larger than maxBytes;
-// instead it raises the strict floor to the LSN of that item, which also
-// removes log entries at or before that LSN. Letting go of an item raises the
-// strict floor to its LSN, so that the states from the strict floor still
-// agree on what it held.
+// puts) while the cache is over maxBytes, then removes the oldest recent write
+// log entries, and then removes the oldest windowLog entries only if it is
+// still over maxBytes, so on a full cache each log can take up to
+// maxBytes / 4 from items. A put holds no item larger than maxBytes; instead
+// it raises the strict floor to the LSN of that item, which also removes
+// recent write log and windowLog entries at or before that LSN. Letting go of
+// an item raises the strict floor to its LSN, so that the states from the
+// strict floor still agree on what it held.
 //
 // A Cache that Share gave a pool of the budget of the node holds Bytes in
 // its Account. Inside an operation, bytes are published to the Account before
 // the cache makes room. While the cache is over its part in an over-limit
 // pool, a put trims only applied LSNs, in this order:
 //
-//  1. Remove the oldest log entries while the log is over a quarter of the
-//     part of the cache.
+//  1. Remove the oldest recent write log entries while the recent write log is
+//     over a quarter of the part of the cache, then remove the oldest
+//     windowLog entries while windowLog is over a quarter of the part of the
+//     cache.
 //  2. Let go of the least recently used items (other than the item that it
 //     puts) while the cache is over its part.
-//  3. If the cache is still over its part, remove the remaining log entries.
+//  3. If the cache is still over its part, remove the remaining recent write
+//     log entries, then the remaining windowLog entries.
 //
 // A floor above the last applied LSN would make each read of a key with no
 // item wait for the sync of the entries before it.
@@ -141,45 +149,30 @@ func windowLogEntrySize(e windowLogEntry) int64 {
 }
 
 func coalesceWindowLog(id string, lsn logentry.LSN, ops []windowOp) windowLogEntry {
-	truncated := false
-	start := 0
-	for i, op := range ops {
+	for _, op := range ops {
 		if op.truncate {
-			truncated = true
-			start = i + 1
+			entry := windowLogEntry{lsn: lsn, id: id, truncated: true}
+			entry.size = windowLogEntrySize(entry)
+			return entry
 		}
 	}
-	if truncated {
-		entry := windowLogEntry{lsn: lsn, id: id, truncated: true}
-		entry.size = windowLogEntrySize(entry)
-		return entry
-	}
-	final := make(map[string]opt.Val[[]byte], len(ops)-start)
-	for _, op := range ops[start:] {
-		if op.del {
-			final[string(op.key)] = opt.None[[]byte]()
-		} else {
-			final[string(op.key)] = opt.Some(op.value)
+	var minOp windowOp
+	for i, op := range ops {
+		if i == 0 || bytes.Compare(op.key, minOp.key) <= 0 {
+			minOp = op
 		}
 	}
-	var minKey string
-	first := true
-	for k := range final {
-		if first || k < minKey {
-			minKey = k
-			first = false
-		}
-	}
+	minKey := bytes.Clone(minOp.key)
 	entry := windowLogEntry{
 		lsn:       lsn,
 		id:        id,
-		minKey:    []byte(minKey),
-		singlePut: len(ops) == 1 && !ops[0].del && !ops[0].truncate,
+		minKey:    minKey,
+		singlePut: len(ops) == 1 && !ops[0].del,
 	}
-	if val, ok := final[minKey].Get(); ok {
+	if !minOp.del {
 		entry.firstPut = opt.Some(commitrequest.KeyValue{
-			Key:   bytes.Clone(entry.minKey),
-			Value: bytes.Clone(val),
+			Key:   minKey,
+			Value: bytes.Clone(minOp.value),
 		})
 	}
 	entry.size = windowLogEntrySize(entry)
@@ -337,10 +330,6 @@ func New(floor logentry.LSN, maxBytes int64) *Cache {
 func (c *Cache) maxRecentBytes() int64    { return c.maxBytes / 4 }
 func (c *Cache) maxWindowLogBytes() int64 { return c.maxBytes / 4 }
 
-// WindowFloor returns the window replay floor: PutWindowAt cannot replay
-// snapshots strictly before max(Floor(), WindowFloor()) when they trail last.
-func (c *Cache) WindowFloor() logentry.LSN { return c.windowFloor }
-
 // Share makes the Account mem hold the bytes of c in the pool of the budget
 // of the node, from now on, and makes each put trim applied log entries and
 // items while c is over its part in an over-limit pool, protecting the item
@@ -350,8 +339,8 @@ func (c *Cache) Share(pool *memlimit.Class, mem *memlimit.Account, applied func(
 	mem.Set(c.bytes)
 }
 
-// account adds delta to the bytes of c (items and recent write log), and to
-// its Account in the pool of the node when it has one.
+// account adds delta to the bytes of c (items, recent write log, and
+// windowLog), and to its Account in the pool of the node when it has one.
 func (c *Cache) account(delta int64) {
 	c.bytes += delta
 	if s, ok := c.shared.Get(); ok {
@@ -366,7 +355,8 @@ func (c *Cache) yields() bool {
 	return ok && s.pool.OverPart(c.bytes) && s.applied(c.tail.lsn)
 }
 
-// Bytes returns the bytes of the items and the recent write log that c holds.
+// Bytes returns the bytes of the items, recent write log, and windowLog that c
+// holds.
 func (c *Cache) Bytes() int64 { return c.bytes }
 
 // Get returns the item with the ID id, or nil. It does not change the order
@@ -466,10 +456,14 @@ func (c *Cache) PutWindowAt(span keyspace.Span, entries []commitrequest.KeyValue
 		return nil, false, 0, false
 	}
 	it := c.items[id]
-	if it != nil && it.known && it.lsn > at {
-		return nil, false, 0, false
-	}
 	if at >= c.last {
+		if it != nil && it.lsn > at {
+			return nil, false, 0, false
+		}
+		if it != nil && it.known && it.lsn == at && (it.complete || (!complete && len(it.entries) >= len(entries))) {
+			c.Touch(it)
+			return it.entries, it.complete, it.lsn, true
+		}
 		c.put(&Item{id: id, key: span.Start, end: span.End, window: true, known: true, entries: entries, complete: complete, lsn: at})
 		return entries, complete, at, true
 	}
@@ -514,6 +508,10 @@ func (c *Cache) PutWindowAt(span keyspace.Span, entries []commitrequest.KeyValue
 	replayedLSN := max(at, lastSeenWindowOpLSN)
 	if it != nil && replayedLSN < it.lsn {
 		return nil, false, 0, false
+	}
+	if it != nil && it.known && it.lsn == replayedLSN && (it.complete || (!replayedComplete && len(it.entries) >= len(replayed))) {
+		c.Touch(it)
+		return it.entries, it.complete, it.lsn, true
 	}
 	c.put(&Item{id: id, key: span.Start, end: span.End, window: true, known: true, entries: replayed, complete: replayedComplete, lsn: replayedLSN})
 	return replayed, replayedComplete, replayedLSN, true

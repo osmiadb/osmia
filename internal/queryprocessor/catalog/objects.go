@@ -247,10 +247,16 @@ func childKind(msg internalv1.ObjectKind) ObjectKind {
 	return objectKind(msg)
 }
 
-// eventOrTableKind reports whether k is the kind of an object that has
-// columns: a table, a Stream, or a Queue.
-func eventOrTableKind(k ObjectKind) bool {
-	return k == KindTable || k == KindStream || k == KindQueue || k == KindEvent
+// linkChildKind reports whether k is the kind of an object that can hold a
+// LINK: a table, a Stream, or a Queue.
+func linkChildKind(k ObjectKind) bool {
+	return k == KindTable || k == KindStream || k == KindQueue
+}
+
+// columnOwnerKind reports whether k is the kind of an object that has
+// columns: a table, a Stream, a Queue, or an Event.
+func columnOwnerKind(k ObjectKind) bool {
+	return linkChildKind(k) || k == KindEvent
 }
 
 // DecodeNameTarget decodes the value of a name key.

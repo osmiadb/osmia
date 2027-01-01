@@ -141,6 +141,7 @@ var checkInternal = []string{
 	"format/keyspace",
 	"format/keyspace/bitmap",
 	"format/keyspace/consumerkey",
+	"format/keyspace/eventkey",
 	"format/keyspace/outboxkey",
 	"format/keyspace/streamkey",
 	"format/keyspace/tablekey",

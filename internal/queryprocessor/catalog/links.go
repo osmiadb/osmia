@@ -319,7 +319,7 @@ func (t *Table) validateLinks() error {
 	}
 	for i, l := range t.IncomingTableLinks {
 		switch {
-		case !eventOrTableKind(l.ChildKind):
+		case !linkChildKind(l.ChildKind):
 			return fmt.Errorf("an incoming link of the table %d is from a %s, and a link is from a table, a stream, or a queue", t.ID, l.ChildKind)
 		case l.Enforced && l.ChildKind != KindTable:
 			return fmt.Errorf("an incoming link of the table %d is from the %s %d and is ENFORCED, and only a link of a table is ENFORCED", t.ID, l.ChildKind, l.Table)

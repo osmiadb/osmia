@@ -283,6 +283,10 @@ func (c *Cache) Preload(ctx context.Context, loads *Loads, read commitrequest.Re
 				}
 				l.entries, l.complete, l.at = replayed, replayedComplete, replayedLSN
 				loads.loaded[w.id] = l
+				if !l.holds(w) {
+					pending = append(pending, w)
+					continue
+				}
 			case w.window:
 				if !wantFresh(c.cache, w, at) {
 					pending = append(pending, w)

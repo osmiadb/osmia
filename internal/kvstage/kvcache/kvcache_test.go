@@ -109,7 +109,7 @@ type cacheModel struct {
 }
 
 type cacheCoverage struct {
-	hits, fills, stale, staleByItem, evicted, oversized, knownReplays, markerReplays, looseDrops, invalidated, recentOverflows int
+	hits, fills, stale, staleByItem, evicted, oversized, knownReplays, markerReplays, looseDrops, invalidated, recentOverflows, windowReplays int
 }
 
 func (m *cacheModel) floorOf(w want) logentry.LSN {
@@ -187,6 +187,31 @@ func (m *cacheModel) start(w want) (read, bool, error) {
 // finish holds r when it is fresh, and checks that a fresh read holds what
 // the last state holds.
 func (m *cacheModel) finish(r read) error {
+	if r.w.win && !r.w.loose {
+		before := len(m.c.items)
+		ents, comp, _, ok := m.c.PutWindowAt(r.w.span, r.entries, r.complete, r.at)
+		if !ok {
+			if r.at == m.last() {
+				return fmt.Errorf("PutWindowAt rejected newest read of %q at %d", r.w.id, r.at)
+			}
+			m.cov.stale++
+			return nil
+		}
+		if r.at < m.last() {
+			m.cov.windowReplays++
+		}
+		all := m.at(m.last()).rangeKeys(r.w.span, len(modelKeys)+1)
+		if (comp && len(all) != len(ents)) || len(ents) > len(all) || !sameEntries(ents, all[:len(ents)]) {
+			return fmt.Errorf("replayed %q@%d = %v complete=%v, state %v", r.w.id, r.at, ents, comp, all)
+		}
+		m.cov.fills++
+		if m.c.Get(r.w.id) == nil {
+			m.cov.oversized++
+		} else if len(m.c.items) <= before {
+			m.cov.evicted++
+		}
+		return nil
+	}
 	if !m.fresh(r.w, r.at) {
 		m.cov.stale++
 		if r.at >= m.floorOf(r.w) {
@@ -540,7 +565,7 @@ func reportShrunk(t *testing.T, name string, input []byte, err error, run func(*
 func TestCacheMatchesAVersionedState(t *testing.T) {
 	const steps = 400
 	var total cacheCoverage
-	for seed := range uint64(24) {
+	for seed := range uint64(64) {
 		src := choice.FromSeed(seed)
 		cov, err := runCacheModel(src, steps)
 		if err != nil {
@@ -560,12 +585,14 @@ func TestCacheMatchesAVersionedState(t *testing.T) {
 		total.looseDrops += cov.looseDrops
 		total.invalidated += cov.invalidated
 		total.recentOverflows += cov.recentOverflows
+		total.windowReplays += cov.windowReplays
 	}
 	for name, n := range map[string]int{
 		"hit": total.hits, "fill": total.fills, "stale read": total.stale, "read older than its item": total.staleByItem, "eviction": total.evicted,
 		"oversized item": total.oversized, "replay into a known window": total.knownReplays,
 		"replay that marks a range": total.markerReplays, "drop of a loose window": total.looseDrops,
 		"invalidated item": total.invalidated, "recent log overflow": total.recentOverflows,
+		"PutWindowAt stale replay": total.windowReplays,
 	} {
 		if n == 0 {
 			t.Errorf("no run reached a %s", name)

@@ -28,6 +28,8 @@ type EmittedCount struct {
 
 // DomainDecision holds the mutations, cache updates, conflict ranges, assigned
 // emits, metrics counts, and follow-up schedule returned by a DomainExtension.
+// Every mutation in Mutations must be covered by CachePoints, CacheWindows, or
+// CacheRanges so the shared cache stays fresh.
 type DomainDecision struct {
 	Mutations      []logentry.Mutation
 	CachePoints    []kvcache.Point

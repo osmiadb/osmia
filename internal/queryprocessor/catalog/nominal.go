@@ -89,8 +89,8 @@ func (n *NominalType) validate() error {
 	}
 	for i, u := range n.Users {
 		switch {
-		case !eventOrTableKind(u.UserKind):
-			return fmt.Errorf("a user of the nominal type %d is a %s, and a user is a table, a stream, or a queue", n.ID, u.UserKind)
+		case !columnOwnerKind(u.UserKind):
+			return fmt.Errorf("a user of the nominal type %d is a %s, and a user is a table, a stream, a queue, or an event", n.ID, u.UserKind)
 		case u.Table == 0 || u.Column == 0 || u.TableName == "":
 			return fmt.Errorf("a user of the nominal type %d has no object, no column, or no name of its object", n.ID)
 		case i > 0 && compareTypeUsers(n.Users[i-1], u) >= 0:

@@ -1,9 +1,11 @@
 package catalog
 
 import (
+	"fmt"
 	"reflect"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/eventkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -79,5 +81,57 @@ func TestEventDescriptorRoundTripAndDropMutations(t *testing.T) {
 		if cols[i].Name != w {
 			t.Errorf("EventLogSystemColumns()[%d].Name = %q, want %q", i, cols[i].Name, w)
 		}
+	}
+}
+
+func TestEventLimitsAndKindPredicates(t *testing.T) {
+	evName := dberr.Qualified(dberr.IdentOf(mustValidName(t, "public")), dberr.IdentOf(mustValidName(t, "ev")))
+	makeEvent := func(nCols, nChecks int) *Event {
+		ev := NewEvent(50)
+		ev.MaxColumnID = ColumnID(nCols)
+		for i := range nCols {
+			ev.Columns = append(ev.Columns, Column{ID: ColumnID(i + 1), Name: fmt.Sprintf("c%d", i+1), Type: types.Of(types.Int64), Stage: StagePublic})
+		}
+		ev.MaxConstraintID = ConstraintID(nChecks)
+		for i := range nChecks {
+			ev.Checks = append(ev.Checks, Check{ID: ConstraintID(i + 1), Name: fmt.Sprintf("chk%d", i+1), Condition: Expression{SQL: "c1 >= 0"}, Stage: StagePublic})
+		}
+		return ev
+	}
+	if err := CheckDefinition(makeEvent(ColumnsMax, EventChecksMax), evName, []byte("x")); err != nil {
+		t.Fatalf("CheckDefinition at exact limits failed: %v", err)
+	}
+	if err := CheckDefinition(makeEvent(ColumnsMax+1, 0), evName, []byte("x")); err == nil {
+		t.Fatalf("CheckDefinition accepted %d columns on Event", ColumnsMax+1)
+	}
+	if err := CheckDefinition(makeEvent(1, EventChecksMax+1), evName, []byte("x")); err == nil {
+		t.Fatalf("CheckDefinition accepted %d CHECK constraints on Event", EventChecksMax+1)
+	}
+
+	if linkChildKind(KindEvent) {
+		t.Fatal("linkChildKind(KindEvent) = true, want false")
+	}
+	if !columnOwnerKind(KindEvent) {
+		t.Fatal("columnOwnerKind(KindEvent) = false, want true")
+	}
+	parent := NewTable(60)
+	if _, err := parent.AddColumn("id", types.Of(types.Int64)); err != nil {
+		t.Fatal(err)
+	}
+	if err := parent.SetPrimaryKey("pk", []ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	parent.AddIncomingTableLink(IncomingTableLink{ChildKind: KindEvent, Table: 50, Link: 1, TableName: "public.ev", LinkName: "l"})
+	if err := parent.validate(); err == nil {
+		t.Fatal("Table.validate accepted IncomingTableLink with ChildKind=KindEvent")
+	}
+
+	nt := &NominalType{
+		ID:    70,
+		Base:  types.Of(types.Int64),
+		Users: []TypeUser{{UserKind: KindEvent, Table: 50, Column: 1, TableName: "public.ev"}},
+	}
+	if err := nt.validate(); err != nil {
+		t.Fatalf("NominalType.validate rejected KindEvent user: %v", err)
 	}
 }

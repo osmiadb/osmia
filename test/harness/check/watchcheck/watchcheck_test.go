@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/eventkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -1834,4 +1835,46 @@ func TestCheckWT5IndividualRules(t *testing.T) {
 			SnapshotEvidence: []SnapshotObservation{{WatchID: 1, ConcurrentLongReadActive: true, ObservedOldestAge: 2 * time.Minute, MaxAllowedIdleAge: 5 * time.Second}},
 		}, "", 0, "")
 	})
+}
+
+func TestEventEntryTimelineDecodingAndDeleteRange(t *testing.T) {
+	const evID ids.ObjectID = 77
+	tn := keyspace.ForTenant(7, "acme")
+	statsKey, err := eventkey.EventTenantStatsKey(evID, tn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bySeqKey, err := eventkey.EventBySeqKey(evID, tn, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evSpan := eventkey.EventEntryGroupSpan(evID)
+
+	tl, err := BuildRawTimeline([]commitlog.FrameEntry{
+		mustEncodeEntry(t, shardmap.GlobalID, 1, 0, time.Unix(1, 0),
+			logentry.TablePut{Key: statsKey, Value: make([]byte, eventkey.EventTenantStatsValueSize)},
+		),
+		mustEncodeEntry(t, shardmap.GlobalID, 2, 0, time.Unix(2, 0),
+			logentry.TablePut{Key: bySeqKey, Value: make([]byte, eventkey.EventBySeqValueSize)},
+		),
+		mustEncodeEntry(t, shardmap.GlobalID, 3, 0, time.Unix(3, 0),
+			logentry.TableDeleteRange{Lower: evSpan.Start, Upper: evSpan.End},
+		),
+	})
+	if err != nil {
+		t.Fatalf("BuildTimeline(EventEntry): %v", err)
+	}
+	pts := tl.ByShard[shardmap.GlobalID]
+	if len(pts) != 3 {
+		t.Fatalf("len(pts) = %d, want 3", len(pts))
+	}
+	if pts[0].HasStreamMutation || pts[0].TouchedObjects[evID] {
+		t.Fatalf("stats key point = (HasStreamMutation=%v, touched=%v), want (false, false)", pts[0].HasStreamMutation, pts[0].TouchedObjects[evID])
+	}
+	if !pts[1].HasStreamMutation || !pts[1].TouchedObjects[evID] {
+		t.Fatalf("by_seq point = (HasStreamMutation=%v, touched=%v), want (true, true)", pts[1].HasStreamMutation, pts[1].TouchedObjects[evID])
+	}
+	if !pts[2].HasStreamMutation {
+		t.Fatal("EventEntry TableDeleteRange did not set HasStreamMutation")
+	}
 }

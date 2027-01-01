@@ -34,49 +34,6 @@ const (
 	EventDiffPendingValueSize = 8 + 1
 )
 
-// EventTenantKeys pre-encodes the event_entry prefix for one (eventID, tenant)
-// pair. Its zero value is invalid and must be constructed via
-// NewEventTenantKeys.
-type EventTenantKeys struct {
-	prefix []byte
-	valid  bool
-}
-
-// NewEventTenantKeys returns the EventTenantKeys for eventID and tenant. It
-// fails when tenant cannot be encoded in a key.
-func NewEventTenantKeys(eventID ids.ObjectID, tenant keyspace.Tenant) (EventTenantKeys, error) {
-	prefix, err := EventEntryPrefix(eventID, tenant)
-	if err != nil {
-		return EventTenantKeys{}, err
-	}
-	return EventTenantKeys{prefix: prefix, valid: true}, nil
-}
-
-func (k EventTenantKeys) mustPrefix() []byte {
-	if !k.valid {
-		panic("eventkey: zero EventTenantKeys used without NewEventTenantKeys")
-	}
-	return k.prefix
-}
-
-func (k EventTenantKeys) span(mark byte) keyspace.Span {
-	return keyenc.MarkSpan(k.mustPrefix(), mark, mark+1)
-}
-
-// Span returns the range of all event_entry keys for the tenant.
-func (k EventTenantKeys) Span() keyspace.Span { return keyenc.PrefixSpan(k.mustPrefix()) }
-
-// StatsKey returns the event_entry tenant-stats key (sub-mark 0x00).
-func (k EventTenantKeys) StatsKey() []byte {
-	return keyenc.MarkKey(k.mustPrefix(), eventTenantStatsMark)
-}
-
-// BySeqSpan returns the range of EventBySeq keys (sub-mark 0x01).
-func (k EventTenantKeys) BySeqSpan() keyspace.Span { return k.span(eventBySeqMark) }
-
-// ByEmittedAtSpan returns the range of EventByEmittedAt keys (sub-mark 0x02).
-func (k EventTenantKeys) ByEmittedAtSpan() keyspace.Span { return k.span(eventByEmittedAtMark) }
-
 func eventEntryKey(eventID ids.ObjectID, tenant keyspace.Tenant, mark byte) ([]byte, error) {
 	prefix, err := EventEntryPrefix(eventID, tenant)
 	if err != nil {
@@ -118,11 +75,7 @@ func cutEventMetaKey(key []byte, mark byte, size int, what string) (eventID ids.
 // EventTenantStatsKey returns the event_entry tenant-stats key (0x00) for
 // eventID and tenant.
 func EventTenantStatsKey(eventID ids.ObjectID, tenant keyspace.Tenant) ([]byte, error) {
-	k, err := NewEventTenantKeys(eventID, tenant)
-	if err != nil {
-		return nil, err
-	}
-	return k.StatsKey(), nil
+	return eventEntryKey(eventID, tenant, eventTenantStatsMark)
 }
 
 // IsEventTenantStatsKey reports whether key is a valid event_entry tenant-stats

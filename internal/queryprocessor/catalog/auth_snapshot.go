@@ -188,7 +188,9 @@ func targetKindOf(k ObjectKind) (authz.TargetKind, bool) {
 		return authz.TargetKindConsumer, true
 	case KindSchedule:
 		return authz.TargetKindSchedule, true
-	case KindNamespace, KindType, KindEvent:
+	case KindEvent:
+		return authz.TargetKindEvent, true
+	case KindNamespace, KindType:
 		return authz.TargetKindUnspecified, false
 	}
 	return authz.TargetKindUnspecified, false

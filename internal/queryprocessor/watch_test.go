@@ -883,6 +883,34 @@ func TestRunWatchDropRecreateAndStage1AfterWatermarkAndRename(t *testing.T) {
 			reasons.PermissionDenied,
 		)
 	})
+
+	t.Run("event_revoke_enforced", func(t *testing.T) {
+		e := newEnv(t, true)
+		p := e.start(t, &fixedClock{t0})
+		const evID ids.ObjectID = 901
+		seedEventDescriptor(t, p, evID, "ev_watch")
+		batch(t, p, step("CREATE ROLE ev_watch_role"))
+		setEventSelectGrant(t, p, "ev_watch_role", catalog.PublicName, "ev_watch", true)
+		_, lp := mintNamedToken(t, p, "ev_watch_role", "w_ev", 54)
+		snapBefore := readAuthSnapshot(t, p)
+		lpBefore, af := auth.VerifyLiveCredential(lp.Principal(), clock.WallOf(t0), snapBefore)
+		if af != nil {
+			t.Fatal(af)
+		}
+		if err := CheckWatchPrincipal(lpBefore, tenant.Key{}, WatchSurvivingTargets{ObjectIDs: []ids.ObjectID{evID}}); err != nil {
+			t.Fatalf("CheckWatchPrincipal(Event) before revoke: %v", err)
+		}
+		setEventSelectGrant(t, p, "ev_watch_role", catalog.PublicName, "ev_watch", false)
+		snapAfter := readAuthSnapshot(t, p)
+		lpAfter, af := auth.VerifyLiveCredential(lp.Principal(), clock.WallOf(t0), snapAfter)
+		if af != nil {
+			t.Fatal(af)
+		}
+		wantReason(t, "CheckWatchPrincipal(Event) after revoke",
+			CheckWatchPrincipal(lpAfter, tenant.Key{}, WatchSurvivingTargets{ObjectIDs: []ids.ObjectID{evID}}),
+			reasons.PermissionDenied,
+		)
+	})
 }
 
 func TestValidateWatchRequestRejectsBadInputsWithoutSlot(t *testing.T) {

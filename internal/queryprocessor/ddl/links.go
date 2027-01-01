@@ -346,8 +346,8 @@ func dropType(tx Txn, dt droppedType, what dberr.ConstMsg) error {
 	return tx.Delete(catalog.DescriptorKey(dt.id))
 }
 
-// objectColumns returns the columns of the table, the Stream, or the Queue
-// id, which tx reads.
+// objectColumns returns the columns of the table, the Stream, the Queue, or
+// the Event id, which tx reads.
 func objectColumns(tx Txn, id catalog.ObjectID) ([]catalog.Column, error) {
 	d, found, err := catalog.Get(unnamed(tx)).Descriptor(id)
 	if err != nil {
@@ -363,7 +363,9 @@ func objectColumns(tx Txn, id catalog.ObjectID) ([]catalog.Column, error) {
 		return d.Schema.Columns, nil
 	case *catalog.Queue:
 		return d.Schema.Columns, nil
-	case *catalog.Namespace, *catalog.NominalType, *catalog.Consumer, *catalog.Schedule, *catalog.Event:
+	case *catalog.Event:
+		return d.Columns, nil
+	case *catalog.Namespace, *catalog.NominalType, *catalog.Consumer, *catalog.Schedule:
 	}
 	return nil, fmt.Errorf("the object %d, whose column uses a nominal type, has no definition with columns (found %t)", id, found)
 }

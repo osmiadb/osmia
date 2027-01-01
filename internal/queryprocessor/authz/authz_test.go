@@ -599,6 +599,7 @@ func TestTargetKindAndCatalogObjectIdentity(t *testing.T) {
 		{TargetKindQueue, QueueTarget(schema, obj)},
 		{TargetKindConsumer, ConsumerTarget(schema, obj)},
 		{TargetKindSchedule, ScheduleTarget(schema, obj)},
+		{TargetKindEvent, EventTarget(schema, obj)},
 	} {
 		if !tc.kind.Valid() {
 			t.Errorf("TargetKind %d reported invalid", tc.kind)

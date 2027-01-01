@@ -26,7 +26,7 @@ var conflictTables = []string{
 	"CREATE TABLE bm (id INT64, a INT64, b INT64, ord INT64, tags Array(STRING), parent INT64, PRIMARY KEY (id), INDEX (a), INDEX (b), INDEX (ord), INDEX (tags), LINK parent_link (parent) TO customers ENFORCED, INDEX (parent))",
 	"CREATE STREAM ev (type Nullable(STRING), payload Nullable(BYTES))",
 	"INSERT INTO w (id, n, k, s) VALUES (1, 0, 1, 'a'), (2, 0, 2, 'b')",
-	"INSERT INTO customers (id, name) VALUES (1, 'c'), (2, 'c2')",
+	"INSERT INTO customers (id, name) VALUES (1, 'c'), (2, 'c2'), (3, 'c3')",
 	"INSERT INTO employees (id, name, manager) VALUES (1, 'boss', NULL), (2, 'staff', 1)",
 	"INSERT INTO gone (id, n) VALUES (1, 0)",
 	"INSERT INTO bm (id, a, b, ord, tags, parent) VALUES (1, 1, 2, 10, ARRAY['x'], 1), (2, 3, 4, 20, ARRAY['y'], 2)",
@@ -95,7 +95,7 @@ func TestTxConflictNamesTheReadThatConflicted(t *testing.T) {
 			{"a read of a path", []string{"SELECT e.manager_link.name FROM employees AS e WHERE e.id = 2"}, []string{"UPDATE employees SET name = 'chief' WHERE id = 1"}, readMetadata("public.employees", "PRIMARY_KEY", "", "id", "e.manager_link")},
 			{"the primary key of a row that an INSERT finds absent", []string{"INSERT INTO w (id, n, k, s) VALUES (5, 0, 5, 'e')"}, []string{"INSERT INTO w (id, n, k, s) VALUES (5, 1, 6, 'f')"}, readMetadata("public.w", "PRIMARY_KEY", "", "id", "")},
 			{"the values of a unique constraint that an INSERT finds absent", []string{"INSERT INTO u (id, email) VALUES (1, 'a@example.com')"}, []string{"INSERT INTO u (id, email) VALUES (2, 'a@example.com')"}, readMetadata("public.u", "UNIQUE", "u_email", "email", "")},
-			{"the check of a link", []string{"INSERT INTO orders (id, customer) VALUES (1, 1)"}, []string{"UPDATE customers SET name = 'd' WHERE id = 1"}, readMetadata("public.customers", "PRIMARY_KEY", "", "id", "")},
+			{"the check of a link", []string{"INSERT INTO orders (id, customer) VALUES (1, 3)"}, []string{"DELETE FROM customers WHERE id = 3"}, readMetadata("public.customers", "PRIMARY_KEY", "", "id", "")},
 			{"the reads of two statements", []string{"SELECT n FROM w AS first WHERE id = 1", "SELECT n FROM w AS second WHERE id = 2"}, []string{"UPDATE w SET n = 2 WHERE id = 2", "UPDATE w SET n = 2 WHERE id = 1"}, readMetadata("public.w", "PRIMARY_KEY", "", "id", "first")},
 			{"the definition of a table that a DDL statement dropped", []string{"SELECT n FROM gone WHERE id = 1"}, []string{"DROP TABLE gone"}, map[string]string{"objectType": "TABLE", "objectName": "public.gone"}},
 			{"a multi-index bitmap read hitting its first index", []string{"SELECT id FROM bm WHERE a = 1 AND b = 2 ORDER BY ord"}, []string{"INSERT INTO bm (id, a, b, ord, tags, parent) VALUES (10, 1, 99, 99, ARRAY[], 2)"}, readMetadata("public.bm", "INDEX", "a", "a", "bm")},
@@ -117,6 +117,14 @@ func TestTxConflictNamesTheReadThatConflicted(t *testing.T) {
 				cl.batch(t, sqlStep(sql))
 			}
 			wantError(t, "the commit after "+tc.name+" conflicted", a.commit(t), connect.CodeAborted, "TX_CONFLICT", tc.want)
+		}
+		// A concurrent non-key UPDATE on the parent row does not conflict with
+		// an enforced primary-key link check.
+		a := cl.begin(t, &osmiav1.BeginTx{})
+		a.run(t, sqlStep("INSERT INTO orders (id, customer) VALUES (2, 1)"))
+		cl.batch(t, sqlStep("UPDATE customers SET name = 'd' WHERE id = 1"))
+		if got := a.commit(t); got.code != 0 {
+			t.Fatalf("the commit after a concurrent non-key parent UPDATE = %v, want committed", got)
 		}
 	}))
 }

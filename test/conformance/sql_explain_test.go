@@ -498,7 +498,7 @@ func explainConflicts(m explainSchema) []explainConflict {
 		{
 			name: "the check of a link that an INSERT writes",
 			sql:  "INSERT INTO " + c + " (id, parent, v) VALUES (50, 3, 0)", explain: []*osmiav1.Row{checkRead(p, "PRIMARY_KEY", "", "id")},
-			in: "UPDATE " + p + " SET name = 'z' WHERE id = 3", out: "UPDATE " + p + " SET name = 'z' WHERE id = 4",
+			in: "DELETE FROM " + p + " WHERE id = 3", out: "UPDATE " + p + " SET name = 'z' WHERE id = 3",
 		},
 		{
 			name: "the check of the links to a row that a DELETE removes",

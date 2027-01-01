@@ -14,6 +14,11 @@ import (
 type TableWriter interface {
 	// Get returns the value at key and records the point read under src.
 	Get(src catalog.ReadSource, key []byte) (value []byte, found bool, err error)
+	// Lookup returns the value at key without recording a read.
+	Lookup(key []byte) (value []byte, found bool, err error)
+	// RecordReadKey records the point read of key under src without reading
+	// its value.
+	RecordReadKey(src catalog.ReadSource, key []byte) error
 	// Scan calls fn with each key in [lower, upper) and records the range read
 	// under src.
 	Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error

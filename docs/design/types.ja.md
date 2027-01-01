@@ -1,6 +1,6 @@
 # 型
 
-この文書は、テーブルの列、SQL の式、Stream・Queue・[`EVENT`](events.ja.md)・`TASK` の列のすべてに共通する型システムを定める。Protobuf と HTTP/JSON での表現は[型の Protobuf 表現](api.ja.md#型の-protobuf-表現)に、桁数や入れ子の深さなどの上限は[型の上限](limits.ja.md#型の上限)にある。
+この文書は、テーブルの列、SQL の式、Stream・Queue・[`EVENT`](events.ja.md)・[`TASK`](tasks.ja.md) の列のすべてに共通する型システムを定める。Protobuf と HTTP/JSON での表現は[型の Protobuf 表現](api.ja.md#型の-protobuf-表現)に、桁数や入れ子の深さなどの上限は[型の上限](limits.ja.md#型の上限)にある。
 
 ## 型の一覧と能力
 

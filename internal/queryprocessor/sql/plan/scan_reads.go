@@ -249,88 +249,52 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 		if e == nil {
 			return
 		}
-		MatchBitmapPredicate(e, BitmapPredicateCases[struct{}]{
-			And: func(p *AndPred) struct{} {
-				for _, ch := range p.Children {
-					attachTargetExpr(ch, hc)
-				}
-				return struct{}{}
-			},
-			Or: func(p *OrPred) struct{} {
-				for _, ch := range p.Children {
-					attachTargetExpr(ch, hc)
-				}
-				return struct{}{}
-			},
-			Not: func(p *NotPred) struct{} {
-				attachTargetExpr(p.Child, hc)
-				return struct{}{}
-			},
-			Optional: func(p *OptionalPred) struct{} {
-				attachTargetExpr(p.Pred, hc)
-				return struct{}{}
-			},
-			NotDistinct: func(p *NotDistinctPred) struct{} {
-				attachTargetExpr(p.Eq, hc)
-				attachTargetExpr(p.Null, hc)
-				return struct{}{}
-			},
-			TupleInQuery: func(p *TupleInQueryPred) struct{} {
-				for i := range p.Cols {
-					p.Cols[i].Source = getHopIdx(hc, p.Cols[i].IndexID, 1, ScopeFull)
-				}
-				return struct{}{}
-			},
-			SemiJoin: func(p *SemiJoinPred) struct{} {
-				attachTargetExpr(p.Leaf, hc)
-				return struct{}{}
-			},
-			PK: func(p *PKPred) struct{} {
-				p.Source = getHopPK(hc, p.KeyRangeCols)
-				return struct{}{}
-			},
-			Unique: func(p *UniquePred) struct{} {
-				p.Source = getHopUnique(hc, p.Key, p.KeyRangeCols)
-				return struct{}{}
-			},
-			Eq: func(p *EqPred) struct{} {
-				p.Source = getHopIdx(hc, p.IndexID, 1, ScopeFull)
-				return struct{}{}
-			},
-			In: func(p *InPred) struct{} {
-				p.Source = getHopIdx(hc, p.IndexID, 1, ScopeFull)
-				return struct{}{}
-			},
-			InQuery: func(p *InQueryPred) struct{} {
-				p.Source = getHopIdx(hc, p.IndexID, 1, ScopeFull)
-				return struct{}{}
-			},
-			InArray: func(p *InArrayPred) struct{} {
-				p.Source = getHopIdx(hc, p.IndexID, 1, ScopeFull)
-				return struct{}{}
-			},
-			Range: func(p *RangePred) struct{} {
-				p.Source = getHopIdx(hc, p.IndexID, 1, ScopeFull)
-				return struct{}{}
-			},
-			IsNull: func(p *IsNullPred) struct{} {
-				p.Source = getHopIdx(hc, p.IndexID, 1, ScopeFull)
-				return struct{}{}
-			},
-			Has: func(p *HasPred) struct{} {
-				p.Source = getHopIdx(hc, p.IndexID, 1, ScopeFull)
-				return struct{}{}
-			},
-			HasAny: func(p *HasAnyPred) struct{} {
-				p.Source = getHopIdx(hc, p.IndexID, 1, ScopeFull)
-				return struct{}{}
-			},
-			HasAll: func(p *HasAllPred) struct{} {
-				p.Source = getHopIdx(hc, p.IndexID, 1, ScopeFull)
-				return struct{}{}
-			},
-			Link: func(*LinkPred) struct{} { return struct{}{} },
-		})
+		switch p := e.(type) {
+		case *AndPred:
+			for _, ch := range p.Children {
+				attachTargetExpr(ch, hc)
+			}
+		case *OrPred:
+			for _, ch := range p.Children {
+				attachTargetExpr(ch, hc)
+			}
+		case *NotPred:
+			attachTargetExpr(p.Child, hc)
+		case *OptionalPred:
+			attachTargetExpr(p.Pred, hc)
+		case *NotDistinctPred:
+			attachTargetExpr(p.Eq, hc)
+			attachTargetExpr(p.Null, hc)
+		case *TupleInQueryPred:
+			for i := range p.Cols {
+				p.Cols[i].Source = getHopIdx(hc, p.Cols[i].IndexID, 1, ScopeFull)
+			}
+		case *SemiJoinPred:
+			attachTargetExpr(p.Leaf, hc)
+		case *PKPred:
+			p.Source = getHopPK(hc, p.KeyRangeCols)
+		case *UniquePred:
+			p.Source = getHopUnique(hc, p.Key, p.KeyRangeCols)
+		case *EqPred:
+			p.Source = getHopIdx(hc, p.IndexID, 1, ScopeFull)
+		case *InPred:
+			p.Source = getHopIdx(hc, p.IndexID, 1, ScopeFull)
+		case *InQueryPred:
+			p.Source = getHopIdx(hc, p.IndexID, 1, ScopeFull)
+		case *InArrayPred:
+			p.Source = getHopIdx(hc, p.IndexID, 1, ScopeFull)
+		case *RangePred:
+			p.Source = getHopIdx(hc, p.IndexID, 1, ScopeFull)
+		case *IsNullPred:
+			p.Source = getHopIdx(hc, p.IndexID, 1, ScopeFull)
+		case *HasPred:
+			p.Source = getHopIdx(hc, p.IndexID, 1, ScopeFull)
+		case *HasAnyPred:
+			p.Source = getHopIdx(hc, p.IndexID, 1, ScopeFull)
+		case *HasAllPred:
+			p.Source = getHopIdx(hc, p.IndexID, 1, ScopeFull)
+		case *LinkPred:
+		}
 	}
 
 	reuseOrder0Not := func(id catalog.IndexID) *ScanRead {
@@ -356,139 +320,101 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 		if e == nil {
 			return
 		}
-		MatchBitmapPredicate(e, BitmapPredicateCases[struct{}]{
-			And: func(p *AndPred) struct{} {
-				for _, ch := range p.Children {
-					attachWhere(ch, topLevel)
-				}
-				return struct{}{}
-			},
-			Or: func(p *OrPred) struct{} {
-				for _, ch := range p.Children {
-					attachWhere(ch, false)
-				}
-				return struct{}{}
-			},
-			Not: func(p *NotPred) struct{} {
-				prevNot := inNot
-				inNot = true
-				defer func() { inNot = prevNot }()
-				attachWhere(p.Child, topLevel && isLinkPred(p.Child))
-				return struct{}{}
-			},
-			Optional: func(p *OptionalPred) struct{} {
-				prevOpt := optional
-				optional = true
-				defer func() { optional = prevOpt }()
-				attachWhere(p.Pred, topLevel)
-				return struct{}{}
-			},
-			NotDistinct: func(p *NotDistinctPred) struct{} {
-				attachWhere(p.Eq, topLevel)
-				attachWhere(p.Null, topLevel)
-				return struct{}{}
-			},
-			TupleInQuery: func(p *TupleInQueryPred) struct{} {
-				for i := range p.Cols {
-					p.Cols[i].Source = getBaseIdx(p.Cols[i].IndexID, 1, ScopeFull)
-				}
-				return struct{}{}
-			},
-			SemiJoin: func(p *SemiJoinPred) struct{} {
-				attachWhere(p.Leaf, false)
-				return struct{}{}
-			},
-			PK: func(p *PKPred) struct{} {
-				if bp.OrderByKey && bp.OrderKey.Kind() == catalog.PrimaryKeyKind {
-					p.Source = attachOrderKeyWidth(bp.OrderKey, p.KeyRangeCols)
-					return struct{}{}
-				}
-				p.Source = getBasePK(p.KeyRangeCols, ScopeFull)
-				return struct{}{}
-			},
-			Unique: func(p *UniquePred) struct{} {
-				if bp.OrderByKey && bp.OrderKey == p.Key {
-					p.Source = attachOrderKeyWidth(bp.OrderKey, p.KeyRangeCols)
-					return struct{}{}
-				}
-				p.Source = getBaseUnique(p.Key, p.KeyRangeCols, ScopeFull)
-				return struct{}{}
-			},
-			Link: func(p *LinkPred) struct{} {
-				var prev *hopCollector
-				singleHop := len(p.Link.Hops) == 1
-				for i := range p.Link.Hops {
-					prev = attachHopCols(&p.Link.Hops[i], prev, topLevel, false, singleHop)
-				}
-				if p.Link.TargetWhere != nil {
-					attachTargetExpr(p.Link.TargetWhere, prev)
-				}
-				if p.Link.TargetUnique != nil {
-					p.Link.TargetUnique.Source = getHopUnique(prev, p.Link.TargetUnique.Range.Key, len(p.Link.TargetUnique.Range.Columns))
-				}
-				return struct{}{}
-			},
-			Eq: func(p *EqPred) struct{} {
-				if r := reuseOrder0Not(p.IndexID); r != nil {
-					p.Source = r
-					return struct{}{}
-				}
-				p.Source = getBaseIdx(p.IndexID, 1, ScopeFull)
-				return struct{}{}
-			},
-			In: func(p *InPred) struct{} {
-				if r := reuseOrder0Not(p.IndexID); r != nil {
-					p.Source = r
-					return struct{}{}
-				}
-				p.Source = getBaseIdx(p.IndexID, 1, ScopeFull)
-				return struct{}{}
-			},
-			InQuery: func(p *InQueryPred) struct{} {
-				if r := reuseOrder0Not(p.IndexID); r != nil {
-					p.Source = r
-					return struct{}{}
-				}
-				p.Source = getBaseIdx(p.IndexID, 1, ScopeFull)
-				return struct{}{}
-			},
-			InArray: func(p *InArrayPred) struct{} {
-				if r := reuseOrder0Not(p.IndexID); r != nil {
-					p.Source = r
-					return struct{}{}
-				}
-				p.Source = getBaseIdx(p.IndexID, 1, ScopeFull)
-				return struct{}{}
-			},
-			Range: func(p *RangePred) struct{} {
-				if r := reuseOrder0Not(p.IndexID); r != nil {
-					p.Source = r
-					return struct{}{}
-				}
-				p.Source = getBaseIdx(p.IndexID, 1, ScopeFull)
-				return struct{}{}
-			},
-			IsNull: func(p *IsNullPred) struct{} {
-				if r := reuseOrder0Not(p.IndexID); r != nil {
-					p.Source = r
-					return struct{}{}
-				}
-				p.Source = getBaseIdx(p.IndexID, 1, ScopeFull)
-				return struct{}{}
-			},
-			Has: func(p *HasPred) struct{} {
-				p.Source = getBaseIdx(p.IndexID, 1, ScopeFull)
-				return struct{}{}
-			},
-			HasAny: func(p *HasAnyPred) struct{} {
-				p.Source = getBaseIdx(p.IndexID, 1, ScopeFull)
-				return struct{}{}
-			},
-			HasAll: func(p *HasAllPred) struct{} {
-				p.Source = getBaseIdx(p.IndexID, 1, ScopeFull)
-				return struct{}{}
-			},
-		})
+		switch p := e.(type) {
+		case *AndPred:
+			for _, ch := range p.Children {
+				attachWhere(ch, topLevel)
+			}
+		case *OrPred:
+			for _, ch := range p.Children {
+				attachWhere(ch, false)
+			}
+		case *NotPred:
+			prevNot := inNot
+			inNot = true
+			defer func() { inNot = prevNot }()
+			attachWhere(p.Child, topLevel && isLinkPred(p.Child))
+		case *OptionalPred:
+			prevOpt := optional
+			optional = true
+			defer func() { optional = prevOpt }()
+			attachWhere(p.Pred, topLevel)
+		case *NotDistinctPred:
+			attachWhere(p.Eq, topLevel)
+			attachWhere(p.Null, topLevel)
+		case *TupleInQueryPred:
+			for i := range p.Cols {
+				p.Cols[i].Source = getBaseIdx(p.Cols[i].IndexID, 1, ScopeFull)
+			}
+		case *SemiJoinPred:
+			attachWhere(p.Leaf, false)
+		case *PKPred:
+			if bp.OrderByKey && bp.OrderKey.Kind() == catalog.PrimaryKeyKind {
+				p.Source = attachOrderKeyWidth(bp.OrderKey, p.KeyRangeCols)
+				return
+			}
+			p.Source = getBasePK(p.KeyRangeCols, ScopeFull)
+		case *UniquePred:
+			if bp.OrderByKey && bp.OrderKey == p.Key {
+				p.Source = attachOrderKeyWidth(bp.OrderKey, p.KeyRangeCols)
+				return
+			}
+			p.Source = getBaseUnique(p.Key, p.KeyRangeCols, ScopeFull)
+		case *LinkPred:
+			var prev *hopCollector
+			singleHop := len(p.Link.Hops) == 1
+			for i := range p.Link.Hops {
+				prev = attachHopCols(&p.Link.Hops[i], prev, topLevel, false, singleHop)
+			}
+			if p.Link.TargetWhere != nil {
+				attachTargetExpr(p.Link.TargetWhere, prev)
+			}
+			if p.Link.TargetUnique != nil {
+				p.Link.TargetUnique.Source = getHopUnique(prev, p.Link.TargetUnique.Range.Key, len(p.Link.TargetUnique.Range.Columns))
+			}
+		case *EqPred:
+			if r := reuseOrder0Not(p.IndexID); r != nil {
+				p.Source = r
+				return
+			}
+			p.Source = getBaseIdx(p.IndexID, 1, ScopeFull)
+		case *InPred:
+			if r := reuseOrder0Not(p.IndexID); r != nil {
+				p.Source = r
+				return
+			}
+			p.Source = getBaseIdx(p.IndexID, 1, ScopeFull)
+		case *InQueryPred:
+			if r := reuseOrder0Not(p.IndexID); r != nil {
+				p.Source = r
+				return
+			}
+			p.Source = getBaseIdx(p.IndexID, 1, ScopeFull)
+		case *InArrayPred:
+			if r := reuseOrder0Not(p.IndexID); r != nil {
+				p.Source = r
+				return
+			}
+			p.Source = getBaseIdx(p.IndexID, 1, ScopeFull)
+		case *RangePred:
+			if r := reuseOrder0Not(p.IndexID); r != nil {
+				p.Source = r
+				return
+			}
+			p.Source = getBaseIdx(p.IndexID, 1, ScopeFull)
+		case *IsNullPred:
+			if r := reuseOrder0Not(p.IndexID); r != nil {
+				p.Source = r
+				return
+			}
+			p.Source = getBaseIdx(p.IndexID, 1, ScopeFull)
+		case *HasPred:
+			p.Source = getBaseIdx(p.IndexID, 1, ScopeFull)
+		case *HasAnyPred:
+			p.Source = getBaseIdx(p.IndexID, 1, ScopeFull)
+		case *HasAllPred:
+			p.Source = getBaseIdx(p.IndexID, 1, ScopeFull)
+		}
 	}
 
 	whereToAttach := bp.Where

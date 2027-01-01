@@ -42,12 +42,12 @@ func TestUsedWhereLeavesOutTheOmittedOptionalSubtrees(t *testing.T) {
 	} {
 		got := usedWhere(tc.where, tc.env)
 		var terms []plan.BitmapPredicate
-		switch g := got.(type) {
-		case nil:
-		case *plan.AndPred:
-			terms = g.Children
-		default:
-			terms = []plan.BitmapPredicate{g}
+		if got != nil {
+			if and, ok := got.(*plan.AndPred); ok {
+				terms = and.Children
+			} else {
+				terms = []plan.BitmapPredicate{got}
+			}
 		}
 		if len(terms) != len(tc.want) {
 			t.Fatalf("%s: usedWhere gives %d terms, want %d", tc.name, len(terms), len(tc.want))

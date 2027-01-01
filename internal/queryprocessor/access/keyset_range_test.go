@@ -1238,6 +1238,10 @@ func TestTakeKeysDifferential(t *testing.T) {
 				cols = []int{1}
 			}
 			return evalMatch(q.Match, cols, x)
+		case NotPred, IsTruePred, AllRowsPred, InEmptyArrayPred, IsNullPred,
+			IsNotNullPred, HasPred, HasAnyPred, HasAllPred, LinkPred:
+			t.Fatalf("unexpected predicate %T", p)
+			return false
 		default:
 			t.Fatalf("unexpected predicate %T", p)
 			return false

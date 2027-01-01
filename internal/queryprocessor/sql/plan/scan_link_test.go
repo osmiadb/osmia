@@ -353,27 +353,16 @@ func TestMultiHopNullableCompositeShortcutAndCrossLinkOrder(t *testing.T) {
 		t.Fatal("expected LinkColumn for items.ms.project_id")
 	}
 	isNullPred := extractLinkIsNull(shortcutLC, itemsTbl, itemsBMCols, true, pkAndUniqueKeyDefs(items)[0], linkMatchExact)
-	if isNullPred == nil || !MatchBitmapPredicate(isNullPred, BitmapPredicateCases[bool]{
-		And:          func(*AndPred) bool { return false },
-		Or:           func(*OrPred) bool { return false },
-		Not:          func(*NotPred) bool { return false },
-		Optional:     func(*OptionalPred) bool { return false },
-		Eq:           func(*EqPred) bool { return false },
-		In:           func(*InPred) bool { return false },
-		InQuery:      func(*InQueryPred) bool { return false },
-		InArray:      func(*InArrayPred) bool { return false },
-		Range:        func(*RangePred) bool { return false },
-		IsNull:       func(p *IsNullPred) bool { return p.Pos == 2 && p.IndexID == itemsBMCols[2].indexID },
-		Has:          func(*HasPred) bool { return false },
-		HasAny:       func(*HasAnyPred) bool { return false },
-		HasAll:       func(*HasAllPred) bool { return false },
-		PK:           func(*PKPred) bool { return false },
-		Unique:       func(*UniquePred) bool { return false },
-		Link:         func(*LinkPred) bool { return false },
-		NotDistinct:  func(*NotDistinctPred) bool { return false },
-		TupleInQuery: func(*TupleInQueryPred) bool { return false },
-		SemiJoin:     func(*SemiJoinPred) bool { return false },
-	}) {
+	var isNullMatch bool
+	switch p := isNullPred.(type) {
+	case *IsNullPred:
+		isNullMatch = p.Pos == 2 && p.IndexID == itemsBMCols[2].indexID
+	case *AndPred, *OrPred, *NotPred, *OptionalPred, *EqPred, *InPred,
+		*InQueryPred, *InArrayPred, *RangePred, *HasPred, *HasAnyPred,
+		*HasAllPred, *PKPred, *UniquePred, *LinkPred, *NotDistinctPred,
+		*TupleInQueryPred, *SemiJoinPred:
+	}
+	if !isNullMatch {
 		t.Fatalf("extractLinkIsNull local shortcut = %#v, want IsNullPred on ms_num (pos 2)", isNullPred)
 	}
 }

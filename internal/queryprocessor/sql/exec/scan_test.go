@@ -2,8 +2,13 @@ package exec
 
 import (
 	"errors"
-	"reflect"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -259,19 +264,62 @@ func TestEvalBitmapExprSemanticsAndFallback(t *testing.T) {
 	}
 }
 
-// plan.BitmapPredicateCases excludes all executor-only variants, and
-// access.BitmapPredicateCases excludes all planner-only variants.
-func TestBitmapPredicateIRSeparation(t *testing.T) {
-	planType := reflect.TypeFor[plan.BitmapPredicateCases[struct{}]]()
-	for _, forbidden := range []string{"IsNotNull", "AllRows", "IsTrue"} {
-		if _, ok := planType.FieldByName(forbidden); ok {
-			t.Errorf("plan.BitmapPredicateCases contains executor-only variant %s", forbidden)
+func bitmapPredicateVariants(t *testing.T, dir string) map[string]bool {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read %s: %v", dir, err)
+	}
+	fset := token.NewFileSet()
+	variants := map[string]bool{}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, filepath.Join(dir, name), nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", filepath.Join(dir, name), err)
+		}
+		for _, decl := range f.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Recv == nil || len(fn.Recv.List) != 1 || fn.Name.Name != "bitmapPredicate" {
+				continue
+			}
+			recv := fn.Recv.List[0].Type
+			if star, ok := recv.(*ast.StarExpr); ok {
+				recv = star.X
+			}
+			if ident, ok := recv.(*ast.Ident); ok {
+				variants[ident.Name] = true
+			}
 		}
 	}
-	accessType := reflect.TypeFor[access.BitmapPredicateCases[struct{}]]()
-	for _, forbidden := range []string{"InQuery", "NotDistinct", "InArray", "TupleInQuery", "SemiJoin"} {
-		if _, ok := accessType.FieldByName(forbidden); ok {
-			t.Errorf("access.BitmapPredicateCases contains planner-only variant %s", forbidden)
+	if len(variants) == 0 {
+		t.Fatalf("no BitmapPredicate variants found in %s", dir)
+	}
+	return variants
+}
+
+// plan.BitmapPredicate excludes all executor-only variants, and
+// access.BitmapPredicate excludes all planner-only variants.
+func TestBitmapPredicateIRSeparation(t *testing.T) {
+	planVariants := bitmapPredicateVariants(t, filepath.Join("..", "plan"))
+	accessVariants := bitmapPredicateVariants(t, filepath.Join("..", "..", "access"))
+	for _, execOnly := range []string{"IsNotNullPred", "AllRowsPred", "IsTruePred"} {
+		if !accessVariants[execOnly] {
+			t.Errorf("access.BitmapPredicate missing expected executor-only variant %s", execOnly)
+		}
+		if planVariants[execOnly] {
+			t.Errorf("plan.BitmapPredicate contains executor-only variant %s", execOnly)
+		}
+	}
+	for _, planOnly := range []string{"InQueryPred", "NotDistinctPred", "InArrayPred", "TupleInQueryPred", "SemiJoinPred"} {
+		if !planVariants[planOnly] {
+			t.Errorf("plan.BitmapPredicate missing expected planner-only variant %s", planOnly)
+		}
+		if accessVariants[planOnly] {
+			t.Errorf("access.BitmapPredicate contains planner-only variant %s", planOnly)
 		}
 	}
 }
@@ -369,5 +417,108 @@ func TestTheElementsOfHasAnyCountInTheWorkingMemoryOfTheScan(t *testing.T) {
 			t.Errorf("the elements of has_any with %d bytes held = %v, want SIZE_LIMIT_EXCEEDED", c.held, err)
 		}
 		scope.Release()
+	}
+}
+
+type roguePlanPred struct {
+	*plan.EqPred
+}
+
+// TestEvalBitmapExprFailsClosed verifies that evalBitmapExprMode,
+// evalBitmapExpr, and evalTopLevelBitmap reject nil and unexpected
+// plan.BitmapPredicate variants instead of silently returning (nil, nil).
+// evalTopLevelBitmap(nil, ...) remains valid because usedWhere returns nil
+// when no predicate remains.
+func TestEvalBitmapExprFailsClosed(t *testing.T) {
+	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	sc := &tableScanner{
+		tx:        nil,
+		acct:      acct,
+		tables:    nil,
+		cursors:   nil,
+		fences:    nil,
+		semis:     nil,
+		wants:     nil,
+		lacksLate: nil,
+	}
+	env := &bind.Env{Work: acct}
+	eq := bitmapPlanOf(t, "s = 'x'").Where.(*plan.EqPred)
+	rogue := roguePlanPred{EqPred: eq}
+
+	for _, c := range []struct {
+		name string
+		call func() (access.BitmapPredicate, error)
+		want string
+	}{
+		{
+			name: "evalBitmapExprMode/nil",
+			call: func() (access.BitmapPredicate, error) {
+				return sc.evalBitmapExprMode(nil, nil, env, func() *account.Statement { return acct }, nil, false)
+			},
+			want: "nil predicate",
+		},
+		{
+			name: "evalBitmapExpr/nil",
+			call: func() (access.BitmapPredicate, error) {
+				return sc.evalBitmapExpr(nil, nil, env, func() *account.Statement { return acct }, nil)
+			},
+			want: "nil predicate",
+		},
+		{
+			name: "evalBitmapExprMode/rogue",
+			call: func() (access.BitmapPredicate, error) {
+				return sc.evalBitmapExprMode(rogue, nil, env, func() *account.Statement { return acct }, nil, false)
+			},
+			want: "unexpected predicate",
+		},
+		{
+			name: "evalBitmapExprMode/rogue_under_not",
+			call: func() (access.BitmapPredicate, error) {
+				return sc.evalBitmapExprMode(rogue, nil, env, func() *account.Statement { return acct }, nil, true)
+			},
+			want: "unexpected predicate",
+		},
+		{
+			name: "evalBitmapExpr/rogue",
+			call: func() (access.BitmapPredicate, error) {
+				return sc.evalBitmapExpr(rogue, nil, env, func() *account.Statement { return acct }, nil)
+			},
+			want: "unexpected predicate",
+		},
+		{
+			name: "evalBitmapExprMode/nested_not_rogue",
+			call: func() (access.BitmapPredicate, error) {
+				return sc.evalBitmapExprMode(&plan.NotPred{Child: rogue}, nil, env, func() *account.Statement { return acct }, nil, false)
+			},
+			want: "unexpected predicate",
+		},
+		{
+			name: "evalTopLevelBitmap/rogue",
+			call: func() (access.BitmapPredicate, error) {
+				local, _, err := sc.evalTopLevelBitmap(rogue, nil, env, func() *account.Statement { return acct }, nil)
+				return local, err
+			},
+			want: "unexpected predicate",
+		},
+		{
+			name: "evalTopLevelBitmap/and_rogue",
+			call: func() (access.BitmapPredicate, error) {
+				local, _, err := sc.evalTopLevelBitmap(&plan.AndPred{Children: []plan.BitmapPredicate{rogue}}, nil, env, func() *account.Statement { return acct }, nil)
+				return local, err
+			},
+			want: "unexpected predicate",
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			out, err := c.call()
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("got out=%T err=%v, want error containing %q", out, err, c.want)
+			}
+		})
+	}
+
+	local, semis, err := sc.evalTopLevelBitmap(nil, nil, env, func() *account.Statement { return acct }, nil)
+	if err != nil || local != nil || len(semis) != 0 {
+		t.Fatalf("evalTopLevelBitmap(nil) = (%T, %d semis, %v), want (nil, 0 semis, nil)", local, len(semis), err)
 	}
 }

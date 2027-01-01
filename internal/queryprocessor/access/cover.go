@@ -132,61 +132,42 @@ func fixedColumns(def *catalog.Table, specs []codec.BitmapIndexSpec, where Bitma
 	out := map[int]types.Value{}
 	var walk func(p BitmapPredicate)
 	walk = func(p BitmapPredicate) {
-		MatchBitmapPredicate(p, BitmapPredicateCases[struct{}]{
-			And: func(p AndPred) struct{} {
-				for _, ch := range p.Children {
-					walk(ch)
+		switch p := p.(type) {
+		case AndPred:
+			for _, ch := range p.Children {
+				walk(ch)
+			}
+		case IsNullPred:
+			if spec, ok := specByID(specs, p.IndexID); ok {
+				out[spec.ColPos] = types.Null()
+			}
+		case EqPred:
+			if spec, ok := specByID(specs, p.IndexID); ok && !spec.IsArray() {
+				out[spec.ColPos] = p.Value
+			}
+		case PKPred:
+			switch m := p.Match.(type) {
+			case KeyMatchRange:
+				for i, col := range m.Range.Columns {
+					if i >= len(def.PrimaryKey.Columns) {
+						break
+					}
+					v, ok := col.one()
+					if !ok {
+						break
+					}
+					if pos, found := def.ColumnIndex(def.PrimaryKey.Columns[i]); found {
+						out[int(pos)] = v
+					}
 				}
-				return struct{}{}
-			},
-			IsNull: func(p IsNullPred) struct{} {
-				if spec, ok := specByID(specs, p.IndexID); ok {
-					out[spec.ColPos] = types.Null()
-				}
-				return struct{}{}
-			},
-			Eq: func(p EqPred) struct{} {
-				if spec, ok := specByID(specs, p.IndexID); ok && !spec.IsArray() {
-					out[spec.ColPos] = p.Value
-				}
-				return struct{}{}
-			},
-			PK: func(p PKPred) struct{} {
-				return MatchKeyMatch(p.Match, KeyMatchCases[struct{}]{
-					Range: func(m KeyMatchRange) struct{} {
-						for i, col := range m.Range.Columns {
-							if i >= len(def.PrimaryKey.Columns) {
-								break
-							}
-							v, ok := col.one()
-							if !ok {
-								break
-							}
-							if pos, found := def.ColumnIndex(def.PrimaryKey.Columns[i]); found {
-								out[int(pos)] = v
-							}
-						}
-						return struct{}{}
-					},
-					EmptyUnknown:     func(KeyMatchEmptyUnknown) struct{} { return struct{}{} },
-					EmptyFalse:       func(KeyMatchEmptyFalse) struct{} { return struct{}{} },
-					EmptyNullUnknown: func(KeyMatchEmptyNullUnknown) struct{} { return struct{}{} },
-				})
-			},
-			Or:           func(OrPred) struct{} { return struct{}{} },
-			Not:          func(NotPred) struct{} { return struct{}{} },
-			IsTrue:       func(IsTruePred) struct{} { return struct{}{} },
-			AllRows:      func(AllRowsPred) struct{} { return struct{}{} },
-			In:           func(InPred) struct{} { return struct{}{} },
-			InEmptyArray: func(InEmptyArrayPred) struct{} { return struct{}{} },
-			Range:        func(RangePred) struct{} { return struct{}{} },
-			IsNotNull:    func(IsNotNullPred) struct{} { return struct{}{} },
-			Has:          func(HasPred) struct{} { return struct{}{} },
-			HasAny:       func(HasAnyPred) struct{} { return struct{}{} },
-			HasAll:       func(HasAllPred) struct{} { return struct{}{} },
-			Unique:       func(UniquePred) struct{} { return struct{}{} },
-			Link:         func(LinkPred) struct{} { return struct{}{} },
-		})
+			case KeyMatchEmptyUnknown, KeyMatchEmptyFalse, KeyMatchEmptyNullUnknown:
+			default:
+			}
+		case OrPred, NotPred, IsTruePred, AllRowsPred, InPred, InEmptyArrayPred,
+			RangePred, IsNotNullPred, HasPred, HasAnyPred, HasAllPred,
+			UniquePred, LinkPred:
+		default:
+		}
 	}
 	if where != nil {
 		walk(where)

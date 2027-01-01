@@ -521,44 +521,23 @@ func outerCorrelationSlots(s *Scan) []int {
 			if e == nil {
 				return
 			}
-			MatchBitmapPredicate(e, BitmapPredicateCases[struct{}]{
-				And: func(p *AndPred) struct{} {
-					for _, ch := range p.Children {
-						walk(ch)
-					}
-					return struct{}{}
-				},
-				Eq: func(p *EqPred) struct{} {
-					addSlot(p.outerSlot)
-					return struct{}{}
-				},
-				PK: func(p *PKPred) struct{} {
-					addRange(p.KeyRange)
-					return struct{}{}
-				},
-				Unique: func(p *UniquePred) struct{} {
-					addRange(p.KeyRange)
-					return struct{}{}
-				},
-				Or:  func(*OrPred) struct{} { return struct{}{} },
-				Not: func(*NotPred) struct{} { return struct{}{} },
-				Optional: func(p *OptionalPred) struct{} {
-					walk(p.Pred)
-					return struct{}{}
-				},
-				In:           func(*InPred) struct{} { return struct{}{} },
-				InQuery:      func(*InQueryPred) struct{} { return struct{}{} },
-				InArray:      func(*InArrayPred) struct{} { return struct{}{} },
-				Range:        func(*RangePred) struct{} { return struct{}{} },
-				IsNull:       func(*IsNullPred) struct{} { return struct{}{} },
-				Has:          func(*HasPred) struct{} { return struct{}{} },
-				HasAny:       func(*HasAnyPred) struct{} { return struct{}{} },
-				HasAll:       func(*HasAllPred) struct{} { return struct{}{} },
-				Link:         func(*LinkPred) struct{} { return struct{}{} },
-				NotDistinct:  func(*NotDistinctPred) struct{} { return struct{}{} },
-				TupleInQuery: func(*TupleInQueryPred) struct{} { return struct{}{} },
-				SemiJoin:     func(*SemiJoinPred) struct{} { return struct{}{} },
-			})
+			switch p := e.(type) {
+			case *AndPred:
+				for _, ch := range p.Children {
+					walk(ch)
+				}
+			case *EqPred:
+				addSlot(p.outerSlot)
+			case *PKPred:
+				addRange(p.KeyRange)
+			case *UniquePred:
+				addRange(p.KeyRange)
+			case *OptionalPred:
+				walk(p.Pred)
+			case *OrPred, *NotPred, *InPred, *InQueryPred, *InArrayPred,
+				*RangePred, *IsNullPred, *HasPred, *HasAnyPred, *HasAllPred,
+				*LinkPred, *NotDistinctPred, *TupleInQueryPred, *SemiJoinPred:
+			}
 		}
 		walk(s.Bitmap.Where)
 	}

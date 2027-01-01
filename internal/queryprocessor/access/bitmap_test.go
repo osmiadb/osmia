@@ -9,10 +9,13 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"maps"
 	"math"
 	"math/rand/v2"
-	"reflect"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -473,149 +476,144 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 				panic("unexpected index")
 			}
 		}
-		return MatchBitmapPredicate(e, BitmapPredicateCases[truth]{
-			AllRows: func(AllRowsPred) truth { return trTrue },
-			Not:     func(p NotPred) truth { return notT(evalOracle(p.Child, r)) },
-			And: func(p AndPred) truth {
-				acc := evalOracle(p.Children[0], r)
-				for _, c := range p.Children[1:] {
-					acc = andT(acc, evalOracle(c, r))
-				}
-				return acc
-			},
-			Or: func(p OrPred) truth {
-				acc := evalOracle(p.Children[0], r)
-				for _, c := range p.Children[1:] {
-					acc = orT(acc, evalOracle(c, r))
-				}
-				return acc
-			},
-			Eq: func(p EqPred) truth {
-				v := colVal(p.IndexID)
-				if v.IsNull() || p.Value.IsNull() {
-					return trUnknown
-				}
-				if types.Equal(v, p.Value) {
-					return trTrue
-				}
-				return trFalse
-			},
-			IsTrue: func(p IsTruePred) truth {
-				if evalOracle(p.Child, r) == trTrue {
-					return trTrue
-				}
-				return trFalse
-			},
-			In: func(p InPred) truth {
-				v := colVal(p.IndexID)
-				acc := trFalse
-				for _, w := range p.Values {
-					if v.IsNull() || w.IsNull() {
-						acc = orT(acc, trUnknown)
-					} else if types.Equal(v, w) {
-						acc = trTrue
-					}
-				}
-				return acc
-			},
-			InEmptyArray: func(p InEmptyArrayPred) truth {
-				if colVal(p.IndexID).IsNull() {
-					return trUnknown
-				}
-				return trFalse
-			},
-			Range: func(p RangePred) truth {
-				v := colVal(p.IndexID)
-				acc := trTrue
-				for _, b := range p.Lower {
-					if v.IsNull() || b.Value.IsNull() {
-						acc = andT(acc, trUnknown)
-						continue
-					}
-					c := types.Compare(v, b.Value)
-					if c > 0 || (b.Inclusive && c == 0) {
-						acc = andT(acc, trTrue)
-					} else {
-						acc = andT(acc, trFalse)
-					}
-				}
-				for _, b := range p.Upper {
-					if v.IsNull() || b.Value.IsNull() {
-						acc = andT(acc, trUnknown)
-						continue
-					}
-					c := types.Compare(v, b.Value)
-					if c < 0 || (b.Inclusive && c == 0) {
-						acc = andT(acc, trTrue)
-					} else {
-						acc = andT(acc, trFalse)
-					}
-				}
-				return acc
-			},
-			IsNull: func(p IsNullPred) truth {
-				if colVal(p.IndexID).IsNull() {
-					return trTrue
-				}
-				return trFalse
-			},
-			IsNotNull: func(p IsNotNullPred) truth {
-				if colVal(p.IndexID).IsNull() {
-					return trFalse
-				}
+		switch p := e.(type) {
+		case AllRowsPred:
+			return trTrue
+		case NotPred:
+			return notT(evalOracle(p.Child, r))
+		case AndPred:
+			acc := evalOracle(p.Children[0], r)
+			for _, c := range p.Children[1:] {
+				acc = andT(acc, evalOracle(c, r))
+			}
+			return acc
+		case OrPred:
+			acc := evalOracle(p.Children[0], r)
+			for _, c := range p.Children[1:] {
+				acc = orT(acc, evalOracle(c, r))
+			}
+			return acc
+		case EqPred:
+			v := colVal(p.IndexID)
+			if v.IsNull() || p.Value.IsNull() {
+				return trUnknown
+			}
+			if types.Equal(v, p.Value) {
 				return trTrue
-			},
-			Has: func(p HasPred) truth {
-				arr := colVal(p.IndexID)
-				if arr.IsNull() || p.Value.IsNull() {
-					return trUnknown
+			}
+			return trFalse
+		case IsTruePred:
+			if evalOracle(p.Child, r) == trTrue {
+				return trTrue
+			}
+			return trFalse
+		case InPred:
+			v := colVal(p.IndexID)
+			acc := trFalse
+			for _, w := range p.Values {
+				if v.IsNull() || w.IsNull() {
+					acc = orT(acc, trUnknown)
+				} else if types.Equal(v, w) {
+					acc = trTrue
 				}
+			}
+			return acc
+		case InEmptyArrayPred:
+			if colVal(p.IndexID).IsNull() {
+				return trUnknown
+			}
+			return trFalse
+		case RangePred:
+			v := colVal(p.IndexID)
+			acc := trTrue
+			for _, b := range p.Lower {
+				if v.IsNull() || b.Value.IsNull() {
+					acc = andT(acc, trUnknown)
+					continue
+				}
+				c := types.Compare(v, b.Value)
+				if c > 0 || (b.Inclusive && c == 0) {
+					acc = andT(acc, trTrue)
+				} else {
+					acc = andT(acc, trFalse)
+				}
+			}
+			for _, b := range p.Upper {
+				if v.IsNull() || b.Value.IsNull() {
+					acc = andT(acc, trUnknown)
+					continue
+				}
+				c := types.Compare(v, b.Value)
+				if c < 0 || (b.Inclusive && c == 0) {
+					acc = andT(acc, trTrue)
+				} else {
+					acc = andT(acc, trFalse)
+				}
+			}
+			return acc
+		case IsNullPred:
+			if colVal(p.IndexID).IsNull() {
+				return trTrue
+			}
+			return trFalse
+		case IsNotNullPred:
+			if colVal(p.IndexID).IsNull() {
+				return trFalse
+			}
+			return trTrue
+		case HasPred:
+			arr := colVal(p.IndexID)
+			if arr.IsNull() || p.Value.IsNull() {
+				return trUnknown
+			}
+			for _, elem := range arr.Elems() {
+				if types.Equal(elem, p.Value) {
+					return trTrue
+				}
+			}
+			return trFalse
+		case HasAnyPred:
+			arr := colVal(p.IndexID)
+			vals, ok := p.Values.Get()
+			if arr.IsNull() || !ok {
+				return trUnknown
+			}
+			for _, want := range vals {
 				for _, elem := range arr.Elems() {
-					if types.Equal(elem, p.Value) {
+					if types.Equal(elem, want) {
 						return trTrue
 					}
 				}
-				return trFalse
-			},
-			HasAny: func(p HasAnyPred) truth {
-				arr := colVal(p.IndexID)
-				vals, ok := p.Values.Get()
-				if arr.IsNull() || !ok {
-					return trUnknown
-				}
-				for _, want := range vals {
-					for _, elem := range arr.Elems() {
-						if types.Equal(elem, want) {
-							return trTrue
-						}
+			}
+			return trFalse
+		case HasAllPred:
+			arr := colVal(p.IndexID)
+			vals, ok := p.Values.Get()
+			if arr.IsNull() || !ok {
+				return trUnknown
+			}
+			for _, want := range vals {
+				found := false
+				for _, elem := range arr.Elems() {
+					if types.Equal(elem, want) {
+						found = true
+						break
 					}
 				}
-				return trFalse
-			},
-			HasAll: func(p HasAllPred) truth {
-				arr := colVal(p.IndexID)
-				vals, ok := p.Values.Get()
-				if arr.IsNull() || !ok {
-					return trUnknown
+				if !found {
+					return trFalse
 				}
-				for _, want := range vals {
-					found := false
-					for _, elem := range arr.Elems() {
-						if types.Equal(elem, want) {
-							found = true
-							break
-						}
-					}
-					if !found {
-						return trFalse
-					}
-				}
-				return trTrue
-			},
-			PK:     func(PKPred) truth { panic("unexpected PKPred in single-column bitmap oracle") },
-			Unique: func(UniquePred) truth { panic("unexpected UniquePred in single-column bitmap oracle") },
-			Link:   func(LinkPred) truth { panic("unexpected LinkPred in single-column bitmap oracle") },
-		})
+			}
+			return trTrue
+		case PKPred:
+			panic("unexpected PKPred in single-column bitmap oracle")
+		case UniquePred:
+			panic("unexpected UniquePred in single-column bitmap oracle")
+		case LinkPred:
+			panic("unexpected LinkPred in single-column bitmap oracle")
+		default:
+			panic("unexpected BitmapPredicate in single-column bitmap oracle")
+		}
 	}
 
 	s1, s2, s3 := namedSource("status"), namedSource("score"), namedSource("tags")
@@ -728,11 +726,47 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 	}
 	resAll.Release()
 
-	// Planner-only predicate forms are unrepresentable in BitmapPredicateCases.
-	casesType := reflect.TypeFor[BitmapPredicateCases[struct{}]]()
-	for _, forbidden := range []string{"InQuery", "NotDistinct", "InArray", "TupleInQuery", "SemiJoin"} {
-		if _, ok := casesType.FieldByName(forbidden); ok {
-			t.Errorf("BitmapPredicateCases contains planner-only variant %s", forbidden)
+	// Planner-only predicate forms are unrepresentable in BitmapPredicate.
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("read access package dir: %v", err)
+	}
+	fset := token.NewFileSet()
+	variants := map[string]bool{}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		for _, decl := range f.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Recv == nil || len(fn.Recv.List) != 1 || fn.Name.Name != "bitmapPredicate" {
+				continue
+			}
+			recv := fn.Recv.List[0].Type
+			if star, ok := recv.(*ast.StarExpr); ok {
+				recv = star.X
+			}
+			if ident, ok := recv.(*ast.Ident); ok {
+				variants[ident.Name] = true
+			}
+		}
+	}
+	if len(variants) == 0 {
+		t.Fatal("no BitmapPredicate variants found in access")
+	}
+	for _, execOnly := range []string{"IsNotNullPred", "AllRowsPred", "IsTruePred"} {
+		if !variants[execOnly] {
+			t.Errorf("access.BitmapPredicate missing expected executor-only variant %s", execOnly)
+		}
+	}
+	for _, forbidden := range []string{"InQueryPred", "NotDistinctPred", "InArrayPred", "TupleInQueryPred", "SemiJoinPred"} {
+		if variants[forbidden] {
+			t.Errorf("access.BitmapPredicate contains planner-only variant %s", forbidden)
 		}
 	}
 
@@ -1902,3 +1936,244 @@ func (rangeCursor) Close() error { return nil }
 func (m *bitmapMemTxn) Cursor() (txn.ReadCursor, error) { return rangeCursor{m}, nil }
 
 func (*bitmapMemTxn) RemainingReadRecord() int64 { return account.ReadRecordMax }
+
+// TestInvalidPredicateVariantsFailClosed verifies that nil and unexpected
+// dynamic variants (such as pointer variants of value-receiver sum types) fail
+// closed with explicit errors across bitmap evaluation, link evaluation,
+// unique evaluation, and keyset extraction.
+func TestInvalidPredicateVariantsFailClosed(t *testing.T) {
+	tbl := uniqueTable(t)
+	uqKey := uniqueKey(t, tbl, "uq_u")
+	if _, err := tbl.Def.AddIndex(2); err != nil {
+		t.Fatal(err)
+	}
+	idxOnU := catalog.IndexKey(tbl.Def.Indexes[len(tbl.Def.Indexes)-1].ID)
+
+	acct := statementAccount(t)
+	scope := acct.Scope()
+	defer scope.Release()
+	tx := source.TransactionalScan(newBitmapMemTxn(), newBitmapMemTxn())
+	ev := &bitmapEvaluator{
+		tx:    tx,
+		acct:  acct,
+		scope: scope,
+		t:     tbl,
+	}
+	hops := []scanplan.LinkHop[codec.Table, catalog.ReadSource]{{Origin: tbl, Target: tbl}}
+
+	cases := []struct {
+		name string
+		call func() error
+		want string
+	}{
+		{
+			name: "EvalBitmap/nil",
+			call: func() error {
+				_, err := EvalBitmap(tx, acct, tbl, nil)
+				return err
+			},
+			want: "expression is nil",
+		},
+		{
+			name: "evalBitmapPairOnTable/nil",
+			call: func() error {
+				_, err := evalBitmapPairOnTable(tx, acct, scope, tbl, nil, true, true, nil)
+				return err
+			},
+			want: "expression is nil",
+		},
+		{
+			name: "eval/nil",
+			call: func() error {
+				_, err := ev.eval(nil, false, false)
+				return err
+			},
+			want: "nil child expression",
+		},
+		{
+			name: "eval/ptr_EqPred",
+			call: func() error {
+				_, err := ev.eval(&EqPred{}, false, false)
+				return err
+			},
+			want: "unexpected predicate",
+		},
+		{
+			name: "eval/ptr_PKPred",
+			call: func() error {
+				_, err := ev.eval(&PKPred{}, false, false)
+				return err
+			},
+			want: "unexpected predicate",
+		},
+		{
+			name: "evalPK/nil_match",
+			call: func() error {
+				_, err := ev.eval(PKPred{}, false, false)
+				return err
+			},
+			want: "unexpected KeyMatch",
+		},
+		{
+			name: "evalPK/ptr_match",
+			call: func() error {
+				_, err := ev.eval(PKPred{Match: &KeyMatchEmptyFalse{}}, false, false)
+				return err
+			},
+			want: "unexpected KeyMatch",
+		},
+		{
+			name: "evalUnique/nil_match",
+			call: func() error {
+				_, err := ev.eval(UniquePred{Key: uqKey}, false, false)
+				return err
+			},
+			want: "unexpected KeyMatch",
+		},
+		{
+			name: "evalUnique/ptr_match",
+			call: func() error {
+				_, err := ev.eval(UniquePred{Key: uqKey, Match: &KeyMatchEmptyFalse{}}, false, false)
+				return err
+			},
+			want: "unexpected KeyMatch",
+		},
+		{
+			name: "evalLink/nil_target",
+			call: func() error {
+				_, err := ev.eval(LinkPred{Link: BitmapLinkExpr{Hops: hops}}, false, false)
+				return err
+			},
+			want: "unexpected LinkTarget",
+		},
+		{
+			name: "evalLink/ptr_BitmapTargetPred",
+			call: func() error {
+				_, err := ev.eval(LinkPred{Link: BitmapLinkExpr{Hops: hops, Target: &BitmapTargetPred{}}}, false, false)
+				return err
+			},
+			want: "unexpected LinkTarget",
+		},
+		{
+			name: "evalLink/ptr_UniqueTargetPred",
+			call: func() error {
+				_, err := ev.eval(LinkPred{Link: BitmapLinkExpr{Hops: hops, Target: &UniqueTargetPred{}}}, false, false)
+				return err
+			},
+			want: "unexpected LinkTarget",
+		},
+		{
+			name: "evalUniqueTargetPKs/nil_match",
+			call: func() error {
+				_, _, err := evalUniqueTargetPKs(tx, acct, scope, tbl, UniqueTargetPred{Key: uqKey}, true, true, nil)
+				return err
+			},
+			want: "unexpected KeyMatch",
+		},
+		{
+			name: "evalUniqueTargetPKs/ptr_match",
+			call: func() error {
+				_, _, err := evalUniqueTargetPKs(tx, acct, scope, tbl, UniqueTargetPred{Key: uqKey, Match: &KeyMatchEmptyFalse{}}, true, true, nil)
+				return err
+			},
+			want: "unexpected KeyMatch",
+		},
+		{
+			name: "evalHopChainTarget/nil_target",
+			call: func() error {
+				_, err := evalHopChainTarget(tx, acct, scope, AdaptiveLinkPred{Link: BitmapLinkExpr{Hops: hops}}, false, nil)
+				return err
+			},
+			want: "unexpected LinkTarget",
+		},
+		{
+			name: "evalHopChainTarget/ptr_BitmapTargetPred",
+			call: func() error {
+				_, err := evalHopChainTarget(tx, acct, scope, AdaptiveLinkPred{Link: BitmapLinkExpr{Hops: hops, Target: &BitmapTargetPred{}}}, false, nil)
+				return err
+			},
+			want: "unexpected LinkTarget",
+		},
+		{
+			name: "evalHopChainTarget/ptr_UniqueTargetPred",
+			call: func() error {
+				_, err := evalHopChainTarget(tx, acct, scope, AdaptiveLinkPred{Link: BitmapLinkExpr{Hops: hops, Target: &UniqueTargetPred{}}}, false, nil)
+				return err
+			},
+			want: "unexpected LinkTarget",
+		},
+		{
+			name: "TakeKeys/pk_ptr_EqPred",
+			call: func() error {
+				_, _, err := TakeKeys(tbl, acct, catalog.PKKey(), &EqPred{})
+				return err
+			},
+			want: "unexpected predicate",
+		},
+		{
+			name: "TakeKeys/pk_and_ptr_EqPred",
+			call: func() error {
+				_, _, err := TakeKeys(tbl, acct, catalog.PKKey(), AndPred{Children: []BitmapPredicate{&EqPred{}}})
+				return err
+			},
+			want: "unexpected predicate",
+		},
+		{
+			name: "TakeKeys/pk_nil_match",
+			call: func() error {
+				_, _, err := TakeKeys(tbl, acct, catalog.PKKey(), PKPred{})
+				return err
+			},
+			want: "unexpected KeyMatch",
+		},
+		{
+			name: "TakeKeys/pk_ptr_match",
+			call: func() error {
+				_, _, err := TakeKeys(tbl, acct, catalog.PKKey(), PKPred{Match: &KeyMatchEmptyFalse{}})
+				return err
+			},
+			want: "unexpected KeyMatch",
+		},
+		{
+			name: "TakeKeys/unique_ptr_match",
+			call: func() error {
+				_, _, err := TakeKeys(tbl, acct, uqKey, UniquePred{Key: uqKey, Match: &KeyMatchEmptyFalse{}})
+				return err
+			},
+			want: "unexpected KeyMatch",
+		},
+		{
+			name: "TakeKeys/index_ptr_EqPred",
+			call: func() error {
+				_, _, err := TakeKeys(tbl, acct, idxOnU, &EqPred{})
+				return err
+			},
+			want: "unexpected predicate",
+		},
+		{
+			name: "TakeKeys/index_nil_match",
+			call: func() error {
+				_, _, err := TakeKeys(tbl, acct, idxOnU, UniquePred{Key: uqKey})
+				return err
+			},
+			want: "unexpected KeyMatch",
+		},
+		{
+			name: "TakeKeys/index_ptr_match",
+			call: func() error {
+				_, _, err := TakeKeys(tbl, acct, idxOnU, UniquePred{Key: uqKey, Match: &KeyMatchEmptyFalse{}})
+				return err
+			},
+			want: "unexpected KeyMatch",
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			err := c.call()
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("got err=%v, want error containing %q", err, c.want)
+			}
+		})
+	}
+}

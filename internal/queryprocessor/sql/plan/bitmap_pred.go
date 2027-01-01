@@ -11,9 +11,10 @@ import (
 // predicates holding bound expressions evaluated by the executor at scan
 // start. Executor-only forms (IS NOT NULL, all rows, IS TRUE) cannot be
 // represented here.
+//
+//sumtype:decl
 type BitmapPredicate interface {
 	bitmapPredicate()
-	accept(v bitmapPredicateVisitor)
 }
 
 // AndPred combines Children with 3-valued SQL AND.
@@ -203,105 +204,3 @@ func (*LinkPred) bitmapPredicate()         {}
 func (*NotDistinctPred) bitmapPredicate()  {}
 func (*TupleInQueryPred) bitmapPredicate() {}
 func (*SemiJoinPred) bitmapPredicate()     {}
-
-func (p *AndPred) accept(v bitmapPredicateVisitor)          { v.and(p) }
-func (p *OrPred) accept(v bitmapPredicateVisitor)           { v.or(p) }
-func (p *NotPred) accept(v bitmapPredicateVisitor)          { v.not(p) }
-func (p *OptionalPred) accept(v bitmapPredicateVisitor)     { v.optional(p) }
-func (p *EqPred) accept(v bitmapPredicateVisitor)           { v.eq(p) }
-func (p *InPred) accept(v bitmapPredicateVisitor)           { v.in(p) }
-func (p *InQueryPred) accept(v bitmapPredicateVisitor)      { v.inQuery(p) }
-func (p *InArrayPred) accept(v bitmapPredicateVisitor)      { v.inArray(p) }
-func (p *RangePred) accept(v bitmapPredicateVisitor)        { v.rangePred(p) }
-func (p *IsNullPred) accept(v bitmapPredicateVisitor)       { v.isNull(p) }
-func (p *HasPred) accept(v bitmapPredicateVisitor)          { v.has(p) }
-func (p *HasAnyPred) accept(v bitmapPredicateVisitor)       { v.hasAny(p) }
-func (p *HasAllPred) accept(v bitmapPredicateVisitor)       { v.hasAll(p) }
-func (p *PKPred) accept(v bitmapPredicateVisitor)           { v.pk(p) }
-func (p *UniquePred) accept(v bitmapPredicateVisitor)       { v.unique(p) }
-func (p *LinkPred) accept(v bitmapPredicateVisitor)         { v.link(p) }
-func (p *NotDistinctPred) accept(v bitmapPredicateVisitor)  { v.notDistinct(p) }
-func (p *TupleInQueryPred) accept(v bitmapPredicateVisitor) { v.tupleInQuery(p) }
-func (p *SemiJoinPred) accept(v bitmapPredicateVisitor)     { v.semiJoin(p) }
-
-// BitmapPredicateCases holds one handler for each BitmapPredicate variant.
-//
-//exhaustruct:enforce
-type BitmapPredicateCases[R any] struct {
-	And          func(*AndPred) R
-	Or           func(*OrPred) R
-	Not          func(*NotPred) R
-	Optional     func(*OptionalPred) R
-	Eq           func(*EqPred) R
-	In           func(*InPred) R
-	InQuery      func(*InQueryPred) R
-	InArray      func(*InArrayPred) R
-	Range        func(*RangePred) R
-	IsNull       func(*IsNullPred) R
-	Has          func(*HasPred) R
-	HasAny       func(*HasAnyPred) R
-	HasAll       func(*HasAllPred) R
-	PK           func(*PKPred) R
-	Unique       func(*UniquePred) R
-	Link         func(*LinkPred) R
-	NotDistinct  func(*NotDistinctPred) R
-	TupleInQuery func(*TupleInQueryPred) R
-	SemiJoin     func(*SemiJoinPred) R
-}
-
-// MatchBitmapPredicate runs the handler in c matching the concrete
-// BitmapPredicate variant of p.
-func MatchBitmapPredicate[R any](p BitmapPredicate, c BitmapPredicateCases[R]) R {
-	m := &bitmapPredicateMatcher[R]{cases: c}
-	p.accept(m)
-	return m.out
-}
-
-type bitmapPredicateVisitor interface {
-	and(*AndPred)
-	or(*OrPred)
-	not(*NotPred)
-	optional(*OptionalPred)
-	eq(*EqPred)
-	in(*InPred)
-	inQuery(*InQueryPred)
-	inArray(*InArrayPred)
-	rangePred(*RangePred)
-	isNull(*IsNullPred)
-	has(*HasPred)
-	hasAny(*HasAnyPred)
-	hasAll(*HasAllPred)
-	pk(*PKPred)
-	unique(*UniquePred)
-	link(*LinkPred)
-	notDistinct(*NotDistinctPred)
-	tupleInQuery(*TupleInQueryPred)
-	semiJoin(*SemiJoinPred)
-}
-
-type bitmapPredicateMatcher[R any] struct {
-	cases BitmapPredicateCases[R]
-	out   R
-}
-
-func (m *bitmapPredicateMatcher[R]) and(p *AndPred)                 { m.out = m.cases.And(p) }
-func (m *bitmapPredicateMatcher[R]) or(p *OrPred)                   { m.out = m.cases.Or(p) }
-func (m *bitmapPredicateMatcher[R]) not(p *NotPred)                 { m.out = m.cases.Not(p) }
-func (m *bitmapPredicateMatcher[R]) optional(p *OptionalPred)       { m.out = m.cases.Optional(p) }
-func (m *bitmapPredicateMatcher[R]) eq(p *EqPred)                   { m.out = m.cases.Eq(p) }
-func (m *bitmapPredicateMatcher[R]) in(p *InPred)                   { m.out = m.cases.In(p) }
-func (m *bitmapPredicateMatcher[R]) inQuery(p *InQueryPred)         { m.out = m.cases.InQuery(p) }
-func (m *bitmapPredicateMatcher[R]) inArray(p *InArrayPred)         { m.out = m.cases.InArray(p) }
-func (m *bitmapPredicateMatcher[R]) rangePred(p *RangePred)         { m.out = m.cases.Range(p) }
-func (m *bitmapPredicateMatcher[R]) isNull(p *IsNullPred)           { m.out = m.cases.IsNull(p) }
-func (m *bitmapPredicateMatcher[R]) has(p *HasPred)                 { m.out = m.cases.Has(p) }
-func (m *bitmapPredicateMatcher[R]) hasAny(p *HasAnyPred)           { m.out = m.cases.HasAny(p) }
-func (m *bitmapPredicateMatcher[R]) hasAll(p *HasAllPred)           { m.out = m.cases.HasAll(p) }
-func (m *bitmapPredicateMatcher[R]) pk(p *PKPred)                   { m.out = m.cases.PK(p) }
-func (m *bitmapPredicateMatcher[R]) unique(p *UniquePred)           { m.out = m.cases.Unique(p) }
-func (m *bitmapPredicateMatcher[R]) link(p *LinkPred)               { m.out = m.cases.Link(p) }
-func (m *bitmapPredicateMatcher[R]) notDistinct(p *NotDistinctPred) { m.out = m.cases.NotDistinct(p) }
-func (m *bitmapPredicateMatcher[R]) tupleInQuery(p *TupleInQueryPred) {
-	m.out = m.cases.TupleInQuery(p)
-}
-func (m *bitmapPredicateMatcher[R]) semiJoin(p *SemiJoinPred) { m.out = m.cases.SemiJoin(p) }

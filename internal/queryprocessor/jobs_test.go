@@ -161,8 +161,8 @@ func TestStartJobGoesToOneShardByItsFirstKeywordsAndTenant(t *testing.T) {
 	e := newMultiEnv(t)
 	e.ddl(step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"), step("CREATE TABLE jt (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"))
 	e.ddl(step("CREATE TABLE g (id INT64, PRIMARY KEY (id))"))
-	e.ddl(step("CREATE TABLE jht (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"))
-	e.ddl(step("CREATE TABLE jgh (id INT64, PRIMARY KEY (id))"))
+	e.ddl(step("CREATE TABLE jt2 (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"))
+	e.ddl(step("CREATE TABLE jg (id INT64, PRIMARY KEY (id))"))
 	tnStr := tenantsAcrossAllDataShards(e.router.placement, tkStringID(t, e.query), 1)["shard_2"][0]
 	tn, err := tkString(e.query, tnStr)
 	if err != nil {
@@ -178,9 +178,9 @@ func TestStartJobGoesToOneShardByItsFirstKeywordsAndTenant(t *testing.T) {
 	}{
 		{"ALTER TABLE", tenant.Key{}, "START JOB ALTER TABLE jt ADD INDEX (tn)", false, nil, reasons.Error{}},
 		{"CROSS TENANT", tenant.Key{}, "START JOB CROSS TENANT DELETE FROM jt", false, []ids.ShardID{"global", "shard_1", "shard_2", "shard_3", "shard_4", "shard_5", "shard_6", "shard_7", "shard_8"}, reasons.Error{}},
-		{"one tenant", tn, "START JOB DELETE FROM jht", true, []ids.ShardID{"shard_2"}, reasons.Error{}},
-		{"CROSS TENANT hooked", tenant.Key{}, "START JOB CROSS TENANT DELETE FROM jht", false, []ids.ShardID{"global", "shard_1", "shard_2", "shard_3", "shard_4", "shard_5", "shard_6", "shard_7", "shard_8"}, reasons.Error{}},
-		{"no tenant", tenant.Key{}, "START JOB DELETE FROM jgh", true, []ids.ShardID{shardmap.GlobalID}, reasons.Error{}},
+		{"one tenant", tn, "START JOB DELETE FROM jt2", true, []ids.ShardID{"shard_2"}, reasons.Error{}},
+		{"CROSS TENANT second table", tenant.Key{}, "START JOB CROSS TENANT DELETE FROM jt2", false, []ids.ShardID{"global", "shard_1", "shard_2", "shard_3", "shard_4", "shard_5", "shard_6", "shard_7", "shard_8"}, reasons.Error{}},
+		{"no tenant", tenant.Key{}, "START JOB DELETE FROM jg", true, []ids.ShardID{shardmap.GlobalID}, reasons.Error{}},
 	} {
 		e.router.catchUpCalls = nil
 		_, _, err := e.query.StartJob(t.Context(), StartJobRequest{Tenant: c.tn, Fence: fencetoken.Digest{}, SQL: c.sql, DryRun: c.dryRun, Cap: internalcap.MintLoopbackJob()}, nil)

@@ -906,7 +906,7 @@ func TestDMLJobCompact600KiBSQLDoesNotReturnInternal(t *testing.T) {
 	}
 }
 
-func TestDMLJobFencePreconditionOCCStopSeqHookSharedAndStats(t *testing.T) {
+func TestDMLJobFencePreconditionOCCStopSeqSharedAndStats(t *testing.T) {
 	clk := clock.NewVirtual(clock.Real{})
 	l := newEnv(t, true).start(t, clk)
 	spy := &spyStatsRecorder{}

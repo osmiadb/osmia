@@ -192,6 +192,10 @@ func (m *bitmapMemTxn) Get(src catalog.ReadSource, key []byte) ([]byte, bool, er
 	m.readSources = append(m.readSources, src)
 	return m.memTxn.Get(src, key)
 }
+func (m *bitmapMemTxn) RecordReadKey(src catalog.ReadSource, _ []byte) error {
+	m.readSources = append(m.readSources, src)
+	return nil
+}
 func (m *bitmapMemTxn) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	m.readSources = append(m.readSources, src)
 	return m.memTxn.Scan(src, lower, upper, fn)
@@ -264,6 +268,13 @@ func (m *memTxn) Get(_ catalog.ReadSource, key []byte) ([]byte, bool, error) {
 	v, ok := m.keys[string(key)]
 	return v, ok, nil
 }
+
+func (m *memTxn) Lookup(key []byte) ([]byte, bool, error) {
+	v, ok := m.keys[string(key)]
+	return v, ok, nil
+}
+
+func (m *memTxn) RecordReadKey(catalog.ReadSource, []byte) error { return nil }
 
 func (m *memTxn) Scan(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	var in []string

@@ -401,24 +401,33 @@ func (b Builder) probeNewIncomingLinks(t codec.Table, old, def *catalog.Table, o
 				pos, _ := def.ColumnIndex(def.TenantColumn)
 				tenantVal = oldKV.Values()[pos]
 			}
-			key := targetKey{start: oldKV.Key()}
+			var key targetKey
+			var uk opt.Val[uniqueTargetKey]
 			if l.TargetUnique != 0 {
 				span, err := uniqueTupleSpan(def, l.TargetUnique, id, vals)
 				if err != nil {
 					return err
 				}
-				key = targetKey{start: span.Start, end: span.End}
+				u := uniqueTargetKey{unique: l.TargetUnique, span: span}
+				key = u
+				uk = opt.Some(u)
+			} else {
+				kt, err := codec.KeyTenant(def, id)
+				if err != nil {
+					return err
+				}
+				key = pkTargetKey{rowKey: oldKV.Key(), kt: kt}
 			}
 			r := removedKey{t: t, unique: l.TargetUnique, key: key, id: id, tenant: tenantVal, values: vals}
-			held, err := heldInOut(def, l.TargetUnique, r, out)
+			held, err := heldInOut(def, r, out)
 			if err != nil {
 				return err
 			}
 			if held {
 				continue
 			}
-			if l.TargetUnique != 0 {
-				stillHeld, err := uniqueStillHeld(t, l.TargetUnique, r, out, reader, acct)
+			if u, isUnique := uk.Get(); isUnique {
+				stillHeld, err := uniqueStillHeld(t, u, out, reader, acct)
 				if err != nil {
 					return err
 				}
@@ -454,16 +463,7 @@ func (b Builder) probeNewIncomingLinks(t codec.Table, old, def *catalog.Table, o
 	return nil
 }
 
-func heldInOut(def *catalog.Table, unique catalog.ConstraintID, r removedKey, out []Change) (bool, error) {
-	if unique == 0 {
-		return slices.ContainsFunc(out, func(c Change) bool {
-			return c.New != nil && bytes.Equal(c.New.Key(), r.key.start)
-		}), nil
-	}
-	pos, ok := def.KeyPositions(unique)
-	if !ok {
-		return false, nil
-	}
+func heldInOut(def *catalog.Table, r removedKey, out []Change) (bool, error) {
 	for _, c := range out {
 		if c.New == nil {
 			continue
@@ -477,22 +477,15 @@ func heldInOut(def *catalog.Table, unique catalog.ConstraintID, r removedKey, ou
 				continue
 			}
 		}
-		match := true
-		for i, p := range pos {
-			if c.New.Values[p].IsNull() || !types.Equal(c.New.Values[p], r.values[i]) {
-				match = false
-				break
-			}
-		}
-		if match {
+		if r.key.ownsTuple(def, c.New, r.values) {
 			return true, nil
 		}
 	}
 	return false, nil
 }
 
-func uniqueStillHeld(t codec.Table, unique catalog.ConstraintID, r removedKey, out []Change, reader *rebuildReader, acct *account.Statement) (bool, error) {
-	u, ok := t.Def.UniqueByID(unique)
+func uniqueStillHeld(t codec.Table, uk uniqueTargetKey, out []Change, reader *rebuildReader, acct *account.Statement) (bool, error) {
+	u, ok := t.Def.UniqueByID(uk.unique)
 	if !ok {
 		return false, nil
 	}
@@ -520,7 +513,7 @@ func uniqueStillHeld(t codec.Table, unique catalog.ConstraintID, r removedKey, o
 		}
 	}
 	found := false
-	err = reader.Scan(codec.KeyOf(t, catalog.UniqueKey(unique)), r.key.start, r.key.end, func(key, _ []byte) error {
+	err = reader.Scan(codec.KeyOf(t, catalog.UniqueKey(uk.unique)), uk.span.Start, uk.span.End, func(key, _ []byte) error {
 		if err := acct.Pass(len(key)); err != nil {
 			return err
 		}
@@ -690,7 +683,6 @@ func (b Builder) probeNewOutgoingLinks(t codec.Table, old, def *catalog.Table, o
 			if err != nil {
 				return err
 			}
-			o := ownedTarget{target: &target, key: key, vals: vals}
 			if targetDef.ID == def.ID {
 				selfHeld := false
 				for _, c2 := range out {
@@ -706,7 +698,7 @@ func (b Builder) probeNewOutgoingLinks(t codec.Table, old, def *catalog.Table, o
 							continue
 						}
 					}
-					if ownsTuple(def, l.TargetUnique, c2.New, o) {
+					if key.ownsTuple(def, c2.New, vals) {
 						selfHeld = true
 						break
 					}
@@ -715,12 +707,12 @@ func (b Builder) probeNewOutgoingLinks(t codec.Table, old, def *catalog.Table, o
 					continue
 				}
 			}
-			dk := key.String()
+			dk := key.dedupKey()
 			if probed[dk] {
 				continue
 			}
 			probed[dk] = true
-			ok, err := key.find(reader, acct, &target)
+			ok, err := key.findRaw(reader, acct, &target)
 			if err != nil {
 				return withStepIndex(err, outSteps[i])
 			}
@@ -791,6 +783,17 @@ func (r *rebuildReader) Get(src catalog.ReadSource, key []byte) ([]byte, bool, e
 		return nil, false, nil
 	}
 	return r.before(key)
+}
+
+func (r *rebuildReader) Lookup(key []byte) ([]byte, bool, error) {
+	if r.w.IsDropped(key) {
+		return nil, false, nil
+	}
+	return r.before(key)
+}
+
+func (r *rebuildReader) RecordReadKey(src catalog.ReadSource, key []byte) error {
+	return r.w.RecordRebuildRead(src, commitrequest.Point(key), r.step)
 }
 
 func (r *rebuildReader) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {

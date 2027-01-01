@@ -31,6 +31,8 @@ func (w *writeCounter) TakeRowID(catalog.ObjectID, keyspace.Tenant) (uint64, err
 }
 
 func (w *writeCounter) Get(catalog.ReadSource, []byte) ([]byte, bool, error) { return nil, false, nil }
+func (w *writeCounter) Lookup([]byte) ([]byte, bool, error)                  { return nil, false, nil }
+func (w *writeCounter) RecordReadKey(catalog.ReadSource, []byte) error       { return nil }
 func (w *writeCounter) Scan(catalog.ReadSource, []byte, []byte, func(key, value []byte) error) error {
 	return nil
 }
@@ -62,6 +64,11 @@ func newRecordingBitmapMemTxn() *recordingBitmapMemTxn {
 func (m *recordingBitmapMemTxn) Get(src catalog.ReadSource, key []byte) ([]byte, bool, error) {
 	m.readKeys = append(m.readKeys, bytes.Clone(key))
 	return m.bitmapMemTxn.Get(src, key)
+}
+
+func (m *recordingBitmapMemTxn) RecordReadKey(src catalog.ReadSource, key []byte) error {
+	m.readKeys = append(m.readKeys, bytes.Clone(key))
+	return m.bitmapMemTxn.RecordReadKey(src, key)
 }
 
 func (m *recordingBitmapMemTxn) TakeRowID(tableID catalog.ObjectID, ten keyspace.Tenant) (uint64, error) {

@@ -15,9 +15,10 @@ import (
 // (IN subquery, IS NOT DISTINCT FROM, has(<array>, <col>), tuple IN subquery,
 // and semi-joins) cannot be represented here and are lowered before reaching
 // access.
+//
+//sumtype:decl
 type BitmapPredicate interface {
 	bitmapPredicate()
-	accept(v bitmapPredicateVisitor)
 }
 
 // AndPred combines Children with 3-valued SQL AND.
@@ -154,105 +155,12 @@ func (PKPred) bitmapPredicate()           {}
 func (UniquePred) bitmapPredicate()       {}
 func (LinkPred) bitmapPredicate()         {}
 
-func (p AndPred) accept(v bitmapPredicateVisitor)          { v.and(p) }
-func (p OrPred) accept(v bitmapPredicateVisitor)           { v.or(p) }
-func (p NotPred) accept(v bitmapPredicateVisitor)          { v.not(p) }
-func (p IsTruePred) accept(v bitmapPredicateVisitor)       { v.isTrue(p) }
-func (p AllRowsPred) accept(v bitmapPredicateVisitor)      { v.allRows(p) }
-func (p EqPred) accept(v bitmapPredicateVisitor)           { v.eq(p) }
-func (p InPred) accept(v bitmapPredicateVisitor)           { v.in(p) }
-func (p InEmptyArrayPred) accept(v bitmapPredicateVisitor) { v.inEmptyArray(p) }
-func (p RangePred) accept(v bitmapPredicateVisitor)        { v.rangePred(p) }
-func (p IsNullPred) accept(v bitmapPredicateVisitor)       { v.isNull(p) }
-func (p IsNotNullPred) accept(v bitmapPredicateVisitor)    { v.isNotNull(p) }
-func (p HasPred) accept(v bitmapPredicateVisitor)          { v.has(p) }
-func (p HasAnyPred) accept(v bitmapPredicateVisitor)       { v.hasAny(p) }
-func (p HasAllPred) accept(v bitmapPredicateVisitor)       { v.hasAll(p) }
-func (p PKPred) accept(v bitmapPredicateVisitor)           { v.pk(p) }
-func (p UniquePred) accept(v bitmapPredicateVisitor)       { v.unique(p) }
-func (p LinkPred) accept(v bitmapPredicateVisitor)         { v.link(p) }
-
-// BitmapPredicateCases holds one handler for each BitmapPredicate variant.
-//
-//exhaustruct:enforce
-type BitmapPredicateCases[R any] struct {
-	And          func(AndPred) R
-	Or           func(OrPred) R
-	Not          func(NotPred) R
-	IsTrue       func(IsTruePred) R
-	AllRows      func(AllRowsPred) R
-	Eq           func(EqPred) R
-	In           func(InPred) R
-	InEmptyArray func(InEmptyArrayPred) R
-	Range        func(RangePred) R
-	IsNull       func(IsNullPred) R
-	IsNotNull    func(IsNotNullPred) R
-	Has          func(HasPred) R
-	HasAny       func(HasAnyPred) R
-	HasAll       func(HasAllPred) R
-	PK           func(PKPred) R
-	Unique       func(UniquePred) R
-	Link         func(LinkPred) R
-}
-
-// MatchBitmapPredicate runs the handler in c matching the concrete
-// BitmapPredicate variant of p.
-func MatchBitmapPredicate[R any](p BitmapPredicate, c BitmapPredicateCases[R]) R {
-	m := &bitmapPredicateMatcher[R]{cases: c}
-	p.accept(m)
-	return m.out
-}
-
-type bitmapPredicateVisitor interface {
-	and(AndPred)
-	or(OrPred)
-	not(NotPred)
-	isTrue(IsTruePred)
-	allRows(AllRowsPred)
-	eq(EqPred)
-	in(InPred)
-	inEmptyArray(InEmptyArrayPred)
-	rangePred(RangePred)
-	isNull(IsNullPred)
-	isNotNull(IsNotNullPred)
-	has(HasPred)
-	hasAny(HasAnyPred)
-	hasAll(HasAllPred)
-	pk(PKPred)
-	unique(UniquePred)
-	link(LinkPred)
-}
-
-type bitmapPredicateMatcher[R any] struct {
-	cases BitmapPredicateCases[R]
-	out   R
-}
-
-func (m *bitmapPredicateMatcher[R]) and(p AndPred)                   { m.out = m.cases.And(p) }
-func (m *bitmapPredicateMatcher[R]) or(p OrPred)                     { m.out = m.cases.Or(p) }
-func (m *bitmapPredicateMatcher[R]) not(p NotPred)                   { m.out = m.cases.Not(p) }
-func (m *bitmapPredicateMatcher[R]) isTrue(p IsTruePred)             { m.out = m.cases.IsTrue(p) }
-func (m *bitmapPredicateMatcher[R]) allRows(p AllRowsPred)           { m.out = m.cases.AllRows(p) }
-func (m *bitmapPredicateMatcher[R]) eq(p EqPred)                     { m.out = m.cases.Eq(p) }
-func (m *bitmapPredicateMatcher[R]) in(p InPred)                     { m.out = m.cases.In(p) }
-func (m *bitmapPredicateMatcher[R]) inEmptyArray(p InEmptyArrayPred) { m.out = m.cases.InEmptyArray(p) }
-func (m *bitmapPredicateMatcher[R]) rangePred(p RangePred)           { m.out = m.cases.Range(p) }
-func (m *bitmapPredicateMatcher[R]) isNull(p IsNullPred)             { m.out = m.cases.IsNull(p) }
-func (m *bitmapPredicateMatcher[R]) isNotNull(p IsNotNullPred)       { m.out = m.cases.IsNotNull(p) }
-func (m *bitmapPredicateMatcher[R]) has(p HasPred)                   { m.out = m.cases.Has(p) }
-func (m *bitmapPredicateMatcher[R]) hasAny(p HasAnyPred)             { m.out = m.cases.HasAny(p) }
-func (m *bitmapPredicateMatcher[R]) hasAll(p HasAllPred)             { m.out = m.cases.HasAll(p) }
-func (m *bitmapPredicateMatcher[R]) pk(p PKPred)                     { m.out = m.cases.PK(p) }
-func (m *bitmapPredicateMatcher[R]) unique(p UniquePred)             { m.out = m.cases.Unique(p) }
-func (m *bitmapPredicateMatcher[R]) link(p LinkPred)                 { m.out = m.cases.Link(p) }
-
 // KeyMatch is a sealed sum interface describing the 3-valued result shape of
 // a primary-key or UNIQUE-constraint range predicate.
 //
 //sumtype:decl
 type KeyMatch interface {
 	keyMatch()
-	acceptKeyMatch(v keyMatchVisitor)
 }
 
 // KeyMatchRange matches rows inside Range. When NonMatchUnknown is true
@@ -280,104 +188,56 @@ func (KeyMatchEmptyUnknown) keyMatch()     {}
 func (KeyMatchEmptyFalse) keyMatch()       {}
 func (KeyMatchEmptyNullUnknown) keyMatch() {}
 
-func (k KeyMatchRange) acceptKeyMatch(v keyMatchVisitor)            { v.rangeMatch(k) }
-func (k KeyMatchEmptyUnknown) acceptKeyMatch(v keyMatchVisitor)     { v.emptyUnknown(k) }
-func (k KeyMatchEmptyFalse) acceptKeyMatch(v keyMatchVisitor)       { v.emptyFalse(k) }
-func (k KeyMatchEmptyNullUnknown) acceptKeyMatch(v keyMatchVisitor) { v.emptyNullUnknown(k) }
-
-// KeyMatchCases holds one handler for each KeyMatch variant.
-//
-//exhaustruct:enforce
-type KeyMatchCases[R any] struct {
-	Range            func(KeyMatchRange) R
-	EmptyUnknown     func(KeyMatchEmptyUnknown) R
-	EmptyFalse       func(KeyMatchEmptyFalse) R
-	EmptyNullUnknown func(KeyMatchEmptyNullUnknown) R
-}
-
-// MatchKeyMatch runs the handler in c matching the concrete KeyMatch variant
-// of k.
-func MatchKeyMatch[R any](k KeyMatch, c KeyMatchCases[R]) R {
-	m := &keyMatchMatcher[R]{cases: c}
-	k.acceptKeyMatch(m)
-	return m.out
-}
-
-type keyMatchVisitor interface {
-	rangeMatch(KeyMatchRange)
-	emptyUnknown(KeyMatchEmptyUnknown)
-	emptyFalse(KeyMatchEmptyFalse)
-	emptyNullUnknown(KeyMatchEmptyNullUnknown)
-}
-
-type keyMatchMatcher[R any] struct {
-	cases KeyMatchCases[R]
-	out   R
-}
-
-func (m *keyMatchMatcher[R]) rangeMatch(k KeyMatchRange) { m.out = m.cases.Range(k) }
-func (m *keyMatchMatcher[R]) emptyUnknown(k KeyMatchEmptyUnknown) {
-	m.out = m.cases.EmptyUnknown(k)
-}
-func (m *keyMatchMatcher[R]) emptyFalse(k KeyMatchEmptyFalse) { m.out = m.cases.EmptyFalse(k) }
-func (m *keyMatchMatcher[R]) emptyNullUnknown(k KeyMatchEmptyNullUnknown) {
-	m.out = m.cases.EmptyNullUnknown(k)
-}
-
 func keyMatchFalseOnNull(m KeyMatch) bool {
-	return MatchKeyMatch(m, KeyMatchCases[bool]{
-		Range:            func(KeyMatchRange) bool { return false },
-		EmptyUnknown:     func(KeyMatchEmptyUnknown) bool { return false },
-		EmptyFalse:       func(KeyMatchEmptyFalse) bool { return true },
-		EmptyNullUnknown: func(KeyMatchEmptyNullUnknown) bool { return false },
-	})
+	if m == nil {
+		return false
+	}
+	switch m.(type) {
+	case KeyMatchEmptyFalse:
+		return true
+	case KeyMatchRange, KeyMatchEmptyUnknown, KeyMatchEmptyNullUnknown:
+		return false
+	default:
+		return false
+	}
 }
 
 // falseOnNull reports whether p is FALSE on a row with NULL in each column:
 // a condition IN () or IN (<query>) with no value, and an AND that holds one.
 func falseOnNull(p BitmapPredicate) bool {
-	return MatchBitmapPredicate(p, BitmapPredicateCases[bool]{
-		And:          func(p AndPred) bool { return slices.ContainsFunc(p.Children, falseOnNull) },
-		Or:           func(OrPred) bool { return false },
-		Not:          func(NotPred) bool { return false },
-		IsTrue:       func(IsTruePred) bool { return false },
-		AllRows:      func(AllRowsPred) bool { return false },
-		Eq:           func(EqPred) bool { return false },
-		In:           func(p InPred) bool { return len(p.Values) == 0 },
-		InEmptyArray: func(InEmptyArrayPred) bool { return false },
-		Range:        func(RangePred) bool { return false },
-		IsNull:       func(IsNullPred) bool { return false },
-		IsNotNull:    func(IsNotNullPred) bool { return false },
-		Has:          func(HasPred) bool { return false },
-		HasAny:       func(HasAnyPred) bool { return false },
-		HasAll:       func(HasAllPred) bool { return false },
-		PK:           func(p PKPred) bool { return keyMatchFalseOnNull(p.Match) },
-		Unique:       func(p UniquePred) bool { return keyMatchFalseOnNull(p.Match) },
-		Link:         func(LinkPred) bool { return false },
-	})
+	if p == nil {
+		return false
+	}
+	switch p := p.(type) {
+	case AndPred:
+		return slices.ContainsFunc(p.Children, falseOnNull)
+	case InPred:
+		return len(p.Values) == 0
+	case PKPred:
+		return keyMatchFalseOnNull(p.Match)
+	case UniquePred:
+		return keyMatchFalseOnNull(p.Match)
+	case OrPred, NotPred, IsTruePred, AllRowsPred, EqPred, InEmptyArrayPred,
+		RangePred, IsNullPred, IsNotNullPred, HasPred, HasAnyPred, HasAllPred,
+		LinkPred:
+		return false
+	default:
+		return false
+	}
 }
 
 func isAllRows(p BitmapPredicate) bool {
 	if p == nil {
 		return false
 	}
-	return MatchBitmapPredicate(p, BitmapPredicateCases[bool]{
-		And:          func(AndPred) bool { return false },
-		Or:           func(OrPred) bool { return false },
-		Not:          func(NotPred) bool { return false },
-		IsTrue:       func(IsTruePred) bool { return false },
-		AllRows:      func(AllRowsPred) bool { return true },
-		Eq:           func(EqPred) bool { return false },
-		In:           func(InPred) bool { return false },
-		InEmptyArray: func(InEmptyArrayPred) bool { return false },
-		Range:        func(RangePred) bool { return false },
-		IsNull:       func(IsNullPred) bool { return false },
-		IsNotNull:    func(IsNotNullPred) bool { return false },
-		Has:          func(HasPred) bool { return false },
-		HasAny:       func(HasAnyPred) bool { return false },
-		HasAll:       func(HasAllPred) bool { return false },
-		PK:           func(PKPred) bool { return false },
-		Unique:       func(UniquePred) bool { return false },
-		Link:         func(LinkPred) bool { return false },
-	})
+	switch p.(type) {
+	case AllRowsPred:
+		return true
+	case AndPred, OrPred, NotPred, IsTruePred, EqPred, InPred, InEmptyArrayPred,
+		RangePred, IsNullPred, IsNotNullPred, HasPred, HasAnyPred, HasAllPred,
+		PKPred, UniquePred, LinkPred:
+		return false
+	default:
+		return false
+	}
 }

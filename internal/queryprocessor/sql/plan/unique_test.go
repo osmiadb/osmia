@@ -89,40 +89,25 @@ func TestAUniqueConstraintNarrowsAReadOfIndexes(t *testing.T) {
 	var leaves []*UniquePred
 	var walk func(e BitmapPredicate)
 	walk = func(e BitmapPredicate) {
-		MatchBitmapPredicate(e, BitmapPredicateCases[struct{}]{
-			Unique: func(u *UniquePred) struct{} {
-				leaves = append(leaves, u)
-				return struct{}{}
-			},
-			And: func(a *AndPred) struct{} {
-				for _, ch := range a.Children {
-					walk(ch)
-				}
-				return struct{}{}
-			},
-			Or: func(o *OrPred) struct{} {
-				for _, ch := range o.Children {
-					walk(ch)
-				}
-				return struct{}{}
-			},
-			Not:          func(n *NotPred) struct{} { walk(n.Child); return struct{}{} },
-			Optional:     func(o *OptionalPred) struct{} { walk(o.Pred); return struct{}{} },
-			Eq:           func(*EqPred) struct{} { return struct{}{} },
-			In:           func(*InPred) struct{} { return struct{}{} },
-			InQuery:      func(*InQueryPred) struct{} { return struct{}{} },
-			InArray:      func(*InArrayPred) struct{} { return struct{}{} },
-			Range:        func(*RangePred) struct{} { return struct{}{} },
-			IsNull:       func(*IsNullPred) struct{} { return struct{}{} },
-			Has:          func(*HasPred) struct{} { return struct{}{} },
-			HasAny:       func(*HasAnyPred) struct{} { return struct{}{} },
-			HasAll:       func(*HasAllPred) struct{} { return struct{}{} },
-			PK:           func(*PKPred) struct{} { return struct{}{} },
-			Link:         func(*LinkPred) struct{} { return struct{}{} },
-			NotDistinct:  func(*NotDistinctPred) struct{} { return struct{}{} },
-			TupleInQuery: func(*TupleInQueryPred) struct{} { return struct{}{} },
-			SemiJoin:     func(*SemiJoinPred) struct{} { return struct{}{} },
-		})
+		switch p := e.(type) {
+		case *UniquePred:
+			leaves = append(leaves, p)
+		case *AndPred:
+			for _, ch := range p.Children {
+				walk(ch)
+			}
+		case *OrPred:
+			for _, ch := range p.Children {
+				walk(ch)
+			}
+		case *NotPred:
+			walk(p.Child)
+		case *OptionalPred:
+			walk(p.Pred)
+		case *EqPred, *InPred, *InQueryPred, *InArrayPred, *RangePred,
+			*IsNullPred, *HasPred, *HasAnyPred, *HasAllPred, *PKPred,
+			*LinkPred, *NotDistinctPred, *TupleInQueryPred, *SemiJoinPred:
+		}
 	}
 	walk(bp.Where)
 	type leaf struct {

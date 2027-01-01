@@ -374,24 +374,25 @@ func (sc *tableScanner) crossLinkOrderOptions(s *plan.Scan, left []types.Value, 
 				continue
 			}
 			var handled bool
-			if err := plan.MatchBitmapPredicate(ch, plan.BitmapPredicateCases[error]{
-				Link: func(lp *plan.LinkPred) error {
+			if ch != nil {
+				switch lp := ch.(type) {
+				case *plan.LinkPred:
 					if len(lp.Link.Hops) != 1 || lp.Link.Hops[0].Path == nil || lp.Link.Hops[0].Path.Name != clo.Hop.Path.Name || lp.Link.TargetWhere == nil {
-						return nil
+						break
 					}
 					handled = true
 					tw, evalErr := sc.evalBitmapExpr(lp.Link.TargetWhere, left, env, scope.get, clo.Hop.TargetPKSource)
 					if evalErr != nil {
-						return evalErr
+						return opts, nil, scope, false, evalErr
 					}
 					keys, remTarget, kerr := access.TakeKeys(opts.Hop.Target, scope.get(), targetKey, tw)
 					if kerr != nil {
-						return kerr
+						return opts, nil, scope, false, kerr
 					}
 					if ks, ok := keys.Get(); ok {
 						if ks.IsEmpty() {
 							empty = true
-							return nil
+							break
 						}
 						targetSets = append(targetSets, ks)
 					}
@@ -404,28 +405,14 @@ func (sc *tableScanner) crossLinkOrderOptions(s *plan.Scan, left []types.Value, 
 							},
 						})
 					}
-					return nil
-				},
-				And:          func(*plan.AndPred) error { return nil },
-				Or:           func(*plan.OrPred) error { return nil },
-				Not:          func(*plan.NotPred) error { return nil },
-				Optional:     func(*plan.OptionalPred) error { return nil },
-				Eq:           func(*plan.EqPred) error { return nil },
-				In:           func(*plan.InPred) error { return nil },
-				InQuery:      func(*plan.InQueryPred) error { return nil },
-				InArray:      func(*plan.InArrayPred) error { return nil },
-				Range:        func(*plan.RangePred) error { return nil },
-				IsNull:       func(*plan.IsNullPred) error { return nil },
-				Has:          func(*plan.HasPred) error { return nil },
-				HasAny:       func(*plan.HasAnyPred) error { return nil },
-				HasAll:       func(*plan.HasAllPred) error { return nil },
-				PK:           func(*plan.PKPred) error { return nil },
-				Unique:       func(*plan.UniquePred) error { return nil },
-				NotDistinct:  func(*plan.NotDistinctPred) error { return nil },
-				TupleInQuery: func(*plan.TupleInQueryPred) error { return nil },
-				SemiJoin:     func(*plan.SemiJoinPred) error { return nil },
-			}); err != nil {
-				return opts, nil, scope, false, err
+				case *plan.AndPred, *plan.OrPred, *plan.NotPred,
+					*plan.OptionalPred, *plan.EqPred, *plan.InPred,
+					*plan.InQueryPred, *plan.InArrayPred, *plan.RangePred,
+					*plan.IsNullPred, *plan.HasPred, *plan.HasAnyPred,
+					*plan.HasAllPred, *plan.PKPred, *plan.UniquePred,
+					*plan.NotDistinctPred, *plan.TupleInQueryPred,
+					*plan.SemiJoinPred:
+				}
 			}
 			if empty {
 				return opts, nil, scope, true, nil

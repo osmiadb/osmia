@@ -2,8 +2,13 @@ package exec
 
 import (
 	"errors"
-	"reflect"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -259,19 +264,62 @@ func TestEvalBitmapExprSemanticsAndFallback(t *testing.T) {
 	}
 }
 
-// plan.BitmapPredicateCases excludes all executor-only variants, and
-// access.BitmapPredicateCases excludes all planner-only variants.
-func TestBitmapPredicateIRSeparation(t *testing.T) {
-	planType := reflect.TypeFor[plan.BitmapPredicateCases[struct{}]]()
-	for _, forbidden := range []string{"IsNotNull", "AllRows", "IsTrue"} {
-		if _, ok := planType.FieldByName(forbidden); ok {
-			t.Errorf("plan.BitmapPredicateCases contains executor-only variant %s", forbidden)
+func bitmapPredicateVariants(t *testing.T, dir string) map[string]bool {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read %s: %v", dir, err)
+	}
+	fset := token.NewFileSet()
+	variants := map[string]bool{}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, filepath.Join(dir, name), nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", filepath.Join(dir, name), err)
+		}
+		for _, decl := range f.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Recv == nil || len(fn.Recv.List) != 1 || fn.Name.Name != "bitmapPredicate" {
+				continue
+			}
+			recv := fn.Recv.List[0].Type
+			if star, ok := recv.(*ast.StarExpr); ok {
+				recv = star.X
+			}
+			if ident, ok := recv.(*ast.Ident); ok {
+				variants[ident.Name] = true
+			}
 		}
 	}
-	accessType := reflect.TypeFor[access.BitmapPredicateCases[struct{}]]()
-	for _, forbidden := range []string{"InQuery", "NotDistinct", "InArray", "TupleInQuery", "SemiJoin"} {
-		if _, ok := accessType.FieldByName(forbidden); ok {
-			t.Errorf("access.BitmapPredicateCases contains planner-only variant %s", forbidden)
+	if len(variants) == 0 {
+		t.Fatalf("no BitmapPredicate variants found in %s", dir)
+	}
+	return variants
+}
+
+// plan.BitmapPredicate excludes all executor-only variants, and
+// access.BitmapPredicate excludes all planner-only variants.
+func TestBitmapPredicateIRSeparation(t *testing.T) {
+	planVariants := bitmapPredicateVariants(t, filepath.Join("..", "plan"))
+	accessVariants := bitmapPredicateVariants(t, filepath.Join("..", "..", "access"))
+	for _, execOnly := range []string{"IsNotNullPred", "AllRowsPred", "IsTruePred"} {
+		if !accessVariants[execOnly] {
+			t.Errorf("access.BitmapPredicate missing expected executor-only variant %s", execOnly)
+		}
+		if planVariants[execOnly] {
+			t.Errorf("plan.BitmapPredicate contains executor-only variant %s", execOnly)
+		}
+	}
+	for _, planOnly := range []string{"InQueryPred", "NotDistinctPred", "InArrayPred", "TupleInQueryPred", "SemiJoinPred"} {
+		if !planVariants[planOnly] {
+			t.Errorf("plan.BitmapPredicate missing expected planner-only variant %s", planOnly)
+		}
+		if accessVariants[planOnly] {
+			t.Errorf("access.BitmapPredicate contains planner-only variant %s", planOnly)
 		}
 	}
 }

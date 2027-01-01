@@ -35,79 +35,73 @@ func (ev *bitmapEvaluator) evalUnique(p UniquePred, needTrue, needFalse bool) (b
 	if err != nil {
 		return bitmapEvalPair{}, err
 	}
-	var pair bitmapEvalPair
-	err = MatchKeyMatch(p.Match, KeyMatchCases[error]{
-		Range: func(m KeyMatchRange) error {
-			if needFalse && len(m.Range.Columns) > 1 {
-				return fmt.Errorf("evaluate UniquePred on table %d under NOT: the leaf narrows %d columns of the key %+v, and a leaf under NOT narrows one", ev.t.Def.ID, len(m.Range.Columns), p.Key)
-			}
-			trueBM := trackedbm.New(ev.scope)
-			var covered []keyspace.Span
-			if err := m.Range.ranges(ev.t, ev.acct, func(span keyspace.Span) error {
-				covered = append(covered, span)
-				return ev.tx.Scan(p.Source, span.Start, span.End, ev.uniqueRowsInto(ent, trueBM))
-			}); err != nil {
-				trueBM.Release()
-				return err
-			}
-			var falseBM *trackedbm.Bitmap
-			if needFalse {
-				if m.NonMatchUnknown {
-					falseBM = trackedbm.New(ev.scope)
-				} else {
-					var err error
-					falseBM, err = ev.uniqueFalseRows(ent, p.Source, trueBM, covered)
-					if err != nil {
-						trueBM.Release()
-						return err
-					}
-				}
-			}
-			if !needTrue {
-				trueBM.Release()
-				trueBM = nil
-			}
-			pair = bitmapEvalPair{trueBM: trueBM, falseBM: falseBM}
-			return nil
-		},
-		EmptyUnknown: func(KeyMatchEmptyUnknown) error {
-			pair = ev.emptyPair(needTrue, needFalse)
-			return nil
-		},
-		EmptyFalse: func(KeyMatchEmptyFalse) error {
-			if needTrue {
-				pair.trueBM = trackedbm.New(ev.scope)
-			}
-			if needFalse {
+	switch m := p.Match.(type) {
+	case KeyMatchRange:
+		if needFalse && len(m.Range.Columns) > 1 {
+			return bitmapEvalPair{}, fmt.Errorf("evaluate UniquePred on table %d under NOT: the leaf narrows %d columns of the key %+v, and a leaf under NOT narrows one", ev.t.Def.ID, len(m.Range.Columns), p.Key)
+		}
+		trueBM := trackedbm.New(ev.scope)
+		var covered []keyspace.Span
+		if err := m.Range.ranges(ev.t, ev.acct, func(span keyspace.Span) error {
+			covered = append(covered, span)
+			return ev.tx.Scan(p.Source, span.Start, span.End, ev.uniqueRowsInto(ent, trueBM))
+		}); err != nil {
+			trueBM.Release()
+			return bitmapEvalPair{}, err
+		}
+		var falseBM *trackedbm.Bitmap
+		if needFalse {
+			if m.NonMatchUnknown {
+				falseBM = trackedbm.New(ev.scope)
+			} else {
 				var err error
-				pair.falseBM, err = ev.liveRowsCopy(p.Source)
-				if err != nil {
-					pair.trueBM.Release()
-					return err
-				}
-			}
-			return nil
-		},
-		EmptyNullUnknown: func(KeyMatchEmptyNullUnknown) error {
-			trueBM := trackedbm.New(ev.scope)
-			var falseBM *trackedbm.Bitmap
-			if needFalse {
-				var err error
-				falseBM, err = ev.uniqueFalseRows(ent, p.Source, trueBM, nil)
+				falseBM, err = ev.uniqueFalseRows(ent, p.Source, trueBM, covered)
 				if err != nil {
 					trueBM.Release()
-					return err
+					return bitmapEvalPair{}, err
 				}
 			}
-			if !needTrue {
-				trueBM.Release()
-				trueBM = nil
+		}
+		if !needTrue {
+			trueBM.Release()
+			trueBM = nil
+		}
+		return bitmapEvalPair{trueBM: trueBM, falseBM: falseBM}, nil
+	case KeyMatchEmptyUnknown:
+		return ev.emptyPair(needTrue, needFalse), nil
+	case KeyMatchEmptyFalse:
+		var pair bitmapEvalPair
+		if needTrue {
+			pair.trueBM = trackedbm.New(ev.scope)
+		}
+		if needFalse {
+			var err error
+			pair.falseBM, err = ev.liveRowsCopy(p.Source)
+			if err != nil {
+				pair.trueBM.Release()
+				return bitmapEvalPair{}, err
 			}
-			pair = bitmapEvalPair{trueBM: trueBM, falseBM: falseBM}
-			return nil
-		},
-	})
-	return pair, err
+		}
+		return pair, nil
+	case KeyMatchEmptyNullUnknown:
+		trueBM := trackedbm.New(ev.scope)
+		var falseBM *trackedbm.Bitmap
+		if needFalse {
+			var err error
+			falseBM, err = ev.uniqueFalseRows(ent, p.Source, trueBM, nil)
+			if err != nil {
+				trueBM.Release()
+				return bitmapEvalPair{}, err
+			}
+		}
+		if !needTrue {
+			trueBM.Release()
+			trueBM = nil
+		}
+		return bitmapEvalPair{trueBM: trueBM, falseBM: falseBM}, nil
+	default:
+		return bitmapEvalPair{}, fmt.Errorf("evaluate UniquePred on table %d: unexpected KeyMatch %T", ev.t.Def.ID, p.Match)
+	}
 }
 
 // liveRowsCopy returns a copy of the live rows under src.

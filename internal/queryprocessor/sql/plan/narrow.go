@@ -114,76 +114,43 @@ func (c *colConstraintCollector) add(def *catalog.Table, pred BitmapPredicate, i
 	if pred == nil {
 		return
 	}
-	MatchBitmapPredicate(pred, BitmapPredicateCases[struct{}]{
-		And: func(p *AndPred) struct{} {
-			for _, ch := range p.Children {
-				c.add(def, ch, includeSemi)
-			}
-			return struct{}{}
-		},
-		Or: func(p *OrPred) struct{} {
-			c.ors = append(c.ors, p)
-			return struct{}{}
-		},
-		Optional: func(*OptionalPred) struct{} { return struct{}{} },
-		Not:      func(*NotPred) struct{} { return struct{}{} },
-		Link:     func(*LinkPred) struct{} { return struct{}{} },
-		SemiJoin: func(p *SemiJoinPred) struct{} {
-			if includeSemi {
-				c.add(def, p.Leaf, includeSemi)
-			}
-			return struct{}{}
-		},
-		NotDistinct: func(p *NotDistinctPred) struct{} {
-			c.add(def, p.Eq, includeSemi)
-			return struct{}{}
-		},
-		PK: func(p *PKPred) struct{} {
-			c.markKeyRange(def, catalog.PKKey(), p.KeyRange)
-			return struct{}{}
-		},
-		Unique: func(p *UniquePred) struct{} {
-			c.markKeyRange(def, p.Key, p.KeyRange)
-			return struct{}{}
-		},
-		Eq: func(p *EqPred) struct{} {
-			c.markPos(p.Pos, narrowEq)
-			return struct{}{}
-		},
-		In: func(p *InPred) struct{} {
-			c.markPos(p.Pos, narrowEq)
-			return struct{}{}
-		},
-		InQuery: func(p *InQueryPred) struct{} {
-			c.markPos(p.Pos, narrowEq)
-			return struct{}{}
-		},
-		InArray: func(p *InArrayPred) struct{} {
-			c.markPos(p.Pos, narrowEq)
-			return struct{}{}
-		},
-		IsNull: func(p *IsNullPred) struct{} {
-			c.markPos(p.Pos, narrowEq)
-			return struct{}{}
-		},
-		Has: func(p *HasPred) struct{} {
-			c.markPos(p.Pos, narrowEq)
-			return struct{}{}
-		},
-		HasAny: func(p *HasAnyPred) struct{} {
-			c.markPos(p.Pos, narrowEq)
-			return struct{}{}
-		},
-		HasAll: func(p *HasAllPred) struct{} {
-			c.markPos(p.Pos, narrowEq)
-			return struct{}{}
-		},
-		Range: func(p *RangePred) struct{} {
-			c.markPos(p.Pos, narrowIneq)
-			return struct{}{}
-		},
-		TupleInQuery: func(*TupleInQueryPred) struct{} { return struct{}{} },
-	})
+	switch p := pred.(type) {
+	case *AndPred:
+		for _, ch := range p.Children {
+			c.add(def, ch, includeSemi)
+		}
+	case *OrPred:
+		c.ors = append(c.ors, p)
+	case *OptionalPred, *NotPred, *LinkPred, *TupleInQueryPred:
+	case *SemiJoinPred:
+		if includeSemi {
+			c.add(def, p.Leaf, includeSemi)
+		}
+	case *NotDistinctPred:
+		c.add(def, p.Eq, includeSemi)
+	case *PKPred:
+		c.markKeyRange(def, catalog.PKKey(), p.KeyRange)
+	case *UniquePred:
+		c.markKeyRange(def, p.Key, p.KeyRange)
+	case *EqPred:
+		c.markPos(p.Pos, narrowEq)
+	case *InPred:
+		c.markPos(p.Pos, narrowEq)
+	case *InQueryPred:
+		c.markPos(p.Pos, narrowEq)
+	case *InArrayPred:
+		c.markPos(p.Pos, narrowEq)
+	case *IsNullPred:
+		c.markPos(p.Pos, narrowEq)
+	case *HasPred:
+		c.markPos(p.Pos, narrowEq)
+	case *HasAnyPred:
+		c.markPos(p.Pos, narrowEq)
+	case *HasAllPred:
+		c.markPos(p.Pos, narrowEq)
+	case *RangePred:
+		c.markPos(p.Pos, narrowIneq)
+	}
 }
 
 func (c colConstraintCollector) prefixWidth() int {
@@ -287,37 +254,21 @@ func ActiveNarrowWidth(def *catalog.Table, key catalog.Key, pred BitmapPredicate
 		if e == nil {
 			return
 		}
-		MatchBitmapPredicate(e, BitmapPredicateCases[struct{}]{
-			And: func(p *AndPred) struct{} {
-				for _, ch := range p.Children {
-					addActive(ch)
-				}
-				return struct{}{}
-			},
-			SemiJoin: func(p *SemiJoinPred) struct{} {
-				if pulledBack[p.Semi.ID] {
-					c.add(def, p.Leaf, true)
-				}
-				return struct{}{}
-			},
-			Optional:     func(*OptionalPred) struct{} { return struct{}{} },
-			Or:           func(p *OrPred) struct{} { c.add(def, p, false); return struct{}{} },
-			Not:          func(*NotPred) struct{} { return struct{}{} },
-			Link:         func(*LinkPred) struct{} { return struct{}{} },
-			NotDistinct:  func(p *NotDistinctPred) struct{} { c.add(def, p, false); return struct{}{} },
-			PK:           func(p *PKPred) struct{} { c.add(def, p, false); return struct{}{} },
-			Unique:       func(p *UniquePred) struct{} { c.add(def, p, false); return struct{}{} },
-			Eq:           func(p *EqPred) struct{} { c.add(def, p, false); return struct{}{} },
-			In:           func(p *InPred) struct{} { c.add(def, p, false); return struct{}{} },
-			InQuery:      func(p *InQueryPred) struct{} { c.add(def, p, false); return struct{}{} },
-			InArray:      func(p *InArrayPred) struct{} { c.add(def, p, false); return struct{}{} },
-			IsNull:       func(p *IsNullPred) struct{} { c.add(def, p, false); return struct{}{} },
-			Has:          func(p *HasPred) struct{} { c.add(def, p, false); return struct{}{} },
-			HasAny:       func(p *HasAnyPred) struct{} { c.add(def, p, false); return struct{}{} },
-			HasAll:       func(p *HasAllPred) struct{} { c.add(def, p, false); return struct{}{} },
-			Range:        func(p *RangePred) struct{} { c.add(def, p, false); return struct{}{} },
-			TupleInQuery: func(*TupleInQueryPred) struct{} { return struct{}{} },
-		})
+		switch p := e.(type) {
+		case *AndPred:
+			for _, ch := range p.Children {
+				addActive(ch)
+			}
+		case *SemiJoinPred:
+			if pulledBack[p.Semi.ID] {
+				c.add(def, p.Leaf, true)
+			}
+		case *OptionalPred, *NotPred, *LinkPred, *TupleInQueryPred:
+		case *OrPred, *NotDistinctPred, *PKPred, *UniquePred, *EqPred, *InPred,
+			*InQueryPred, *InArrayPred, *IsNullPred, *HasPred, *HasAnyPred,
+			*HasAllPred, *RangePred:
+			c.add(def, p, false)
+		}
 	}
 	addActive(pred)
 	w, _ := c.resolve(def)
@@ -960,35 +911,18 @@ func reachableOrderWidthsReport(def *catalog.Table, key catalog.Key, pred Bitmap
 		if e == nil {
 			return
 		}
-		MatchBitmapPredicate(e, BitmapPredicateCases[struct{}]{
-			And: func(p *AndPred) struct{} {
-				for _, ch := range p.Children {
-					collectSemis(ch)
-				}
-				return struct{}{}
-			},
-			SemiJoin: func(p *SemiJoinPred) struct{} {
-				semis = append(semis, p)
-				return struct{}{}
-			},
-			Or:           func(*OrPred) struct{} { return struct{}{} },
-			Not:          func(*NotPred) struct{} { return struct{}{} },
-			Optional:     func(*OptionalPred) struct{} { return struct{}{} },
-			NotDistinct:  func(*NotDistinctPred) struct{} { return struct{}{} },
-			PK:           func(*PKPred) struct{} { return struct{}{} },
-			Unique:       func(*UniquePred) struct{} { return struct{}{} },
-			Eq:           func(*EqPred) struct{} { return struct{}{} },
-			In:           func(*InPred) struct{} { return struct{}{} },
-			InQuery:      func(*InQueryPred) struct{} { return struct{}{} },
-			InArray:      func(*InArrayPred) struct{} { return struct{}{} },
-			Range:        func(*RangePred) struct{} { return struct{}{} },
-			IsNull:       func(*IsNullPred) struct{} { return struct{}{} },
-			Has:          func(*HasPred) struct{} { return struct{}{} },
-			HasAny:       func(*HasAnyPred) struct{} { return struct{}{} },
-			HasAll:       func(*HasAllPred) struct{} { return struct{}{} },
-			Link:         func(*LinkPred) struct{} { return struct{}{} },
-			TupleInQuery: func(*TupleInQueryPred) struct{} { return struct{}{} },
-		})
+		switch p := e.(type) {
+		case *AndPred:
+			for _, ch := range p.Children {
+				collectSemis(ch)
+			}
+		case *SemiJoinPred:
+			semis = append(semis, p)
+		case *OrPred, *NotPred, *OptionalPred, *NotDistinctPred, *PKPred,
+			*UniquePred, *EqPred, *InPred, *InQueryPred, *InArrayPred,
+			*RangePred, *IsNullPred, *HasPred, *HasAnyPred, *HasAllPred,
+			*LinkPred, *TupleInQueryPred:
+		}
 	}
 	collectSemis(pred)
 	if len(semis) == 0 {
@@ -1307,46 +1241,41 @@ func isExactForIndex(def *catalog.Table, indexID catalog.IndexID, leaf BitmapPre
 		if e == nil {
 			return false
 		}
-		return MatchBitmapPredicate(e, BitmapPredicateCases[bool]{
-			Eq:      func(p *EqPred) bool { return p.IndexID == indexID },
-			In:      func(p *InPred) bool { return p.IndexID == indexID },
-			InArray: func(p *InArrayPred) bool { return p.IndexID == indexID },
-			Range:   func(p *RangePred) bool { return p.IndexID == indexID },
-			IsNull:  func(p *IsNullPred) bool { return p.IndexID == indexID },
-			NotDistinct: func(p *NotDistinctPred) bool {
-				id, ok := p.IndexID()
-				return ok && id == indexID
-			},
-			PK: func(p *PKPred) bool {
-				cols := keyPositions(def, catalog.PKKey())
-				return len(cols) > 0 && cols[0] == pos && len(p.KeyRange.Columns) == 1 && p.KeyRange.Columns[0].Tuple == nil && len(p.KeyRange.Columns[0].Queries) == 0
-			},
-			Unique: func(p *UniquePred) bool {
-				cols := keyPositions(def, p.Key)
-				return len(cols) > 0 && cols[0] == pos && len(p.KeyRange.Columns) == 1 && p.KeyRange.Columns[0].Tuple == nil && len(p.KeyRange.Columns[0].Queries) == 0
-			},
-			Or: func(p *OrPred) bool {
-				if len(p.Children) == 0 {
+		switch p := e.(type) {
+		case *EqPred:
+			return p.IndexID == indexID
+		case *InPred:
+			return p.IndexID == indexID
+		case *InArrayPred:
+			return p.IndexID == indexID
+		case *RangePred:
+			return p.IndexID == indexID
+		case *IsNullPred:
+			return p.IndexID == indexID
+		case *NotDistinctPred:
+			id, ok := p.IndexID()
+			return ok && id == indexID
+		case *PKPred:
+			cols := keyPositions(def, catalog.PKKey())
+			return len(cols) > 0 && cols[0] == pos && len(p.KeyRange.Columns) == 1 && p.KeyRange.Columns[0].Tuple == nil && len(p.KeyRange.Columns[0].Queries) == 0
+		case *UniquePred:
+			cols := keyPositions(def, p.Key)
+			return len(cols) > 0 && cols[0] == pos && len(p.KeyRange.Columns) == 1 && p.KeyRange.Columns[0].Tuple == nil && len(p.KeyRange.Columns[0].Queries) == 0
+		case *OrPred:
+			if len(p.Children) == 0 {
+				return false
+			}
+			for _, ch := range p.Children {
+				if !check(ch) {
 					return false
 				}
-				for _, ch := range p.Children {
-					if !check(ch) {
-						return false
-					}
-				}
-				return true
-			},
-			And:          func(*AndPred) bool { return false },
-			Not:          func(*NotPred) bool { return false },
-			Optional:     func(*OptionalPred) bool { return false },
-			InQuery:      func(*InQueryPred) bool { return false },
-			Has:          func(*HasPred) bool { return false },
-			HasAny:       func(*HasAnyPred) bool { return false },
-			HasAll:       func(*HasAllPred) bool { return false },
-			Link:         func(*LinkPred) bool { return false },
-			TupleInQuery: func(*TupleInQueryPred) bool { return false },
-			SemiJoin:     func(*SemiJoinPred) bool { return false },
-		})
+			}
+			return true
+		case *AndPred, *NotPred, *OptionalPred, *InQueryPred, *HasPred,
+			*HasAnyPred, *HasAllPred, *LinkPred, *TupleInQueryPred, *SemiJoinPred:
+			return false
+		}
+		return false
 	}
 	return check(leaf)
 }
@@ -1367,52 +1296,49 @@ func isExactForKey(def *catalog.Table, key catalog.Key, leaf BitmapPredicate) bo
 		if e == nil {
 			return false
 		}
-		return MatchBitmapPredicate(e, BitmapPredicateCases[bool]{
-			PK: func(p *PKPred) bool {
-				if key.Kind() != catalog.PrimaryKeyKind {
+		switch p := e.(type) {
+		case *PKPred:
+			if key.Kind() != catalog.PrimaryKeyKind {
+				return false
+			}
+			return len(p.KeyRange.Columns) > 0 && !rangeHasQuery(p.KeyRange)
+		case *UniquePred:
+			if key.Kind() != catalog.UniqueKeyKind || p.Key != key {
+				return false
+			}
+			return len(p.KeyRange.Columns) > 0 && !rangeHasQuery(p.KeyRange)
+		case *EqPred:
+			i, ok := posToIdx[p.Pos]
+			return ok && i == 0
+		case *InPred:
+			i, ok := posToIdx[p.Pos]
+			return ok && i == 0
+		case *InArrayPred:
+			i, ok := posToIdx[p.Pos]
+			return ok && i == 0
+		case *RangePred:
+			i, ok := posToIdx[p.Pos]
+			return ok && i == 0
+		case *IsNullPred:
+			i, ok := posToIdx[p.Pos]
+			return ok && i == 0 && key.Kind() == catalog.UniqueKeyKind
+		case *NotDistinctPred:
+			return check(p.Eq) && check(p.Null)
+		case *OrPred:
+			if len(p.Children) == 0 {
+				return false
+			}
+			for _, ch := range p.Children {
+				if !check(ch) {
 					return false
 				}
-				return len(p.KeyRange.Columns) > 0 && !rangeHasQuery(p.KeyRange)
-			},
-			Unique: func(p *UniquePred) bool {
-				if key.Kind() != catalog.UniqueKeyKind || p.Key != key {
-					return false
-				}
-				return len(p.KeyRange.Columns) > 0 && !rangeHasQuery(p.KeyRange)
-			},
-			Eq:      func(p *EqPred) bool { i, ok := posToIdx[p.Pos]; return ok && i == 0 },
-			In:      func(p *InPred) bool { i, ok := posToIdx[p.Pos]; return ok && i == 0 },
-			InArray: func(p *InArrayPred) bool { i, ok := posToIdx[p.Pos]; return ok && i == 0 },
-			Range:   func(p *RangePred) bool { i, ok := posToIdx[p.Pos]; return ok && i == 0 },
-			IsNull: func(p *IsNullPred) bool {
-				i, ok := posToIdx[p.Pos]
-				return ok && i == 0 && key.Kind() == catalog.UniqueKeyKind
-			},
-			NotDistinct: func(p *NotDistinctPred) bool {
-				return check(p.Eq) && check(p.Null)
-			},
-			Or: func(p *OrPred) bool {
-				if len(p.Children) == 0 {
-					return false
-				}
-				for _, ch := range p.Children {
-					if !check(ch) {
-						return false
-					}
-				}
-				return true
-			},
-			And:          func(*AndPred) bool { return false },
-			Not:          func(*NotPred) bool { return false },
-			Optional:     func(*OptionalPred) bool { return false },
-			InQuery:      func(*InQueryPred) bool { return false },
-			Has:          func(*HasPred) bool { return false },
-			HasAny:       func(*HasAnyPred) bool { return false },
-			HasAll:       func(*HasAllPred) bool { return false },
-			Link:         func(*LinkPred) bool { return false },
-			TupleInQuery: func(*TupleInQueryPred) bool { return false },
-			SemiJoin:     func(*SemiJoinPred) bool { return false },
-		})
+			}
+			return true
+		case *AndPred, *NotPred, *OptionalPred, *InQueryPred, *HasPred,
+			*HasAnyPred, *HasAllPred, *LinkPred, *TupleInQueryPred, *SemiJoinPred:
+			return false
+		}
+		return false
 	}
 	return check(leaf)
 }
@@ -1442,35 +1368,22 @@ func splitWalkExact(where BitmapPredicate, match func(BitmapPredicate) bool) Bit
 		}
 		return out
 	}
-	return MatchBitmapPredicate(where, BitmapPredicateCases[BitmapPredicate]{
-		And: func(p *AndPred) BitmapPredicate {
-			return combinePlanAnd(splitAnd(p.Children))
-		},
-		Optional: func(p *OptionalPred) BitmapPredicate {
-			rem := splitWalkExact(p.Pred, match)
-			if rem == nil {
-				return nil
-			}
-			return &OptionalPred{Item: p.Item, Pred: rem}
-		},
-		Or:           func(p *OrPred) BitmapPredicate { return keepUnlessMatch(p, match) },
-		Not:          func(p *NotPred) BitmapPredicate { return keepUnlessMatch(p, match) },
-		Eq:           func(p *EqPred) BitmapPredicate { return keepUnlessMatch(p, match) },
-		In:           func(p *InPred) BitmapPredicate { return keepUnlessMatch(p, match) },
-		InQuery:      func(p *InQueryPred) BitmapPredicate { return keepUnlessMatch(p, match) },
-		InArray:      func(p *InArrayPred) BitmapPredicate { return keepUnlessMatch(p, match) },
-		Range:        func(p *RangePred) BitmapPredicate { return keepUnlessMatch(p, match) },
-		IsNull:       func(p *IsNullPred) BitmapPredicate { return keepUnlessMatch(p, match) },
-		Has:          func(p *HasPred) BitmapPredicate { return keepUnlessMatch(p, match) },
-		HasAny:       func(p *HasAnyPred) BitmapPredicate { return keepUnlessMatch(p, match) },
-		HasAll:       func(p *HasAllPred) BitmapPredicate { return keepUnlessMatch(p, match) },
-		PK:           func(p *PKPred) BitmapPredicate { return keepUnlessMatch(p, match) },
-		Unique:       func(p *UniquePred) BitmapPredicate { return keepUnlessMatch(p, match) },
-		Link:         func(p *LinkPred) BitmapPredicate { return keepUnlessMatch(p, match) },
-		NotDistinct:  func(p *NotDistinctPred) BitmapPredicate { return keepUnlessMatch(p, match) },
-		TupleInQuery: func(p *TupleInQueryPred) BitmapPredicate { return keepUnlessMatch(p, match) },
-		SemiJoin:     func(p *SemiJoinPred) BitmapPredicate { return keepUnlessMatch(p, match) },
-	})
+	switch p := where.(type) {
+	case *AndPred:
+		return combinePlanAnd(splitAnd(p.Children))
+	case *OptionalPred:
+		rem := splitWalkExact(p.Pred, match)
+		if rem == nil {
+			return nil
+		}
+		return &OptionalPred{Item: p.Item, Pred: rem}
+	case *OrPred, *NotPred, *EqPred, *InPred, *InQueryPred, *InArrayPred,
+		*RangePred, *IsNullPred, *HasPred, *HasAnyPred, *HasAllPred,
+		*PKPred, *UniquePred, *LinkPred, *NotDistinctPred, *TupleInQueryPred,
+		*SemiJoinPred:
+		return keepUnlessMatch(p, match)
+	}
+	return where
 }
 
 func keepUnlessMatch(p BitmapPredicate, match func(BitmapPredicate) bool) BitmapPredicate {
@@ -1497,52 +1410,27 @@ func alwaysCoversIndex(residual BitmapPredicate, indexID catalog.IndexID) bool {
 	if residual == nil {
 		return false
 	}
-	return MatchBitmapPredicate(residual, BitmapPredicateCases[bool]{
-		Not: func(p *NotPred) bool {
-			if p.Child == nil {
-				return false
-			}
-			return MatchBitmapPredicate(p.Child, BitmapPredicateCases[bool]{
-				IsNull:       func(n *IsNullPred) bool { return n.IndexID == indexID },
-				And:          func(*AndPred) bool { return false },
-				Or:           func(*OrPred) bool { return false },
-				Not:          func(*NotPred) bool { return false },
-				Optional:     func(*OptionalPred) bool { return false },
-				Eq:           func(*EqPred) bool { return false },
-				In:           func(*InPred) bool { return false },
-				InQuery:      func(*InQueryPred) bool { return false },
-				InArray:      func(*InArrayPred) bool { return false },
-				Range:        func(*RangePred) bool { return false },
-				Has:          func(*HasPred) bool { return false },
-				HasAny:       func(*HasAnyPred) bool { return false },
-				HasAll:       func(*HasAllPred) bool { return false },
-				PK:           func(*PKPred) bool { return false },
-				Unique:       func(*UniquePred) bool { return false },
-				Link:         func(*LinkPred) bool { return false },
-				NotDistinct:  func(*NotDistinctPred) bool { return false },
-				TupleInQuery: func(*TupleInQueryPred) bool { return false },
-				SemiJoin:     func(*SemiJoinPred) bool { return false },
-			})
-		},
-		And:          func(*AndPred) bool { return false },
-		Or:           func(*OrPred) bool { return false },
-		Optional:     func(*OptionalPred) bool { return false },
-		Eq:           func(*EqPred) bool { return false },
-		In:           func(*InPred) bool { return false },
-		InQuery:      func(*InQueryPred) bool { return false },
-		InArray:      func(*InArrayPred) bool { return false },
-		Range:        func(*RangePred) bool { return false },
-		IsNull:       func(*IsNullPred) bool { return false },
-		Has:          func(*HasPred) bool { return false },
-		HasAny:       func(*HasAnyPred) bool { return false },
-		HasAll:       func(*HasAllPred) bool { return false },
-		PK:           func(*PKPred) bool { return false },
-		Unique:       func(*UniquePred) bool { return false },
-		Link:         func(*LinkPred) bool { return false },
-		NotDistinct:  func(*NotDistinctPred) bool { return false },
-		TupleInQuery: func(*TupleInQueryPred) bool { return false },
-		SemiJoin:     func(*SemiJoinPred) bool { return false },
-	})
+	switch p := residual.(type) {
+	case *NotPred:
+		if p.Child == nil {
+			return false
+		}
+		switch n := p.Child.(type) {
+		case *IsNullPred:
+			return n.IndexID == indexID
+		case *AndPred, *OrPred, *NotPred, *OptionalPred, *EqPred, *InPred,
+			*InQueryPred, *InArrayPred, *RangePred, *HasPred, *HasAnyPred,
+			*HasAllPred, *PKPred, *UniquePred, *LinkPred, *NotDistinctPred,
+			*TupleInQueryPred, *SemiJoinPred:
+			return false
+		}
+	case *AndPred, *OrPred, *OptionalPred, *EqPred, *InPred, *InQueryPred,
+		*InArrayPred, *RangePred, *IsNullPred, *HasPred, *HasAnyPred,
+		*HasAllPred, *PKPred, *UniquePred, *LinkPred, *NotDistinctPred,
+		*TupleInQueryPred, *SemiJoinPred:
+		return false
+	}
+	return false
 }
 
 // hasRequiredResidualBitmap reports whether pred has any required (non-OPTIONAL,
@@ -1551,29 +1439,17 @@ func hasRequiredResidualBitmap(pred BitmapPredicate) bool {
 	if pred == nil {
 		return false
 	}
-	return MatchBitmapPredicate(pred, BitmapPredicateCases[bool]{
-		And: func(p *AndPred) bool {
-			return slices.ContainsFunc(p.Children, hasRequiredResidualBitmap)
-		},
-		Optional:     func(*OptionalPred) bool { return false },
-		SemiJoin:     func(*SemiJoinPred) bool { return false },
-		Or:           func(*OrPred) bool { return true },
-		Not:          func(*NotPred) bool { return true },
-		NotDistinct:  func(*NotDistinctPred) bool { return true },
-		PK:           func(*PKPred) bool { return true },
-		Unique:       func(*UniquePred) bool { return true },
-		Eq:           func(*EqPred) bool { return true },
-		In:           func(*InPred) bool { return true },
-		InQuery:      func(*InQueryPred) bool { return true },
-		InArray:      func(*InArrayPred) bool { return true },
-		Range:        func(*RangePred) bool { return true },
-		IsNull:       func(*IsNullPred) bool { return true },
-		Has:          func(*HasPred) bool { return true },
-		HasAny:       func(*HasAnyPred) bool { return true },
-		HasAll:       func(*HasAllPred) bool { return true },
-		Link:         func(*LinkPred) bool { return true },
-		TupleInQuery: func(*TupleInQueryPred) bool { return true },
-	})
+	switch p := pred.(type) {
+	case *AndPred:
+		return slices.ContainsFunc(p.Children, hasRequiredResidualBitmap)
+	case *OptionalPred, *SemiJoinPred:
+		return false
+	case *OrPred, *NotPred, *NotDistinctPred, *PKPred, *UniquePred, *EqPred,
+		*InPred, *InQueryPred, *InArrayPred, *RangePred, *IsNullPred, *HasPred,
+		*HasAnyPred, *HasAllPred, *LinkPred, *TupleInQueryPred:
+		return true
+	}
+	return false
 }
 
 // hasRequiredLocalBitmap reports whether pred has any required non-link,
@@ -1582,29 +1458,21 @@ func hasRequiredLocalBitmap(pred BitmapPredicate) bool {
 	if pred == nil {
 		return false
 	}
-	return MatchBitmapPredicate(pred, BitmapPredicateCases[bool]{
-		And: func(p *AndPred) bool {
-			return slices.ContainsFunc(p.Children, hasRequiredLocalBitmap)
-		},
-		Optional:     func(*OptionalPred) bool { return false },
-		SemiJoin:     func(*SemiJoinPred) bool { return false },
-		Link:         func(*LinkPred) bool { return false },
-		Or:           func(*OrPred) bool { return true },
-		Not:          func(p *NotPred) bool { return !isLinkPred(p.Child) },
-		NotDistinct:  func(p *NotDistinctPred) bool { return hasRequiredLocalBitmap(p.Eq) || hasRequiredLocalBitmap(p.Null) },
-		PK:           func(*PKPred) bool { return true },
-		Unique:       func(*UniquePred) bool { return true },
-		Eq:           func(*EqPred) bool { return true },
-		In:           func(*InPred) bool { return true },
-		InQuery:      func(*InQueryPred) bool { return true },
-		InArray:      func(*InArrayPred) bool { return true },
-		Range:        func(*RangePred) bool { return true },
-		IsNull:       func(*IsNullPred) bool { return true },
-		Has:          func(*HasPred) bool { return true },
-		HasAny:       func(*HasAnyPred) bool { return true },
-		HasAll:       func(*HasAllPred) bool { return true },
-		TupleInQuery: func(*TupleInQueryPred) bool { return true },
-	})
+	switch p := pred.(type) {
+	case *AndPred:
+		return slices.ContainsFunc(p.Children, hasRequiredLocalBitmap)
+	case *OptionalPred, *SemiJoinPred, *LinkPred:
+		return false
+	case *NotPred:
+		return !isLinkPred(p.Child)
+	case *NotDistinctPred:
+		return hasRequiredLocalBitmap(p.Eq) || hasRequiredLocalBitmap(p.Null)
+	case *OrPred, *PKPred, *UniquePred, *EqPred, *InPred, *InQueryPred,
+		*InArrayPred, *RangePred, *IsNullPred, *HasPred, *HasAnyPred,
+		*HasAllPred, *TupleInQueryPred:
+		return true
+	}
+	return false
 }
 
 // hasRequiredLink reports whether pred has any required top-level LinkPred.
@@ -1612,29 +1480,23 @@ func hasRequiredLink(pred BitmapPredicate) bool {
 	if pred == nil {
 		return false
 	}
-	return MatchBitmapPredicate(pred, BitmapPredicateCases[bool]{
-		And: func(p *AndPred) bool {
-			return slices.ContainsFunc(p.Children, hasRequiredLink)
-		},
-		Optional:     func(*OptionalPred) bool { return false },
-		SemiJoin:     func(*SemiJoinPred) bool { return false },
-		Link:         func(*LinkPred) bool { return true },
-		NotDistinct:  func(p *NotDistinctPred) bool { return hasRequiredLink(p.Eq) || hasRequiredLink(p.Null) },
-		Not:          func(p *NotPred) bool { return hasRequiredLink(p.Child) },
-		Or:           func(p *OrPred) bool { return slices.ContainsFunc(p.Children, hasRequiredLink) },
-		PK:           func(*PKPred) bool { return false },
-		Unique:       func(*UniquePred) bool { return false },
-		Eq:           func(*EqPred) bool { return false },
-		In:           func(*InPred) bool { return false },
-		InQuery:      func(*InQueryPred) bool { return false },
-		InArray:      func(*InArrayPred) bool { return false },
-		Range:        func(*RangePred) bool { return false },
-		IsNull:       func(*IsNullPred) bool { return false },
-		Has:          func(*HasPred) bool { return false },
-		HasAny:       func(*HasAnyPred) bool { return false },
-		HasAll:       func(*HasAllPred) bool { return false },
-		TupleInQuery: func(*TupleInQueryPred) bool { return false },
-	})
+	switch p := pred.(type) {
+	case *AndPred:
+		return slices.ContainsFunc(p.Children, hasRequiredLink)
+	case *LinkPred:
+		return true
+	case *NotDistinctPred:
+		return hasRequiredLink(p.Eq) || hasRequiredLink(p.Null)
+	case *NotPred:
+		return hasRequiredLink(p.Child)
+	case *OrPred:
+		return slices.ContainsFunc(p.Children, hasRequiredLink)
+	case *OptionalPred, *SemiJoinPred, *PKPred, *UniquePred, *EqPred, *InPred,
+		*InQueryPred, *InArrayPred, *RangePred, *IsNullPred, *HasPred,
+		*HasAnyPred, *HasAllPred, *TupleInQueryPred:
+		return false
+	}
+	return false
 }
 
 // hasTopLevelSemiJoin reports whether pred has any required top-level SemiJoinPred.
@@ -1642,29 +1504,18 @@ func hasTopLevelSemiJoin(pred BitmapPredicate) bool {
 	if pred == nil {
 		return false
 	}
-	return MatchBitmapPredicate(pred, BitmapPredicateCases[bool]{
-		And: func(p *AndPred) bool {
-			return slices.ContainsFunc(p.Children, hasTopLevelSemiJoin)
-		},
-		Optional:     func(*OptionalPred) bool { return false },
-		SemiJoin:     func(*SemiJoinPred) bool { return true },
-		Or:           func(*OrPred) bool { return false },
-		Not:          func(*NotPred) bool { return false },
-		NotDistinct:  func(*NotDistinctPred) bool { return false },
-		PK:           func(*PKPred) bool { return false },
-		Unique:       func(*UniquePred) bool { return false },
-		Eq:           func(*EqPred) bool { return false },
-		In:           func(*InPred) bool { return false },
-		InQuery:      func(*InQueryPred) bool { return false },
-		InArray:      func(*InArrayPred) bool { return false },
-		Range:        func(*RangePred) bool { return false },
-		IsNull:       func(*IsNullPred) bool { return false },
-		Has:          func(*HasPred) bool { return false },
-		HasAny:       func(*HasAnyPred) bool { return false },
-		HasAll:       func(*HasAllPred) bool { return false },
-		Link:         func(*LinkPred) bool { return false },
-		TupleInQuery: func(*TupleInQueryPred) bool { return false },
-	})
+	switch p := pred.(type) {
+	case *AndPred:
+		return slices.ContainsFunc(p.Children, hasTopLevelSemiJoin)
+	case *SemiJoinPred:
+		return true
+	case *OptionalPred, *OrPred, *NotPred, *NotDistinctPred, *PKPred,
+		*UniquePred, *EqPred, *InPred, *InQueryPred, *InArrayPred, *RangePred,
+		*IsNullPred, *HasPred, *HasAnyPred, *HasAllPred, *LinkPred,
+		*TupleInQueryPred:
+		return false
+	}
+	return false
 }
 
 // crossLinkTargetPred extracts target predicates from matching 1-hop LinkPreds
@@ -1680,55 +1531,42 @@ func crossLinkTargetPred(pred BitmapPredicate, path *bind.Path, targetDef *catal
 		if e == nil {
 			return nil
 		}
-		return MatchBitmapPredicate(e, BitmapPredicateCases[BitmapPredicate]{
-			And: func(p *AndPred) BitmapPredicate {
-				var out []BitmapPredicate
-				for _, ch := range p.Children {
-					if rem := strip(ch, insideOpt); rem != nil {
-						out = append(out, rem)
-					}
+		switch p := e.(type) {
+		case *AndPred:
+			var out []BitmapPredicate
+			for _, ch := range p.Children {
+				if rem := strip(ch, insideOpt); rem != nil {
+					out = append(out, rem)
 				}
-				return combinePlanAnd(out)
-			},
-			Optional: func(p *OptionalPred) BitmapPredicate {
-				rem := strip(p.Pred, true)
-				if rem == nil {
-					return nil
-				}
-				return &OptionalPred{Item: p.Item, Pred: rem}
-			},
-			Link: func(p *LinkPred) BitmapPredicate {
-				if p.Link == nil || len(p.Link.Hops) != 1 || p.Link.Hops[0].Path == nil || p.Link.Hops[0].Path.Name != path.Name {
-					return p
-				}
-				if p.Link.TargetWhere == nil {
-					return p
-				}
-				if !insideOpt {
-					targetTerms = append(targetTerms, p.Link.TargetWhere)
-				}
-				if isExactForIndex(targetDef, orderIndexID, p.Link.TargetWhere) {
-					return nil
-				}
+			}
+			return combinePlanAnd(out)
+		case *OptionalPred:
+			rem := strip(p.Pred, true)
+			if rem == nil {
+				return nil
+			}
+			return &OptionalPred{Item: p.Item, Pred: rem}
+		case *LinkPred:
+			if p.Link == nil || len(p.Link.Hops) != 1 || p.Link.Hops[0].Path == nil || p.Link.Hops[0].Path.Name != path.Name {
 				return p
-			},
-			Or:           func(p *OrPred) BitmapPredicate { return p },
-			Not:          func(p *NotPred) BitmapPredicate { return p },
-			Eq:           func(p *EqPred) BitmapPredicate { return p },
-			In:           func(p *InPred) BitmapPredicate { return p },
-			InQuery:      func(p *InQueryPred) BitmapPredicate { return p },
-			InArray:      func(p *InArrayPred) BitmapPredicate { return p },
-			Range:        func(p *RangePred) BitmapPredicate { return p },
-			IsNull:       func(p *IsNullPred) BitmapPredicate { return p },
-			Has:          func(p *HasPred) BitmapPredicate { return p },
-			HasAny:       func(p *HasAnyPred) BitmapPredicate { return p },
-			HasAll:       func(p *HasAllPred) BitmapPredicate { return p },
-			PK:           func(p *PKPred) BitmapPredicate { return p },
-			Unique:       func(p *UniquePred) BitmapPredicate { return p },
-			NotDistinct:  func(p *NotDistinctPred) BitmapPredicate { return p },
-			TupleInQuery: func(p *TupleInQueryPred) BitmapPredicate { return p },
-			SemiJoin:     func(p *SemiJoinPred) BitmapPredicate { return p },
-		})
+			}
+			if p.Link.TargetWhere == nil {
+				return p
+			}
+			if !insideOpt {
+				targetTerms = append(targetTerms, p.Link.TargetWhere)
+			}
+			if isExactForIndex(targetDef, orderIndexID, p.Link.TargetWhere) {
+				return nil
+			}
+			return p
+		case *OrPred, *NotPred, *EqPred, *InPred, *InQueryPred, *InArrayPred,
+			*RangePred, *IsNullPred, *HasPred, *HasAnyPred, *HasAllPred,
+			*PKPred, *UniquePred, *NotDistinctPred, *TupleInQueryPred,
+			*SemiJoinPred:
+			return p
+		}
+		return e
 	}
 	residual = strip(pred, false)
 	return combinePlanAnd(targetTerms), residual

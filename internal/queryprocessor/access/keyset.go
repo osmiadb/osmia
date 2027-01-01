@@ -580,93 +580,85 @@ func takeKeyConjunctionTagged(t codec.Table, acct, scratch *account.Statement, k
 		return combineAnd(out)
 	}
 	handleKeyMatch := func(m KeyMatch, sameKey bool, srcKey catalog.Key, leaf taggedPred) error {
-		return MatchKeyMatch(m, KeyMatchCases[error]{
-			Range: func(mr KeyMatchRange) error {
-				if sameKey {
-					canMerge := len(mr.Range.Columns) > 0 && len(mr.Range.Columns) <= len(positions)
-					if canMerge {
-						for i, rc := range mr.Range.Columns {
-							if rc.Tuples != nil {
-								if len(rc.Tuples) == 0 {
-									colEmpty = true
-									return nil
-								}
-								if colConds[i].Tuples != nil || i+len(rc.Tuples[0]) > len(positions) {
-									canMerge = false
-									break
-								}
-							}
-						}
-					}
-					if canMerge {
-						leafIdx := len(leaves)
-						leaves = append(leaves, trackedLeaf{pred: leaf.pred, tag: leaf.tag, allCovered: true})
-						for i, rc := range mr.Range.Columns {
-							if len(rc.Tuples) > 0 {
-								w := len(rc.Tuples[0])
-								colConds[i].Tuples = rc.Tuples
-								for j := range w {
-									colHas[i+j] = true
-									leaves[leafIdx].cols = append(leaves[leafIdx].cols, i+j)
-								}
-							} else if len(rc.Equal)+len(rc.Lower)+len(rc.Upper) > 0 || rc.Within != nil {
-								colHas[i] = true
-								leaves[leafIdx].cols = append(leaves[leafIdx].cols, i)
-							}
-							if mergeColConds(&colConds[i], rc) {
+		switch mr := m.(type) {
+		case KeyMatchRange:
+			if sameKey {
+				canMerge := len(mr.Range.Columns) > 0 && len(mr.Range.Columns) <= len(positions)
+				if canMerge {
+					for i, rc := range mr.Range.Columns {
+						if rc.Tuples != nil {
+							if len(rc.Tuples) == 0 {
 								colEmpty = true
+								return nil
+							}
+							if colConds[i].Tuples != nil || i+len(rc.Tuples[0]) > len(positions) {
+								canMerge = false
+								break
 							}
 						}
-						return nil
 					}
-					ks, err := mr.Range.KeySet(t, acct)
-					if err != nil {
-						return err
-					}
-					return intersectSet(sizedKeySet{ks: ks, bytes: estimateKeySetBytes(ks)})
 				}
-				srcPos := keyColumnPositions(t.Def, srcKey)
-				allCovered := len(mr.Range.Columns) > 0
-				leafIdx := len(leaves)
-				leaves = append(leaves, trackedLeaf{pred: leaf.pred, tag: leaf.tag})
-				for i, rc := range mr.Range.Columns {
-					if rc.Tuples != nil {
-						allCovered = false
-						break
-					}
-					if i >= len(srcPos) {
-						allCovered = false
-						continue
-					}
-					dstIdx, ok := posToIdx[srcPos[i]]
-					if !ok {
-						allCovered = false
-						continue
-					}
-					if len(rc.Equal)+len(rc.Lower)+len(rc.Upper) > 0 || rc.Within != nil {
-						colHas[dstIdx] = true
-						leaves[leafIdx].cols = append(leaves[leafIdx].cols, dstIdx)
-						if mergeColConds(&colConds[dstIdx], rc) {
+				if canMerge {
+					leafIdx := len(leaves)
+					leaves = append(leaves, trackedLeaf{pred: leaf.pred, tag: leaf.tag, allCovered: true})
+					for i, rc := range mr.Range.Columns {
+						if len(rc.Tuples) > 0 {
+							w := len(rc.Tuples[0])
+							colConds[i].Tuples = rc.Tuples
+							for j := range w {
+								colHas[i+j] = true
+								leaves[leafIdx].cols = append(leaves[leafIdx].cols, i+j)
+							}
+						} else if len(rc.Equal)+len(rc.Lower)+len(rc.Upper) > 0 || rc.Within != nil {
+							colHas[i] = true
+							leaves[leafIdx].cols = append(leaves[leafIdx].cols, i)
+						}
+						if mergeColConds(&colConds[i], rc) {
 							colEmpty = true
 						}
 					}
+					return nil
 				}
-				leaves[leafIdx].allCovered = allCovered
-				return nil
-			},
-			EmptyUnknown: func(KeyMatchEmptyUnknown) error {
-				colEmpty = true
-				return nil
-			},
-			EmptyFalse: func(KeyMatchEmptyFalse) error {
-				colEmpty = true
-				return nil
-			},
-			EmptyNullUnknown: func(KeyMatchEmptyNullUnknown) error {
-				colEmpty = true
-				return nil
-			},
-		})
+				ks, err := mr.Range.KeySet(t, acct)
+				if err != nil {
+					return err
+				}
+				return intersectSet(sizedKeySet{ks: ks, bytes: estimateKeySetBytes(ks)})
+			}
+			srcPos := keyColumnPositions(t.Def, srcKey)
+			allCovered := len(mr.Range.Columns) > 0
+			leafIdx := len(leaves)
+			leaves = append(leaves, trackedLeaf{pred: leaf.pred, tag: leaf.tag})
+			for i, rc := range mr.Range.Columns {
+				if rc.Tuples != nil {
+					allCovered = false
+					break
+				}
+				if i >= len(srcPos) {
+					allCovered = false
+					continue
+				}
+				dstIdx, ok := posToIdx[srcPos[i]]
+				if !ok {
+					allCovered = false
+					continue
+				}
+				if len(rc.Equal)+len(rc.Lower)+len(rc.Upper) > 0 || rc.Within != nil {
+					colHas[dstIdx] = true
+					leaves[leafIdx].cols = append(leaves[leafIdx].cols, dstIdx)
+					if mergeColConds(&colConds[dstIdx], rc) {
+						colEmpty = true
+					}
+				}
+			}
+			leaves[leafIdx].allCovered = allCovered
+			return nil
+		case KeyMatchEmptyUnknown, KeyMatchEmptyFalse, KeyMatchEmptyNullUnknown:
+			colEmpty = true
+			return nil
+		default:
+			return fmt.Errorf("takeKeyConjunction on table %d: unexpected KeyMatch %T", t.Def.ID, m)
+		}
 	}
 	addIndexLeaf := func(idxID ids.IndexID, leaf taggedPred, build func(codec.BitmapIndexSpec) (Column, bool)) error {
 		spec, err := codec.BitmapIndexByID(t.Def, idxID)
@@ -691,88 +683,76 @@ func takeKeyConjunctionTagged(t codec.Table, acct, scratch *account.Statement, k
 		if ch.pred == nil {
 			continue
 		}
-		err := MatchBitmapPredicate(ch.pred, BitmapPredicateCases[error]{
-			AllRows: func(AllRowsPred) error {
-				return nil
-			},
-			And: func(p AndPred) error {
-				subOpt, subRem, subTag, serr := takeKeyConjunctionTagged(t, acct, scratch, key, space, ch.tag, tagAll(p.Children, ch.tag))
-				if serr != nil {
-					return serr
-				}
+		var err error
+		switch p := ch.pred.(type) {
+		case AllRowsPred:
+		case AndPred:
+			var (
+				subOpt opt.Val[sizedKeySet]
+				subRem BitmapPredicate
+				subTag int
+			)
+			subOpt, subRem, subTag, err = takeKeyConjunctionTagged(t, acct, scratch, key, space, ch.tag, tagAll(p.Children, ch.tag))
+			if err == nil {
 				if subRem != nil {
 					rem = append(rem, taggedPred{pred: subRem, tag: subTag})
 				}
 				if sk, ok := subOpt.Get(); ok {
-					return intersectSet(sk)
+					err = intersectSet(sk)
 				}
-				return nil
-			},
-			Or: func(p OrPred) error {
-				if slices.ContainsFunc(p.Children, isAllRows) {
-					return nil
-				}
+			}
+		case OrPred:
+			if !slices.ContainsFunc(p.Children, isAllRows) {
 				deferredOrs = append(deferredOrs, p)
-				return nil
-			},
-			PK: func(p PKPred) error {
-				return handleKeyMatch(p.Match, key.Kind() == catalog.PrimaryKeyKind, catalog.PKKey(), ch)
-			},
-			Unique: func(p UniquePred) error {
-				return handleKeyMatch(p.Match, key.Kind() == catalog.UniqueKeyKind && p.Key == key, p.Key, ch)
-			},
-			Eq: func(p EqPred) error {
-				return addIndexLeaf(p.IndexID, ch, func(spec codec.BitmapIndexSpec) (Column, bool) {
-					if p.Value.IsNull() || !keyHolds(spec.ColType, p.Value) {
-						return Column{}, true
-					}
-					return Column{Equal: [][]types.Value{{p.Value}}}, false
-				})
-			},
-			In: func(p InPred) error {
-				return addIndexLeaf(p.IndexID, ch, func(spec codec.BitmapIndexSpec) (Column, bool) {
-					var vs []types.Value
-					for _, v := range p.Values {
-						if v.IsNull() || !keyHolds(spec.ColType, v) {
-							continue
-						}
-						vs = append(vs, v)
-					}
-					if len(vs) == 0 {
-						return Column{}, true
-					}
-					return Column{Equal: [][]types.Value{vs}}, false
-				})
-			},
-			InEmptyArray: func(p InEmptyArrayPred) error {
-				return addIndexLeaf(p.IndexID, ch, func(codec.BitmapIndexSpec) (Column, bool) {
+			}
+		case PKPred:
+			err = handleKeyMatch(p.Match, key.Kind() == catalog.PrimaryKeyKind, catalog.PKKey(), ch)
+		case UniquePred:
+			err = handleKeyMatch(p.Match, key.Kind() == catalog.UniqueKeyKind && p.Key == key, p.Key, ch)
+		case EqPred:
+			err = addIndexLeaf(p.IndexID, ch, func(spec codec.BitmapIndexSpec) (Column, bool) {
+				if p.Value.IsNull() || !keyHolds(spec.ColType, p.Value) {
 					return Column{}, true
-				})
-			},
-			Range: func(p RangePred) error {
-				return addIndexLeaf(p.IndexID, ch, func(codec.BitmapIndexSpec) (Column, bool) {
-					if rangeHasNull(p) {
-						return Column{}, true
+				}
+				return Column{Equal: [][]types.Value{{p.Value}}}, false
+			})
+		case InPred:
+			err = addIndexLeaf(p.IndexID, ch, func(spec codec.BitmapIndexSpec) (Column, bool) {
+				var vs []types.Value
+				for _, v := range p.Values {
+					if v.IsNull() || !keyHolds(spec.ColType, v) {
+						continue
 					}
-					return Column{Lower: p.Lower, Upper: p.Upper}, false
-				})
-			},
-			IsNull: func(p IsNullPred) error {
-				return addIndexLeaf(p.IndexID, ch, func(codec.BitmapIndexSpec) (Column, bool) {
-					if !allowNullEq {
-						return Column{}, true
-					}
-					return Column{Equal: [][]types.Value{{types.Null()}}}, false
-				})
-			},
-			Not:       func(NotPred) error { rem = append(rem, ch); return nil },
-			IsTrue:    func(IsTruePred) error { rem = append(rem, ch); return nil },
-			IsNotNull: func(IsNotNullPred) error { rem = append(rem, ch); return nil },
-			Has:       func(HasPred) error { rem = append(rem, ch); return nil },
-			HasAny:    func(HasAnyPred) error { rem = append(rem, ch); return nil },
-			HasAll:    func(HasAllPred) error { rem = append(rem, ch); return nil },
-			Link:      func(LinkPred) error { rem = append(rem, ch); return nil },
-		})
+					vs = append(vs, v)
+				}
+				if len(vs) == 0 {
+					return Column{}, true
+				}
+				return Column{Equal: [][]types.Value{vs}}, false
+			})
+		case InEmptyArrayPred:
+			err = addIndexLeaf(p.IndexID, ch, func(codec.BitmapIndexSpec) (Column, bool) {
+				return Column{}, true
+			})
+		case RangePred:
+			err = addIndexLeaf(p.IndexID, ch, func(codec.BitmapIndexSpec) (Column, bool) {
+				if rangeHasNull(p) {
+					return Column{}, true
+				}
+				return Column{Lower: p.Lower, Upper: p.Upper}, false
+			})
+		case IsNullPred:
+			err = addIndexLeaf(p.IndexID, ch, func(codec.BitmapIndexSpec) (Column, bool) {
+				if !allowNullEq {
+					return Column{}, true
+				}
+				return Column{Equal: [][]types.Value{{types.Null()}}}, false
+			})
+		case NotPred, IsTruePred, IsNotNullPred, HasPred, HasAnyPred, HasAllPred, LinkPred:
+			rem = append(rem, ch)
+		default:
+			err = fmt.Errorf("takeKeyConjunction on table %d: unexpected predicate %T", t.Def.ID, ch.pred)
+		}
 		if err != nil {
 			return opt.None[sizedKeySet](), rawConjuncts(), depth, err
 		}
@@ -992,81 +972,81 @@ func takeIndexKeys(t codec.Table, acct, scratch *account.Statement, key catalog.
 			outKS   opt.Val[sizedKeySet]
 			outRest = orig
 		)
-		err := MatchKeyMatch(m, KeyMatchCases[error]{
-			Range: func(mr KeyMatchRange) error {
-				if len(mr.Range.Columns) == 0 {
-					return nil
-				}
-				c := mr.Range.Columns[0]
-				hadTuples := c.Tuples != nil
-				if hadTuples {
-					if len(c.Tuples) == 0 {
-						outKS, outRest = opt.Some(sizedKeySet{ks: scanplan.EmptyKeySet(space)}), nil
-						return nil
-					}
-					srcLay, lerr := tableKeyLayout(t, srcKey)
-					if lerr != nil {
-						return lerr
-					}
-					tupVals := make([]types.Value, 0, len(c.Tuples))
-					for _, tup := range c.Tuples {
-						if len(tup) == 0 {
-							continue
-						}
-						held := true
-						for j, v := range tup {
-							if v.IsNull() {
-								held = false
-								break
-							}
-							colTyp, cerr := srcLay.column(j)
-							if cerr != nil {
-								return cerr
-							}
-							if !keyHolds(colTyp, v) {
-								held = false
-								break
-							}
-						}
-						if !held {
-							continue
-						}
-						tupVals = append(tupVals, tup[0])
-					}
-					if len(tupVals) == 0 {
-						outKS, outRest = opt.Some(sizedKeySet{ks: scanplan.EmptyKeySet(space)}), nil
-						return nil
-					}
-					c.Tuples = nil
-					c.Equal = append(slices.Clone(c.Equal), tupVals)
-				}
-				ks, empty, kerr := indexColKeySet(t, kt, spec, space, c, srcKey.Kind() == catalog.UniqueKeyKind, acct, scratch)
-				if kerr != nil {
-					return kerr
-				}
-				if empty {
+		var err error
+		switch mr := m.(type) {
+		case KeyMatchRange:
+			if len(mr.Range.Columns) == 0 {
+				break
+			}
+			c := mr.Range.Columns[0]
+			hadTuples := c.Tuples != nil
+			if hadTuples {
+				if len(c.Tuples) == 0 {
 					outKS, outRest = opt.Some(sizedKeySet{ks: scanplan.EmptyKeySet(space)}), nil
-					return nil
+					break
 				}
-				outKS = opt.Some(ks)
-				if !hadTuples && len(mr.Range.Columns) == 1 {
-					outRest = nil
+				srcLay, lerr := tableKeyLayout(t, srcKey)
+				if lerr != nil {
+					err = lerr
+					break
 				}
-				return nil
-			},
-			EmptyUnknown: func(KeyMatchEmptyUnknown) error {
+				tupVals := make([]types.Value, 0, len(c.Tuples))
+				for _, tup := range c.Tuples {
+					if len(tup) == 0 {
+						continue
+					}
+					held := true
+					for j, v := range tup {
+						if v.IsNull() {
+							held = false
+							break
+						}
+						colTyp, cerr := srcLay.column(j)
+						if cerr != nil {
+							err = cerr
+							break
+						}
+						if !keyHolds(colTyp, v) {
+							held = false
+							break
+						}
+					}
+					if err != nil {
+						break
+					}
+					if !held {
+						continue
+					}
+					tupVals = append(tupVals, tup[0])
+				}
+				if err != nil {
+					break
+				}
+				if len(tupVals) == 0 {
+					outKS, outRest = opt.Some(sizedKeySet{ks: scanplan.EmptyKeySet(space)}), nil
+					break
+				}
+				c.Tuples = nil
+				c.Equal = append(slices.Clone(c.Equal), tupVals)
+			}
+			ks, empty, kerr := indexColKeySet(t, kt, spec, space, c, srcKey.Kind() == catalog.UniqueKeyKind, acct, scratch)
+			if kerr != nil {
+				err = kerr
+				break
+			}
+			if empty {
 				outKS, outRest = opt.Some(sizedKeySet{ks: scanplan.EmptyKeySet(space)}), nil
-				return nil
-			},
-			EmptyFalse: func(KeyMatchEmptyFalse) error {
-				outKS, outRest = opt.Some(sizedKeySet{ks: scanplan.EmptyKeySet(space)}), nil
-				return nil
-			},
-			EmptyNullUnknown: func(KeyMatchEmptyNullUnknown) error {
-				outKS, outRest = opt.Some(sizedKeySet{ks: scanplan.EmptyKeySet(space)}), nil
-				return nil
-			},
-		})
+				break
+			}
+			outKS = opt.Some(ks)
+			if !hadTuples && len(mr.Range.Columns) == 1 {
+				outRest = nil
+			}
+		case KeyMatchEmptyUnknown, KeyMatchEmptyFalse, KeyMatchEmptyNullUnknown:
+			outKS, outRest = opt.Some(sizedKeySet{ks: scanplan.EmptyKeySet(space)}), nil
+		default:
+			err = fmt.Errorf("takeIndexKeys on table %d: unexpected KeyMatch %T", t.Def.ID, m)
+		}
 		return outKS, outRest, err
 	}
 
@@ -1074,183 +1054,175 @@ func takeIndexKeys(t codec.Table, acct, scratch *account.Statement, key catalog.
 		outKeys opt.Val[sizedKeySet]
 		outRest = where
 	)
-	err = MatchBitmapPredicate(where, BitmapPredicateCases[error]{
-		AllRows: func(AllRowsPred) error {
-			outKeys, outRest = opt.None[sizedKeySet](), nil
-			return nil
-		},
-		And: func(p AndPred) error {
-			var (
-				hasKS bool
-				acc   sizedKeySet
-				rem   []BitmapPredicate
-			)
-			for _, ch := range p.Children {
-				chOpt, chRest, cerr := takeIndexKeys(t, acct, scratch, key, space, ch)
-				if cerr != nil {
-					return cerr
-				}
-				if chRest != nil {
-					rem = append(rem, chRest)
-				}
-				sk, ok := chOpt.Get()
-				if !ok {
-					continue
-				}
-				if !hasKS {
-					acc, hasKS = sk, true
-					continue
-				}
-				if err := holdBytes(scratch, addCharge(acc.bytes, sk.bytes)); err != nil {
-					return err
-				}
-				next, ierr := acc.ks.Intersect(sk.ks)
-				if ierr != nil {
-					return ierr
-				}
-				acc = sizedKeySet{ks: next, bytes: estimateKeySetBytes(next)}
+	switch p := where.(type) {
+	case AllRowsPred:
+		outKeys, outRest = opt.None[sizedKeySet](), nil
+	case AndPred:
+		var (
+			hasKS bool
+			acc   sizedKeySet
+			rem   []BitmapPredicate
+		)
+		for _, ch := range p.Children {
+			chOpt, chRest, cerr := takeIndexKeys(t, acct, scratch, key, space, ch)
+			if cerr != nil {
+				err = cerr
+				break
 			}
+			if chRest != nil {
+				rem = append(rem, chRest)
+			}
+			sk, ok := chOpt.Get()
+			if !ok {
+				continue
+			}
+			if !hasKS {
+				acc, hasKS = sk, true
+				continue
+			}
+			if err = holdBytes(scratch, addCharge(acc.bytes, sk.bytes)); err != nil {
+				break
+			}
+			var next scanplan.KeySet
+			next, err = acc.ks.Intersect(sk.ks)
+			if err != nil {
+				break
+			}
+			acc = sizedKeySet{ks: next, bytes: estimateKeySetBytes(next)}
+		}
+		if err == nil {
 			if hasKS {
 				outKeys = opt.Some(acc)
 				if acc.ks.IsEmpty() {
 					outRest = nil
-					return nil
+					break
 				}
 			}
 			outRest = combineAnd(rem)
-			return nil
-		},
-		Or: func(p OrPred) error {
-			if slices.ContainsFunc(p.Children, isAllRows) {
-				outKeys, outRest = opt.None[sizedKeySet](), nil
-				return nil
+		}
+	case OrPred:
+		if slices.ContainsFunc(p.Children, isAllRows) {
+			outKeys, outRest = opt.None[sizedKeySet](), nil
+			break
+		}
+		merged, ok, maxRemTag, uerr := takeUnionKeysTagged(t, acct, scratch, key, space, tagAll(p.Children, 0))
+		if uerr != nil {
+			err = uerr
+			break
+		}
+		if !ok {
+			break
+		}
+		outKeys = opt.Some(merged)
+		if maxRemTag < 0 {
+			outRest = nil
+		}
+	case EqPred:
+		if p.IndexID != spec.ID {
+			break
+		}
+		if p.Value.IsNull() || !keyHolds(spec.ColType, p.Value) {
+			outKeys, outRest = opt.Some(sizedKeySet{ks: scanplan.EmptyKeySet(space)}), nil
+			break
+		}
+		kv, kerr := codec.KeyValue(spec.ColType, p.Value)
+		if kerr != nil {
+			err = kerr
+			break
+		}
+		sp, serr := tablekey.BitmapForwardValueSpan(t.Def.ID, spec.ID, kt, tablekey.BitmapOf(kv))
+		if serr != nil {
+			err = serr
+			break
+		}
+		outKeys, outRest, err = singleSpan(sp)
+	case InPred:
+		if p.IndexID != spec.ID {
+			break
+		}
+		if len(p.Values) == 0 {
+			outKeys, outRest = opt.Some(sizedKeySet{ks: scanplan.EmptyKeySet(space)}), nil
+			break
+		}
+		var (
+			spans      []keyspace.Span
+			totalBytes uint64
+		)
+		for _, v := range p.Values {
+			if v.IsNull() || !keyHolds(spec.ColType, v) {
+				continue
 			}
-			merged, ok, maxRemTag, uerr := takeUnionKeysTagged(t, acct, scratch, key, space, tagAll(p.Children, 0))
-			if uerr != nil || !ok {
-				return uerr
-			}
-			outKeys = opt.Some(merged)
-			if maxRemTag < 0 {
-				outRest = nil
-			}
-			return nil
-		},
-		Eq: func(p EqPred) error {
-			if p.IndexID != spec.ID {
-				return nil
-			}
-			if p.Value.IsNull() || !keyHolds(spec.ColType, p.Value) {
-				outKeys, outRest = opt.Some(sizedKeySet{ks: scanplan.EmptyKeySet(space)}), nil
-				return nil
-			}
-			kv, kerr := codec.KeyValue(spec.ColType, p.Value)
+			kv, kerr := codec.KeyValue(spec.ColType, v)
 			if kerr != nil {
-				return kerr
+				err = kerr
+				break
 			}
 			sp, serr := tablekey.BitmapForwardValueSpan(t.Def.ID, spec.ID, kt, tablekey.BitmapOf(kv))
 			if serr != nil {
-				return serr
+				err = serr
+				break
 			}
-			outKeys, outRest, serr = singleSpan(sp)
-			return serr
-		},
-		In: func(p InPred) error {
-			if p.IndexID != spec.ID {
-				return nil
+			b := estimateSpanBytes(sp)
+			totalBytes = addCharge(totalBytes, b)
+			if err = holdBytes(scratch, mulCharge(2, b)); err != nil {
+				break
 			}
-			if len(p.Values) == 0 {
-				outKeys, outRest = opt.Some(sizedKeySet{ks: scanplan.EmptyKeySet(space)}), nil
-				return nil
-			}
-			var (
-				spans      []keyspace.Span
-				totalBytes uint64
-			)
-			for _, v := range p.Values {
-				if v.IsNull() || !keyHolds(spec.ColType, v) {
-					continue
-				}
-				kv, kerr := codec.KeyValue(spec.ColType, v)
-				if kerr != nil {
-					return kerr
-				}
-				sp, serr := tablekey.BitmapForwardValueSpan(t.Def.ID, spec.ID, kt, tablekey.BitmapOf(kv))
-				if serr != nil {
-					return serr
-				}
-				b := estimateSpanBytes(sp)
-				totalBytes = addCharge(totalBytes, b)
-				if err := holdBytes(scratch, mulCharge(2, b)); err != nil {
-					return err
-				}
-				spans = append(spans, sp)
-			}
-			if len(spans) == 0 {
-				outKeys, outRest = opt.Some(sizedKeySet{ks: scanplan.EmptyKeySet(space)}), nil
-				return nil
-			}
-			ks, kerr := scanplan.KeySetOf(space, spans...)
-			if kerr != nil {
-				return kerr
-			}
-			outKeys, outRest = opt.Some(sizedKeySet{ks: ks, bytes: totalBytes}), nil
-			return nil
-		},
-		InEmptyArray: func(p InEmptyArrayPred) error {
-			if p.IndexID != spec.ID {
-				return nil
-			}
+			spans = append(spans, sp)
+		}
+		if err != nil {
+			break
+		}
+		if len(spans) == 0 {
 			outKeys, outRest = opt.Some(sizedKeySet{ks: scanplan.EmptyKeySet(space)}), nil
-			return nil
-		},
-		Range: func(p RangePred) error {
-			if p.IndexID != spec.ID {
-				return nil
-			}
-			if rangeHasNull(p) {
-				outKeys, outRest = opt.Some(sizedKeySet{ks: scanplan.EmptyKeySet(space)}), nil
-				return nil
-			}
-			sp, empty, rerr := indexRangeSpan(t, kt, spec, p)
-			if rerr != nil {
-				return rerr
-			}
-			if empty {
-				outKeys, outRest = opt.Some(sizedKeySet{ks: scanplan.EmptyKeySet(space)}), nil
-				return nil
-			}
-			outKeys, outRest, rerr = singleSpan(sp)
-			return rerr
-		},
-		IsNull: func(p IsNullPred) error {
-			if p.IndexID != spec.ID {
-				return nil
-			}
-			sp, serr := tablekey.BitmapForwardValueSpan(t.Def.ID, spec.ID, kt, tablekey.BitmapNull())
-			if serr != nil {
-				return serr
-			}
-			outKeys, outRest, serr = singleSpan(sp)
-			return serr
-		},
-		PK: func(p PKPred) error {
-			var kerr error
-			outKeys, outRest, kerr = takeFromKeyCol(p.Match, catalog.PKKey(), where)
-			return kerr
-		},
-		Unique: func(p UniquePred) error {
-			var kerr error
-			outKeys, outRest, kerr = takeFromKeyCol(p.Match, p.Key, where)
-			return kerr
-		},
-		Not:       func(NotPred) error { return nil },
-		IsTrue:    func(IsTruePred) error { return nil },
-		IsNotNull: func(IsNotNullPred) error { return nil },
-		Has:       func(HasPred) error { return nil },
-		HasAny:    func(HasAnyPred) error { return nil },
-		HasAll:    func(HasAllPred) error { return nil },
-		Link:      func(LinkPred) error { return nil },
-	})
+			break
+		}
+		var ks scanplan.KeySet
+		ks, err = scanplan.KeySetOf(space, spans...)
+		if err != nil {
+			break
+		}
+		outKeys, outRest = opt.Some(sizedKeySet{ks: ks, bytes: totalBytes}), nil
+	case InEmptyArrayPred:
+		if p.IndexID != spec.ID {
+			break
+		}
+		outKeys, outRest = opt.Some(sizedKeySet{ks: scanplan.EmptyKeySet(space)}), nil
+	case RangePred:
+		if p.IndexID != spec.ID {
+			break
+		}
+		if rangeHasNull(p) {
+			outKeys, outRest = opt.Some(sizedKeySet{ks: scanplan.EmptyKeySet(space)}), nil
+			break
+		}
+		sp, empty, rerr := indexRangeSpan(t, kt, spec, p)
+		if rerr != nil {
+			err = rerr
+			break
+		}
+		if empty {
+			outKeys, outRest = opt.Some(sizedKeySet{ks: scanplan.EmptyKeySet(space)}), nil
+			break
+		}
+		outKeys, outRest, err = singleSpan(sp)
+	case IsNullPred:
+		if p.IndexID != spec.ID {
+			break
+		}
+		sp, serr := tablekey.BitmapForwardValueSpan(t.Def.ID, spec.ID, kt, tablekey.BitmapNull())
+		if serr != nil {
+			err = serr
+			break
+		}
+		outKeys, outRest, err = singleSpan(sp)
+	case PKPred:
+		outKeys, outRest, err = takeFromKeyCol(p.Match, catalog.PKKey(), where)
+	case UniquePred:
+		outKeys, outRest, err = takeFromKeyCol(p.Match, p.Key, where)
+	case NotPred, IsTruePred, IsNotNullPred, HasPred, HasAnyPred, HasAllPred, LinkPred:
+	default:
+		err = fmt.Errorf("takeIndexKeys on table %d: unexpected predicate %T", t.Def.ID, where)
+	}
 	if err != nil {
 		return opt.None[sizedKeySet](), where, err
 	}

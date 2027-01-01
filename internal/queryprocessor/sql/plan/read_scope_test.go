@@ -784,6 +784,10 @@ func TestReachableWidthsAllSubsets(t *testing.T) {
 					return fmt.Sprintf("PK(cols=%d)", len(p.KeyRange.Columns))
 				case *UniquePred:
 					return fmt.Sprintf("UQ(key=%v,cols=%d)", p.Key, len(p.KeyRange.Columns))
+				case *NotPred, *OptionalPred, *InPred, *InQueryPred, *InArrayPred,
+					*IsNullPred, *HasPred, *HasAnyPred, *HasAllPred, *LinkPred,
+					*NotDistinctPred, *TupleInQueryPred:
+					return fmt.Sprintf("%T", e)
 				default:
 					return fmt.Sprintf("%T", e)
 				}

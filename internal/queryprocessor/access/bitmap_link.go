@@ -26,7 +26,6 @@ import (
 //sumtype:decl
 type LinkTarget interface {
 	linkTarget()
-	acceptLinkTarget(v linkTargetVisitor)
 }
 
 // BitmapTargetPred evaluates Expr on a bitmap-indexed target table.
@@ -46,38 +45,6 @@ type UniqueTargetPred struct {
 
 func (BitmapTargetPred) linkTarget() {}
 func (UniqueTargetPred) linkTarget() {}
-
-func (t BitmapTargetPred) acceptLinkTarget(v linkTargetVisitor) { v.bitmap(t) }
-func (t UniqueTargetPred) acceptLinkTarget(v linkTargetVisitor) { v.unique(t) }
-
-// LinkTargetCases holds one handler for each LinkTarget variant.
-//
-//exhaustruct:enforce
-type LinkTargetCases[R any] struct {
-	Bitmap func(BitmapTargetPred) R
-	Unique func(UniqueTargetPred) R
-}
-
-// MatchLinkTarget runs the handler in c matching the concrete LinkTarget
-// variant of t.
-func MatchLinkTarget[R any](t LinkTarget, c LinkTargetCases[R]) R {
-	m := &linkTargetMatcher[R]{cases: c}
-	t.acceptLinkTarget(m)
-	return m.out
-}
-
-type linkTargetVisitor interface {
-	bitmap(BitmapTargetPred)
-	unique(UniqueTargetPred)
-}
-
-type linkTargetMatcher[R any] struct {
-	cases LinkTargetCases[R]
-	out   R
-}
-
-func (m *linkTargetMatcher[R]) bitmap(t BitmapTargetPred) { m.out = m.cases.Bitmap(t) }
-func (m *linkTargetMatcher[R]) unique(t UniqueTargetPred) { m.out = m.cases.Unique(t) }
 
 // BitmapLinkExpr describes a cross-link predicate along a chain of one or more
 // LINK hops (Hops[0]: S -> T1, ..., Hops[k-1]: T_{k-1} -> Tk).
@@ -119,10 +86,14 @@ func (p AdaptiveLinkPred) unsetMatches() bool {
 // link is unset: its target has NULL in each column, and a condition IN
 // (...) or IN (<query>) with no value is FALSE on it.
 func (le *BitmapLinkExpr) falseOnUnset() bool {
-	return MatchLinkTarget(le.Target, LinkTargetCases[bool]{
-		Bitmap: func(t BitmapTargetPred) bool { return falseOnNull(t.Expr) },
-		Unique: func(t UniqueTargetPred) bool { return keyMatchFalseOnNull(t.Match) },
-	})
+	switch t := le.Target.(type) {
+	case BitmapTargetPred:
+		return falseOnNull(t.Expr)
+	case UniqueTargetPred:
+		return keyMatchFalseOnNull(t.Match)
+	default:
+		return false
+	}
 }
 
 // evalLink evaluates a single- or multi-hop BitmapLinkExpr into a 3-valued
@@ -139,38 +110,37 @@ func (ev *bitmapEvaluator) evalLink(le *BitmapLinkExpr, needTrue, needFalse bool
 
 	var truePKs, falsePKs [][]types.Value
 	var err error
-	err = MatchLinkTarget(le.Target, LinkTargetCases[error]{
-		Unique: func(t UniqueTargetPred) error {
-			truePKs, falsePKs, err = evalUniqueTargetPKs(ev.tx, ev.acct, ev.scope, target, t, needTrue, needFalse, &ev.scannedBytes)
-			return err
-		},
-		Bitmap: func(t BitmapTargetPred) error {
-			pair, err := evalBitmapPairOnTable(ev.tx, ev.acct, ev.scope, target, t.Expr, needTrue, needFalse, &ev.scannedBytes)
+	switch t := le.Target.(type) {
+	case UniqueTargetPred:
+		truePKs, falsePKs, err = evalUniqueTargetPKs(ev.tx, ev.acct, ev.scope, target, t, needTrue, needFalse, &ev.scannedBytes)
+	case BitmapTargetPred:
+		var pair bitmapEvalPair
+		pair, err = evalBitmapPairOnTable(ev.tx, ev.acct, ev.scope, target, t.Expr, needTrue, needFalse, &ev.scannedBytes)
+		if err != nil {
+			return bitmapEvalPair{}, err
+		}
+		if needTrue && pair.trueBM != nil {
+			truePKs, err = extractPKsFromBitmap(ev.tx, ev.acct, ev.scope, target, lastHop.TargetPKSource, pair.trueBM, &ev.scannedBytes)
+			pair.trueBM.Release()
 			if err != nil {
-				return err
-			}
-			if needTrue && pair.trueBM != nil {
-				truePKs, err = extractPKsFromBitmap(ev.tx, ev.acct, ev.scope, target, lastHop.TargetPKSource, pair.trueBM, &ev.scannedBytes)
-				pair.trueBM.Release()
-				if err != nil {
-					pair.falseBM.Release()
-					return err
-				}
-			} else {
-				pair.trueBM.Release()
-			}
-			if needFalse && pair.falseBM != nil {
-				falsePKs, err = extractPKsFromBitmap(ev.tx, ev.acct, ev.scope, target, lastHop.TargetPKSource, pair.falseBM, &ev.scannedBytes)
 				pair.falseBM.Release()
-				if err != nil {
-					return err
-				}
-			} else {
-				pair.falseBM.Release()
+				return bitmapEvalPair{}, err
 			}
-			return nil
-		},
-	})
+		} else {
+			pair.trueBM.Release()
+		}
+		if needFalse && pair.falseBM != nil {
+			falsePKs, err = extractPKsFromBitmap(ev.tx, ev.acct, ev.scope, target, lastHop.TargetPKSource, pair.falseBM, &ev.scannedBytes)
+			pair.falseBM.Release()
+			if err != nil {
+				return bitmapEvalPair{}, err
+			}
+		} else {
+			pair.falseBM.Release()
+		}
+	default:
+		return bitmapEvalPair{}, fmt.Errorf("evaluate LinkPred on table %d: unexpected LinkTarget %T", ev.t.Def.ID, le.Target)
+	}
 	if err != nil {
 		return bitmapEvalPair{}, err
 	}
@@ -382,60 +352,58 @@ func evalUniqueTargetPKs(tx source.ScanSource, acct, scope *account.Statement, t
 		})
 	}
 
-	err = MatchKeyMatch(pred.Match, KeyMatchCases[error]{
-		Range: func(m KeyMatchRange) error {
-			var covered []keyspace.Span
-			trueSeen := map[string]struct{}{}
-			if err := m.Range.ranges(target, acct, func(span keyspace.Span) error {
-				if needFalse && !m.NonMatchUnknown && !pred.IsNull {
-					covered = append(covered, span)
-				}
-				if needTrue {
-					return scanSpanPKs(span, trueSeen, &truePKs)
-				}
-				return nil
-			}); err != nil {
-				return err
+	switch m := pred.Match.(type) {
+	case KeyMatchRange:
+		var covered []keyspace.Span
+		trueSeen := map[string]struct{}{}
+		if err = m.Range.ranges(target, acct, func(span keyspace.Span) error {
+			if needFalse && !m.NonMatchUnknown && !pred.IsNull {
+				covered = append(covered, span)
 			}
-			if !needFalse || m.NonMatchUnknown {
-				return nil
+			if needTrue {
+				return scanSpanPKs(span, trueSeen, &truePKs)
 			}
-			nonNull, err := entryKeyLayout{e}.between(nil, nil, nil)
+			return nil
+		}); err != nil {
+			return nil, nil, err
+		}
+		if needFalse && !m.NonMatchUnknown {
+			var nonNull keyspace.Span
+			nonNull, err = entryKeyLayout{e}.between(nil, nil, nil)
 			if err != nil {
-				return err
+				return nil, nil, err
 			}
 			falseSeen := map[string]struct{}{}
 			if pred.IsNull {
-				return scanSpanPKs(nonNull, falseSeen, &falsePKs)
+				err = scanSpanPKs(nonNull, falseSeen, &falsePKs)
+			} else {
+				err = WalkComplementarySpans(nonNull, covered, func(gap keyspace.Span) error {
+					return scanSpanPKs(gap, falseSeen, &falsePKs)
+				})
 			}
-			return WalkComplementarySpans(nonNull, covered, func(gap keyspace.Span) error {
-				return scanSpanPKs(gap, falseSeen, &falsePKs)
-			})
-		},
-		EmptyUnknown: func(KeyMatchEmptyUnknown) error {
-			return nil
-		},
-		EmptyFalse: func(KeyMatchEmptyFalse) error {
-			if !needFalse {
-				return nil
-			}
-			all, err := e.Span(nil)
+		}
+	case KeyMatchEmptyUnknown:
+	case KeyMatchEmptyFalse:
+		if needFalse {
+			var all keyspace.Span
+			all, err = e.Span(nil)
 			if err != nil {
-				return err
+				return nil, nil, err
 			}
-			return scanSpanPKs(all, map[string]struct{}{}, &falsePKs)
-		},
-		EmptyNullUnknown: func(KeyMatchEmptyNullUnknown) error {
-			if !needFalse {
-				return nil
-			}
-			nonNull, err := entryKeyLayout{e}.between(nil, nil, nil)
+			err = scanSpanPKs(all, map[string]struct{}{}, &falsePKs)
+		}
+	case KeyMatchEmptyNullUnknown:
+		if needFalse {
+			var nonNull keyspace.Span
+			nonNull, err = entryKeyLayout{e}.between(nil, nil, nil)
 			if err != nil {
-				return err
+				return nil, nil, err
 			}
-			return scanSpanPKs(nonNull, map[string]struct{}{}, &falsePKs)
-		},
-	})
+			err = scanSpanPKs(nonNull, map[string]struct{}{}, &falsePKs)
+		}
+	default:
+		return nil, nil, fmt.Errorf("evaluate UniqueTargetPred on table %d: unexpected KeyMatch %T", target.Def.ID, pred.Match)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1574,51 +1542,46 @@ func evalHopChainTarget(
 	lastHop := pred.Link.Hops[len(pred.Link.Hops)-1]
 	target := lastHop.Target
 	var res hopChainTarget
-	err := MatchLinkTarget(pred.Link.Target, LinkTargetCases[error]{
-		Unique: func(t UniqueTargetPred) error {
-			truePKs, falsePKs, err := evalUniqueTargetPKs(tx, acct, scope, target, t, !pred.Not, pred.Not, scannedBytes)
-			if err != nil {
-				return err
-			}
-			pks := truePKs
-			if pred.Not {
-				pks = falsePKs
-			}
-			if len(pks) == 0 && (!pred.unsetMatches() || !anyHopNullable(pred.Link.Hops)) {
-				res = hopTargetEmpty{}
-				return nil
-			}
+	switch t := pred.Link.Target.(type) {
+	case UniqueTargetPred:
+		truePKs, falsePKs, err := evalUniqueTargetPKs(tx, acct, scope, target, t, !pred.Not, pred.Not, scannedBytes)
+		if err != nil {
+			return nil, err
+		}
+		pks := truePKs
+		if pred.Not {
+			pks = falsePKs
+		}
+		if len(pks) == 0 && (!pred.unsetMatches() || !anyHopNullable(pred.Link.Hops)) {
+			res = hopTargetEmpty{}
+		} else {
 			res = &uniqueHopTarget{pred: pred, pks: pks}
-			return nil
-		},
-		Bitmap: func(t BitmapTargetPred) error {
-			if skipAllRows && isAllRows(t.Expr) {
-				res = hopTargetSkip{}
-				return nil
-			}
-			pair, err := evalBitmapPairOnTable(tx, acct, scope, target, t.Expr, !pred.Not, pred.Not, scannedBytes)
-			if err != nil {
-				return err
-			}
-			bm := pair.trueBM
-			if pred.Not {
-				bm = pair.falseBM
-			}
-			var card uint64
-			if bm != nil {
-				card = bm.Cardinality()
-			}
-			if card == 0 && (!pred.unsetMatches() || !anyHopNullable(pred.Link.Hops)) {
-				bm.Release()
-				res = hopTargetEmpty{}
-				return nil
-			}
+		}
+	case BitmapTargetPred:
+		if skipAllRows && isAllRows(t.Expr) {
+			res = hopTargetSkip{}
+			break
+		}
+		pair, err := evalBitmapPairOnTable(tx, acct, scope, target, t.Expr, !pred.Not, pred.Not, scannedBytes)
+		if err != nil {
+			return nil, err
+		}
+		bm := pair.trueBM
+		if pred.Not {
+			bm = pair.falseBM
+		}
+		var card uint64
+		if bm != nil {
+			card = bm.Cardinality()
+		}
+		if card == 0 && (!pred.unsetMatches() || !anyHopNullable(pred.Link.Hops)) {
+			bm.Release()
+			res = hopTargetEmpty{}
+		} else {
 			res = &bitmapHopTarget{pred: pred, bm: bm}
-			return nil
-		},
-	})
-	if err != nil {
-		return nil, err
+		}
+	default:
+		return nil, fmt.Errorf("evaluate hop chain target on table %d: unexpected LinkTarget %T", target.Def.ID, pred.Link.Target)
 	}
 	return res, nil
 }

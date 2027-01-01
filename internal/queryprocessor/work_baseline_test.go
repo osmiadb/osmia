@@ -409,7 +409,7 @@ type emitCompletionSpy struct {
 	chunkReads        atomic.Int64
 	dbHistCalls       atomic.Int64
 	lastCompletionErr atomic.Pointer[error]
-	onEnter           func()
+	onEnter           func(context.Context)
 }
 
 type emitCompletionRouterSpy struct {
@@ -451,7 +451,7 @@ func (s *emitCompletionSpy) wrapEmitCompletion(ec commitrequest.EmitCompletion) 
 				s.inEmitCompletion.Store(true)
 				defer s.inEmitCompletion.Store(false)
 				if s.onEnter != nil {
-					s.onEnter()
+					s.onEnter(ctx)
 				}
 				err := fn(ctx, ae)
 				s.recordCompletionErr(err)
@@ -463,7 +463,7 @@ func (s *emitCompletionSpy) wrapEmitCompletion(ec commitrequest.EmitCompletion) 
 				s.inEmitCompletion.Store(true)
 				defer s.inEmitCompletion.Store(false)
 				if s.onEnter != nil {
-					s.onEnter()
+					s.onEnter(ctx)
 				}
 				b, err := fn(ctx, ae)
 				s.recordCompletionErr(err)
@@ -753,7 +753,11 @@ func TestWorkEmitTransactionsCompletionScaling(t *testing.T) {
 				entriesBefore := len(e.log.entries)
 				spy.reset()
 				ctx, cancel := context.WithCancel(t.Context())
-				spy.onEnter = cancel
+				spy.onEnter = func(commitCtx context.Context) {
+					cancel()
+					// The cancel reaches commitCtx on another goroutine.
+					<-commitCtx.Done()
+				}
 				_, err := p.ExecuteTx(ctx, tenant.Key{}, []Step{
 					step("EMIT INTO s (k, payload) VALUES (u.k, u.p) FROM unnest($p1) AS u(k INT64, p STRING) RETURNING lower(payload || CAST(_seq AS STRING)), _visible_at", emitPayloadRows(n, payload)),
 				}, nil, nil)
@@ -875,7 +879,7 @@ func TestEmitCompletionSnapshotExpiryAndCancelBubble(t *testing.T) {
 			_, p, spy := startWithEmitReadSpy(t, clk)
 			batch(t, p, step("CREATE STREAM s (k INT64, payload STRING)"))
 			var advanceErr error
-			spy.onEnter = func() {
+			spy.onEnter = func(context.Context) {
 				_, advanceErr = clk.Advance(snapshots.HoldMax + time.Second)
 			}
 			res := batch(t, p, step("EMIT INTO s (k, payload) VALUES (u.k, u.p) FROM unnest($p1) AS u(k INT64, p STRING) RETURNING _seq, _emitted_at, lower(payload || CAST(_seq AS STRING))", emitPayloadRows(100, strings.Repeat("a", 16<<10))))
@@ -898,7 +902,11 @@ func TestEmitCompletionSnapshotExpiryAndCancelBubble(t *testing.T) {
 			entriesBefore := len(e.log.entries)
 			spy.reset()
 			ctx, cancel := context.WithCancel(t.Context())
-			spy.onEnter = cancel
+			spy.onEnter = func(commitCtx context.Context) {
+				cancel()
+				// The cancel reaches commitCtx on another goroutine.
+				<-commitCtx.Done()
+			}
 			_, err := p.ExecuteTx(ctx, tenant.Key{}, []Step{
 				step("EMIT INTO s (k, payload) VALUES (u.k, u.p) FROM unnest($p1) AS u(k INT64, p STRING) RETURNING lower(payload || CAST(_seq AS STRING)), _visible_at", emitPayloadRows(100, payload)),
 			}, nil, nil)
@@ -948,7 +956,7 @@ func TestKillInsideEmitCompletionDoesNotStopCommit(t *testing.T) {
 			err     error
 		}
 		done := make(chan killResult, 1)
-		spy.onEnter = func() {
+		spy.onEnter = func(context.Context) {
 			running := p.inFlight.List()
 			if len(running) != 1 {
 				t.Errorf("in flight = %d, want 1", len(running))

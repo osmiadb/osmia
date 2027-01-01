@@ -262,7 +262,7 @@ func TestScheduleLiquidationsCountTheTimesOfTheRuleThatEnds(t *testing.T) {
 		t.Fatal(err)
 	}
 	moved := base.Clone()
-	moved.Cron, moved.Anchor = "0 10 * * *", StampAt(anchor+1000)
+	moved.Cron, moved.Anchor = "0 10 * * *", CommitTimeAt(anchor+1000)
 	paused := base.Clone()
 	paused.PausedAt = opt.Some(anchor + 500)
 	wasPaused := base.Clone()
@@ -407,7 +407,7 @@ func TestScheduleLiquidationsForBackgroundPauseDeltaAndDiff(t *testing.T) {
 	sPaused := newSchedule(5)
 	sPaused.PausedAt = opt.Some(a1 + 10)
 	sNew := newSchedule(6)
-	sNew.Anchor = StampAt(a1 + 200)
+	sNew.Anchor = CommitTimeAt(a1 + 200)
 	sDropped := newSchedule(7)
 
 	encodeControl := func(st ControlState) []byte {
@@ -504,7 +504,7 @@ func TestScheduleLiquidationsForBackgroundPauseDeltaAndDiff(t *testing.T) {
 	oldPaused := memState(maps.Clone(old))
 	oldPaused[string(keyspace.ControlStateKey())] = stamped.Value
 	moved := s1.Clone()
-	moved.Anchor = StampAt(a1 + 2000)
+	moved.Anchor = CommitTimeAt(a1 + 2000)
 	if gotPaused, err := ScheduleLiquidations(oldPaused.get, oldPaused.scan, []logentry.Mutation{
 		logentry.TablePut{Key: DescriptorKey(4), Value: encodeDesc(moved)},
 		logentry.TablePut{Key: keyspace.ControlStateKey(), Value: encodeControl(ControlState{ScheduleResumeMicros: opt.Some(a1 + 2000)})},
@@ -546,14 +546,14 @@ func TestScheduleLiquidationsCapDiffAtBackgroundPausedAt(t *testing.T) {
 
 	altered := s.Clone()
 	altered.Cron = "*/5 * * * *"
-	altered.Anchor = StampAt(laterAt)
+	altered.Anchor = CommitTimeAt(laterAt)
 
 	pausedSched := s.Clone()
 	pausedSched.PausedAt = opt.Some(laterAt)
 
 	alteredBeforePause := s.Clone()
 	alteredBeforePause.Cron = "*/5 * * * *"
-	alteredBeforePause.Anchor = StampAt(a0 + 12*hour)
+	alteredBeforePause.Anchor = CommitTimeAt(a0 + 12*hour)
 
 	cases := []struct {
 		name      string
@@ -644,7 +644,7 @@ func TestScheduleLiquidationsEmitRawAnchorAcrossClockCorrection(t *testing.T) {
 	}
 	futureAnchor := baseAnchor + 20*24*hour
 	correctedAt := baseAnchor + 2*hour
-	s.Anchor = StampAt(futureAnchor)
+	s.Anchor = CommitTimeAt(futureAnchor)
 
 	encodeControl := func(st ControlState) []byte {
 		t.Helper()
@@ -670,7 +670,7 @@ func TestScheduleLiquidationsEmitRawAnchorAcrossClockCorrection(t *testing.T) {
 	paused.PausedAt = opt.Some(correctedAt)
 	altered := s.Clone()
 	altered.Cron = "*/5 * * * *"
-	altered.Anchor = StampAt(correctedAt)
+	altered.Anchor = CommitTimeAt(correctedAt)
 	bgPaused := logentry.TablePut{
 		Key:   keyspace.ControlStateKey(),
 		Value: encodeControl(ControlState{BackgroundPaused: true, BackgroundPausedAtMicros: opt.Some(correctedAt)}),
@@ -712,7 +712,7 @@ func TestScheduleLiquidationsEmitRawAnchorAcrossClockCorrection(t *testing.T) {
 	// An older right-clock RESUME BACKGROUND later than anchor must not be
 	// folded into OldAnchorMicros.
 	sEarly := s.Clone()
-	sEarly.Anchor = StampAt(baseAnchor)
+	sEarly.Anchor = CommitTimeAt(baseAnchor)
 	oldResume := memState{}
 	oldResume.put(t, sEarly, "s")
 	oldResume[string(keyspace.ControlStateKey())] = encodeControl(ControlState{

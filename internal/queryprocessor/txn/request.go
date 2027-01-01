@@ -36,24 +36,23 @@ import (
 //
 // The mutations were built with the catalog of the snapshot, so the catalog
 // version of the request is the catalog version of the snapshot. The request
-// changes the catalog when a mutation or a mark writes a key of the catalog,
-// as logentry.ChangesCatalog tells: the State Machine decides the catalog
-// version of the entry with the same function. When t took an object ID, the
-// request has the mark of the counter of the object IDs, so that the counter
-// holds the highest ID at the commit. The request has the mark of each
-// counter of an AUTO_INCREMENT column that t took a number from or raises,
-// so that the counter holds each number of t at the commit, and the raise
-// of each counter that t raises at the commit. The key of a counter is no
-// write of the request: no transaction reads it.
+// changes the catalog when a mutation, a mark, or a commit fill writes a key
+// of the catalog, as logentry.ChangesCatalog tells: the State Machine decides
+// the catalog version of the entry with the same function. When t took an
+// object ID, the request has the mark of the counter of the object IDs, so
+// that the counter holds the highest ID at the commit. The request has the
+// mark of each counter of an AUTO_INCREMENT column that t took a number from
+// or raises, so that the counter holds each number of t at the commit, and the
+// raise of each counter that t raises at the commit. The key of a counter is
+// no write of the request: no transaction reads it.
 //
 // When t writes the record of an idempotency key, the request has its mark,
 // and the key of the record is a write of the request. When t wrote nothing
 // else, the key of the record is the only read of the request, and t checks
 // no precondition, as a transaction that only reads commits nothing to check.
 //
-// Each put of PutOnCommit is a put of the request whose value the Finalize
-// of the request fills with the value of the commit time, as stampOnCommit
-// says.
+// Each put of PutOnCommit is emitted in req.CommitFills instead of
+// req.Mutations, with its key in req.Writes.
 //
 // The request has the fence precondition of t and the fence transition of
 // its statements, which the Adjudicator decides on the fence of the last
@@ -92,7 +91,7 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 		return req, failure, nil
 	}
 	s := t.snaps.PostStep()
-	if req.Mutations, req.Writes, err = t.writes.commitMutations(t.writes.keys(everyKey), s.Get); err != nil {
+	if req.Mutations, req.CommitFills, req.Writes, err = t.writes.commitMutations(t.writes.keys(everyKey), s.Get); err != nil {
 		return commitrequest.Request{}, nil, err
 	}
 	req.RowOriginWrites = t.writes.originWrites()
@@ -111,11 +110,9 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 		return commitrequest.Request{}, nil, err
 	}
 	t.addRecord(&req, causedBy)
-	if t.writes.stampOnCommit(req.Mutations) {
-		req.Finalize = t.writes.fillStamps(req.Finalize)
-	}
 	if slices.ContainsFunc(req.Mutations, logentry.ChangesCatalog) ||
-		slices.ContainsFunc(req.Marks, func(m commitrequest.Mark) bool { return logentry.ChangesCatalog(logentry.TablePut{Key: m.Key}) }) {
+		slices.ContainsFunc(req.Marks, func(m commitrequest.Mark) bool { return logentry.ChangesCatalog(logentry.TablePut{Key: m.Key}) }) ||
+		slices.ContainsFunc(req.CommitFills, func(cf commitrequest.CommitFill) bool { return logentry.ChangesCatalog(logentry.TablePut{Key: cf.Key}) }) {
 		req.CatalogChange = opt.Some(commitrequest.CatalogChange{})
 	}
 	return req, nil, nil
@@ -251,12 +248,11 @@ func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version, 
 	}
 	req.Marks = marks
 	req.CounterRaises = survivingRaises(req.CounterRaises, marks)
-	if req.Mutations, req.Writes, err = t.writes.commitMutations(t.writes.keys(everyKey), s.Get); err != nil {
+	if req.Mutations, req.CommitFills, req.Writes, err = t.writes.commitMutations(t.writes.keys(everyKey), s.Get); err != nil {
 		return commitrequest.Request{}, err
 	}
 	req.RowOriginWrites = t.writes.originWrites()
 	req.RebuildReads = commitrequest.RebuildReads{Snapshot: req.RebuildReads.Snapshot, Ranges: rebuildRanges}
-	t.writes.stampOnCommit(req.Mutations)
 	req.BitmapEdits = t.writes.bitmapEdits()
 	if rec, ok := t.idem.mark.Get(); ok {
 		req.Writes = append(req.Writes, commitrequest.Point(rec.Key))

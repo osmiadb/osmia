@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"slices"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
@@ -18,8 +17,7 @@ import (
 )
 
 // kvWriteOverlay holds the buffered KV writes, bitmap edits, range deletes,
-// commit-time stamped puts, and pre-BuildAgain baseline table definitions of a
-// transaction.
+// and pre-BuildAgain baseline table definitions of a transaction.
 type kvWriteOverlay struct {
 	buffer
 	// baseRows holds each rebuilt table's original pre-BuildAgain Rows so
@@ -27,18 +25,6 @@ type kvWriteOverlay struct {
 	// RebuildReads probes against the snapshot definition rather than the last
 	// re-encoded row format.
 	baseRows map[catalog.ObjectID]Rows
-	// putsOnCommit is true when a statement of the transaction called
-	// PutOnCommit. stamps are the values of the puts of PutOnCommit in the
-	// mutations of the last request, which Finalize fills.
-	putsOnCommit bool
-	stamps       []stamp
-}
-
-// stamp is the value of a put of PutOnCommit in the mutations of a request,
-// and what gives its value at the commit.
-type stamp struct {
-	value  []byte
-	encode func(commitTime time.Time) ([]byte, error)
 }
 
 func newKVWriteOverlay(acct *account.Transaction) kvWriteOverlay {
@@ -96,9 +82,9 @@ type write struct {
 	// step is the batch statement index that wrote this row, or none when
 	// written outside a batch step or by an interactive transaction.
 	step opt.Val[int]
-	// onCommit gives the value that the commit writes in place of value,
-	// for a put of Tx.PutOnCommit. It is nil for any other write.
-	onCommit func(commitTime time.Time) ([]byte, error)
+	// template holds the ValueTemplate for a put of Tx.PutOnCommit, whose
+	// placeholder is stored in value. It is none for any other write.
+	template opt.Val[commitrequest.ValueTemplate]
 }
 
 // newBuffer returns an empty buffer whose writes acct counts.
@@ -106,63 +92,10 @@ func newBuffer(acct *account.Transaction) buffer {
 	return buffer{acct: acct, writes: map[string]write{}}
 }
 
-// putOnCommit writes placeholder at key and records that the overlay holds a
-// put whose value Finalize fills from the commit time.
-func (o *kvWriteOverlay) putOnCommit(key, placeholder []byte, encode func(commitTime time.Time) ([]byte, error)) error {
-	if err := o.set(key, write{value: placeholder, onCommit: encode}); err != nil {
-		return err
-	}
-	o.putsOnCommit = true
-	return nil
-}
-
-// stampOnCommit gives each put of PutOnCommit in mutations a value of its
-// own, a copy of its placeholder, and keeps those values in o.stamps so that
-// Finalize fills them in place. The entry then has each such key once, with
-// the value of the commit time, and has the size that the account counted.
-// stampOnCommit reports whether mutations have such a put.
-func (o *kvWriteOverlay) stampOnCommit(mutations []logentry.Mutation) bool {
-	o.stamps = o.stamps[:0]
-	if !o.putsOnCommit {
-		return false
-	}
-	for i, m := range mutations {
-		p, ok := m.(logentry.TablePut)
-		if !ok {
-			continue
-		}
-		encode := o.writes[string(p.Key)].onCommit
-		if encode == nil {
-			continue
-		}
-		p.Value = bytes.Clone(p.Value)
-		mutations[i] = p
-		o.stamps = append(o.stamps, stamp{value: p.Value, encode: encode})
-	}
-	return len(o.stamps) > 0
-}
-
-// fillStamps returns the Finalize that writes the value of the commit time
-// into each stamp of o, and then runs next, when it is not nil. It reads
-// o.stamps when it runs, so that it fills those of the mutations that
-// BuildAgain built again.
-func (o *kvWriteOverlay) fillStamps(next func(commitrequest.Finalized) ([]logentry.Mutation, error)) func(commitrequest.Finalized) ([]logentry.Mutation, error) {
-	return func(f commitrequest.Finalized) ([]logentry.Mutation, error) {
-		for i, s := range o.stamps {
-			v, err := s.encode(f.CommitTime)
-			if err != nil {
-				return nil, err
-			}
-			if len(v) != len(s.value) {
-				return nil, fmt.Errorf("the value of put %d at the commit has %d bytes, and its placeholder %d", i, len(v), len(s.value))
-			}
-			copy(s.value, v)
-		}
-		if next == nil {
-			return nil, nil
-		}
-		return next(f)
-	}
+// putOnCommit writes tmpl.Placeholder() at key and keeps tmpl so Request and
+// BuildAgain emit a CommitFill for key instead of a TablePut.
+func (o *kvWriteOverlay) putOnCommit(key []byte, tmpl commitrequest.ValueTemplate) error {
+	return o.set(key, write{value: tmpl.Placeholder(), template: opt.Some(tmpl)})
 }
 
 // put records the write of value at key, which is not the key of a row. The
@@ -473,24 +406,26 @@ func (b *buffer) shouldEmitCell(cellKey []byte, w write, cache *rowMarkCache) (b
 	return true, nil
 }
 
-// mutations returns the writes as the mutations of an entry: a
-// TableDeleteRange for each range that the transaction deleted, in the order
-// of the deletes, and then, in the order of keys, a TablePut for each value
-// and a TableDelete for each delete. keys are keys that the transaction
-// wrote. The ranges come first, so that they do not remove the keys that the
+// mutations returns the writes as the mutations and commit-time fills of an
+// entry: a TableDeleteRange for each range that the transaction deleted, in
+// the order of the deletes, and then, in the order of keys, a TableDelete for
+// each delete, a CommitFill for each PutOnCommit template, or a TablePut for
+// each plain value. Each key appears in at most one of mutations or fills.
+// The ranges come first, so that they do not remove the keys that the
 // transaction wrote after it deleted them.
 //
 // It also returns the ranges that the transaction wrote, in the same order:
 // each range that it deleted, and the point range of each key of keys. The
-// key of a mutation and its range share one copy of the key.
+// key of a mutation or fill and its range share one copy of the key.
 //
 // mutations does not consult baseline state.
-func (b *buffer) mutations(keys []string) ([]logentry.Mutation, []commitrequest.Range) {
+func (b *buffer) mutations(keys []string) ([]logentry.Mutation, []commitrequest.CommitFill, []commitrequest.Range) {
 	n := len(keys)
 	for _, d := range b.deletes {
 		n += len(d.ranges)
 	}
 	mutations := make([]logentry.Mutation, 0, n)
+	var fills []commitrequest.CommitFill
 	written := make([]commitrequest.Range, 0, n)
 	for _, d := range b.deletes {
 		for _, r := range d.ranges {
@@ -506,26 +441,28 @@ func (b *buffer) mutations(keys []string) ([]logentry.Mutation, []commitrequest.
 		written = append(written, commitrequest.Range{Lower: key, Upper: buf})
 		if w.deleted {
 			mutations = append(mutations, logentry.TableDelete{Key: key})
+		} else if tmpl, ok := w.template.Get(); ok {
+			fills = append(fills, commitrequest.CommitFill{Key: key, Template: tmpl})
 		} else {
 			mutations = append(mutations, logentry.TablePut{Key: key, Value: w.value})
 		}
 	}
-	return mutations, written
+	return mutations, fills, written
 }
 
 // commitMutations filters keyList against the baseline state read by before
-// and returns the resulting entry mutations and written ranges. It omits
-// row_cell deletes that have no baseline mark (or are already covered by a
-// buffered range delete) and row_cell puts whose baseline and final marks both
-// match the payload.
-func (b *buffer) commitMutations(keyList []string, before func([]byte) ([]byte, bool, error)) ([]logentry.Mutation, []commitrequest.Range, error) {
+// and returns the resulting entry mutations, commit-time fills, and written
+// ranges. It omits row_cell deletes that have no baseline mark (or are
+// already covered by a buffered range delete) and row_cell puts whose baseline
+// and final marks both match the payload.
+func (b *buffer) commitMutations(keyList []string, before func([]byte) ([]byte, bool, error)) ([]logentry.Mutation, []commitrequest.CommitFill, []commitrequest.Range, error) {
 	kept := make([]string, 0, len(keyList))
 	cache := rowMarkCache{before: before}
 	for _, k := range keyList {
 		if kind, ok := keys.KindOf([]byte(k)); ok && kind == keys.RowCell {
 			emit, err := b.shouldEmitCell([]byte(k), b.writes[k], &cache)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			if !emit {
 				continue
@@ -533,8 +470,8 @@ func (b *buffer) commitMutations(keyList []string, before func([]byte) ([]byte, 
 		}
 		kept = append(kept, k)
 	}
-	muts, written := b.mutations(kept)
-	return muts, written, nil
+	muts, fills, written := b.mutations(kept)
+	return muts, fills, written, nil
 }
 
 // keyOrder is a set of keys in order. It keeps them in two sorted slices: a

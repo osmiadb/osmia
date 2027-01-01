@@ -106,10 +106,10 @@ func TestCommitsOnTwoShardsWithStandingClockHaveStrictlyGrowingStamps(t *testing
 	}
 }
 
-// CREATE CONSUMER ... START AT TIMESTAMP saves whether T was at or before the
-// commit time. When the first event on the shard arrives a minute later (after
-// the future T has passed), ensureMeta uses the saved decision rather than
-// comparing T against the shard's later clock.
+// CREATE CONSUMER ... START AT TIMESTAMP saves the commit time of CREATE
+// CONSUMER. When the first event on the shard arrives a minute later (after
+// the future T has passed), ensureMeta compares T against the saved commit
+// time rather than the shard's later clock.
 func TestConsumerStartAtTimestampUsesSavedDecisionOnFirstEvent(t *testing.T) {
 	h, _, codes := testHalter()
 	t0 := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)

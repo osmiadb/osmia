@@ -48,8 +48,8 @@ func TestTheAnchorOfAScheduleIsTheCommitOfItsRule(t *testing.T) {
 	if err := CreateSchedule(m, catalog.PublicID, "s", "public.s", testSchedule(5)); err != nil {
 		t.Fatal(err)
 	}
-	if got := scheduleIn(t, m, 5); !got.Anchor.AtCommit() || got.PausedAt.IsSome() {
-		t.Errorf("the schedule in the transaction of its CREATE = %+v, want the anchor at the commit and not paused", got)
+	if got := scheduleIn(t, m, 5); !got.Anchor.IsPending() || got.PausedAt.IsSome() {
+		t.Errorf("the schedule in the transaction of its CREATE = %+v, want the pending anchor and not paused", got)
 	}
 	settings := testSchedule(5)
 	settings.MaxInflight = opt.Some[uint64](3)
@@ -57,7 +57,7 @@ func TestTheAnchorOfAScheduleIsTheCommitOfItsRule(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.commit(t, t1)
-	if got := scheduleIn(t, m, 5); got.Anchor != catalog.StampAt(ids.EpochMicrosOf(t1)) || got.MaxInflight != opt.Some[uint64](3) {
+	if got := scheduleIn(t, m, 5); got.Anchor != catalog.CommitTimeAt(ids.EpochMicrosOf(t1)) || got.MaxInflight != opt.Some[uint64](3) {
 		t.Fatalf("the schedule after the commit = %+v, want the anchor %d and max_delivering 3", got, t1.UnixMicro())
 	}
 
@@ -78,14 +78,14 @@ func TestTheAnchorOfAScheduleIsTheCommitOfItsRule(t *testing.T) {
 		{func(s *catalog.Schedule) { s.DeadLetterMaxAge = opt.Some[ids.DurationMicros](1_000_000) }, ids.EpochMicrosOf(t2.Add(3 * time.Second))},
 	} {
 		s := scheduleIn(t, m, 5).Clone()
-		s.PausedAt, s.Anchor = opt.None[ids.EpochMicros](), catalog.StampAt(0)
+		s.PausedAt, s.Anchor = opt.None[ids.EpochMicros](), catalog.CommitTimeAt(0)
 		c.change(s)
 		if err := AlterSchedule(m, "public.s", s); err != nil {
 			t.Fatal(err)
 		}
 		m.commit(t, t2.Add(time.Duration(i)*time.Second))
 		got := scheduleIn(t, m, 5)
-		if got.Anchor != catalog.StampAt(c.wantAnchor) {
+		if got.Anchor != catalog.CommitTimeAt(c.wantAnchor) {
 			t.Errorf("ALTER %d: the anchor is %+v, want %d", i, got.Anchor, c.wantAnchor)
 		}
 		if got.PausedAt != opt.Some(ids.EpochMicrosOf(t1)+7) {

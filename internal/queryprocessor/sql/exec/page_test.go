@@ -91,8 +91,8 @@ func (m *pageTestTxn) Put(key, value []byte) error {
 	m.keys[string(key)] = bytes.Clone(value)
 	return nil
 }
-func (m *pageTestTxn) PutOnCommit(key, placeholder []byte, _ func(time.Time) ([]byte, error)) error {
-	return m.Put(key, placeholder)
+func (m *pageTestTxn) PutOnCommit(key []byte, tmpl commitrequest.ValueTemplate) error {
+	return m.Put(key, tmpl.Placeholder())
 }
 func (m *pageTestTxn) Delete(key []byte) error {
 	m.sorted = nil

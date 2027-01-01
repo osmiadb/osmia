@@ -128,7 +128,7 @@ func (sc *Checker) CheckDefs(
 			}
 			explained[id] = true
 			want := defaultSchedule(id)
-			want.Anchor = catalog.StampAt(at)
+			want.Anchor = catalog.CommitTimeAt(at)
 			if err := scheduleSettings(want, s.Settings); err != nil {
 				return false, err
 			}
@@ -148,7 +148,7 @@ func (sc *Checker) CheckDefs(
 				return false, err
 			}
 			if want.Cron != old.Cron || want.TimeZone != old.TimeZone {
-				want.Anchor = catalog.StampAt(at)
+				want.Anchor = catalog.CommitTimeAt(at)
 			}
 			if got := schedules[id]; got == nil || *got != want {
 				add("TX-2", "writes the definition %+v of the Schedule %s, and its ALTER SCHEDULE gives %+v", got, name, want)

@@ -2,11 +2,9 @@ package catalog
 
 import (
 	"fmt"
-	"time"
-
-	"github.com/osmiadb/osmia/internal/format/ids"
 
 	"github.com/osmiadb/osmia/internal/cron"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
 )
@@ -34,9 +32,9 @@ type Schedule struct {
 	// Anchor is the commit time of the CREATE SCHEDULE, of the last ALTER
 	// SCHEDULE that changed Cron or TimeZone, or of the last RESUME
 	// SCHEDULE. The automatic firing counts the instants after it. A
-	// transaction that writes the Schedule holds it at the commit until the
-	// commit sets it.
-	Anchor CommitStamp
+	// transaction that writes the Schedule holds it pending until the commit
+	// sets it.
+	Anchor CommitTime
 }
 
 // noEvents is the definition of the events of every Schedule: its ticks
@@ -62,17 +60,9 @@ func (s *Schedule) Clone() *Schedule {
 	return &c
 }
 
-// StampsAtCommit reports whether the anchor of s is at the commit of the
-// transaction that writes s.
-func (s *Schedule) StampsAtCommit() bool { return s.Anchor.AtCommit() }
-
-// AtCommit returns a copy of s with the anchor commitTime when the anchor
-// of s is at the commit.
-func (s *Schedule) AtCommit(commitTime time.Time) *Schedule {
-	c := s.Clone()
-	c.Anchor = c.Anchor.commit(commitTime)
-	return c
-}
+// FillsCommitTime reports whether the anchor of s is pending the commit of
+// the transaction that writes s.
+func (s *Schedule) FillsCommitTime() bool { return s.Anchor.IsPending() }
 
 // CommittedAnchor returns the anchor of s, a committed definition. It fails
 // when the anchor is at the commit, which no committed definition has.
@@ -102,6 +92,9 @@ func (s *Schedule) validate() error {
 		return fmt.Errorf("%s has a max_bytes of %d bytes, less than the lowest %d", owner, s.MaxSizeBytes, StreamMaxSizeMinBytes)
 	case !s.MaxInflight.IsSome():
 		return fmt.Errorf("%s has no max_delivering", owner)
+	}
+	if err := s.Anchor.validate(owner, "anchor_micros"); err != nil {
+		return err
 	}
 	return s.DeliveryPolicy.validate(owner)
 }
@@ -147,6 +140,6 @@ func schedule(id ObjectID, msg *internalv1.ScheduleDescriptor) (*Schedule, error
 		MaxSizeBytes:   msg.GetMaxSizeBytes(),
 		DeliveryPolicy: policy,
 		PausedAt:       pausedAt,
-		Anchor:         commitStamp(msg.GetAnchorMicros()),
+		Anchor:         commitTimeFromMicros(msg.GetAnchorMicros()),
 	}, nil
 }

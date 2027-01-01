@@ -166,9 +166,9 @@ func TestScanStreamPageEmittedAtConflict(t *testing.T) {
 	runCase(t, "desc_first_page_in_window_conflicts", descSQL, 1, 12*time.Second+500*time.Millisecond, true)
 }
 
-// CREATE CONSUMER ... START AT TIMESTAMP saves whether T was at or before the
-// commit time in catalog.StartTime. Later shard initialization uses that saved
-// decision even after the clock jumps forward by a minute.
+// CREATE CONSUMER ... START AT TIMESTAMP saves the commit time of CREATE
+// CONSUMER in catalog.StartTime. Later shard initialization compares T against
+// that saved commit time even after the clock jumps forward by a minute.
 func TestConsumerStartAtTimestampDecisionSavedAtCreate(t *testing.T) {
 	e := newEnv(t, true)
 	clk := &fixedClock{now: t0}
@@ -182,7 +182,7 @@ func TestConsumerStartAtTimestampDecisionSavedAtCreate(t *testing.T) {
 		step("CREATE CONSUMER c_future ON cs START AT TIMESTAMP '"+tFuture+"'"),
 	)
 
-	// Confirm the saved catalog definitions carry the decision from CREATE time.
+	// Confirm the saved catalog definitions carry the commit time from CREATE.
 	checkCatalog := func(name string, want bool) catalog.ObjectID {
 		t.Helper()
 		view, err := p.storage.View()
@@ -215,7 +215,7 @@ func TestConsumerStartAtTimestampDecisionSavedAtCreate(t *testing.T) {
 
 // CREATE CONSUMER ... START AT TIMESTAMP <past> followed by ALTER CONSUMER or
 // ALTER STREAM RENAME in the same catalog transaction keeps the pending
-// commit-time decision and commits with takesLater == true.
+// commit time and commits with takesLater == true.
 func TestCreateConsumerStartAtPastSurvivesAlterAndRenameInSameTx(t *testing.T) {
 	tPast := t0.Add(-10 * time.Second).UTC().Format(time.RFC3339Nano)
 	for _, tc := range []struct {

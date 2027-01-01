@@ -361,8 +361,27 @@ func (t *Tx) Reads() []Read { return t.occ.reads.reads }
 // Writes returns the writes of t, as the mutations of its entry, in the
 // order of the keys.
 func (t *Tx) Writes() []logentry.Mutation {
-	mutations, _ := t.writes.mutations(t.writes.keys(everyKey))
-	return mutations
+	keys := t.writes.keys(everyKey)
+	n := len(keys)
+	for _, d := range t.writes.deletes {
+		n += len(d.ranges)
+	}
+	out := make([]logentry.Mutation, 0, n)
+	for _, d := range t.writes.deletes {
+		for _, r := range d.ranges {
+			out = append(out, r.deleteRange())
+		}
+	}
+	for _, k := range keys {
+		w := t.writes.writes[k]
+		key := []byte(k)
+		if w.deleted {
+			out = append(out, logentry.TableDelete{Key: key})
+		} else {
+			out = append(out, logentry.TablePut{Key: key, Value: w.value})
+		}
+	}
+	return out
 }
 
 // WroteNothing reports whether t wrote nothing, writes no record of an
@@ -979,17 +998,21 @@ func (t *Tx) Put(key, value []byte) error {
 	return nil
 }
 
-// PutOnCommit writes placeholder at key, as Put does, and makes the commit
-// write the value that encode gives from the commit time there in its place:
-// a value of the catalog that holds the commit time, such as the time at
-// which a statement paused an object. The statements of t read placeholder,
-// and the account counts it. encode gives a value of the length of
-// placeholder, so that the limits that the writes of t checked hold for the
-// value that the commit writes. When it does not, the commit fails. A later
-// Put, PutOnCommit, or Delete of key replaces the write.
-func (t *Tx) PutOnCommit(key, placeholder []byte, encode func(commitTime time.Time) ([]byte, error)) error {
+// PutOnCommit writes tmpl.Placeholder() at key, as Put does, and emits tmpl
+// as a CommitFill at commit time in place of a TablePut. tmpl must be valid
+// and fixed-size (PlaceholderLen() == MaxEncodedLen()) so the account byte
+// count stays exact across overwrites. The statements of t read the
+// placeholder, and the account counts it. A later Put, PutOnCommit, or Delete
+// of key replaces the write.
+func (t *Tx) PutOnCommit(key []byte, tmpl commitrequest.ValueTemplate) error {
+	if !tmpl.Valid() {
+		return errors.New("put on commit: value template is not initialized")
+	}
+	if tmpl.PlaceholderLen() != tmpl.MaxEncodedLen() {
+		return fmt.Errorf("put on commit: placeholder length %d does not equal max encoded length %d", tmpl.PlaceholderLen(), tmpl.MaxEncodedLen())
+	}
 	t.sp.beforeWriteKey(t, string(key))
-	if err := t.writes.putOnCommit(key, placeholder, encode); err != nil {
+	if err := t.writes.putOnCommit(key, tmpl); err != nil {
 		return err
 	}
 	t.schema.wrote(logentry.TablePut{Key: key})

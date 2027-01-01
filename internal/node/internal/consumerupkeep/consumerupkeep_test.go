@@ -406,7 +406,7 @@ func TestFireScheduleReportsStatsCallback(t *testing.T) {
 
 func TestWithDeliveryStartTimeDecisionRequired(t *testing.T) {
 	if _, err := adjudicatorConsumer(&catalog.Consumer{
-		ID: 2, Stream: 2, Start: catalog.StartTime{At: 100},
+		ID: 2, Stream: 2, Start: catalog.StartTime{At: 100, CommittedAt: catalog.PendingCommitTime()},
 		DeliveryPolicy: catalog.DeliveryPolicy{AckWait: 1_000_000, MaxDeliver: 1, MaxDefer: 1},
 	}); err == nil {
 		t.Fatal("adjudicatorConsumer should fail when StartTime decision is pending")
@@ -453,8 +453,8 @@ func TestBuildConsumerSetSinglePassEquivalenceAndSharedCache(t *testing.T) {
 		cons := &catalog.Consumer{ID: consumerID, Stream: streamID, StreamSchema: catalog.PublicName, StreamName: "s", Start: catalog.StartLatest{}, DeliveryPolicy: policy, TenantDeliveryLimits: tenLimits}
 		q := &catalog.Queue{ID: queueID, MaxSize: opt.Some[uint64](catalog.StreamMaxSizeMinBytes), DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](4), AckWait: 30_000_000, MaxDeliver: 5, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000}}
 		schedPolicy := catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](1), AckWait: 30_000_000, MaxDeliver: 5, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000}
-		schA := &catalog.Schedule{ID: schedHighID, Cron: "* * * * *", TimeZone: "UTC", MaxSizeBytes: 1 << 20, Anchor: catalog.StampAt(1), DeliveryPolicy: schedPolicy}
-		schZ := &catalog.Schedule{ID: schedLowID, Cron: "* * * * *", TimeZone: "UTC", MaxSizeBytes: 1 << 20, Anchor: catalog.StampAt(1), DeliveryPolicy: schedPolicy}
+		schA := &catalog.Schedule{ID: schedHighID, Cron: "* * * * *", TimeZone: "UTC", MaxSizeBytes: 1 << 20, Anchor: catalog.CommitTimeAt(1), DeliveryPolicy: schedPolicy}
+		schZ := &catalog.Schedule{ID: schedLowID, Cron: "* * * * *", TimeZone: "UTC", MaxSizeBytes: 1 << 20, Anchor: catalog.CommitTimeAt(1), DeliveryPolicy: schedPolicy}
 		encodeTypeDesc := func(isTenant bool) []byte {
 			var inner []byte
 			if isTenant {

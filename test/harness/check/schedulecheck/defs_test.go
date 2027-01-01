@@ -51,7 +51,7 @@ func TestCheckDefsValidatesCreateAlterAndDrop(t *testing.T) {
 	want.Cron = "*/5 * * * *"
 	want.MaxSizeBytes = 8 << 20
 	want.MaxInflight = opt.Some[uint64](2)
-	want.Anchor = catalog.StampAt(ids.EpochMicrosOf(at))
+	want.Anchor = catalog.CommitTimeAt(ids.EpochMicrosOf(at))
 
 	// Clean create.
 	created, vs := run(&sc, nil, map[string]catalog.ObjectID{"s": schedID}, map[catalog.ObjectID]*catalog.Schedule{schedID: want}, nil, createStmt)
@@ -75,7 +75,7 @@ func TestCheckDefsValidatesCreateAlterAndDrop(t *testing.T) {
 	alterStmt := parse("ALTER SCHEDULE s SET cron = '*/10 * * * *'")
 	wantAlter := *want
 	wantAlter.Cron = "*/10 * * * *"
-	wantAlter.Anchor = catalog.StampAt(ids.EpochMicrosOf(alterTime))
+	wantAlter.Anchor = catalog.CommitTimeAt(ids.EpochMicrosOf(alterTime))
 	var alterVS []string
 	if _, err := sc.CheckDefs(alterTime, func(name string) (catalog.ObjectID, bool) { return schedID, name == "s" }, nil, map[catalog.ObjectID]*catalog.Schedule{schedID: &wantAlter}, nil, []syntax.Statement{alterStmt}, func(inv, format string, args ...any) {
 		alterVS = append(alterVS, inv+": "+fmt.Sprintf(format, args...))

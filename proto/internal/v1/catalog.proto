@@ -489,8 +489,8 @@ message ConsumerDescriptor {
   uint64 stream_id = 1;
   string stream_schema = 2;
   string stream_name = 3;
-  reserved 4, 22, 23;
-  reserved "filter", "completed_max_age_micros", "completed_max_size_bytes";
+  reserved 4, 22, 23, 24;
+  reserved "filter", "completed_max_age_micros", "completed_max_size_bytes", "start_at_decision";
   // Where the Consumer starts to receive the events. start_at_micros is the
   // time of CONSUMER_START_AT_TIME, in microseconds since the Unix epoch,
   // and 0 for another kind.
@@ -533,23 +533,12 @@ message ConsumerDescriptor {
   bool has_dead_letter_max_size_per_tenant = 20;
   // Skip: as max_inflight.
   uint64 dead_letter_max_size_per_tenant_bytes = 21;
-  // For CONSUMER_START_AT_TIME, records whether start_at_micros was at or
-  // before the commit time of CREATE CONSUMER (TAKES_LATER), after it
-  // (COMPARES), or pending commit (PENDING inside an uncommitted transaction
-  // placeholder). UNSPECIFIED for other start kinds.
+  // For CONSUMER_START_AT_TIME, the commit time of CREATE CONSUMER in
+  // microseconds since the Unix epoch (or MinInt64 inside an uncommitted
+  // transaction placeholder). Absent for other start kinds.
   //
   // Skip: as max_inflight.
-  ConsumerStartAtDecision start_at_decision = 24;
-}
-
-// ConsumerStartAtDecision records the commit-time comparison for
-// CONSUMER_START_AT_TIME. PENDING is only valid inside an uncommitted
-// transaction placeholder and is replaced at commit time.
-enum ConsumerStartAtDecision {
-  CONSUMER_START_AT_DECISION_UNSPECIFIED = 0;
-  CONSUMER_START_AT_DECISION_PENDING = 1;
-  CONSUMER_START_AT_DECISION_TAKES_LATER = 2;
-  CONSUMER_START_AT_DECISION_COMPARES = 3;
+  optional sfixed64 start_committed_at_micros = 25;
 }
 
 // ScheduleDescriptor is the definition of a Schedule. A limit that the

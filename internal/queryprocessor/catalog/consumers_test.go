@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -41,7 +42,7 @@ func someConsumers() []*Consumer {
 	lowest.DeadLetterMaxAge, lowest.DeadLetterMaxSize = opt.Some[ids.DurationMicros](DeadLetterMaxAgeMinMicros), opt.Some[uint64](DeadLetterMaxSizeMinBytes)
 	lowest.DeadLetterMaxSizePerTenant = opt.Some[uint64](DeadLetterMaxSizeMinBytes)
 	highest := newConsumer(math.MaxUint64)
-	highest.Start = StartTime{At: -1, Decision: StartDecisionTakesLater}
+	highest.Start = StartTime{At: -1, CommittedAt: CommitTimeAt(100)}
 	highest.MaxInflightPerTenant, highest.AckWait, highest.MaxDeliver = opt.Some[uint64](ConsumerMaxInflightPerTenantMax), ConsumerAckWaitMaxMicros, ConsumerMaxDeliverMax
 	highest.MaxDefer = ConsumerMaxDeferMax
 	highest.RetryDelayMin, highest.RetryDelayMax = ConsumerRetryDelayMaxMicros, ConsumerRetryDelayMaxMicros
@@ -151,19 +152,18 @@ func TestTheCatalogRefusesAConsumerThatABuildCannotUse(t *testing.T) {
 		{"a time with earliest start", func(m *internalv1.ConsumerDescriptor) {
 			m.StartAtKind, m.StartAtMicros = internalv1.ConsumerStartAt_CONSUMER_START_AT_EARLIEST, 1
 		}},
-		{"a start_at_decision with earliest start", func(m *internalv1.ConsumerDescriptor) {
-			m.StartAtKind, m.StartAtDecision = internalv1.ConsumerStartAt_CONSUMER_START_AT_EARLIEST, internalv1.ConsumerStartAtDecision_CONSUMER_START_AT_DECISION_TAKES_LATER
+		{"a start_committed_at_micros with earliest start", func(m *internalv1.ConsumerDescriptor) {
+			m.StartAtKind, m.StartCommittedAtMicros = internalv1.ConsumerStartAt_CONSUMER_START_AT_EARLIEST, new(int64(1))
 		}},
-		{"a start_at_decision with latest start", func(m *internalv1.ConsumerDescriptor) {
-			m.StartAtKind, m.StartAtDecision = internalv1.ConsumerStartAt_CONSUMER_START_AT_LATEST, internalv1.ConsumerStartAtDecision_CONSUMER_START_AT_DECISION_COMPARES
+		{"a start_committed_at_micros with latest start", func(m *internalv1.ConsumerDescriptor) {
+			m.StartAtKind, m.StartCommittedAtMicros = internalv1.ConsumerStartAt_CONSUMER_START_AT_LATEST, new(int64(1))
 		}},
-		{"an unspecified start_at_decision with time start", func(m *internalv1.ConsumerDescriptor) {
+		{"a missing start_committed_at_micros with time start", func(m *internalv1.ConsumerDescriptor) {
 			m.StartAtKind, m.StartAtMicros = internalv1.ConsumerStartAt_CONSUMER_START_AT_TIME, 1
-			m.StartAtDecision = internalv1.ConsumerStartAtDecision_CONSUMER_START_AT_DECISION_UNSPECIFIED
+			m.StartCommittedAtMicros = nil
 		}},
-		{"an unknown start_at_decision with time start", func(m *internalv1.ConsumerDescriptor) {
-			m.StartAtKind, m.StartAtMicros = internalv1.ConsumerStartAt_CONSUMER_START_AT_TIME, 1
-			m.StartAtDecision = 9
+		{"a start_committed_at_micros with unspecified start kind", func(m *internalv1.ConsumerDescriptor) {
+			m.StartAtKind, m.StartCommittedAtMicros = internalv1.ConsumerStartAt_CONSUMER_START_AT_UNSPECIFIED, new(int64(1))
 		}},
 		{"a time with no time to start", func(m *internalv1.ConsumerDescriptor) { m.StartAtMicros = 1 }},
 		{"a paused time with no pause", func(m *internalv1.ConsumerDescriptor) { m.PausedAtMicros = 1 }},
@@ -345,11 +345,14 @@ func TestTheCatalogRefusesADeliveryValueThatTheMessageMarksAsMissing(t *testing.
 	}
 }
 
-func TestConsumerStartTimeStampsAtCommitWithFixedSize(t *testing.T) {
+func TestConsumerStartTimeFillsCommitTimeWithFixedSize(t *testing.T) {
 	c := newConsumer(7)
-	c.Start = StartTime{At: 1_000_000}
-	if !c.StampsAtCommit() {
-		t.Fatal("StartTime with StartDecisionPending should StampsAtCommit")
+	c.Start = StartTime{At: 1_000_000, CommittedAt: PendingCommitTime()}
+	if !(CommitTime{}).IsPending() {
+		t.Fatal("zero CommitTime must be pending")
+	}
+	if !c.FillsCommitTime() {
+		t.Fatal("StartTime with PendingCommitTime should FillsCommitTime")
 	}
 	if _, _, err := c.CommittedStartTime(); err == nil {
 		t.Fatal("CommittedStartTime should fail before commit")
@@ -362,37 +365,45 @@ func TestConsumerStartTimeStampsAtCommitWithFixedSize(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DecodeDescriptor(pending): %v", err)
 	}
-	if !pendingDec.(*Consumer).StampsAtCommit() {
-		t.Fatal("decoded pending consumer should preserve StampsAtCommit")
+	if !pendingDec.(*Consumer).FillsCommitTime() {
+		t.Fatal("decoded pending consumer should preserve FillsCommitTime")
 	}
 	if _, _, err := pendingDec.(*Consumer).CommittedStartTime(); err == nil {
 		t.Fatal("decoded pending consumer CommittedStartTime should fail")
 	}
-	pastEnc, err := EncodeDescriptor(c.AtCommit(time.UnixMicro(1_000_000)))
-	if err != nil {
-		t.Fatal(err)
+	tmpl, fills, err := EncodeDescriptorCommitFill(c)
+	if err != nil || !fills {
+		t.Fatalf("EncodeDescriptorCommitFill = (fills=%v, err=%v), want (true, nil)", fills, err)
 	}
-	futureEnc, err := EncodeDescriptor(c.AtCommit(time.UnixMicro(999_999)))
-	if err != nil {
-		t.Fatal(err)
+	if tmpl.PlaceholderLen() != tmpl.MaxEncodedLen() {
+		t.Fatalf("PlaceholderLen=%d != MaxEncodedLen=%d", tmpl.PlaceholderLen(), tmpl.MaxEncodedLen())
 	}
-	if len(pendingEnc) != len(pastEnc) || len(pendingEnc) != len(futureEnc) {
-		t.Fatalf("encoded sizes differ: pending=%d past=%d future=%d", len(pendingEnc), len(pastEnc), len(futureEnc))
+	if len(pendingEnc) != tmpl.PlaceholderLen() {
+		t.Fatalf("pendingEnc len=%d != PlaceholderLen=%d", len(pendingEnc), tmpl.PlaceholderLen())
 	}
-	past, err := DecodeDescriptor(7, pastEnc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	at, tl, err := past.(*Consumer).CommittedStartTime()
-	if err != nil || at != 1_000_000 || !tl {
-		t.Fatalf("past CommittedStartTime = (%d, %v, %v), want (1000000, true, nil)", at, tl, err)
-	}
-	future, err := DecodeDescriptor(7, futureEnc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	at, tl, err = future.(*Consumer).CommittedStartTime()
-	if err != nil || at != 1_000_000 || tl {
-		t.Fatalf("future CommittedStartTime = (%d, %v, %v), want (1000000, false, nil)", at, tl, err)
+	for _, tc := range []struct {
+		name           string
+		commitTime     time.Time
+		wantTakesLater bool
+	}{
+		{"past", time.UnixMicro(1_000_000), true},
+		{"future", time.UnixMicro(999_999), false},
+		{"epoch", time.Unix(0, 0), false},
+	} {
+		mat, err := tmpl.Materialize(ids.EpochMicrosOf(tc.commitTime), commitrequest.CommitPos{})
+		if err != nil {
+			t.Fatalf("%s Materialize: %v", tc.name, err)
+		}
+		if len(mat) != len(pendingEnc) {
+			t.Fatalf("%s encoded sizes differ: pending=%d materialized=%d", tc.name, len(pendingEnc), len(mat))
+		}
+		dec, err := DecodeDescriptor(7, mat)
+		if err != nil {
+			t.Fatalf("%s DecodeDescriptor: %v", tc.name, err)
+		}
+		at, tl, err := dec.(*Consumer).CommittedStartTime()
+		if err != nil || at != 1_000_000 || tl != tc.wantTakesLater {
+			t.Fatalf("%s CommittedStartTime = (%d, %v, %v), want (1000000, %v, nil)", tc.name, at, tl, err, tc.wantTakesLater)
+		}
 	}
 }

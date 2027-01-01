@@ -1,13 +1,18 @@
 package queryprocessor
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/cursor"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/testkit/workmeter"
 )
@@ -267,5 +272,115 @@ func TestWorkBaselineCatalogScans(t *testing.T) {
 				}
 			})
 		}
+	})
+}
+
+func countTablePutsSince(t *testing.T, l *recordingLog, startIdx int, match func(key, value []byte) bool) uint64 {
+	t.Helper()
+	var puts uint64
+	for i := startIdx; i < len(l.entries); i++ {
+		ent, err := logentry.DecodeEntry(logentry.LSN(i+1), l.entries[i])
+		if err != nil {
+			t.Fatalf("DecodeEntry(%d): %v", i+1, err)
+		}
+		for _, m := range ent.Mutations {
+			if p, ok := m.(logentry.TablePut); ok && match(p.Key, p.Value) {
+				puts++
+			}
+		}
+	}
+	return puts
+}
+
+func TestWorkCatalogCommitFillsSinglePutPerKey(t *testing.T) {
+	sizes := workmeter.Sizes{Small: 10, Large: 100}
+
+	t.Run("pause_resume_background", func(t *testing.T) {
+		ctrlKey := keyspace.ControlStateKey()
+		cap := internalcap.MintLoopbackControl()
+		workmeter.Check(t, "control_state puts", sizes, workmeter.Proportional{Factor: 10}, func(n int) uint64 {
+			e := newEnv(t, true)
+			p := e.start(t, &fixedClock{t0})
+			start := len(e.log.entries)
+			for i := range n {
+				sql := "PAUSE BACKGROUND"
+				if i%2 == 1 {
+					sql = "RESUME BACKGROUND"
+				}
+				if _, err := p.Control(t.Context(), sql, nil, cap); err != nil {
+					t.Fatalf("%s (%d/%d): %v", sql, i, n, err)
+				}
+			}
+			got := countTablePutsSince(t, e.log, start, func(key, _ []byte) bool {
+				return bytes.Equal(key, ctrlKey)
+			})
+			if got != uint64(n) {
+				t.Fatalf("control_state TablePuts for %d transitions = %d, want %d", n, got, n)
+			}
+			return got
+		})
+	})
+
+	t.Run("create_schedule", func(t *testing.T) {
+		workmeter.Check(t, "schedule descriptor puts", sizes, workmeter.Proportional{Factor: 10}, func(n int) uint64 {
+			e := newEnv(t, true)
+			p := e.start(t, &fixedClock{t0})
+			start := len(e.log.entries)
+			for i := range n {
+				sql := fmt.Sprintf("CREATE SCHEDULE sc_%d SET cron = '0 9 * * *'", i)
+				if _, _, err := p.ExecuteCatalogTx(t.Context(), []Step{step(sql)}, nil, nil); err != nil {
+					t.Fatalf("%s (%d/%d): %v", sql, i, n, err)
+				}
+			}
+			got := countTablePutsSince(t, e.log, start, func(key, value []byte) bool {
+				id, err := catalog.DecodeDescriptorKey(key)
+				if err != nil {
+					return false
+				}
+				d, err := catalog.DecodeDescriptor(id, value)
+				if err != nil {
+					t.Fatalf("DecodeDescriptor(%d): %v", id, err)
+				}
+				_, ok := d.(*catalog.Schedule)
+				return ok
+			})
+			if got != uint64(n) {
+				t.Fatalf("schedule descriptor TablePuts for %d CREATE SCHEDULE = %d, want %d", n, got, n)
+			}
+			return got
+		})
+	})
+
+	t.Run("create_consumer_start_at_timestamp", func(t *testing.T) {
+		workmeter.Check(t, "consumer descriptor puts", sizes, workmeter.Proportional{Factor: 10}, func(n int) uint64 {
+			e := newEnv(t, true)
+			p := e.start(t, &fixedClock{t0})
+			if _, _, err := p.ExecuteCatalogTx(t.Context(), []Step{step("CREATE STREAM cs (type Nullable(STRING), payload Nullable(BYTES))")}, nil, nil); err != nil {
+				t.Fatalf("CREATE STREAM: %v", err)
+			}
+			start := len(e.log.entries)
+			for i := range n {
+				sql := fmt.Sprintf("CREATE CONSUMER c_%d ON cs START AT TIMESTAMP '2000-01-01T00:00:00Z'", i)
+				if _, _, err := p.ExecuteCatalogTx(t.Context(), []Step{step(sql)}, nil, nil); err != nil {
+					t.Fatalf("%s (%d/%d): %v", sql, i, n, err)
+				}
+			}
+			got := countTablePutsSince(t, e.log, start, func(key, value []byte) bool {
+				id, err := catalog.DecodeDescriptorKey(key)
+				if err != nil {
+					return false
+				}
+				d, err := catalog.DecodeDescriptor(id, value)
+				if err != nil {
+					t.Fatalf("DecodeDescriptor(%d): %v", id, err)
+				}
+				_, ok := d.(*catalog.Consumer)
+				return ok
+			})
+			if got != uint64(n) {
+				t.Fatalf("consumer descriptor TablePuts for %d CREATE CONSUMER = %d, want %d", n, got, n)
+			}
+			return got
+		})
 	})
 }

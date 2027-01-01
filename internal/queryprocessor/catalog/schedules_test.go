@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -21,7 +22,7 @@ func newSchedule(id ObjectID) *Schedule {
 			MaxInflight: opt.Some[uint64](1), AckWait: 300_000_000, MaxDeliver: 5, MaxDefer: ConsumerMaxDeferDefault,
 			RetryDelayMin: 5_000_000, RetryDelayMax: 300_000_000,
 		},
-		Anchor: StampAt(ids.EpochMicrosOf(time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC))),
+		Anchor: CommitTimeAt(ids.EpochMicrosOf(time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC))),
 	}
 }
 
@@ -43,10 +44,10 @@ func someSchedules() []*Schedule {
 			MaxInflight: opt.Some[uint64](ConsumerMaxInflightMax), AckWait: ConsumerAckWaitMaxMicros, MaxDeliver: ConsumerMaxDeliverMax, MaxDefer: ConsumerMaxDeferMax,
 			RetryDelayMin: ConsumerRetryDelayMaxMicros, RetryDelayMax: ConsumerRetryDelayMaxMicros,
 		},
-		Anchor: StampAt(math.MaxInt64),
+		Anchor: CommitTimeAt(math.MaxInt64),
 	}
 	atCommit := newSchedule(10)
-	atCommit.Anchor = StampAtCommit()
+	atCommit.Anchor = PendingCommitTime()
 	return []*Schedule{newSchedule(7), lowest, highest, atCommit}
 }
 
@@ -114,44 +115,61 @@ func TestTheCatalogRefusesAScheduleThatABuildCannotUse(t *testing.T) {
 	}
 }
 
-// AtCommit sets an anchor at the commit to the commit time, and keeps
-// another anchor. The definition with the commit time has the size of the
-// definition with the anchor at the commit, so a transaction can write it in
-// the place of the other at its commit.
+// EncodeDescriptorCommitFill produces a fixed-size ValueTemplate for a
+// pending schedule anchor, and reports no fill for a known anchor.
+// Materializing the template replaces the pending placeholder with the commit
+// time while keeping the encoded size unchanged.
 func TestAScheduleTakesTheCommitTimeInPlaceOfAtCommit(t *testing.T) {
 	commit := time.Date(2026, 12, 15, 9, 30, 0, 123_000, time.UTC)
 	anchor := newSchedule(4).Anchor
 	for _, c := range []struct {
 		name       string
-		anchor     CommitStamp
-		wantAnchor CommitStamp
-		stamps     bool
+		anchor     CommitTime
+		wantAnchor CommitTime
+		fills      bool
 	}{
 		{"a known anchor", anchor, anchor, false},
-		{"the anchor at the commit", StampAtCommit(), StampAt(ids.EpochMicrosOf(commit)), true},
+		{"a pending anchor", PendingCommitTime(), CommitTimeAt(ids.EpochMicrosOf(commit)), true},
 	} {
 		s := newSchedule(4)
 		s.Anchor = c.anchor
-		if got := s.StampsAtCommit(); got != c.stamps {
-			t.Errorf("%s: StampsAtCommit() = %v, want %v", c.name, got, c.stamps)
+		if got := s.FillsCommitTime(); got != c.fills {
+			t.Errorf("%s: FillsCommitTime() = %v, want %v", c.name, got, c.fills)
 		}
 		placeholder, err := EncodeDescriptor(s)
 		if err != nil {
 			t.Fatal(err)
 		}
-		got := s.AtCommit(commit)
-		if got.Anchor != c.wantAnchor {
-			t.Errorf("%s: AtCommit gives the anchor %+v, want %+v", c.name, got.Anchor, c.wantAnchor)
+		tmpl, fills, err := EncodeDescriptorCommitFill(s)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if s.Anchor != c.anchor {
-			t.Errorf("%s: AtCommit changed its schedule to %+v", c.name, s)
+		if fills != c.fills {
+			t.Fatalf("%s: EncodeDescriptorCommitFill fills = %v, want %v", c.name, fills, c.fills)
 		}
-		value, err := EncodeDescriptor(got)
+		if !fills {
+			continue
+		}
+		if tmpl.PlaceholderLen() != tmpl.MaxEncodedLen() {
+			t.Fatalf("%s: PlaceholderLen=%d != MaxEncodedLen=%d", c.name, tmpl.PlaceholderLen(), tmpl.MaxEncodedLen())
+		}
+		value, err := tmpl.Materialize(ids.EpochMicrosOf(commit), commitrequest.CommitPos{})
 		if err != nil {
 			t.Fatal(err)
 		}
 		if len(value) != len(placeholder) {
 			t.Errorf("%s: the definition at the commit has %d bytes, and with the anchor at the commit %d", c.name, len(value), len(placeholder))
+		}
+		if s.Anchor != c.anchor {
+			t.Errorf("%s: EncodeDescriptorCommitFill changed its schedule to %+v", c.name, s)
+		}
+		dec, err := DecodeDescriptor(s.ID, value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := dec.(*Schedule)
+		if got.Anchor != c.wantAnchor {
+			t.Errorf("%s: materialized anchor = %+v, want %+v", c.name, got.Anchor, c.wantAnchor)
 		}
 	}
 }
@@ -164,7 +182,7 @@ func TestTheCommittedAnchorOfAScheduleIsAKnownTime(t *testing.T) {
 	if got, err := s.CommittedAnchor(); err != nil || got != want {
 		t.Errorf("CommittedAnchor() = %d, %v, want %d", got, err, want)
 	}
-	s.Anchor = StampAtCommit()
+	s.Anchor = PendingCommitTime()
 	if got, err := s.CommittedAnchor(); err == nil {
 		t.Errorf("CommittedAnchor() of the anchor at the commit = %d, want an error", got)
 	}

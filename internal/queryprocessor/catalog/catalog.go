@@ -28,10 +28,9 @@
 // Consumer and a Queue embed TenantDeliveryLimits, so a Schedule has no
 // limit for one tenant. A setting that a definition does not have holds no
 // value; its message holds the zero value, and a message that holds a value
-// of a setting that it marks as missing does not decode. A CommitStamp at
-// the commit is only in a definition that a transaction writes: the commit
-// writes the definition with its commit time, and no committed definition
-// has one.
+// of a setting that it marks as missing does not decode. A pending CommitTime
+// is only in a definition that a transaction writes: the commit writes the
+// definition with its commit time, and no committed definition has one.
 //
 // # What a statement resolves
 //

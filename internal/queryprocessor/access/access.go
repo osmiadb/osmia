@@ -1,6 +1,6 @@
 // Package access scans tables, primary keys, unique constraints, single-column
-// bitmap indexes, cross-link predicates, and Stream/Queue/Consumer events and
-// DLQs.
+// bitmap indexes, cross-link predicates, chunked key-set scans (ScanChunk),
+// and Stream/Queue/Consumer events and DLQs.
 //
 // Pure stateless row, key, event-TLV, origin-default, bitmap-spec, and counter
 // codecs live in queryprocessor/access/codec. Read-source interfaces and sealed

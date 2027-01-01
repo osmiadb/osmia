@@ -10,7 +10,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
-	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -19,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -29,6 +29,9 @@ const (
 	TTLChunkDefaultReadBytes int64 = 4 << 20
 	// TTLChunkDefaultWriteBytes targets at most 64 MiB written per TTL chunk.
 	TTLChunkDefaultWriteBytes int64 = 64 << 20
+	// ttlDefaultSubBatchCap bounds the candidate keys buffered per LookupRange
+	// call on the full-primary-key-range scan path.
+	ttlDefaultSubBatchCap int = 1024
 	// ttlPhase1ReadRecordReserve reserves read-record headroom for phase 2
 	// checks and writes so phase 1 stops before hitting account.ReadRecordMax.
 	ttlPhase1ReadRecordReserve int64 = account.ReadRecordMax / 4
@@ -309,13 +312,13 @@ func ExecuteTTLChunk(
 		}
 		return TTLChunkResult{}, err
 	}
-	evalCandidate := func(old codec.KVRow, pkBytes []byte, size int) (stop bool, err error) {
+	evalCandidate := func(old codec.KVRow, pkBytes []byte, size int) (access.ScanChunkVisitResult, error) {
 		if hasAF && bytes.Compare(pkBytes, afterPK) <= 0 {
-			return false, nil
+			return access.ScanChunkAccept{WriteBytes: 0, HeldBytes: 0}, nil
 		}
 		if phase1BudgetReached(int64(size)) {
 			reachedEnd = false
-			return true, nil
+			return access.ScanChunkStopBefore{}, nil
 		}
 		failedPK = opt.Some(bytes.Clone(pkBytes))
 
@@ -330,7 +333,7 @@ func ExecuteTTLChunk(
 			if sr, ok := TTLSkipReasonOf(eerr); ok {
 				cand.skipReason = opt.Some(sr)
 			} else {
-				return false, eerr
+				return nil, eerr
 			}
 		} else if !v.IsNull() {
 			d := time.UnixMicro(v.AsTimestamp().Micros()).UTC()
@@ -350,7 +353,7 @@ func ExecuteTTLChunk(
 			rowEstWrite = int64(size) * writeFactor
 			if visitedRows > 0 && estWriteBytes+rowEstWrite > opts.MaxWriteBytes {
 				reachedEnd = false
-				return true, nil
+				return access.ScanChunkStopBefore{}, nil
 			}
 		}
 		if !cand.skipReason.IsSome() && !cand.rowExpired {
@@ -359,15 +362,15 @@ func ExecuteTTLChunk(
 			lastPKBytes = bytes.Clone(pkBytes)
 			failedPK = opt.None[[]byte]()
 			nextFuture = mergeMinTimeOpt(nextFuture, cand.nextFuture)
-			return false, nil
+			return access.ScanChunkAccept{WriteBytes: 0, HeldBytes: 0}, nil
 		}
 		rowMem := account.RowMemorySize(size, oldVals)
 		if visitedRows > 0 && (int64(rowMem) > acct.Available() || heldBytes+int64(rowMem) > account.MemoryMax/2) {
 			reachedEnd = false
-			return true, nil
+			return access.ScanChunkStopBefore{}, nil
 		}
 		if err := acct.Hold(rowMem); err != nil {
-			return false, err
+			return nil, err
 		}
 		visitedRows++
 		readBytes += int64(size)
@@ -377,34 +380,7 @@ func ExecuteTTLChunk(
 		cand.old = old.WithoutRaw()
 		estWriteBytes += rowEstWrite
 		cands = append(cands, cand)
-		return false, nil
-	}
-
-	visitKey := func(rowKey []byte) (stop bool, res TTLChunkResult, err error) {
-		val, exists, gerr := tx.Get(nil, rowKey)
-		if gerr != nil {
-			res, err = scanErrResult(gerr)
-			return true, res, err
-		}
-		if !exists {
-			failedPK = opt.None[[]byte]()
-			return false, TTLChunkResult{}, nil
-		}
-		old, derr := access.DecodeKVRow(src, acct, t, rowKey, val, need)
-		if derr != nil {
-			return true, TTLChunkResult{}, derr
-		}
-		row := old.Row()
-		_, pkBytes, kerr := codec.RowKeyTenantAndPK(t.Def, &row)
-		if kerr != nil {
-			return true, TTLChunkResult{}, kerr
-		}
-		stop, eerr := evalCandidate(old, pkBytes, int(rowvalue.CountedSize(rowKey, val)))
-		if eerr != nil {
-			res, err = scanErrResult(eerr)
-			return true, res, err
-		}
-		return stop, TTLChunkResult{}, nil
+		return access.ScanChunkAccept{WriteBytes: rowEstWrite, HeldBytes: int64(rowMem)}, nil
 	}
 
 	switch {
@@ -418,8 +394,20 @@ func ExecuteTTLChunk(
 			if kerr != nil {
 				return false, kerr
 			}
-			stop, eerr := evalCandidate(old, pkBytes, size)
-			return !stop && eerr == nil, eerr
+			vr, eerr := evalCandidate(old, pkBytes, size)
+			if eerr != nil {
+				return false, eerr
+			}
+			switch vr.(type) {
+			case access.ScanChunkAccept:
+				return true, nil
+			case access.ScanChunkStopBefore:
+				return false, nil
+			case nil:
+				return false, dberr.Internal(errors.New("TTL chunk: evalCandidate returned nil result"))
+			default:
+				return false, dberr.Internal(errors.New("TTL chunk: evalCandidate returned unsupported result"))
+			}
 		})
 		if err != nil {
 			return scanErrResult(err)
@@ -456,71 +444,41 @@ func ExecuteTTLChunk(
 		if serr != nil {
 			return TTLChunkResult{}, serr
 		}
-		startKey, endKey := span.Start, span.End
+		ks, kserr := scanplan.KeySetOf(span, span)
+		if kserr != nil {
+			return TTLChunkResult{}, dberr.Internal(kserr)
+		}
 		if hasAF {
 			lastKey, lerr := codec.TableRowKeyFromPK(t.Def.ID, kt, afterPK)
 			if lerr != nil {
 				return TTLChunkResult{}, lerr
 			}
-			startKey = codec.KeyAfter(lastKey)
+			ks = ks.ResumeAfter(codec.KeyAfter(lastKey))
 		}
-		if bytes.Compare(startKey, endKey) < 0 {
-			type keyRef struct {
-				key  []byte
-				size int
-			}
-			curStart := startKey
-			for {
-				var batch []keyRef
-				batchBytes := int64(0)
-				batchFull := false
-				scanErr := tx.LookupRange(curStart, endKey, func(key, value []byte) error {
-					rowSize := int(rowvalue.CountedSize(key, value))
-					if len(batch) > 0 && (batchBytes+int64(rowSize) > opts.MaxReadBytes || len(batch) >= 1024) {
-						batchFull = true
-						return errDMLChunkDone
-					}
-					batch = append(batch, keyRef{key: bytes.Clone(key), size: rowSize})
-					batchBytes += int64(rowSize)
-					return nil
-				})
-				if scanErr != nil && !errors.Is(scanErr, errDMLChunkDone) {
-					return TTLChunkResult{}, scanErr
-				}
-				if len(batch) == 0 {
-					if batchFull {
-						reachedEnd = false
-					}
-					break
-				}
-				stopScan := false
-				for _, ref := range batch {
-					if phase1BudgetReached(int64(ref.size)) {
-						reachedEnd = false
-						stopScan = true
-						break
-					}
-					if _, _, pkPrefix, perr := tablekey.DecodeTableRowPrefix(ref.key, t.Def.TenantTypeID()); perr == nil {
-						failedPK = opt.Some(bytes.Clone(pkPrefix))
-					}
-					if err := acct.Pass(ref.size); err != nil {
-						return scanErrResult(err)
-					}
-					stop, errRes, verr := visitKey(ref.key)
-					if verr != nil {
-						return errRes, verr
-					}
-					if stop {
-						stopScan = true
-						break
-					}
-				}
-				if stopScan || !batchFull {
-					break
-				}
-				curStart = codec.KeyAfter(batch[len(batch)-1].key)
-			}
+		scanRes, scErr := access.ScanChunk(access.ScanChunkConfig{
+			Source:             src,
+			LookupRange:        tx.LookupRange,
+			Get:                tx.Get,
+			Account:            acct,
+			Table:              t,
+			KeySet:             ks,
+			Need:               need,
+			MaxRows:            opts.MaxScanRows,
+			SubBatchCap:        opt.Some(ttlDefaultSubBatchCap),
+			MaxReadBytes:       opts.MaxReadBytes,
+			MaxWriteBytes:      opts.MaxWriteBytes,
+			MaxHeldBytes:       opt.Some[int64](account.MemoryMax / 2),
+			MinStatementMemory: opt.Some[int64](account.MemoryMax / 2),
+			ReadRecordReserve:  opt.Some(ttlPhase1ReadRecordReserve),
+			CountScanBytes:     false,
+		}, evalCandidate)
+		visitedRows = scanRes.VisitedRows
+		failedPK = scanRes.FailedPK
+		if scErr != nil {
+			return scanErrResult(scErr)
 		}
+		reachedEnd = scanRes.ReachedEnd
+		lastPKBytes, _ = scanRes.LastPK.Get()
 	}
 
 	// Phase 2: apply each candidate inside its own Savepoint so build-time

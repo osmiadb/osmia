@@ -9,7 +9,6 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
-	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
@@ -45,8 +44,6 @@ type DMLChunkResult struct {
 	LastPK        opt.Val[[]byte]
 	ReachedEnd    bool
 }
-
-var errDMLChunkDone = errors.New("DML chunk limit reached")
 
 // ExecuteDMLChunk executes at most one primary-key-ordered chunk of p
 // (*plan.Update, *plan.Delete, or *plan.Insert for INSERT ... SELECT) strictly
@@ -160,147 +157,43 @@ func (d *tableDML) scanChunkRows(
 	if err != nil {
 		return opt.None[[]byte](), false, err
 	}
-	return d.scanKeySetRows(src, lookupRange, t, ks, need, where, env, opts, writeFactor, onMatch)
-}
-
-func (d *tableDML) scanKeySetRows(
-	src source.ScanSource,
-	lookupRange func(lower, upper []byte, fn func(key, value []byte) error) error,
-	t codec.Table,
-	ks scanplan.KeySet,
-	need codec.Need,
-	where opt.Val[bind.EvalExpr],
-	env *bind.Env,
-	opts DMLChunkOptions,
-	writeFactor int64,
-	onMatch func(old codec.KVRow, size int) (estWrite int64, heldBytes int64, err error),
-) (lastPK opt.Val[[]byte], reachedEnd bool, err error) {
-	if ks.IsEmpty() {
-		return opt.None[[]byte](), true, nil
-	}
-	reachedEnd = true
-	var (
-		scannedRows         int
-		readBytes           int64
-		writeBytes          int64
-		heldBytes           int64
-		lastPKBytes         []byte
-		whereExpr, hasWhere = where.Get()
-	)
-	limitHit := func() bool {
-		return writeBytes >= opts.MaxWriteBytes || heldBytes >= account.MemoryMax/2
-	}
-	budgetExhausted := func() bool {
-		return scannedRows >= opts.MaxRows || (scannedRows > 0 && limitHit())
-	}
-	type candidateRow struct {
-		key      []byte
-		size     int64
-		physSize int64
-	}
-	eachErr := ks.Each(false, func(sp keyspace.Span) error {
-		if err := d.acct.Pass(0); err != nil {
-			return err
+	whereExpr, hasWhere := where.Get()
+	res, err := access.ScanChunk(access.ScanChunkConfig{
+		Source:             src,
+		LookupRange:        lookupRange,
+		Get:                d.tx.Get,
+		Account:            d.acct,
+		Table:              t,
+		KeySet:             ks,
+		Need:               need,
+		MaxRows:            opt.Some(opts.MaxRows),
+		SubBatchCap:        opt.None[int](),
+		MaxReadBytes:       opts.MaxReadBytes,
+		MaxWriteBytes:      opts.MaxWriteBytes,
+		MaxHeldBytes:       opt.Some[int64](account.MemoryMax / 2),
+		MinStatementMemory: opt.None[int64](),
+		ReadRecordReserve:  opt.None[int64](),
+		CountScanBytes:     true,
+	}, func(old codec.KVRow, _ []byte, size int) (access.ScanChunkVisitResult, error) {
+		if hasWhere {
+			wv, werr := whereExpr.Eval(old.Values(), env)
+			if werr != nil {
+				return nil, werr
+			}
+			if wv.IsNull() || !wv.AsBool() {
+				return access.ScanChunkAccept{WriteBytes: 0, HeldBytes: 0}, nil
+			}
 		}
-		if budgetExhausted() {
-			reachedEnd = false
-			return errDMLChunkDone
+		est, held, merr := onMatch(old, size)
+		if merr != nil {
+			return nil, merr
 		}
-		curStart := sp.Start
-		for {
-			var batch []candidateRow
-			batchLimit := opts.MaxRows - scannedRows
-			batchFull := false
-			scanErr := lookupRange(curStart, sp.End, func(key, value []byte) error {
-				rowSize := rowvalue.CountedSize(key, value)
-				if len(batch) >= batchLimit || ((scannedRows+len(batch)) > 0 && readBytes+rowSize > opts.MaxReadBytes) {
-					batchFull = true
-					return errDMLChunkDone
-				}
-				batch = append(batch, candidateRow{
-					key:      bytes.Clone(key),
-					size:     rowSize,
-					physSize: int64(len(key) + len(value)),
-				})
-				readBytes += rowSize
-				return nil
-			})
-			if scanErr != nil && !errors.Is(scanErr, errDMLChunkDone) {
-				return scanErr
-			}
-			if len(batch) == 0 {
-				if batchFull {
-					reachedEnd = false
-					return errDMLChunkDone
-				}
-				return nil
-			}
-			for _, cand := range batch {
-				if scannedRows > 0 && limitHit() {
-					reachedEnd = false
-					return errDMLChunkDone
-				}
-				if err := d.acct.Pass(int(cand.physSize)); err != nil {
-					return err
-				}
-				// Record a point read on each visited row so concurrent writes inside
-				// the scanned chunk boundary abort and retry rather than silently
-				// missing a row that flips into the WHERE predicate.
-				curVal, exists, gerr := d.tx.Get(nil, cand.key)
-				if gerr != nil {
-					return gerr
-				}
-				if !exists {
-					continue
-				}
-				d.acct.AddScanBytes(uint64(rowvalue.CountedSize(cand.key, curVal)))
-				old, derr := access.DecodeKVRow(src, d.acct, t, cand.key, curVal, need)
-				if derr != nil {
-					return derr
-				}
-				row := old.Row()
-				_, pkBytes, kerr := codec.RowKeyTenantAndPK(t.Def, &row)
-				if kerr != nil {
-					return kerr
-				}
-				scannedRows++
-				lastPKBytes = bytes.Clone(pkBytes)
-				if hasWhere {
-					wv, werr := whereExpr.Eval(old.Values(), env)
-					if werr != nil {
-						return werr
-					}
-					if wv.IsNull() || !wv.AsBool() {
-						continue
-					}
-				}
-				est, held, merr := onMatch(old, int(cand.size))
-				if merr != nil {
-					return merr
-				}
-				writeBytes += est * writeFactor
-				heldBytes += held
-			}
-			if !batchFull {
-				return nil
-			}
-			if budgetExhausted() {
-				reachedEnd = false
-				return errDMLChunkDone
-			}
-			curStart = codec.KeyAfter(batch[len(batch)-1].key)
-		}
+		return access.ScanChunkAccept{WriteBytes: est * writeFactor, HeldBytes: held}, nil
 	})
-	if eachErr != nil && !errors.Is(eachErr, errDMLChunkDone) {
-		return opt.None[[]byte](), false, eachErr
+	if err != nil {
+		return opt.None[[]byte](), false, err
 	}
-	if !reachedEnd && lastPKBytes == nil {
-		return opt.None[[]byte](), false, dberr.Internal(errors.New("DML chunk stopped before reaching end without advancing cursor"))
-	}
-	if lastPKBytes != nil {
-		lastPK = opt.Some(lastPKBytes)
-	}
-	return lastPK, reachedEnd, nil
+	return res.LastPK, res.ReachedEnd, nil
 }
 
 func (d *tableDML) updateChunk(src source.ScanSource, lookupRange func(lower, upper []byte, fn func(key, value []byte) error) error, p *plan.Update, env *bind.Env, opts DMLChunkOptions) (DMLChunkResult, error) {

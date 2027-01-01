@@ -54,7 +54,7 @@ func TestAnEmptyPrimaryKeyConditionOfALinkTargetIsFalseOnAnUnsetLinkWhenItIsFals
 	sources := codec.Prepare(catalog.TableRef{Def: sourcesDef, Name: "public.sources"})
 	tx := newBitmapMemTxn()
 	acct := statement(t)
-	if err := rowwrite.Apply(tx, acct, &targets, "VALUES", rowwrite.Change{New: encoded(t, targets, []types.Value{types.Int64Value(1), types.Int64Value(10)})}); err != nil {
+	if err := rowwrite.Apply(tx, acct, &targets, "VALUES", rowwrite.Change{New: checkedRow(t, targets, []types.Value{types.Int64Value(1), types.Int64Value(10)})}); err != nil {
 		t.Fatal(err)
 	}
 	// The source 1 names the target 1, and 2 no target.
@@ -62,7 +62,7 @@ func TestAnEmptyPrimaryKeyConditionOfALinkTargetIsFalseOnAnUnsetLinkWhenItIsFals
 		{types.Int64Value(1), types.Int64Value(1)},
 		{types.Int64Value(2), types.Null()},
 	} {
-		if err := rowwrite.Apply(tx, acct, &sources, "VALUES", rowwrite.Change{New: encoded(t, sources, r)}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &sources, "VALUES", rowwrite.Change{New: checkedRow(t, sources, r)}); err != nil {
 			t.Fatal(err)
 		}
 	}

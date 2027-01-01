@@ -81,6 +81,20 @@ func qpMustRow(t *testing.T, tbl codec.Table, vals ...types.Value) codec.Row {
 	return r
 }
 
+func qpCheckedRow(t *testing.T, tbl codec.Table, vals ...types.Value) opt.Val[rowwrite.CheckedRow] {
+	t.Helper()
+	r, err := rowwrite.NewCheckedRow(tbl, vals, nil, func([]types.Value) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	return opt.Some(r)
+}
+
+func qpCheckedOf(t *testing.T, tbl codec.Table, r codec.Row) opt.Val[rowwrite.CheckedRow] {
+	t.Helper()
+	return qpCheckedRow(t, tbl, r.Values...)
+}
+
 func qpOrigin(t *testing.T, c catalog.Column, v types.Value) []byte {
 	t.Helper()
 	b, err := codec.OriginDefaultIdent(catalog.KindTable, "public.items", qpIdent("public", "items"), c, v)
@@ -220,7 +234,7 @@ func TestBuildAgainTwoWritersSharedUniqueConflict(t *testing.T) {
 		}
 		stmt, _ := tx.BeginStatement(0)
 		tx.UseTable(oldDef.ID, "public", "users", qpIdent("public", "users"))
-		if err := rowwrite.Apply(tx, stmt, &oldTbl, "INSERT", rowwrite.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(tx, stmt, &oldTbl, "INSERT", rowwrite.Change{New: qpCheckedOf(t, oldTbl, row)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -339,7 +353,7 @@ func TestBuildAgainTwoWritersSharedEnforcedLinkConflict(t *testing.T) {
 			}
 			s2, _ := tx2.BeginStatement(0)
 			tx2.UseTable(childOld.ID, "public", "children", qpIdent("public", "children"))
-			if err := rowwrite.Apply(tx2, s2, &cOldTbl, "INSERT", rowwrite.Change{New: &childRow}); err != nil {
+			if err := rowwrite.Apply(tx2, s2, &cOldTbl, "INSERT", rowwrite.Change{New: qpCheckedOf(t, cOldTbl, childRow)}); err != nil {
 				t.Fatal(err)
 			}
 
@@ -498,7 +512,7 @@ func TestBuildAgainBackfillWritesNonConflictAndMergeAndSharedRowIDAlloc(t *testi
 	stmtW, _ := writerTx.BeginStatement(0)
 	writerTx.UseTable(oldDef.ID, "public", "items", qpIdent("public", "items"))
 	upd := qpMustRow(t, oldTbl, types.Int64Value(1), types.StringValue("user-new"))
-	if err := rowwrite.Apply(writerTx, stmtW, &oldTbl, "UPDATE", rowwrite.Change{Old: opt.Some(qpMustKVRow(t, oldTbl, raw1)), New: &upd}); err != nil {
+	if err := rowwrite.Apply(writerTx, stmtW, &oldTbl, "UPDATE", rowwrite.Change{Old: opt.Some(qpMustKVRow(t, oldTbl, raw1)), New: qpCheckedOf(t, oldTbl, upd)}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -562,7 +576,7 @@ func TestBuildAgainBackfillWritesNonConflictAndMergeAndSharedRowIDAlloc(t *testi
 	stmtA, _ := txAlloc.BeginStatement(0)
 	txAlloc.UseTable(oldDef.ID, "public", "items", qpIdent("public", "items"))
 	upd2 := qpMustRow(t, oldTbl, types.Int64Value(2), types.StringValue("r2-new"))
-	if err := rowwrite.Apply(txAlloc, stmtA, &oldTbl, "UPDATE", rowwrite.Change{Old: opt.Some(qpMustKVRow(t, oldTbl, raw2)), New: &upd2}); err != nil {
+	if err := rowwrite.Apply(txAlloc, stmtA, &oldTbl, "UPDATE", rowwrite.Change{Old: opt.Some(qpMustKVRow(t, oldTbl, raw2)), New: qpCheckedOf(t, oldTbl, upd2)}); err != nil {
 		t.Fatal(err)
 	}
 	req2, _, err := txAlloc.Request()
@@ -667,7 +681,7 @@ func TestDoubleBuildAgainPreservesRebuildReadsAndRejectsDuplicateUnique(t *testi
 			defer closeTx()
 			stmt, _ := tx.BeginStatement(0)
 			tx.UseTable(oldDef.ID, "public", "users", qpIdent("public", "users"))
-			if err := rowwrite.Apply(tx, stmt, &oldTbl, "INSERT", rowwrite.Change{New: &r1}); err != nil {
+			if err := rowwrite.Apply(tx, stmt, &oldTbl, "INSERT", rowwrite.Change{New: qpCheckedOf(t, oldTbl, r1)}); err != nil {
 				t.Fatal(err)
 			}
 			req0, _, err := tx.Request()
@@ -917,7 +931,7 @@ func TestRepeatedBuildAgainReleasesReplacedRebuildReads(t *testing.T) {
 	for i := range rows {
 		email := fmt.Sprintf("%0*d", emailLen, i)
 		r := qpMustRow(t, tbl, types.Int64Value(int64(i)), types.StringValue(email))
-		if err := rowwrite.Apply(tx, stmt, &tbl, "INSERT", rowwrite.Change{New: &r}); err != nil {
+		if err := rowwrite.Apply(tx, stmt, &tbl, "INSERT", rowwrite.Change{New: qpCheckedOf(t, tbl, r)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1049,7 +1063,7 @@ func TestBuildAgainMultiTableAndTruncateVisibility(t *testing.T) {
 			t.Fatal(err)
 		}
 		cNew := qpMustRow(t, cTbl, types.Int64Value(20), types.Int64Value(1))
-		if err := rowwrite.Apply(tx, s1, &cTbl, "INSERT", rowwrite.Change{New: &cNew}); err != nil {
+		if err := rowwrite.Apply(tx, s1, &cTbl, "INSERT", rowwrite.Change{New: qpCheckedOf(t, cTbl, cNew)}); err != nil {
 			t.Fatal(err)
 		}
 		req, _, err := tx.Request()
@@ -1071,7 +1085,7 @@ func TestBuildAgainMultiTableAndTruncateVisibility(t *testing.T) {
 			t.Fatal(err)
 		}
 		cNew := qpMustRow(t, cTbl, types.Int64Value(20), types.Int64Value(1))
-		if err := rowwrite.Apply(tx, s1, &cTbl, "INSERT", rowwrite.Change{New: &cNew}); err != nil {
+		if err := rowwrite.Apply(tx, s1, &cTbl, "INSERT", rowwrite.Change{New: qpCheckedOf(t, cTbl, cNew)}); err != nil {
 			t.Fatal(err)
 		}
 		req, _, err := tx.Request()
@@ -1091,10 +1105,10 @@ func TestBuildAgainMultiTableAndTruncateVisibility(t *testing.T) {
 		tx.UseTable(cDef.ID, "public", "children", qpIdent("public", "children"))
 		pNew := qpMustRow(t, pTbl, types.Int64Value(2))
 		cNew := qpMustRow(t, cTbl, types.Int64Value(20), types.Int64Value(2))
-		if err := rowwrite.Apply(tx, s1, &pTbl, "INSERT", rowwrite.Change{New: &pNew}); err != nil {
+		if err := rowwrite.Apply(tx, s1, &pTbl, "INSERT", rowwrite.Change{New: qpCheckedOf(t, pTbl, pNew)}); err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(tx, s1, &cTbl, "INSERT", rowwrite.Change{New: &cNew}); err != nil {
+		if err := rowwrite.Apply(tx, s1, &cTbl, "INSERT", rowwrite.Change{New: qpCheckedOf(t, cTbl, cNew)}); err != nil {
 			t.Fatal(err)
 		}
 		req, _, err := tx.Request()
@@ -1205,7 +1219,7 @@ func TestBuildAgainMultiTableAndTruncateVisibility(t *testing.T) {
 			t.Fatal(err)
 		}
 		ins := qpMustRow(t, oldTbl, types.Int64Value(1), types.StringValue("dup@example.com"))
-		if err := rowwrite.Apply(tx, stmt, &oldTbl, "INSERT", rowwrite.Change{New: &ins}); err != nil {
+		if err := rowwrite.Apply(tx, stmt, &oldTbl, "INSERT", rowwrite.Change{New: qpCheckedOf(t, oldTbl, ins)}); err != nil {
 			t.Fatal(err)
 		}
 		req, _, err := tx.Request()
@@ -1270,7 +1284,7 @@ func TestBuildAgainCheckRowWithNominalType(t *testing.T) {
 			val = -3
 		}
 		row := qpMustRow(t, tbl, types.Int64Value(int64(i+1)), types.Int64Value(val))
-		if err := rowwrite.Apply(tx, stmt, &tbl, "INSERT", rowwrite.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(tx, stmt, &tbl, "INSERT", rowwrite.Change{New: qpCheckedOf(t, tbl, row)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1729,7 +1743,7 @@ func TestBuildAgainConflictReportsEarliestStep(t *testing.T) {
 				stmt, _ := tx.BeginStatement(i)
 				tx.UseTable(def.ID, "public", "users", qpIdent("public", "users"))
 				row := qpMustRow(t, tbl, types.Int64Value(in.id), types.StringValue(in.email))
-				if err := rowwrite.Apply(tx, stmt, &tbl, "INSERT", rowwrite.Change{New: &row}); err != nil {
+				if err := rowwrite.Apply(tx, stmt, &tbl, "INSERT", rowwrite.Change{New: qpCheckedOf(t, tbl, row)}); err != nil {
 					t.Fatal(err)
 				}
 			}

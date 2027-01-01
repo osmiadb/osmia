@@ -128,7 +128,7 @@ func TestAScanByAnEntryKeyPassesEachRowOfItsRangesOnce(t *testing.T) {
 				row[1] = types.Null()
 			}
 			rows = append(rows, row)
-			if err := rowwrite.Apply(m, statement(t), &tbl, "the row", rowwrite.Change{New: encoded(t, tbl, row)}); err != nil {
+			if err := rowwrite.Apply(m, statement(t), &tbl, "the row", rowwrite.Change{New: checkedRow(t, tbl, row)}); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -182,7 +182,7 @@ func TestAScanOfABrokenKeyFails(t *testing.T) {
 	tbl := docs(t, 9, false)
 	m := &memTxn{keys: map[string][]byte{}}
 	row := []types.Value{types.Int64Value(1), types.StringValue("a"), types.Int64Value(0), types.ArrayValue(nil)}
-	if err := rowwrite.Apply(m, statement(t), &tbl, "the row", rowwrite.Change{New: encoded(t, tbl, row)}); err != nil {
+	if err := rowwrite.Apply(m, statement(t), &tbl, "the row", rowwrite.Change{New: checkedRow(t, tbl, row)}); err != nil {
 		t.Fatal(err)
 	}
 	pass := func(codec.Row, int) (bool, error) { return true, nil }

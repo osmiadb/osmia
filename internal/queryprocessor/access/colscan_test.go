@@ -232,13 +232,13 @@ func (w *world) insert(n int) {
 	})
 }
 
-func (w *world) encode(values []types.Value) *codec.Row {
+func (w *world) encode(values []types.Value) opt.Val[rowwrite.CheckedRow] {
 	w.t.Helper()
-	row, err := codec.Encode(w.tbl, values)
+	row, err := rowwrite.NewCheckedRow(w.tbl, values, nil, func([]types.Value) error { return nil })
 	if err != nil {
-		w.t.Fatal(err)
+		w.t.Fatalf("NewCheckedRow(%v): %v", values, err)
 	}
-	return &row
+	return opt.Some(row)
 }
 
 func (w *world) apply(tx *txn.Tx, acct *account.Statement, c rowwrite.Change) {

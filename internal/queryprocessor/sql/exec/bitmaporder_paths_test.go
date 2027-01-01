@@ -113,7 +113,7 @@ func pathsTable(t *testing.T, n int64, changed []int64) (*catalog.Table, *pageTe
 		}
 		return r
 	}
-	encode := func(r pathRow) *codec.Row {
+	encode := func(r pathRow) opt.Val[rowwrite.CheckedRow] {
 		d, err := decimal.Parse(fmt.Sprintf("%d.%02d", r.cents/100, abs(r.cents%100)))
 		if r.cents < 0 && r.cents > -100 {
 			d, err = decimal.Parse(fmt.Sprintf("-0.%02d", -r.cents))
@@ -129,7 +129,7 @@ func pathsTable(t *testing.T, n int64, changed []int64) (*catalog.Table, *pageTe
 		if err != nil {
 			t.Fatal(err)
 		}
-		return &row
+		return checkedRow(t, at, row.Values)
 	}
 	rows := make([]pathRow, n)
 	for id := range n {
@@ -819,16 +819,16 @@ func linkedTables(t *testing.T, n int64, changed []int64) (*catalog.Table, *page
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(kv, acct, &at, "VALUES", rowwrite.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(kv, acct, &at, "VALUES", rowwrite.Change{New: checkedRow(t, at, row.Values)}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	encode := func(r linkedRow) *codec.Row {
+	encode := func(r linkedRow) opt.Val[rowwrite.CheckedRow] {
 		row, err := codec.Encode(it, []types.Value{types.Int64Value(r.id), types.Int64Value(r.p), types.Int64Value(r.d), types.Int64Value(r.r), types.Int64Value(r.id%500 + 1), types.StringValue(strings.Repeat("y", int(r.id*13%180)))})
 		if err != nil {
 			t.Fatal(err)
 		}
-		return &row
+		return checkedRow(t, it, row.Values)
 	}
 	rows := make([]linkedRow, n)
 	for id := range n {

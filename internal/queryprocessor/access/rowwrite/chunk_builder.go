@@ -151,12 +151,12 @@ func WriteBackfillIndexRow(tx TableWriter, get func([]byte) ([]byte, bool, error
 // WriteBackfillColumnRow writes one column-backfill row rewrite through
 // changeWriter so out-of-line row_cell entries stay paired with table_row.
 // It returns the counted write bytes charged toward BackfillTargetWriteBytes.
-func WriteBackfillColumnRow(tx TableWriter, ct *codec.Table, old codec.KVRow, next *codec.Row) (int, error) {
+func WriteBackfillColumnRow(tx TableWriter, ct *codec.Table, old codec.KVRow, next CheckedRow) (int, error) {
 	cw, err := newChangeWriter(tx, nil, ct, nil)
 	if err != nil {
 		return 0, err
 	}
-	ops, err := cw.cells(Change{Old: opt.Some(old), New: next}, tableWriterLookup{w: tx}, nil, nil)
+	ops, err := cw.cells(Change{Old: opt.Some(old), New: opt.Some(next)}, tableWriterLookup{w: tx}, nil, nil)
 	if err != nil {
 		return 0, err
 	}

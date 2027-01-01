@@ -380,7 +380,7 @@ func newWrites(t *testing.T, tbl codec.Table, r *rand.Rand, ids ...int64) *run {
 	w := &run{tbl: tbl, base: map[string][]byte{}, lead: &accessTestLeader{counters: map[string]uint64{}}}
 	w.begin(t)
 	for _, id := range ids {
-		w.apply(t, Change{New: encoded(t, tbl, itemRow(r, id))})
+		w.apply(t, Change{New: checked(t, tbl, itemRow(r, id))})
 	}
 	req, failure, err := w.tx.Request()
 	if err != nil || failure != nil {
@@ -426,8 +426,8 @@ func (w *run) apply(t *testing.T, c Change) {
 	if old, ok := c.Old.Get(); ok {
 		delete(w.ids, old.Values()[0].AsInt64())
 	}
-	if c.New != nil {
-		w.ids[c.New.Values[0].AsInt64()] = true
+	if next, ok := c.New.Get(); ok {
+		w.ids[next.Values()[0].AsInt64()] = true
 	}
 }
 
@@ -488,7 +488,7 @@ func (w *run) random(t *testing.T, r *rand.Rand, n int, once bool) {
 		next++
 		switch op {
 		case 0:
-			w.apply(t, Change{New: encoded(t, w.tbl, itemRow(r, next))})
+			w.apply(t, Change{New: checked(t, w.tbl, itemRow(r, next))})
 			touched[next] = true
 		case 1, 2:
 			id := ids[r.IntN(len(ids))]
@@ -502,7 +502,7 @@ func (w *run) random(t *testing.T, r *rand.Rand, n int, once bool) {
 			if r.IntN(2) == 0 {
 				values[3] = types.StringValue(fmt.Sprintf("u%d", next))
 			}
-			w.apply(t, Change{Old: opt.Some(old), New: encoded(t, w.tbl, values)})
+			w.apply(t, Change{Old: opt.Some(old), New: checked(t, w.tbl, values)})
 			touched[id], touched[to] = true, true
 		case 3:
 			id := ids[r.IntN(len(ids))]
@@ -691,7 +691,7 @@ func TestBuildAgainWritesNoEntryOfWhatTheDefinitionDropped(t *testing.T) {
 	} {
 		w := newWrites(t, c.tbl, r, 1, 2, 3, 4)
 		w.random(t, r, 8, true)
-		w.apply(t, Change{New: encoded(t, c.tbl, itemRow(r, 50))})
+		w.apply(t, Change{New: checked(t, c.tbl, itemRow(r, 50))})
 		w.apply(t, Change{Old: opt.Some(w.current(t, slices.Min(slices.Collect(maps.Keys(w.ids)))))})
 		req, again, err := w.commit(t, c.def)
 		if err != nil {
@@ -746,11 +746,11 @@ func TestBuildAgainFillsAnAddedColumnByWhetherTheRowWasInserted(t *testing.T) {
 	old1 := w.current(t, 1)
 	moved := slices.Clone(old1.Values())
 	moved[0] = types.Int64Value(11)
-	w.apply(t, Change{Old: opt.Some(old1), New: encoded(t, tbl, moved)})
+	w.apply(t, Change{Old: opt.Some(old1), New: checked(t, tbl, moved)})
 	updated := w.current(t, 2)
-	w.apply(t, Change{Old: opt.Some(updated), New: encoded(t, tbl, updated.Values())})
+	w.apply(t, Change{Old: opt.Some(updated), New: checked(t, tbl, updated.Values())})
 	inserted := itemRow(r, 3)
-	w.apply(t, Change{New: encoded(t, tbl, inserted)})
+	w.apply(t, Change{New: checked(t, tbl, inserted)})
 
 	def := tbl.Def.Clone()
 	def.Columns = def.Columns[:4]
@@ -835,8 +835,8 @@ func TestANewLinkConflictsWithTheRemovalOfAKey(t *testing.T) {
 
 	w = newWrites(t, tbl, r, 1, 2)
 	old := w.current(t, 1)
-	w.apply(t, Change{Old: opt.Some(old), New: encoded(t, tbl, old.Values())})
-	w.apply(t, Change{New: encoded(t, tbl, itemRow(r, 9))})
+	w.apply(t, Change{Old: opt.Some(old), New: checked(t, tbl, old.Values())})
+	w.apply(t, Change{New: checked(t, tbl, itemRow(r, 9))})
 	if _, _, err := w.commit(t, linked(tbl.Def, true)); err != nil {
 		t.Errorf("BuildAgain after an INSERT and an UPDATE of the key: %v", err)
 	}
@@ -852,10 +852,10 @@ func TestANewLinkToAUniqueConstraintConflictsWithAChangeOfItsTuple(t *testing.T)
 	r := rand.New(rand.NewPCG(5, 0x756e71))
 	tbl := items(t)
 	uid := tbl.Def.Uniques[0].ID
-	with := func(old codec.KVRow, col int, v types.Value) *codec.Row {
+	with := func(old codec.KVRow, col int, v types.Value) opt.Val[CheckedRow] {
 		values := slices.Clone(old.Values())
 		values[col] = v
-		return encoded(t, tbl, values)
+		return checked(t, tbl, values)
 	}
 	for _, c := range []struct {
 		name     string
@@ -1021,7 +1021,7 @@ func TestBuildAgainOfAPrimaryKeySwapInOneStatement(t *testing.T) {
 				old := w.current(t, int64(i+1))
 				values := slices.Clone(old.Values())
 				values[0] = types.Int64Value(to)
-				changes = append(changes, Change{Old: opt.Some(old), New: encoded(t, tbl, values), N: i})
+				changes = append(changes, Change{Old: opt.Some(old), New: checked(t, tbl, values), N: i})
 			}
 			w.statement(t, changes...)
 			w.wantSameState(t, renamed(tbl.Def))
@@ -1067,7 +1067,7 @@ func TestBuildAgainOfAMoveToAnotherTenantAndBack(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			w := &run{tbl: tblA, base: map[string][]byte{}, lead: &accessTestLeader{counters: map[string]uint64{}}}
 			w.begin(t)
-			w.statement(t, Change{New: row(tblA, "a")})
+			w.statement(t, Change{New: opt.Some(CheckedRow{row: *row(tblA, "a")})})
 			req, failure, err := w.tx.Request()
 			if err != nil || failure != nil {
 				t.Fatalf("Request: %v, %v", failure, err)
@@ -1093,10 +1093,10 @@ func TestBuildAgainOfAMoveToAnotherTenantAndBack(t *testing.T) {
 			}
 			a, b := row(tblA, "a"), row(tblB, "b")
 			w.tbl = tblB
-			w.statement(t, Change{Old: opt.Some(current(tblA, a.Key())), New: b})
+			w.statement(t, Change{Old: opt.Some(current(tblA, a.Key())), New: opt.Some(CheckedRow{row: *b})})
 			if c.back {
 				w.tbl = tblA
-				w.statement(t, Change{Old: opt.Some(current(tblB, b.Key())), New: row(tblA, "a")})
+				w.statement(t, Change{Old: opt.Some(current(tblB, b.Key())), New: opt.Some(CheckedRow{row: *row(tblA, "a")})})
 			}
 			w.wantSameState(t, renamed)
 		})

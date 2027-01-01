@@ -174,7 +174,7 @@ func TestKeySetTupleAndScalarIntersection(t *testing.T) {
 		{types.Int64Value(2), types.Int64Value(3), types.Int64Value(30)},
 		{types.Int64Value(2), types.Int64Value(4), types.Int64Value(40)},
 	} {
-		if err := rowwrite.Apply(tx, acct, &tbl, "VALUES", rowwrite.Change{New: encoded(t, tbl, r)}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &tbl, "VALUES", rowwrite.Change{New: checkedRow(t, tbl, r)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -384,7 +384,7 @@ func TestOrderedPagesGapsEndpointsVarLenTiesAndToken(t *testing.T) {
 		{8, types.Null()},
 	}
 	for _, row := range seed {
-		if err := rowwrite.Apply(tx, acct, &tbl, "VALUES", rowwrite.Change{New: encoded(t, tbl, []types.Value{types.Int64Value(row.id), row.k})}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &tbl, "VALUES", rowwrite.Change{New: checkedRow(t, tbl, []types.Value{types.Int64Value(row.id), row.k})}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -680,7 +680,7 @@ func TestTakeKeysUniquePredWithinAndCompositeOr(t *testing.T) {
 	withinTbl := codec.Prepare(catalog.TableRef{Def: withinDef, Name: "public.within_tbl"})
 	txW := newBitmapMemTxn()
 	for _, v := range []int64{0, 4, 5, 10, 11, 20, 25, 30, 100} {
-		if err := rowwrite.Apply(txW, acct, &withinTbl, "VALUES", rowwrite.Change{New: encoded(t, withinTbl, []types.Value{types.Int64Value(v)})}); err != nil {
+		if err := rowwrite.Apply(txW, acct, &withinTbl, "VALUES", rowwrite.Change{New: checkedRow(t, withinTbl, []types.Value{types.Int64Value(v)})}); err != nil {
 			t.Fatal(err)
 		}
 	}

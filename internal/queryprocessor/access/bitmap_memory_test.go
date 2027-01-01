@@ -375,15 +375,15 @@ func TestBitmapOperatorsHeapAmplificationAndZeroLeak(t *testing.T) {
 	const nRows = 3000
 	var changes []rowwrite.Change
 	for i := range nRows {
-		r, err := codec.Encode(at, []types.Value{
+		r, err := rowwrite.NewCheckedRow(at, []types.Value{
 			types.Int64Value(int64(i + 1)),
 			types.Int64Value(int64(i % 2)),
 			types.Int64Value(int64(nRows - i)),
-		})
+		}, nil, allowAllCheck)
 		if err != nil {
 			t.Fatal(err)
 		}
-		changes = append(changes, rowwrite.Change{New: &r, N: i})
+		changes = append(changes, rowwrite.Change{New: opt.Some(r), N: i})
 	}
 	if err := rowwrite.Apply(m, newBitmapAcct(t), &at, "seed", changes...); err != nil {
 		t.Fatal(err)

@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -128,6 +129,17 @@ func wantReason(t *testing.T, what string, err error, want reasons.Error) {
 
 func statement(t *testing.T) *account.Statement {
 	return account.NewRequest(context.Background(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+}
+
+func allowAllCheck([]types.Value) error { return nil }
+
+func checkedRow(t *testing.T, tbl codec.Table, values []types.Value) opt.Val[rowwrite.CheckedRow] {
+	t.Helper()
+	row, err := rowwrite.NewCheckedRow(tbl, values, nil, allowAllCheck)
+	if err != nil {
+		t.Fatalf("NewCheckedRow(%v): %v", values, err)
+	}
+	return opt.Some(row)
 }
 
 func encoded(t *testing.T, tbl codec.Table, values []types.Value) *codec.Row {

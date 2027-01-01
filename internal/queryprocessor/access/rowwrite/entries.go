@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -126,15 +127,18 @@ type entryChange struct {
 // sets, in the order of sets. It passes each entry through acct, and counts
 // the entries of both rows in held.
 func entryChanges(t codec.Table, sets []entrySet, c Change, acct, held *account.Statement) ([]entryChange, error) {
-	var oldRow *codec.Row
+	var oldRow opt.Val[codec.Row]
 	if oldKV, ok := c.Old.Get(); ok {
-		r := oldKV.Row()
-		oldRow = &r
+		oldRow = opt.Some(oldKV.Row())
 	}
-	return entryChangesRows(t, sets, oldRow, c.New, acct, held)
+	var newRow opt.Val[codec.Row]
+	if next, ok := c.New.Get(); ok {
+		newRow = opt.Some(next.row)
+	}
+	return entryChangesRows(t, sets, oldRow, newRow, acct, held)
 }
 
-func entryChangesRows(t codec.Table, sets []entrySet, oldRow, newRow *codec.Row, acct, held *account.Statement) ([]entryChange, error) {
+func entryChangesRows(t codec.Table, sets []entrySet, oldRow, newRow opt.Val[codec.Row], acct, held *account.Statement) ([]entryChange, error) {
 	old, err := changedRow(t, oldRow)
 	if err != nil {
 		return nil, err
@@ -159,25 +163,27 @@ func entryChangesRows(t codec.Table, sets []entrySet, oldRow, newRow *codec.Row,
 }
 
 // changedRow returns the row r of t, a row of a change, as its entries hold
-// it, or nil when r is nil.
-func changedRow(t codec.Table, r *codec.Row) (*codec.EntryRow, error) {
-	if r == nil {
-		return nil, nil
+// it, or None when r is None.
+func changedRow(t codec.Table, r opt.Val[codec.Row]) (opt.Val[codec.EntryRow], error) {
+	row, ok := r.Get()
+	if !ok {
+		return opt.None[codec.EntryRow](), nil
 	}
-	er, err := codec.EntryRowOf(t, r.Values)
+	er, err := codec.EntryRowOf(t, row.Values)
 	if err != nil {
-		return nil, err
+		return opt.None[codec.EntryRow](), err
 	}
-	return &er, nil
+	return opt.Some(er), nil
 }
 
 // entriesOf returns the entries of s for the row r, as entries does, or
-// none when r is nil.
-func (s entrySet) entriesOf(r *codec.EntryRow, acct, held *account.Statement) ([]writtenEntry, error) {
-	if r == nil {
+// none when r is None.
+func (s entrySet) entriesOf(r opt.Val[codec.EntryRow], acct, held *account.Statement) ([]writtenEntry, error) {
+	er, ok := r.Get()
+	if !ok {
 		return nil, nil
 	}
-	return s.entries(*r, acct, held)
+	return s.entries(er, acct, held)
 }
 
 // without returns the entries of a that b does not have. Both are in the
@@ -200,7 +206,7 @@ func without(a, b []writtenEntry) []writtenEntry {
 // removeEntries removes the entries of the unique constraints of the table
 // of cw that the change c takes from its row.
 func (cw *changeWriter) removeEntries(c Change) error {
-	if len(cw.sets) == 0 || !c.Old.IsSome() || c.New != nil && cw.keepOnUpdate {
+	if len(cw.sets) == 0 || !c.Old.IsSome() || c.New.IsSome() && cw.keepOnUpdate {
 		return nil
 	}
 	held := cw.scope()

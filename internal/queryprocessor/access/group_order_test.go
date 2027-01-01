@@ -62,7 +62,7 @@ func TestCrossLinkPageSkipOrderValue(t *testing.T) {
 		{types.Int64Value(5), types.Int64Value(30)},
 		{types.Int64Value(6), types.Null()},
 	} {
-		if err := rowwrite.Apply(tx, acct, &targets, "VALUES", rowwrite.Change{New: encoded(t, targets, r)}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &targets, "VALUES", rowwrite.Change{New: checkedRow(t, targets, r)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -79,7 +79,7 @@ func TestCrossLinkPageSkipOrderValue(t *testing.T) {
 		{types.Int64Value(8), types.Int64Value(6)},
 		{types.Int64Value(9), types.Null()},
 	} {
-		if err := rowwrite.Apply(tx, acct, &origins, "VALUES", rowwrite.Change{New: encoded(t, origins, r)}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &origins, "VALUES", rowwrite.Change{New: checkedRow(t, origins, r)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -287,16 +287,16 @@ func TestCrossLinkPageLookaheadMidTieGroup(t *testing.T) {
 		tx = newBitmapMemTxn()
 		acct := statement(t)
 
-		if err := rowwrite.Apply(tx, acct, &targets, "VALUES", rowwrite.Change{New: encoded(t, targets, []types.Value{types.Int64Value(1), types.Int64Value(10)})}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &targets, "VALUES", rowwrite.Change{New: checkedRow(t, targets, []types.Value{types.Int64Value(1), types.Int64Value(10)})}); err != nil {
 			t.Fatal(err)
 		}
 		// 9 matching filters (flag=1) vs 2-3 local matching origins so prepareAdaptiveLinks keeps lazyProbes lazy.
 		for id := int64(1); id <= 9; id++ {
-			if err := rowwrite.Apply(tx, acct, &filters, "VALUES", rowwrite.Change{New: encoded(t, filters, []types.Value{types.Int64Value(id), types.Int64Value(1)})}); err != nil {
+			if err := rowwrite.Apply(tx, acct, &filters, "VALUES", rowwrite.Change{New: checkedRow(t, filters, []types.Value{types.Int64Value(id), types.Int64Value(1)})}); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if err := rowwrite.Apply(tx, acct, &filters, "VALUES", rowwrite.Change{New: encoded(t, filters, []types.Value{types.Int64Value(10), types.Int64Value(0)})}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &filters, "VALUES", rowwrite.Change{New: checkedRow(t, filters, []types.Value{types.Int64Value(10), types.Int64Value(0)})}); err != nil {
 			t.Fatal(err)
 		}
 
@@ -308,7 +308,7 @@ func TestCrossLinkPageLookaheadMidTieGroup(t *testing.T) {
 			originRows = append(originRows, []types.Value{types.Int64Value(3), types.Int64Value(1), types.Int64Value(2), types.Int64Value(1)})
 		}
 		for _, r := range originRows {
-			if err := rowwrite.Apply(tx, acct, &origins, "VALUES", rowwrite.Change{New: encoded(t, origins, r)}); err != nil {
+			if err := rowwrite.Apply(tx, acct, &origins, "VALUES", rowwrite.Change{New: checkedRow(t, origins, r)}); err != nil {
 				t.Fatal(err)
 			}
 		}

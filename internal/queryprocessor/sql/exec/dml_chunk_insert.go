@@ -155,7 +155,7 @@ func (d *tableDML) insertSelectChunk(
 		if ierr != nil {
 			return 0, 0, ierr
 		}
-		held := account.RowMemorySize(next.Size(), next.Values)
+		held := account.RowMemorySize(next.Size(), next.Values())
 		if herr := d.acct.Hold(held); herr != nil {
 			return 0, 0, herr
 		}
@@ -164,7 +164,7 @@ func (d *tableDML) insertSelectChunk(
 				return 0, 0, uerr
 			}
 		} else {
-			if aerr := checks.Apply(d.tx, d.acct, &dst, of, rowwrite.Change{New: &next, N: rowIdx}); aerr != nil {
+			if aerr := checks.Apply(d.tx, d.acct, &dst, of, rowwrite.Change{New: opt.Some(next), N: rowIdx}); aerr != nil {
 				return 0, 0, aerr
 			}
 			pending.merge(rowRaises)

@@ -2,6 +2,7 @@ package rowwrite
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // A change of a row gives all the writes of the row: the delete of its old
@@ -145,12 +147,12 @@ func (cw *changeWriter) prepare(changes []Change, oldLook codec.Lookup, held hel
 	return prep, nil
 }
 
-// encode returns the encoded value of each bitmap index of the row r.
-func (cw *changeWriter) encode(r *codec.Row) ([]codec.BitmapEncodedValue, error) {
+// encode returns the encoded value of each bitmap index of the row values vals.
+func (cw *changeWriter) encode(vals []types.Value) ([]codec.BitmapEncodedValue, error) {
 	out := make([]codec.BitmapEncodedValue, len(cw.specs))
 	for j, spec := range cw.specs {
 		var err error
-		if out[j], err = spec.Encode(r.Values); err != nil {
+		if out[j], err = spec.Encode(vals); err != nil {
 			return nil, err
 		}
 	}
@@ -162,11 +164,12 @@ func (cw *changeWriter) encode(r *codec.Row) ([]codec.BitmapEncodedValue, error)
 // row does not have, and in a table with row IDs the row ID map, the bits,
 // and the reverse entries of the old row that c changes.
 func (cw *changeWriter) remove(c Change, pc preparedChange) error {
-	if removed, _, _ := writes(c); removed != nil {
-		if err := cw.w.DeleteRow(removed.Key(), &rows{t: cw.t, from: removed.Key()}); err != nil {
+	if removed, _, _ := writes(c); removed.IsSome() {
+		rem, _ := removed.Get()
+		if err := cw.w.DeleteRow(rem.Key(), &rows{t: cw.t, from: rem.Key()}); err != nil {
 			return err
 		}
-		if err := cw.pass(len(removed.Key())); err != nil {
+		if err := cw.pass(len(rem.Key())); err != nil {
 			return err
 		}
 	}
@@ -192,7 +195,7 @@ func (cw *changeWriter) removeRowIDSecondary(c Change, pc preparedChange) error 
 	oldID := old.RowID()
 	chunkID := tablekey.BitmapChunkID(oldID)
 	offset := tablekey.BitmapChunkOffset(oldID)
-	if c.New == nil || !pc.sameTen {
+	if !c.New.IsSome() || !pc.sameTen {
 		mapKey, err := tablekey.RowIdMapKey(tableID, pc.oldKt, oldID)
 		if err != nil {
 			return err
@@ -214,7 +217,7 @@ func (cw *changeWriter) removeRowIDSecondary(c Change, pc preparedChange) error 
 			if err := cw.pass(len(revKey)); err != nil {
 				return err
 			}
-			if c.New != nil && cw.keepOnUpdate {
+			if c.New.IsSome() && cw.keepOnUpdate {
 				continue
 			}
 			if err := cw.editBits(spec, pc.oldKt, pc.oldEnc[j].FwdVals, uint64(chunkID), offset, false); err != nil {
@@ -336,7 +339,10 @@ func (cw *changeWriter) setBits(c Change, pc preparedChange, j int) ([][]byte, b
 // checked. It appends to written the entries of the sets with a check, for
 // verifyEntries, when written is not nil.
 func (cw *changeWriter) add(c Change, pc preparedChange, ec []entryChange, written [][]writtenEntry) error {
-	_, put, _ := writes(c)
+	put, ok := c.New.Get()
+	if !ok {
+		return dberr.Internal(errors.New("add change has no new row"))
+	}
 	value := put.Value()
 	if cw.ids {
 		value = codec.PrependRowID(put.Value(), put.RowID())
@@ -454,7 +460,7 @@ func apply(tx TableWriter, acct *account.Statement, t *codec.Table, of dberr.Con
 	}
 	written := make([][]writtenEntry, len(sets))
 	for i, c := range changes {
-		if c.New == nil {
+		if !c.New.IsSome() {
 			continue
 		}
 		if err := cw.put(tx, c, prep[i], codec.RowName(c.N, of), written); err != nil {
@@ -477,9 +483,15 @@ func (cw *changeWriter) put(tx TableWriter, c Change, pc preparedChange, which d
 		return err
 	}
 	if cw.ids {
-		if err := takeRowID(tx, cw.t, c, pc, c.New); err != nil {
+		next, ok := c.New.Get()
+		if !ok {
+			return dberr.Internal(errors.New("put change has no new row"))
+		}
+		next, err = takeRowID(tx, cw.t, c, pc, next)
+		if err != nil {
 			return err
 		}
+		c.New = opt.Some(next)
 	}
 	return cw.add(c, pc, ec, written)
 }
@@ -490,10 +502,15 @@ func (cw *changeWriter) put(tx TableWriter, c Change, pc preparedChange, which d
 // snapshot conflicts with this one. which says which row it is, for the
 // error.
 func (cw *changeWriter) free(tx TableWriter, c Change, which dberr.Msg) error {
-	if _, _, free := writes(c); !free {
+	_, put, free := writes(c)
+	if !free {
 		return nil
 	}
-	key := c.New.Key()
+	newRow, ok := put.Get()
+	if !ok {
+		return dberr.Internal(errors.New("free check has no new row"))
+	}
+	key := newRow.Key()
 	value, found, err := tx.Get(codec.KeyOf(*cw.t, catalog.PKKey()), key)
 	if !found || err != nil {
 		return err
@@ -522,6 +539,10 @@ func (cw *changeWriter) free(tx TableWriter, c Change, which dberr.Msg) error {
 func ApplyRow(tx TableWriter, acct *account.Statement, t *codec.Table, of dberr.ConstMsg, ch Change) error {
 	if ch.moves() {
 		return fmt.Errorf("apply a change of a row of the table %d one row at a time: the change moves the row", t.Def.ID)
+	}
+	next, ok := ch.New.Get()
+	if !ok {
+		return dberr.Internal(errors.New("apply row change has no new row"))
 	}
 	sets, err := uniqueEntrySets(t.Def)
 	if err != nil {
@@ -567,9 +588,11 @@ func ApplyRow(tx TableWriter, acct *account.Statement, t *codec.Table, of dberr.
 		return err
 	}
 	if cw.ids {
-		if err := takeRowID(tx, t, ch, pc, ch.New); err != nil {
+		next, err = takeRowID(tx, t, ch, pc, next)
+		if err != nil {
 			return err
 		}
+		ch.New = opt.Some(next)
 	}
 	return cw.add(ch, pc, ec, nil)
 }
@@ -578,43 +601,129 @@ func ApplyRow(tx TableWriter, acct *account.Statement, t *codec.Table, of dberr.
 // t, which has row IDs, its row ID: the row ID of the old row for an
 // UPDATE in one tenant, and a new one from tx for an INSERT or a move to
 // another tenant.
-func takeRowID(tx TableWriter, t *codec.Table, c Change, pc preparedChange, put *codec.Row) error {
+func takeRowID(tx TableWriter, t *codec.Table, c Change, pc preparedChange, put CheckedRow) (CheckedRow, error) {
 	if old, hasOld := c.Old.Get(); hasOld && old.RowID() != 0 && pc.sameTen {
-		*put = put.WithRowID(old.RowID())
-		return nil
+		return put.withRowID(old.RowID()), nil
 	}
 	rowID, err := tx.TakeRowID(t.Def.ID, pc.newKt)
 	if err != nil {
-		return err
+		return CheckedRow{}, err
 	}
-	*put = put.WithRowID(ids.RowID(rowID))
-	return nil
+	return put.withRowID(ids.RowID(rowID)), nil
+}
+
+// CheckFunc validates the stored-form column values produced by
+// codec.EncodeOmit or codec.EncodeFrom before a CheckedRow can be constructed.
+type CheckFunc func(storedValues []types.Value) error
+
+// CheckedRow is a validated table row ready for Change.New or
+// WriteBackfillColumnRow. Its field is unexported so callers outside rowwrite
+// can construct one only through NewCheckedRow, NewCheckedRowFrom, or
+// NewBackfillCheckedRowFrom.
+type CheckedRow struct {
+	row codec.Row
+}
+
+// NewCheckedRow encodes values via codec.EncodeOmit (omitting StageDeleteOnly
+// columns and any non-key column IDs in omit) and then runs check against the
+// encoded stored-form values. It fails with INTERNAL when check is nil.
+func NewCheckedRow(t codec.Table, values []types.Value, omit []catalog.ColumnID, check CheckFunc) (CheckedRow, error) {
+	if check == nil {
+		return CheckedRow{}, dberr.Internal(errors.New("construct checked row without check callback"))
+	}
+	next, err := codec.EncodeOmit(t, values, omit)
+	if err != nil {
+		return CheckedRow{}, err
+	}
+	if err := check(next.Values); err != nil {
+		return CheckedRow{}, err
+	}
+	return CheckedRow{row: next}, nil
+}
+
+// NewCheckedRowFrom encodes an update from old via codec.EncodeFrom and then
+// runs check against the encoded stored-form values. It fails with INTERNAL
+// when check is nil.
+func NewCheckedRowFrom(t codec.Table, old codec.KVRow, values []types.Value, written []bool, omit []catalog.ColumnID, look codec.Lookup, check CheckFunc) (CheckedRow, error) {
+	if check == nil {
+		return CheckedRow{}, dberr.Internal(errors.New("construct checked row without check callback"))
+	}
+	next, err := codec.EncodeFrom(t, old, values, written, omit, look)
+	if err != nil {
+		return CheckedRow{}, err
+	}
+	if err := check(next.Values); err != nil {
+		return CheckedRow{}, err
+	}
+	return CheckedRow{row: next}, nil
+}
+
+// NewBackfillCheckedRowFrom encodes an online column-backfill update on an
+// already-committed row via codec.EncodeFrom without running SQL CHECK
+// constraints.
+func NewBackfillCheckedRowFrom(t codec.Table, old codec.KVRow, values []types.Value, written []bool, omit []catalog.ColumnID, look codec.Lookup) (CheckedRow, error) {
+	next, err := codec.EncodeFrom(t, old, values, written, omit, look)
+	if err != nil {
+		return CheckedRow{}, err
+	}
+	return CheckedRow{row: next}, nil
+}
+
+// Values returns the row's stored-form column values. The caller must not
+// modify the returned slice.
+func (r CheckedRow) Values() []types.Value { return r.row.Values }
+
+// Key returns the encoded primary key bytes of the row. The caller must not
+// modify the returned slice.
+func (r CheckedRow) Key() []byte { return r.row.Key() }
+
+// Value returns the encoded row payload bytes without the row ID prefix. The
+// caller must not modify the returned slice.
+func (r CheckedRow) Value() []byte { return r.row.Value() }
+
+// Size returns the counted size of the encoded row in bytes.
+func (r CheckedRow) Size() int { return r.row.Size() }
+
+// RowID returns the internal row ID assigned to the row, or 0 when absent.
+func (r CheckedRow) RowID() ids.RowID { return r.row.RowID() }
+
+// Row returns a value copy of the underlying codec.Row for read-only
+// inspection (such as samePublicStoredRow, Conflict, and returnedRows).
+func (r CheckedRow) Row() codec.Row { return r.row }
+
+// withRowID returns a copy of r carrying rowID.
+func (r CheckedRow) withRowID(rowID ids.RowID) CheckedRow {
+	r.row = r.row.WithRowID(rowID)
+	return r
 }
 
 // Change is the change of one row by a statement. Old is the KV-decoded row
 // before the statement (from codec.Stored.Row), or None for a row that the
-// statement inserts. New is the row after the statement, from codec.Encode or
-// codec.EncodeFrom, or nil for a row that the statement removes. N is the
-// index of the row in the rows of the statement, counted from 0, which an
-// error gives.
+// statement inserts. New is the validated row after the statement, or None for
+// a row that the statement removes. N is the index of the row in the rows of
+// the statement, counted from 0, which an error gives.
 type Change struct {
 	Old opt.Val[codec.KVRow]
-	New *codec.Row
+	New opt.Val[CheckedRow]
 	N   int
 }
 
 func (c Change) moves() bool {
 	old, hasOld := c.Old.Get()
-	return hasOld && (c.New == nil || string(old.Key()) != string(c.New.Key()))
+	if !hasOld {
+		return false
+	}
+	next, hasNew := c.New.Get()
+	return !hasNew || string(old.Key()) != string(next.Key())
 }
 
-func writes(c Change) (removed, put *codec.Row, free bool) {
+func writes(c Change) (removed opt.Val[codec.Row], put opt.Val[CheckedRow], free bool) {
 	old, hasOld := c.Old.Get()
 	if c.moves() {
-		r := old.Row()
-		removed = &r
+		removed = opt.Some(old.Row())
 	}
-	return removed, c.New, c.New != nil && (!hasOld || c.moves())
+	hasNew := c.New.IsSome()
+	return removed, c.New, hasNew && (!hasOld || c.moves())
 }
 
 // Apply writes the changes of a statement to the table t, with the entries of

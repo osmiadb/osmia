@@ -103,7 +103,7 @@ func seedTableRows(t *testing.T, tx *pageTestTxn, name string, def *catalog.Tabl
 		if err != nil {
 			t.Fatalf("codec.Encode(%s): %v", name, err)
 		}
-		if err := rowwrite.Apply(tx, acct, &ct, "VALUES", rowwrite.Change{New: &data}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &ct, "VALUES", rowwrite.Change{New: checkedRow(t, ct, data.Values)}); err != nil {
 			t.Fatalf("Apply(%s): %v", name, err)
 		}
 	}

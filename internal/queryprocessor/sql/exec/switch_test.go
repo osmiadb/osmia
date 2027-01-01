@@ -46,7 +46,7 @@ func switchTxn(t *testing.T) (*pageTestTxn, *catalog.Table) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(tx, acct, &atbl, "VALUES", rowwrite.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &atbl, "VALUES", rowwrite.Change{New: checkedRow(t, atbl, row.Values)}); err != nil {
 			t.Fatal(err)
 		}
 	}

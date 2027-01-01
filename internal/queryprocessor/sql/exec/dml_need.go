@@ -70,16 +70,18 @@ func upsertOldNeed(p *plan.Insert, used []int, t codec.Table, env *bind.Env) cod
 	return nb.Build()
 }
 
-func encodeRowOmitFrom(t codec.Table, old codec.KVRow, row []types.Value, written []bool, generated []bind.ColumnExpr, omit []catalog.ColumnID, env *bind.Env, look codec.Lookup) (codec.Row, error) {
+func encodeCheckedRowOmitFrom(t codec.Table, bt bind.Table, old codec.KVRow, row []types.Value, written []bool, generated []bind.ColumnExpr, omit []catalog.ColumnID, env *bind.Env, look codec.Lookup) (rowwrite.CheckedRow, error) {
 	for _, g := range generated {
 		v, err := g.Value.Eval(row, env)
 		if err != nil {
-			return codec.Row{}, err
+			return rowwrite.CheckedRow{}, err
 		}
 		row[g.Pos] = v
 		written[g.Pos] = true
 	}
-	return codec.EncodeFrom(t, old, row, written, omit, look)
+	return rowwrite.NewCheckedRowFrom(t, old, row, written, omit, look, func(stored []types.Value) error {
+		return checkRow(bt, stored, env)
+	})
 }
 
 // samePublicStoredRow reports whether every StagePublic column of cols holds

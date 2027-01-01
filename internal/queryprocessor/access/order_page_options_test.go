@@ -206,7 +206,7 @@ func TestOrderPageOptionsNullOrderAndResidualWantGuard(t *testing.T) {
 		{types.Int64Value(3), types.Int64Value(30)},
 		{types.Int64Value(4), types.Null()},
 	} {
-		if err := rowwrite.Apply(tx, acct, &targets, "VALUES", rowwrite.Change{New: encoded(t, targets, r)}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &targets, "VALUES", rowwrite.Change{New: checkedRow(t, targets, r)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -218,7 +218,7 @@ func TestOrderPageOptionsNullOrderAndResidualWantGuard(t *testing.T) {
 		{types.Int64Value(4), types.Int64Value(4), types.Null(), types.Int64Value(1)},
 		{types.Int64Value(5), types.Null(), types.Null(), types.Int64Value(1)},
 	} {
-		if err := rowwrite.Apply(tx, acct, &origins, "VALUES", rowwrite.Change{New: encoded(t, origins, r)}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &origins, "VALUES", rowwrite.Change{New: checkedRow(t, origins, r)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -445,11 +445,11 @@ func TestCrossLinkTieHeapBoundsPeakMemory(t *testing.T) {
 			origins := codec.Prepare(catalog.TableRef{Def: originsDef, Name: "public.origins"})
 			tx := newBitmapMemTxn()
 			setup := statement(t)
-			if err := rowwrite.Apply(tx, setup, &targets, "VALUES", rowwrite.Change{New: encoded(t, targets, []types.Value{types.Int64Value(1), types.Int64Value(10)})}); err != nil {
+			if err := rowwrite.Apply(tx, setup, &targets, "VALUES", rowwrite.Change{New: checkedRow(t, targets, []types.Value{types.Int64Value(1), types.Int64Value(10)})}); err != nil {
 				t.Fatal(err)
 			}
 			for id := int64(1); id <= totalTies; id++ {
-				if err := rowwrite.Apply(tx, setup, &origins, "VALUES", rowwrite.Change{New: encoded(t, origins, []types.Value{types.Int64Value(1), types.Int64Value(id), types.StringValue("x")})}); err != nil {
+				if err := rowwrite.Apply(tx, setup, &origins, "VALUES", rowwrite.Change{New: checkedRow(t, origins, []types.Value{types.Int64Value(1), types.Int64Value(id), types.StringValue("x")})}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -628,11 +628,11 @@ func TestCrossLinkTieHeapBoundsPeakMemory(t *testing.T) {
 				origins := codec.Prepare(catalog.TableRef{Def: originsDef, Name: "public.origins"})
 				tx := newBitmapMemTxn()
 				setup := statement(t)
-				if err := rowwrite.Apply(tx, setup, &targets, "VALUES", rowwrite.Change{New: encoded(t, targets, []types.Value{types.Int64Value(1), types.Int64Value(10)})}); err != nil {
+				if err := rowwrite.Apply(tx, setup, &targets, "VALUES", rowwrite.Change{New: checkedRow(t, targets, []types.Value{types.Int64Value(1), types.Int64Value(10)})}); err != nil {
 					t.Fatal(err)
 				}
 				for _, pk := range tc.insertPKs {
-					if err := rowwrite.Apply(tx, setup, &origins, "VALUES", rowwrite.Change{New: encoded(t, origins, []types.Value{types.Int64Value(1), types.StringValue(pk)})}); err != nil {
+					if err := rowwrite.Apply(tx, setup, &origins, "VALUES", rowwrite.Change{New: checkedRow(t, origins, []types.Value{types.Int64Value(1), types.StringValue(pk)})}); err != nil {
 						t.Fatal(err)
 					}
 				}

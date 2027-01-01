@@ -814,7 +814,7 @@ func TestOnlineAddColumnNominalTypesTypeUsersAndBuildAgain(t *testing.T) {
 		}
 		row := qpMustRow(t, ct, vals...)
 		stmt, _ := tx.BeginStatement(0)
-		if err := rowwrite.Apply(tx, stmt, &ct, "INSERT", rowwrite.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(tx, stmt, &ct, "INSERT", rowwrite.Change{New: qpCheckedOf(t, ct, row)}); err != nil {
 			closeTx()
 			t.Fatal(err)
 		}

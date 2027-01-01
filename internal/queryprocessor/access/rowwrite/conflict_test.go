@@ -34,7 +34,7 @@ func TestConflictFindsTheRowWithTheValuesOfAKey(t *testing.T) {
 		{plain, row(plain, 2, types.Null(), 2, "")},
 		{tenanted, row(tenanted, 1, str("a"), 1, "t1")},
 	} {
-		if err := Apply(m, statement(t), &r.tbl, "the rows", Change{New: encoded(t, r.tbl, r.values)}); err != nil {
+		if err := Apply(m, statement(t), &r.tbl, "the rows", Change{New: checked(t, r.tbl, r.values)}); err != nil {
 			t.Fatal(err)
 		}
 	}

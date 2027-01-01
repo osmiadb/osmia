@@ -410,10 +410,14 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 		for _, sc := range scores {
 			for _, tg := range tagSets {
 				r := encoded(t, tbl, makeItemValues(false, "", id, st, sc, tg, types.Null(), types.Null()))
-				if err := rowwrite.Apply(m, statement(t), &tbl, "VALUES", rowwrite.Change{New: r}); err != nil {
+				if err := rowwrite.Apply(m, statement(t), &tbl, "VALUES", rowwrite.Change{New: checkedRow(t, tbl, r.Values)}); err != nil {
 					t.Fatal(err)
 				}
-				allRows = append(allRows, modelRow{id: id, rowID: uint64(r.RowID()), status: st, score: sc, tags: tg})
+				stored, err := tbl.DecodeStored(r.Key(), m.keys[string(r.Key())])
+				if err != nil {
+					t.Fatal(err)
+				}
+				allRows = append(allRows, modelRow{id: id, rowID: uint64(stored.RowID()), status: st, score: sc, tags: tg})
 				id++
 			}
 		}
@@ -714,7 +718,7 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 	}}
 	for i := int64(1); i <= 5; i++ {
 		r := encoded(t, notNullArrTbl, []types.Value{types.Int64Value(i), strArray()})
-		if err := rowwrite.Apply(m, statement(t), &notNullArrTbl, "VALUES", rowwrite.Change{New: r}); err != nil {
+		if err := rowwrite.Apply(m, statement(t), &notNullArrTbl, "VALUES", rowwrite.Change{New: checkedRow(t, notNullArrTbl, r.Values)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -812,7 +816,7 @@ func TestBitmapReverseOrderBySortsBeforeFetchingRows(t *testing.T) {
 	rowKeys := map[int64][]byte{}
 	for _, rd := range rowsData {
 		r := encoded(t, tbl, makeItemValues(false, "", rd.id, types.StringValue(rd.status), rd.score, strArray(), types.Null(), types.Null()))
-		if err := rowwrite.Apply(m, statement(t), &tbl, "VALUES", rowwrite.Change{New: r}); err != nil {
+		if err := rowwrite.Apply(m, statement(t), &tbl, "VALUES", rowwrite.Change{New: checkedRow(t, tbl, r.Values)}); err != nil {
 			t.Fatal(err)
 		}
 		rowKeys[rd.id] = r.Key()
@@ -899,7 +903,7 @@ func TestScanBitmapKVByPKFallbackExcludesAfterPKRow(t *testing.T) {
 	var rowKeys [][]byte
 	for id := range int64(pkOrderBitmapSortLimit) + 100 {
 		r := encoded(t, tbl, makeItemValues(false, "", id+1, types.StringValue("open"), types.Null(), strArray(), types.Null(), types.Null()))
-		if err := rowwrite.Apply(m, statement(t), &tbl, "VALUES", rowwrite.Change{New: r}); err != nil {
+		if err := rowwrite.Apply(m, statement(t), &tbl, "VALUES", rowwrite.Change{New: checkedRow(t, tbl, r.Values)}); err != nil {
 			t.Fatal(err)
 		}
 		rowKeys = append(rowKeys, r.Key())
@@ -978,7 +982,7 @@ func TestScanBitmapPageForwardBackwardTiesCutoffLookaheadOCC(t *testing.T) {
 		}
 		sc := scorePool[rng.IntN(len(scorePool))]
 		r := encoded(t, tbl, makeItemValues(false, "", pk, types.StringValue(st), sc, strArray(), types.Null(), types.StringValue("payload")))
-		if err := rowwrite.Apply(m, statement(t), &tbl, "VALUES", rowwrite.Change{New: r}); err != nil {
+		if err := rowwrite.Apply(m, statement(t), &tbl, "VALUES", rowwrite.Change{New: checkedRow(t, tbl, r.Values)}); err != nil {
 			t.Fatal(err)
 		}
 		dataset = append(dataset, item{id: pk, status: st, score: sc})
@@ -1293,7 +1297,7 @@ func TestBitmapAccessWithRealTxnTx(t *testing.T) {
 
 	r1 := encoded(t, tbl, makeItemValues(false, "", 1, types.StringValue("a"), types.Int64Value(20), strArray("t1", "t2"), types.Null(), types.StringValue("one")))
 	r2 := encoded(t, tbl, makeItemValues(false, "", 2, types.StringValue("b"), types.Int64Value(10), strArray("t2"), types.Null(), types.StringValue("two")))
-	if err := rowwrite.Apply(tx, acct, &tbl, "VALUES", rowwrite.Change{New: r1, N: 0}, rowwrite.Change{New: r2, N: 1}); err != nil {
+	if err := rowwrite.Apply(tx, acct, &tbl, "VALUES", rowwrite.Change{New: checkedRow(t, tbl, r1.Values), N: 0}, rowwrite.Change{New: checkedRow(t, tbl, r2.Values), N: 1}); err != nil {
 		t.Fatalf("Apply on real txn.Tx: %v", err)
 	}
 	if err := tx.Recount(); err != nil {
@@ -1479,7 +1483,7 @@ func TestMultiHopPullBackThroughZeroBitmapIntermediate(t *testing.T) {
 		{types.Int64Value(10), types.StringValue("ACTIVE")},
 		{types.Int64Value(20), types.StringValue("CLOSED")},
 	} {
-		if err := rowwrite.Apply(tx, acct, &projects, "VALUES", rowwrite.Change{New: encoded(t, projects, r)}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &projects, "VALUES", rowwrite.Change{New: checkedRow(t, projects, r)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1488,7 +1492,7 @@ func TestMultiHopPullBackThroughZeroBitmapIntermediate(t *testing.T) {
 		{types.Int64Value(10), types.Int64Value(2)},
 		{types.Int64Value(20), types.Int64Value(1)},
 	} {
-		if err := rowwrite.Apply(tx, acct, &milestones, "VALUES", rowwrite.Change{New: encoded(t, milestones, r)}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &milestones, "VALUES", rowwrite.Change{New: checkedRow(t, milestones, r)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1497,7 +1501,7 @@ func TestMultiHopPullBackThroughZeroBitmapIntermediate(t *testing.T) {
 		{types.Int64Value(2), types.Int64Value(10), types.Int64Value(2)},
 		{types.Int64Value(3), types.Int64Value(20), types.Int64Value(1)},
 	} {
-		if err := rowwrite.Apply(tx, acct, &tasks, "VALUES", rowwrite.Change{New: encoded(t, tasks, r)}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &tasks, "VALUES", rowwrite.Change{New: checkedRow(t, tasks, r)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1596,12 +1600,12 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 		tx := newBitmapMemTxn()
 		acct := statement(t)
 
-		if err := rowwrite.Apply(tx, acct, &projects, "VALUES", rowwrite.Change{New: encoded(t, projects, []types.Value{types.Int64Value(1), types.StringValue("Alpha")})}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &projects, "VALUES", rowwrite.Change{New: checkedRow(t, projects, []types.Value{types.Int64Value(1), types.StringValue("Alpha")})}); err != nil {
 			t.Fatal(err)
 		}
 		payload := strings.Repeat("x", 1000)
 		for _, no := range []int64{1, 2} {
-			if err := rowwrite.Apply(tx, acct, &milestones, "VALUES", rowwrite.Change{New: encoded(t, milestones, []types.Value{types.Int64Value(1), types.Int64Value(no), types.StringValue(payload)})}); err != nil {
+			if err := rowwrite.Apply(tx, acct, &milestones, "VALUES", rowwrite.Change{New: checkedRow(t, milestones, []types.Value{types.Int64Value(1), types.Int64Value(no), types.StringValue(payload)})}); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -1692,11 +1696,11 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 		// Seed 1030 matching targets (flag=1) so lazyProbes triggers (|B_target| > 1024),
 		// plus 1 non-matching target (2000, flag=0).
 		for i := int64(1); i <= 1030; i++ {
-			if err := rowwrite.Apply(tx, acct, &targets, "VALUES", rowwrite.Change{New: encoded(t, targets, []types.Value{types.Int64Value(i), types.Int64Value(1)})}); err != nil {
+			if err := rowwrite.Apply(tx, acct, &targets, "VALUES", rowwrite.Change{New: checkedRow(t, targets, []types.Value{types.Int64Value(i), types.Int64Value(1)})}); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if err := rowwrite.Apply(tx, acct, &targets, "VALUES", rowwrite.Change{New: encoded(t, targets, []types.Value{types.Int64Value(2000), types.Int64Value(0)})}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &targets, "VALUES", rowwrite.Change{New: checkedRow(t, targets, []types.Value{types.Int64Value(2000), types.Int64Value(0)})}); err != nil {
 			t.Fatal(err)
 		}
 		// grp=1 has 3 rejected items (target 2000), 2 matched items (targets 1, 2),
@@ -1710,7 +1714,7 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 			{types.Int64Value(6), types.Int64Value(2000), types.Int64Value(1)},
 			{types.Int64Value(7), types.Int64Value(2000), types.Int64Value(1)},
 		} {
-			if err := rowwrite.Apply(tx, acct, &items, "VALUES", rowwrite.Change{New: encoded(t, items, r)}); err != nil {
+			if err := rowwrite.Apply(tx, acct, &items, "VALUES", rowwrite.Change{New: checkedRow(t, items, r)}); err != nil {
 				t.Fatal(err)
 			}
 		}

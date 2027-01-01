@@ -136,25 +136,25 @@ func rebuildNeed(old, def *catalog.Table, name string, nameIdent dberr.Ident, b 
 // inserted has the DEFAULT of each column that old does not have. For an
 // update or move of a pre-existing row, any backfilled row ID and any
 // physically present non-PUBLIC column field from prevRaw at L1 is merged in.
-func (b Builder) row(t *codec.Table, old *catalog.Table, ch txn.RowChange, prev opt.Val[codec.KVRow], prevRaw []byte, hasHidden bool, chNeed codec.Need, look codec.Lookup) (*codec.Row, error) {
+func (b Builder) row(t *codec.Table, old *catalog.Table, ch txn.RowChange, prev opt.Val[codec.KVRow], prevRaw []byte, hasHidden bool, chNeed codec.Need, look codec.Lookup) (codec.Row, error) {
 	var chPresent []catalog.ColumnID
 	if hasHidden {
 		var err error
 		chPresent, err = codec.RowFieldIDs(t.Def.ID, ch.Value)
 		if err != nil {
-			return nil, err
+			return codec.Row{}, err
 		}
 		if lacksFinalizedColumn(t.Def, old, chPresent) {
-			return nil, txn.ErrNewRule
+			return codec.Row{}, txn.ErrNewRule
 		}
 	}
 	chStored, err := t.DecodeStored(ch.Key, ch.Value)
 	if err != nil {
-		return nil, err
+		return codec.Row{}, err
 	}
 	chRow, err := chStored.Row(look, chNeed)
 	if err != nil {
-		return nil, err
+		return codec.Row{}, err
 	}
 	values := slices.Clone(chRow.Values())
 	rowID := chRow.RowID()
@@ -177,7 +177,7 @@ func (b Builder) row(t *codec.Table, old *catalog.Table, ch txn.RowChange, prev 
 		if ch.Origin != nil && hasPrev && len(prevRaw) > 0 {
 			prevPresent, err = codec.RowFieldIDs(t.Def.ID, prevRaw)
 			if err != nil {
-				return nil, err
+				return codec.Row{}, err
 			}
 		}
 		// Populate regular/DEFAULT/AUTO_INCREMENT columns before GENERATED so
@@ -192,22 +192,22 @@ func (b Builder) row(t *codec.Table, old *catalog.Table, ch txn.RowChange, prev 
 				}
 				if c.AutoIncrement {
 					if b.AllocAuto == nil {
-						return nil, txn.ErrNewRule
+						return codec.Row{}, txn.ErrNewRule
 					}
 					v, aerr := b.AllocAuto(t.Def, t.NameIdent, c, values)
 					if aerr != nil {
-						return nil, aerr
+						return codec.Row{}, aerr
 					}
 					values[pos] = v
 					written[pos] = true
 					continue
 				}
 				if b.Default == nil {
-					return nil, txn.ErrNewRule
+					return codec.Row{}, txn.ErrNewRule
 				}
 				v, derr := b.Default(t.Def, c)
 				if derr != nil {
-					return nil, derr
+					return codec.Row{}, derr
 				}
 				values[pos] = v
 				written[pos] = true
@@ -233,11 +233,11 @@ func (b Builder) row(t *codec.Table, old *catalog.Table, ch txn.RowChange, prev 
 			}
 			if c.Default != nil {
 				if b.Default == nil {
-					return nil, txn.ErrNewRule
+					return codec.Row{}, txn.ErrNewRule
 				}
 				v, derr := b.Default(t.Def, c)
 				if derr != nil {
-					return nil, derr
+					return codec.Row{}, derr
 				}
 				values[pos] = v
 				written[pos] = true
@@ -251,11 +251,11 @@ func (b Builder) row(t *codec.Table, old *catalog.Table, ch txn.RowChange, prev 
 				continue
 			}
 			if b.Generated == nil {
-				return nil, txn.ErrNewRule
+				return codec.Row{}, txn.ErrNewRule
 			}
 			v, gerr := b.Generated(t.Def, t.Name, t.NameIdent, c, values)
 			if gerr != nil {
-				return nil, gerr
+				return codec.Row{}, gerr
 			}
 			values[pos] = v
 			written[pos] = true
@@ -263,29 +263,29 @@ func (b Builder) row(t *codec.Table, old *catalog.Table, ch txn.RowChange, prev 
 	}
 	next, err := codec.EncodeFrom(*t, chRow, values, written, omit, look)
 	if err != nil {
-		return nil, err
+		return codec.Row{}, err
 	}
 	if catalog.HasRowIDs(t.Def) {
 		if rowID == 0 {
 			if !t.Def.Shared || b.AllocRowID == nil {
-				return nil, fmt.Errorf("build a row of the table %d again: the table has row IDs, and the row has no row ID", t.Def.ID)
+				return codec.Row{}, fmt.Errorf("build a row of the table %d again: the table has row IDs, and the row has no row ID", t.Def.ID)
 			}
 			kt, _, err := codec.RowKeyTenantAndPK(t.Def, &next)
 			if err != nil {
-				return nil, err
+				return codec.Row{}, err
 			}
 			allocated, err := b.AllocRowID(t.Def.ID, kt)
 			if err != nil {
-				return nil, err
+				return codec.Row{}, err
 			}
 			if allocated == 0 {
-				return nil, fmt.Errorf("allocate a row ID for the SHARED table %d: got 0", t.Def.ID)
+				return codec.Row{}, fmt.Errorf("allocate a row ID for the SHARED table %d: got 0", t.Def.ID)
 			}
 			rowID = allocated
 		}
 		next = next.WithRowID(rowID)
 	}
-	return &next, nil
+	return next, nil
 }
 
 // lacksFinalizedColumn reports whether a row value with the fields present,
@@ -425,11 +425,12 @@ func (b Builder) probeNewIncomingLinks(t codec.Table, old, def *catalog.Table, o
 			}
 			if childDef.ID == def.ID {
 				for _, c2 := range out {
-					if c2.New == nil || !pointsTo(c2.New.Values, &in, r) {
+					next2, ok := c2.New.Get()
+					if !ok || !pointsTo(next2.Values(), &in, r) {
 						continue
 					}
 					if def.HasTenant() {
-						c2ID, err := codec.RowTenant(def, t.NameIdent, c2.New.Values)
+						c2ID, err := codec.RowTenant(def, t.NameIdent, next2.Values())
 						if err != nil {
 							return err
 						}
@@ -453,11 +454,12 @@ func (b Builder) probeNewIncomingLinks(t codec.Table, old, def *catalog.Table, o
 
 func heldInOut(def *catalog.Table, r removedKey, out []Change) (bool, error) {
 	for _, c := range out {
-		if c.New == nil {
+		next, ok := c.New.Get()
+		if !ok {
 			continue
 		}
 		if def.HasTenant() {
-			cID, err := codec.RowTenant(def, r.t.NameIdent, c.New.Values)
+			cID, err := codec.RowTenant(def, r.t.NameIdent, next.Values())
 			if err != nil {
 				return false, err
 			}
@@ -465,7 +467,7 @@ func heldInOut(def *catalog.Table, r removedKey, out []Change) (bool, error) {
 				continue
 			}
 		}
-		if r.key.ownsTuple(def, c.New, r.values) {
+		if r.key.ownsTuple(def, next.row, r.values) {
 			return true, nil
 		}
 	}
@@ -487,8 +489,7 @@ func uniqueStillHeld(t codec.Table, uk uniqueTargetKey, out []Change, reader *re
 		if !ok {
 			continue
 		}
-		oldRow := oldKV.Row()
-		er, err := changedRow(t, &oldRow)
+		er, err := changedRow(t, opt.Some(oldKV.Row()))
 		if err != nil {
 			return false, err
 		}
@@ -533,8 +534,7 @@ func (b Builder) probeNewUniques(t codec.Table, old, def *catalog.Table, sets []
 			if !ok {
 				continue
 			}
-			oldRow := oldKV.Row()
-			er, err := changedRow(t, &oldRow)
+			er, err := changedRow(t, opt.Some(oldKV.Row()))
 			if err != nil {
 				return err
 			}
@@ -550,11 +550,12 @@ func (b Builder) probeNewUniques(t codec.Table, old, def *catalog.Table, sets []
 			}
 		}
 		for i, c := range out {
-			if c.New == nil {
+			next, ok := c.New.Get()
+			if !ok {
 				continue
 			}
 			reader.step = outSteps[i]
-			er, err := changedRow(t, c.New)
+			er, err := changedRow(t, opt.Some(next.row))
 			if err != nil {
 				return err
 			}
@@ -622,14 +623,15 @@ func (b Builder) probeNewOutgoingLinks(t codec.Table, old, def *catalog.Table, o
 		var target catalog.TableTarget
 		probed := make(map[string]bool)
 		for i, c := range out {
-			if c.New == nil {
+			next, ok := c.New.Get()
+			if !ok {
 				continue
 			}
 			reader.step = outSteps[i]
 			vals := make([]types.Value, len(cols))
 			hasNull := false
 			for j, pos := range cols {
-				v := c.New.Values[pos]
+				v := next.Values()[pos]
 				if v.IsNull() {
 					hasNull = true
 					break
@@ -663,7 +665,7 @@ func (b Builder) probeNewOutgoingLinks(t codec.Table, old, def *catalog.Table, o
 					NameIdent: dberr.Qualified(l.TargetSchemaIdent(), l.TargetNameIdent()),
 				}
 			}
-			id, err := codec.RowTenant(def, t.NameIdent, c.New.Values)
+			id, err := codec.RowTenant(def, t.NameIdent, next.Values())
 			if err != nil {
 				return err
 			}
@@ -674,11 +676,12 @@ func (b Builder) probeNewOutgoingLinks(t codec.Table, old, def *catalog.Table, o
 			if targetDef.ID == def.ID {
 				selfHeld := false
 				for _, c2 := range out {
-					if c2.New == nil {
+					next2, ok := c2.New.Get()
+					if !ok {
 						continue
 					}
 					if def.HasTenant() {
-						c2ID, err := codec.RowTenant(def, t.NameIdent, c2.New.Values)
+						c2ID, err := codec.RowTenant(def, t.NameIdent, next2.Values())
 						if err != nil {
 							return err
 						}
@@ -686,7 +689,7 @@ func (b Builder) probeNewOutgoingLinks(t codec.Table, old, def *catalog.Table, o
 							continue
 						}
 					}
-					if key.ownsTuple(def, c2.New, vals) {
+					if key.ownsTuple(def, next2.row, vals) {
 						selfHeld = true
 						break
 					}
@@ -700,11 +703,11 @@ func (b Builder) probeNewOutgoingLinks(t codec.Table, old, def *catalog.Table, o
 				continue
 			}
 			probed[dk] = true
-			ok, err := key.findRaw(reader, acct, &target)
+			found, err := key.findRaw(reader, acct, &target)
 			if err != nil {
 				return withStepIndex(err, outSteps[i])
 			}
-			if !ok {
+			if !found {
 				return withStepIndex(tableReferenceViolation(tableTargetCheck{t: t, target: &target, key: key, row: c.N}), outSteps[i])
 			}
 		}

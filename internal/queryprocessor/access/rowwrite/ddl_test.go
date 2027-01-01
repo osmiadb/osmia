@@ -231,7 +231,7 @@ func TestTheDeletesOfATenantHoldTheEntriesOfItsRows(t *testing.T) {
 	rows := map[int64][]types.Value{}
 	for id := range int64(16) {
 		rows[id] = docRowAmong(r, tbl, id, rows)
-		if err := Apply(m, statement(t), &tbl, "the rows", Change{New: encoded(t, tbl, rows[id])}); err != nil {
+		if err := Apply(m, statement(t), &tbl, "the rows", Change{New: checked(t, tbl, rows[id])}); err != nil {
 			t.Fatal(err)
 		}
 	}

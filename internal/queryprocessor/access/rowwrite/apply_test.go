@@ -101,19 +101,20 @@ func (m *recordingBitmapMemTxn) readKey(key []byte) bool {
 func TestApplyStopsAtTheEndOfItsTransaction(t *testing.T) {
 	tbl := accounts(t, 9)
 	rows := make([]codec.Row, 3000)
+	checkedRows := make([]CheckedRow, 3000)
 	for i := range rows {
-		row, err := codec.Encode(tbl, []types.Value{types.Int64Value(int64(i)), types.StringValue("o"), types.Int64Value(0), types.BoolValue(true), types.Null()})
-		if err != nil {
-			t.Fatal(err)
-		}
-		rows[i] = row.WithRowID(ids.RowID(i + 1))
+		vals := []types.Value{types.Int64Value(int64(i)), types.StringValue("o"), types.Int64Value(0), types.BoolValue(true), types.Null()}
+		cr := checked(t, tbl, vals)
+		c, _ := cr.Get()
+		checkedRows[i] = c
+		rows[i] = c.Row().WithRowID(ids.RowID(i + 1))
 	}
 	for _, c := range []struct {
 		name   string
 		change func(i int) Change
 		writes func(w *writeCounter) int
 	}{
-		{"inserts", func(i int) Change { return Change{New: &rows[i], N: i} }, func(w *writeCounter) int { return w.puts }},
+		{"inserts", func(i int) Change { return Change{New: opt.Some(checkedRows[i]), N: i} }, func(w *writeCounter) int { return w.puts }},
 		{"removals", func(i int) Change { return Change{Old: opt.Some(kvOf(t, tbl, rows[i])), N: i} }, func(w *writeCounter) int { return w.deletes }},
 	} {
 		end := errors.New("the snapshot ended")
@@ -165,12 +166,12 @@ func selfLinked(t *testing.T) codec.Table {
 
 // node returns the row of selfLinked with the values, and no parent for a
 // parent of 0.
-func node(t *testing.T, tbl codec.Table, id int64, code, name string, parent int64) *codec.Row {
+func node(t *testing.T, tbl codec.Table, id int64, code, name string, parent int64) opt.Val[CheckedRow] {
 	p := types.Null()
 	if parent != 0 {
 		p = types.Int64Value(parent)
 	}
-	return encoded(t, tbl, []types.Value{types.Int64Value(id), types.StringValue(code), types.StringValue(name), p})
+	return checked(t, tbl, []types.Value{types.Int64Value(id), types.StringValue(code), types.StringValue(name), p})
 }
 
 // ApplyRow checks the row before it writes it. A row that fails a check of
@@ -188,17 +189,19 @@ func TestApplyRowWritesNothingForARowThatFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	long := strings.Repeat("x", codec.KeyMaxBytes)
+	key1, _ := node(t, tbl, 1, "b", "n", 0).Get()
+	key9, _ := node(t, tbl, 9, "z", "n", 0).Get()
 	for _, c := range []struct {
 		name string
-		row  *codec.Row
+		row  opt.Val[CheckedRow]
 		want reasons.Error
 		read []byte
 	}{
-		{"the primary key of another row", node(t, tbl, 1, "b", "n", 0), reasons.UniqueViolation, node(t, tbl, 1, "b", "n", 0).Key()},
+		{"the primary key of another row", node(t, tbl, 1, "b", "n", 0), reasons.UniqueViolation, key1.Key()},
 		{"the code of another row", node(t, tbl, 2, "a", "n", 0), reasons.UniqueViolation, nil},
 		{"a code over the limit of a key", node(t, tbl, 2, long, "n", 0), reasons.InvalidValue, nil},
 		{"a name over the limit of a key", node(t, tbl, 2, "b", long, 0), reasons.InvalidValue, nil},
-		{"a parent that does not exist", node(t, tbl, 2, "b", "n", 9), reasons.ReferenceViolation, node(t, tbl, 9, "z", "n", 0).Key()},
+		{"a parent that does not exist", node(t, tbl, 2, "b", "n", 9), reasons.ReferenceViolation, key9.Key()},
 	} {
 		keys, counters := maps.Clone(m.keys), maps.Clone(m.counters)
 		m.resetCounters()
@@ -218,14 +221,14 @@ func TestApplyRowWritesNothingForARowThatFails(t *testing.T) {
 	}
 	keys := maps.Clone(m.keys)
 	m.resetCounters()
-	old := storedRow(t, m, tbl, node(t, tbl, 2, "b", "n", 0).Values)
+	old := storedRow(t, m, tbl, func() []types.Value { r, _ := node(t, tbl, 2, "b", "n", 0).Get(); return r.Values() }())
 	wantReason(t, "a change to the code of another row", ApplyRow(m, acct, &tbl, "VALUES", Change{Old: opt.Some(old), New: node(t, tbl, 2, "a", "m", 0)}), reasons.UniqueViolation)
 	if !maps.EqualFunc(keys, m.keys, bytes.Equal) || len(m.bitmapOps) != 0 {
 		t.Errorf("a change that failed edited %d bits, and the keys changed: %v", len(m.bitmapOps), !maps.EqualFunc(keys, m.keys, bytes.Equal))
 	}
 	for _, c := range []struct {
 		name string
-		row  *codec.Row
+		row  opt.Val[CheckedRow]
 	}{
 		{"a row that names itself", node(t, tbl, 5, "e", "n", 5)},
 		{"a row that names an earlier row", node(t, tbl, 6, "f", "n", 1)},

@@ -632,7 +632,7 @@ func TestHeapPageReleasesEvictedRowMemory(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(tx, acctSetup, &atbl, "VALUES", rowwrite.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(tx, acctSetup, &atbl, "VALUES", rowwrite.Change{New: checkedRow(t, atbl, row.Values)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -691,7 +691,7 @@ func TestDeferredSelectEvaluationSkipsUnreturnedRows(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(tx, acctSetup, &atbl, "VALUES", rowwrite.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(tx, acctSetup, &atbl, "VALUES", rowwrite.Change{New: checkedRow(t, atbl, row.Values)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -758,7 +758,7 @@ func TestPrevPageReversalAccountingNoDoubleCount(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(tx, acctSetup, &atbl, "VALUES", rowwrite.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(tx, acctSetup, &atbl, "VALUES", rowwrite.Change{New: checkedRow(t, atbl, row.Values)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -803,7 +803,7 @@ func TestPrevPageReversalAccountingNoDoubleCount(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(tx2, acctSetup, &atbl2, "VALUES", rowwrite.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(tx2, acctSetup, &atbl2, "VALUES", rowwrite.Change{New: checkedRow(t, atbl2, row.Values)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -868,7 +868,7 @@ func TestKeyOrderPaginationAdvancesPastStaleIndexEntries(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := rowwrite.Apply(tx, acct, &atbl, "VALUES", rowwrite.Change{New: &row}); err != nil {
+			if err := rowwrite.Apply(tx, acct, &atbl, "VALUES", rowwrite.Change{New: checkedRow(t, atbl, row.Values)}); err != nil {
 				t.Fatal(err)
 			}
 			return row
@@ -900,7 +900,7 @@ func TestKeyOrderPaginationAdvancesPastStaleIndexEntries(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(tx, acct, &atbl, "UPDATE", rowwrite.Change{Old: opt.Some(cur), New: &newRow}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &atbl, "UPDATE", rowwrite.Change{Old: opt.Some(cur), New: checkedRow(t, atbl, newRow.Values)}); err != nil {
 			t.Fatal(err)
 		}
 

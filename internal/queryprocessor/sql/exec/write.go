@@ -36,7 +36,6 @@ type tableDML struct {
 	tx      TableDMLContext
 	src     source.ScanSource
 	uses    SchemaUseRecorder
-	events  StreamStager
 	precond access.PreconditionRecorder
 	lead    Leader
 	tenant  tenant.Key
@@ -52,7 +51,6 @@ func newTableDML(tx Txn, r *run) *tableDML {
 		tx:      tx,
 		src:     Transactional(tx).scanSource(),
 		uses:    tx,
-		events:  tx,
 		precond: tx,
 		lead:    r.lead,
 		tenant:  tx.Tenant(),

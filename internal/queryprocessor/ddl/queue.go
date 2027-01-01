@@ -19,10 +19,6 @@ func CreateQueue(tx Txn, ns catalog.ObjectID, name, full string, q *catalog.Queu
 // the Queue are on the shards of their tenants, and the removal of the
 // definition removes them there.
 func DropQueue(tx Txn, ns catalog.ObjectID, name, full string, id catalog.ObjectID) error {
-	return dropQueue(tx, ns, name, full, id)
-}
-
-func dropQueue(tx Txn, ns catalog.ObjectID, name, full string, id catalog.ObjectID) error {
 	d, found, err := catalog.Get(unnamed(tx)).Descriptor(id)
 	if err != nil {
 		return err

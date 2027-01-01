@@ -158,10 +158,6 @@ func RenameEvents(tx Txn, ns catalog.ObjectID, from, to, full string, def catalo
 // tenants, and the removal of the definition removes them there: no key of
 // the catalog holds an event.
 func DropStream(tx Txn, ns catalog.ObjectID, name, full string, id catalog.ObjectID, cascade bool) error {
-	return dropStream(tx, ns, name, full, id, cascade)
-}
-
-func dropStream(tx Txn, ns catalog.ObjectID, name, full string, id catalog.ObjectID, cascade bool) error {
 	st, err := streamDef(tx, id)
 	if err != nil {
 		return err

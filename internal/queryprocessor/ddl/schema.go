@@ -108,11 +108,11 @@ func DropNamespace(tx Txn, acct *account.Statement, id catalog.ObjectID, name st
 			for _, c := range st.Consumers {
 				dropped[c.ID] = true
 			}
-			if err := dropStream(tx, id, o.name, name+"."+o.name, o.target.ID, true); err != nil {
+			if err := DropStream(tx, id, o.name, name+"."+o.name, o.target.ID, true); err != nil {
 				return nil, err
 			}
 		case catalog.KindQueue:
-			if err := dropQueue(tx, id, o.name, name+"."+o.name, o.target.ID); err != nil {
+			if err := DropQueue(tx, id, o.name, name+"."+o.name, o.target.ID); err != nil {
 				return nil, err
 			}
 		case catalog.KindSchedule:

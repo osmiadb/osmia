@@ -368,7 +368,7 @@ func TestDiskFullAdmissionMatrix(t *testing.T) {
 	); err != nil {
 		t.Fatal(err)
 	}
-	batch(t, p, step("CREATE QUEUE df_q (id INT64)"), step("CREATE TABLE df_hook (id INT64, PRIMARY KEY (id))"))
+	batch(t, p, step("CREATE TABLE df_hook (id INT64, PRIMARY KEY (id))"))
 	if _, err := execData(p, t, tenant.Key{}, fencetoken.Digest{}, nil, step("INSERT INTO t (id, v) VALUES (1, 10)")); err != nil {
 		t.Fatal(err)
 	}

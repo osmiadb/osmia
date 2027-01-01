@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -2395,6 +2396,125 @@ func TestDMLCheckRejectsContiguousFailedToPaused(t *testing.T) {
 		}
 		if !hasInvariant(f.Violations(), "JB-3", "invalid state transition FAILED -> PAUSED") {
 			t.Fatalf("cross-tenant FAILED -> PAUSED violations = %+v, want JB-3 invalid state transition", f.Violations())
+		}
+	})
+}
+
+func TestDMLCheckRejectsStreamAppendAndStreamKeys(t *testing.T) {
+	noTn := keyspace.NoTenant()
+	sm := shardmap.Map{Ranges: []shardmap.BucketRange{{Start: 0, End: keyspace.BucketCount, ShardID: shardmap.GlobalID}}}
+	tbl := makeDMLGlobalTable(210)
+	k1, v1, pk1 := encodeRowKV(t, tbl, []types.Value{types.Int64Value(1), types.Int64Value(10), types.Null(), types.BytesValue("a")})
+	_, v1New, _ := encodeRowKV(t, tbl, []types.Value{types.Int64Value(1), types.Int64Value(11), types.Null(), types.BytesValue("a")})
+	jid := dmlTestJobID(0x93)
+	spec := jobfmt.DMLJobSpec{
+		Scope:             jobfmt.DMLGlobal{LeaseEpoch: 1},
+		Statement:         jobfmt.DMLUpdate{},
+		TargetNamespaceID: opt.Some(ids.ObjectID(catalog.PublicID)),
+		TargetTableID:     tbl.ID,
+		FrozenNow:         100,
+	}
+	ak := mustKey(t, func() ([]byte, error) { return keyspace.ActiveDmlJobKey(noTn, jid) })
+	pk := mustKey(t, func() ([]byte, error) { return keyspace.JobPayloadKey(noTn, jid) })
+	ck := mustKey(t, func() ([]byte, error) { return keyspace.JobRowCursorKey(noTn, jid) })
+	streamEventKey := append(bytes.Clone(keys.StreamEvent.Tag()), 0x01)
+	streamMetaKey := append(bytes.Clone(keys.StreamMeta.Tag()), 0x01)
+
+	t.Run("replay_rejects_stream_append", func(t *testing.T) {
+		f := checkcore.NewFindings(nil, nil)
+		dt := newDMLTracker(sqlmodel.DefaultTenantLayout(), sm, nil, f)
+		st := newDMLShardState(shardmap.GlobalID)
+		st.tables[tbl.ID] = tbl
+		st.names["s"] = tbl.ID
+		st.kv[string(k1)] = v1
+		payload := jobfmt.DMLExecPayload{
+			RawSQL:             "UPDATE s SET n = n + 1",
+			Params:             nil,
+			ReferencedTableIDs: nil,
+		}
+		fr := RawFrame{
+			ShardID: shardmap.GlobalID,
+			LSN:     4,
+			Entry: logentry.Entry{
+				LSN:            4,
+				CatalogVersion: 1,
+				Mutations: []logentry.Mutation{
+					logentry.TablePut{Key: k1, Value: v1New},
+					logentry.StreamAppend{Stream: 77, Events: [][]byte{{}}},
+				},
+			},
+		}
+		span, err := tablekey.TableRowSpan(tbl.ID, noTn.Scope())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := dt.replayAndCompareChunk(st, fr, jid, spec, payload, noTn, tbl.ID, span.Start, span.End); err != nil {
+			t.Fatal(err)
+		}
+		if !hasInvariant(f.Violations(), "JB-2", "emitted unexpected StreamAppend") {
+			t.Fatalf("replay StreamAppend violations = %+v, want JB-2 emitted unexpected StreamAppend", f.Violations())
+		}
+	})
+
+	t.Run("allowlist_rejects_stream_append", func(t *testing.T) {
+		f := checkcore.NewFindings(nil, nil)
+		dt := newDMLTracker(sqlmodel.DefaultTenantLayout(), sm, nil, f)
+		st := &dmlShardState{shard: shardmap.GlobalID}
+		fr := RawFrame{
+			ShardID: shardmap.GlobalID,
+			LSN:     4,
+			Entry: logentry.Entry{
+				LSN:            4,
+				CatalogVersion: 1,
+				Mutations: []logentry.Mutation{
+					logentry.StreamAppend{Stream: 77, Events: [][]byte{{}}},
+				},
+			},
+		}
+		dt.checkDMLChunkKeyAllowlist(st, fr, jid, false, false, false, false, ak, pk, ck, nil)
+		if !hasInvariant(f.Violations(), "JB-2", "emitted unexpected StreamAppend") {
+			t.Fatalf("allowlist StreamAppend violations = %+v, want JB-2 emitted unexpected StreamAppend", f.Violations())
+		}
+	})
+
+	t.Run("allowlist_rejects_stream_keys", func(t *testing.T) {
+		cases := []struct {
+			name string
+			mut  logentry.Mutation
+			want string
+		}{
+			{name: "put_stream_event", mut: logentry.TablePut{Key: streamEventKey, Value: []byte{1}}, want: "wrote unexpected key"},
+			{name: "delete_stream_event", mut: logentry.TableDelete{Key: streamEventKey}, want: "deleted unexpected key"},
+			{name: "put_stream_meta", mut: logentry.TablePut{Key: streamMetaKey, Value: []byte{1}}, want: "wrote unexpected key"},
+			{name: "delete_stream_meta", mut: logentry.TableDelete{Key: streamMetaKey}, want: "deleted unexpected key"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				frames := []RawFrame{
+					{ShardID: shardmap.GlobalID, LSN: 1, IsSync: true, Entry: logentry.Entry{LSN: 1, CatalogVersion: 1, Mutations: []logentry.Mutation{
+						makeDescPut(t, tbl), encodeNamePut(t, "s", tbl.ID),
+					}}},
+					{ShardID: shardmap.GlobalID, LSN: 2, Entry: logentry.Entry{LSN: 2, CatalogVersion: 1, Mutations: []logentry.Mutation{
+						logentry.TablePut{Key: k1, Value: v1},
+					}}},
+					{ShardID: shardmap.GlobalID, LSN: 3, Entry: logentry.Entry{LSN: 3, CatalogVersion: 1, Mutations: []logentry.Mutation{
+						logentry.TablePut{Key: ak, Value: encodeDMLJobRec(t, jid, spec, jobfmt.StatusRunning{}, 0, 0)},
+						logentry.TablePut{Key: pk, Value: mustEncodePayload(t, "UPDATE s SET n = n + 1")},
+					}}},
+					{ShardID: shardmap.GlobalID, LSN: 4, Entry: logentry.Entry{LSN: 4, CatalogVersion: 1, Mutations: []logentry.Mutation{
+						logentry.TablePut{Key: k1, Value: v1New},
+						tc.mut,
+						logentry.TablePut{Key: ck, Value: mustEncodeCursor(t, 0, 1, pk1)},
+					}}},
+				}
+				f := checkcore.NewFindings(nil, nil)
+				if err := Check(Input{ShardMap: sm, RawFrames: frames, Findings: f}); err != nil {
+					t.Fatal(err)
+				}
+				if !hasInvariant(f.Violations(), "JB-2", tc.want) {
+					t.Fatalf("%s violations = %+v, want JB-2 %q", tc.name, f.Violations(), tc.want)
+				}
+			})
 		}
 	})
 }

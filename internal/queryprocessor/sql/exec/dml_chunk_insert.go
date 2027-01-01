@@ -175,18 +175,18 @@ func (d *tableDML) insertSelectChunk(
 		return int64(next.Size()), int64(held), nil
 	}
 
-	lastPK, reachedEnd, err := d.scanChunkRows(src, lookupRange, cs.scan, srcTable, need, opt.None[bind.EvalExpr](), env, opts, writeFactor, func(old codec.KVRow, _ int) (int64, int64, int64, error) {
+	lastPK, reachedEnd, err := d.scanChunkRows(src, lookupRange, cs.scan, srcTable, need, opt.None[bind.EvalExpr](), env, opts, writeFactor, func(old codec.KVRow, _ int) (int64, int64, error) {
 		ok, werr := allTermsHold(cs.srcWhere, old.Values(), env)
 		if werr != nil || !ok {
-			return 0, 0, 0, werr
+			return 0, 0, werr
 		}
 		if cs.unnest == nil {
 			outVals, eerr := evalProjectItems(cs.items, old.Values(), env)
 			if eerr != nil {
-				return 0, 0, 0, eerr
+				return 0, 0, eerr
 			}
 			est, held, aerr := applyOut(outVals)
-			return est, 0, held, aerr
+			return est, held, aerr
 		}
 		var estTotal, heldTotal int64
 		uerr := r.unnest(cs.unnest, env, old.Values(), func(uRow []types.Value, _ int) (bool, error) {
@@ -207,7 +207,7 @@ func (d *tableDML) insertSelectChunk(
 			heldTotal += held
 			return true, nil
 		})
-		return estTotal, 0, heldTotal, uerr
+		return estTotal, heldTotal, uerr
 	})
 	if err != nil {
 		return DMLChunkResult{}, err

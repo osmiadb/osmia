@@ -339,8 +339,9 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 	seedPurgeRows(t, s1.cl, purgedTenant, "pj_ct", "swept", pkCtSwept, purgeJobSweptRows, 0, "w", purgeJobSmallPadBytes)
 	ddlPKs := seedPurgeRows(t, s1.cl, purgedTenant, "pj_ddl", "ddl", pkDDL, purgeJobDDLRows, 0, "l", purgeJobDDLPadBytes)
 
-	// Cross-tenant PAUSED mid-tenant table: 12 KiB inline emitted payload per
-	// row fills the 1 MiB REJECT stream mid-tenant without creating 0x2c cells.
+	// Cross-tenant PAUSED mid-tenant table: 360 rows of 12 KiB inline payload
+	// stop chunk 1 on the 4 MiB read cutoff without creating 0x2c cells, where
+	// dml_chunk_hold lets PAUSE JOB pause it mid-tenant deterministically.
 	evBody := strings.Repeat("e", purgeJobInlinePadBytes)
 	ctPausePKs := make([]string, 0, purgeJobCrossPauseRows)
 	for start := 1; start <= purgeJobCrossPauseRows; start += 32 {

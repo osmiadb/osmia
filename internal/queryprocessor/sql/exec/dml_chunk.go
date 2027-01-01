@@ -143,8 +143,7 @@ func resolveChunkKeySet(
 
 // scanChunkRows calls onMatch with each row of the next chunk for which where
 // holds, decoded for the columns that need requests. onMatch returns the
-// row write estimate (scaled by writeFactor), the unscaled event emit write
-// estimate, and the memory held for that row.
+// row write estimate (scaled by writeFactor) and the memory held for that row.
 func (d *tableDML) scanChunkRows(
 	src source.ScanSource,
 	lookupRange func(lower, upper []byte, fn func(key, value []byte) error) error,
@@ -155,7 +154,7 @@ func (d *tableDML) scanChunkRows(
 	env *bind.Env,
 	opts DMLChunkOptions,
 	writeFactor int64,
-	onMatch func(old codec.KVRow, size int) (estWrite int64, emitWrite int64, heldBytes int64, err error),
+	onMatch func(old codec.KVRow, size int) (estWrite int64, heldBytes int64, err error),
 ) (lastPK opt.Val[[]byte], reachedEnd bool, err error) {
 	ks, err := resolveChunkKeySet(t, d.tenant, sc, env, opts.AfterPK, d.scanner.primaryKeySet)
 	if err != nil {
@@ -174,7 +173,7 @@ func (d *tableDML) scanKeySetRows(
 	env *bind.Env,
 	opts DMLChunkOptions,
 	writeFactor int64,
-	onMatch func(old codec.KVRow, size int) (estWrite int64, emitWrite int64, heldBytes int64, err error),
+	onMatch func(old codec.KVRow, size int) (estWrite int64, heldBytes int64, err error),
 ) (lastPK opt.Val[[]byte], reachedEnd bool, err error) {
 	if ks.IsEmpty() {
 		return opt.None[[]byte](), true, nil
@@ -275,11 +274,11 @@ func (d *tableDML) scanKeySetRows(
 						continue
 					}
 				}
-				est, emitEst, held, merr := onMatch(old, int(cand.size))
+				est, held, merr := onMatch(old, int(cand.size))
 				if merr != nil {
 					return merr
 				}
-				writeBytes += est*writeFactor + emitEst
+				writeBytes += est * writeFactor
 				heldBytes += held
 			}
 			if !batchFull {
@@ -322,24 +321,24 @@ func (d *tableDML) updateChunk(src source.ScanSource, lookupRange func(lower, up
 	)
 	need := updateNeed(p, set, t, env)
 	look := access.CellLookup(src, d.acct)
-	lastPK, reachedEnd, err := d.scanChunkRows(src, lookupRange, &p.Scan, t, need, p.Where, env, opts, writeFactor, func(old codec.KVRow, size int) (int64, int64, int64, error) {
+	lastPK, reachedEnd, err := d.scanChunkRows(src, lookupRange, &p.Scan, t, need, p.Where, env, opts, writeFactor, func(old codec.KVRow, size int) (int64, int64, error) {
 		rw, err := rewriteRow(p, set, t, old, env, look)
 		if err != nil {
-			return 0, 0, 0, err
+			return 0, 0, err
 		}
 		if !rw.write {
-			return 0, 0, 0, nil
+			return 0, 0, nil
 		}
 		next, publicChanged := rw.next, rw.publicChanged
 		var rowRaises pendingRaises
 		if publicChanged {
 			if err := d.number(t, auto, next.Values, &rowRaises); err != nil {
-				return 0, 0, 0, err
+				return 0, 0, err
 			}
 		}
 		held := account.RowMemorySize(size, old.Values()) + account.RowMemorySize(next.Size(), next.Values)
 		if err := d.acct.Hold(held); err != nil {
-			return 0, 0, 0, err
+			return 0, 0, err
 		}
 		pending.merge(rowRaises)
 		// The encode of next was the last reader of the raw fields, so
@@ -348,7 +347,7 @@ func (d *tableDML) updateChunk(src source.ScanSource, lookupRange func(lower, up
 		if publicChanged {
 			changed++
 		}
-		return int64(size + next.Size()), 0, int64(held), nil
+		return int64(size + next.Size()), int64(held), nil
 	})
 	if err != nil {
 		return DMLChunkResult{}, err
@@ -383,14 +382,14 @@ func (d *tableDML) deleteChunk(src source.ScanSource, lookupRange func(lower, up
 	writeFactor := int64(1 + len(t.Def.Indexes) + len(t.Def.Uniques))
 	var removed []rowwrite.Change
 	need := deleteNeed(p, t, env)
-	lastPK, reachedEnd, err := d.scanChunkRows(src, lookupRange, &p.Scan, t, need, p.Where, env, opts, writeFactor, func(old codec.KVRow, size int) (int64, int64, int64, error) {
+	lastPK, reachedEnd, err := d.scanChunkRows(src, lookupRange, &p.Scan, t, need, p.Where, env, opts, writeFactor, func(old codec.KVRow, size int) (int64, int64, error) {
 		held := account.RowMemorySize(size, old.Values())
 		if err := d.acct.Hold(held); err != nil {
-			return 0, 0, 0, err
+			return 0, 0, err
 		}
 		// A removal encodes no row, so the chunk does not hold the raw fields.
 		removed = append(removed, rowwrite.Change{Old: opt.Some(old.WithoutRaw()), N: len(removed)})
-		return int64(size), 0, int64(held), nil
+		return int64(size), int64(held), nil
 	})
 	if err != nil {
 		return DMLChunkResult{}, err

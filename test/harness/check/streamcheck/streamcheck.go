@@ -859,9 +859,6 @@ func (sc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 	sc.checkLimits(env, lsn, touched)
 	sc.checkNames(env, lsn, names)
 	if i < 0 {
-		if ch.TTLOrigin {
-			return nil
-		}
 		// The automatic firing of a Schedule appends its cron ticks in an
 		// entry of its own (schedulecheck.go). The delivery of EMIT ASYNC
 		// INTO stores outbox events in entries of their own (outboxcheck.go),
@@ -884,7 +881,7 @@ func (sc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 			})
 		}
 		appended = slices.DeleteFunc(slices.Clone(appended), func(ce *committedEvent) bool { return checkcore.IsCronTick(streamEventView(ce).Tick) || ce.delivered })
-		if len(appended) > 0 && !ch.IsDMLJobChunk {
+		if len(appended) > 0 {
 			env.Findings.AddViolation("TX-2", "the committed entry at LSN %d has no batch, and appends %d events, such as %s, which only a batch emits", lsn, len(appended), appended[0].tag())
 		}
 		return nil

@@ -21,16 +21,6 @@
 //   - On shared_data_size rejection, non-growing rows (EstDelta <= 0) are
 //     retried first, then growing rows in halved groups down to one row, and
 //     a single row that still fails is skipped as shared_data_size.
-//   - On BUFFER_FULL / TENANT_QUOTA_EXCEEDED, multi-row chunks split in half
-//     via OnlyPKs down to one row before the blocked (target, tenant) pair is
-//     recorded in a pass-local set and the chunk is rebuilt; every distinct
-//     blocked target is retried without an arbitrary cap. Splitting folds the
-//     rejected chunk's Skipped, OldestOverdue, and NextFutureDeadline because
-//     the retry groups cover only AppliedPKs; the single-row branch omits that
-//     fold because it rebuilds the same range. A completed table pass that
-//     observed buffer_full skips still updates oldestOverdue and skip-episode
-//     state, and schedules a retry wake after retryInterval (bounded by any
-//     nearer deadline) so rows drain once space returns.
 //   - On conflict, a partition retries up to maxChunkConflicts times and then
 //     records a table conflict while continuing to the remaining partitions
 //     so one conflicting tenant cannot starve others; the table then backs off
@@ -51,7 +41,7 @@
 //     knownNextDeadline.
 //   - knownNextDeadline holds the earliest future deadline observed for rows
 //     left in the table (never rows deleted by row TTL). It folds during a
-//     pass on committed, shared_data_size, and split buffer_full outcomes,
+//     pass on committed and shared_data_size outcomes,
 //     replaces the prior value when a table pass completes cleanly, and
 //     combines with oldestDeadline to drive wake scheduling and
 //     osmia_table_ttl_oldest_overdue_seconds (0 when none is overdue).

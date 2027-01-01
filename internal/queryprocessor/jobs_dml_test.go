@@ -148,8 +148,6 @@ func TestDMLJobRegistrationLimitsSlotsAndStatementLeakProtection(t *testing.T) {
 		step("CREATE TABLE gitems (id INT64, note STRING, PRIMARY KEY (id))"),
 		step("CREATE TABLE other (id INT64, note STRING, PRIMARY KEY (id))"),
 		step("CREATE TABLE shared_ref (id INT64, note STRING, PRIMARY KEY (id)) SHARED"),
-		step("CREATE TABLE src_hook (id INT64, note STRING, PRIMARY KEY (id))"),
-		step("CREATE QUEUE dst_hook (type STRING, payload BYTES)"),
 	)
 	tn, err := tkString(l, "a")
 	if err != nil {

@@ -915,7 +915,6 @@ func TestDMLJobFencePreconditionOCCStopSeqHookSharedAndStats(t *testing.T) {
 		step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
 		step("CREATE TABLE ft (tn tk_string, id INT64, v INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
 		step("CREATE TABLE sh (id INT64, v STRING, PRIMARY KEY (id)) SHARED"),
-		step("CREATE STREAM hq (p Nullable(BYTES))"),
 	)
 	tn, err := tkString(l, "t1")
 	if err != nil {

@@ -46,8 +46,6 @@ type ApplyChanges struct {
 	Queues         map[catalog.ObjectID]*catalog.Queue
 	ScheduleNames  map[string]catalog.ObjectID
 	DroppedObjects []catalog.ObjectID
-	IsDMLJobChunk  bool
-	TTLOrigin      bool
 }
 
 var _ checkcore.StreamView = (*Checker)(nil)

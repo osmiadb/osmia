@@ -875,7 +875,7 @@ func TestInFlightRegistryLenZeroAcrossAllPaths(t *testing.T) {
 	var full atomic.Bool
 	p, hookAdj := startWithDiskFull(t, &full, true)
 	batch(t, p, step("CREATE TABLE len_t (id INT64, PRIMARY KEY (id))"))
-	batch(t, p, step("CREATE QUEUE len_q (id INT64)"), step("CREATE TABLE len_hook (id INT64, PRIMARY KEY (id))"))
+	batch(t, p, step("CREATE TABLE len_hook (id INT64, PRIMARY KEY (id))"))
 	for i := range 2000 {
 		if i%500 == 0 {
 			var steps []Step
@@ -1271,7 +1271,7 @@ func TestKillQueryAuthOrderDiskFullAndStartJobKind(t *testing.T) {
 
 	// KILL QUERY is admitted under DISK_FULL and terminates a live query.
 	batch(t, p, step("CREATE TABLE dft (id INT64, PRIMARY KEY (id))"))
-	batch(t, p, step("CREATE QUEUE dft_q (id INT64)"), step("CREATE TABLE dft_hook (id INT64, PRIMARY KEY (id))"))
+	batch(t, p, step("CREATE TABLE dft_hook (id INT64, PRIMARY KEY (id))"))
 	for i := range 2000 {
 		if i%500 == 0 {
 			var steps []Step

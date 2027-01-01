@@ -90,11 +90,6 @@ func newInsertSelectJobCatalog(t *testing.T) (*privCatalog, tenant.Key) {
 	_, _ = st.Schema.AddColumn("id", types.Of(types.Int64))
 	pc.add(catalog.PublicID, "ev_src", st)
 
-	// Hooked destination & source.
-	q := &catalog.Queue{ID: 68}
-	_, _ = q.Schema.AddColumn("id", types.Of(types.Int64))
-	pc.add(catalog.PublicID, "hook_q", q)
-
 	// Stream sources (invalid in subqueries/WITH of TENANT KEY DML jobs).
 	tk1Stream := catalog.NewStream(70)
 	s1Tn, _ := tk1Stream.Schema.AddColumn("tn", tkType)

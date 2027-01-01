@@ -1,11 +1,9 @@
 package queryprocessor
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -21,7 +19,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
-	"github.com/osmiadb/osmia/internal/queryprocessor/internal/tableproj"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -31,20 +28,14 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
-// TTLAppliedRow describes one row deleted or updated within a TTL chunk.
+// TTLAppliedRow describes one row deleted within a TTL chunk.
 type TTLAppliedRow = exec.TTLAppliedRow
 
 // TTLSkippedRow describes one row left untouched for a skippable TTL reason.
 type TTLSkippedRow = exec.TTLSkippedRow
 
-// TTLClearedColumn holds the cleared-value count for one column in a chunk.
-type TTLClearedColumn struct {
-	Name  string
-	Count uint64
-}
-
-// TTLTableTarget identifies one live table that declares a row TTL or at least
-// one public column TTL on a Data Shard.
+// TTLTableTarget identifies one live table that declares a row TTL on a Data
+// Shard.
 type TTLTableTarget struct {
 	TableID      ids.ObjectID
 	SchemaName   string
@@ -53,17 +44,15 @@ type TTLTableTarget struct {
 	TableIdent   dberr.Ident
 	HasTenant    bool
 	TenantTypeID ids.TenantTypeID
-	HasRowTTL    bool
 	IsShared     bool
 }
 
-// TTLChunkRequest supplies chunk parameters and pass-local resume/retry state
-// for ExecuteTTLChunk.
+// TTLChunkRequest supplies chunk parameters and pass-local resume state for
+// ExecuteTTLChunk.
 type TTLChunkRequest struct {
 	TableID     ids.ObjectID
 	Tenant      opt.Val[keyspace.Tenant]
 	AfterPK     opt.Val[[]byte]
-	OnlyPKs     [][]byte
 	MaxScanRows opt.Val[int]
 }
 
@@ -77,7 +66,6 @@ type TTLChunkOutcome interface {
 type TTLChunkCommitted struct {
 	DeletableUpTo      time.Time
 	DeletedRows        uint64
-	ClearedColumns     []TTLClearedColumn
 	Applied            []TTLAppliedRow
 	Skipped            []TTLSkippedRow
 	OldestOverdue      opt.Val[time.Time]
@@ -106,22 +94,11 @@ type TTLChunkHeld struct {
 	DiskFull bool
 }
 
-// TTLChunkTableGone reports that the table no longer exists or has no TTL.
+// TTLChunkTableGone reports that the table no longer exists or has no row TTL.
 type TTLChunkTableGone struct{}
 
 // TTLChunkNotLeader reports that the shard is not currently leading.
 type TTLChunkNotLeader struct{}
-
-// TTLChunkSharedDataSize reports that commit rejected the chunk for exceeding
-// shared_data_size.
-type TTLChunkSharedDataSize struct {
-	Applied            []exec.TTLAppliedRow
-	Skipped            []exec.TTLSkippedRow
-	OldestOverdue      opt.Val[time.Time]
-	NextFutureDeadline opt.Val[time.Time]
-	LastPK             opt.Val[[]byte]
-	ReachedEnd         bool
-}
 
 // TTLChunkTooLarge reports that building the chunk hit TX_TOO_LARGE or
 // statement_memory and must be retried with a smaller scan cap down to a
@@ -132,44 +109,29 @@ type TTLChunkTooLarge struct {
 	FailedPK    opt.Val[[]byte]
 }
 
-func (TTLChunkCommitted) ttlChunkOutcome()      {}
-func (TTLChunkConflict) ttlChunkOutcome()       {}
-func (TTLChunkFenced) ttlChunkOutcome()         {}
-func (TTLChunkHeld) ttlChunkOutcome()           {}
-func (TTLChunkTableGone) ttlChunkOutcome()      {}
-func (TTLChunkNotLeader) ttlChunkOutcome()      {}
-func (TTLChunkSharedDataSize) ttlChunkOutcome() {}
-func (TTLChunkTooLarge) ttlChunkOutcome()       {}
+func (TTLChunkCommitted) ttlChunkOutcome() {}
+func (TTLChunkConflict) ttlChunkOutcome()  {}
+func (TTLChunkFenced) ttlChunkOutcome()    {}
+func (TTLChunkHeld) ttlChunkOutcome()      {}
+func (TTLChunkTableGone) ttlChunkOutcome() {}
+func (TTLChunkNotLeader) ttlChunkOutcome() {}
+func (TTLChunkTooLarge) ttlChunkOutcome()  {}
 
 func tableTTLHasSharedRef(cat catalog.Reader, t *catalog.Table) (bool, error) {
-	checkRefs := func(refs []catalog.LinkedTableColumnRef) (bool, error) {
-		for _, ref := range refs {
-			d, found, err := cat.Descriptor(ref.TargetTable)
-			if err != nil {
-				return false, err
-			}
-			if !found {
-				continue
-			}
-			if target, ok := d.(*catalog.Table); ok && target.Shared {
-				return true, nil
-			}
-		}
+	spec, ok := t.RowTTL.Get()
+	if !ok {
 		return false, nil
 	}
-	if spec, ok := t.RowTTL.Get(); ok {
-		if has, err := checkRefs(spec.LinkedRefs); err != nil || has {
-			return has, err
+	for _, ref := range spec.LinkedRefs {
+		d, found, err := cat.Descriptor(ref.TargetTable)
+		if err != nil {
+			return false, err
 		}
-	}
-	for _, c := range t.Columns {
-		if c.Stage != catalog.StagePublic {
+		if !found {
 			continue
 		}
-		if spec, ok := c.TTL.Get(); ok {
-			if has, err := checkRefs(spec.LinkedRefs); err != nil || has {
-				return has, err
-			}
+		if target, ok := d.(*catalog.Table); ok && target.Shared {
+			return true, nil
 		}
 	}
 	return false, nil
@@ -193,8 +155,8 @@ func shardOwnsTable(p *Processor, shardID ids.ShardID, hasTenant bool) bool {
 }
 
 // ListShardTTLTables returns every live table owned by shardID that declares a
-// row TTL or at least one public column TTL. It reads locally applied state
-// without opening a foreground snapshot.
+// row TTL. It reads locally applied state without opening a foreground
+// snapshot.
 func (c *JobCoordinator) ListShardTTLTables(ctx context.Context, shardID ids.ShardID) ([]TTLTableTarget, error) {
 	p, ok := c.processorFor(shardID)
 	if !ok {
@@ -216,7 +178,6 @@ func (c *JobCoordinator) ListShardTTLTables(ctx context.Context, shardID ids.Sha
 			TableIdent:   cand.TableIdent,
 			HasTenant:    cand.HasTenant,
 			TenantTypeID: cand.TenantTypeID,
-			HasRowTTL:    cand.HasRowTTL,
 			IsShared:     cand.IsShared,
 		}
 	}
@@ -302,7 +263,7 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 			return false, derr
 		}
 		tbl, isTbl := d.(*catalog.Table)
-		if !isTbl || !tableproj.TableHasTTL(tbl) {
+		if !isTbl || !tbl.RowTTL.IsSome() {
 			return false, nil
 		}
 		return tableTTLHasSharedRef(cat, tbl)
@@ -346,7 +307,7 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 		return nil, err
 	}
 	tbl, isTbl := desc.(*catalog.Table)
-	if !isTbl || !tableproj.TableHasTTL(tbl) {
+	if !isTbl || !tbl.RowTTL.IsSome() {
 		return TTLChunkTableGone{}, nil
 	}
 	fullName, foundName, err := catalog.Scan(s.Scan).ObjectFullNameByID(catalog.KindTable, req.TableID)
@@ -372,12 +333,12 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 		}
 	}
 
-	selPlan, updPlan, opts, err := buildTTLPlans(tx, s.Scan, tbl, schemaName, tableName, tn, s.Taken().Truncate(time.Microsecond), cutoff, req)
+	selPlan, opts, err := buildTTLPlans(tx, s.Scan, tbl, schemaName, tableName, tn, s.Taken().Truncate(time.Microsecond), cutoff, req)
 	if err != nil {
 		return classifyTTLChunkErr(err)
 	}
 	acct := tx.Account().Statement()
-	chunkRes, err := exec.ExecuteTTLChunk(tx, acct, selPlan, nil, updPlan, p.lead, opts)
+	chunkRes, err := exec.ExecuteTTLChunk(tx, acct, selPlan, nil, p.lead, opts)
 	if err != nil {
 		if exec.IsTTLChunkSplitErr(err) {
 			var failedPK opt.Val[[]byte]
@@ -401,27 +362,9 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 		nextFuture = mergeOptTime(nextFuture, peek)
 	}
 
-	deletedRows := uint64(0)
-	clearedCounts := map[string]uint64{}
-	for _, a := range chunkRes.Applied {
-		if a.Deleted {
-			deletedRows++
-		}
-		for _, cn := range a.ClearedCols {
-			clearedCounts[cn]++
-		}
-	}
-	var clearedCols []TTLClearedColumn
-	for name, cnt := range clearedCounts {
-		clearedCols = append(clearedCols, TTLClearedColumn{Name: name, Count: cnt})
-	}
-	slices.SortFunc(clearedCols, func(a, b TTLClearedColumn) int {
-		return cmp.Compare(a.Name, b.Name)
-	})
 	committedOut := TTLChunkCommitted{
 		DeletableUpTo:      cutoff,
-		DeletedRows:        deletedRows,
-		ClearedColumns:     clearedCols,
+		DeletedRows:        uint64(len(chunkRes.Applied)),
 		Applied:            chunkRes.Applied,
 		Skipped:            chunkRes.Skipped,
 		OldestOverdue:      chunkRes.OldestOverdue,
@@ -451,7 +394,6 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 		}
 		committedOut.Applied = nil
 		committedOut.DeletedRows = 0
-		committedOut.ClearedColumns = nil
 		return committedOut, nil
 	}
 	commitReq.Tenant = ktn
@@ -471,38 +413,6 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 	if err != nil {
 		if _, isFence := errors.AsType[*commitrequest.FenceRejected](err); isFence {
 			return TTLChunkFenced{}, nil
-		}
-		if de, isDB := errors.AsType[*dberr.Error](err); isDB {
-			errClass := ttlCommitErrClasses.Get(de.Reason())
-			peekAfterReject := func() (opt.Val[time.Time], TTLChunkOutcome, error) {
-				if !chunkRes.UsedIndex || !chunkRes.ReachedEnd {
-					return nextFuture, nil, nil
-				}
-				return c.mergeTTLPeekAfterCommit(ctx, p, req.TableID, tn, cutoff, nextFuture)
-			}
-			switch errClass {
-			case ttlCommitErrDiskFull:
-				return TTLChunkHeld{DiskFull: true}, nil
-			case ttlCommitErrSizeLimit:
-				if lim, _ := de.Value(reasons.MetadataLimit); lim == "shared_data_size" {
-					nf, failOut, perr := peekAfterReject()
-					if perr != nil {
-						return nil, perr
-					}
-					if failOut != nil {
-						return failOut, nil
-					}
-					return TTLChunkSharedDataSize{
-						Applied:            chunkRes.Applied,
-						Skipped:            chunkRes.Skipped,
-						OldestOverdue:      chunkRes.OldestOverdue,
-						NextFutureDeadline: nf,
-						LastPK:             chunkRes.LastPK,
-						ReachedEnd:         chunkRes.ReachedEnd,
-					}, nil
-				}
-			case ttlCommitErrOther:
-			}
 		}
 		return classifyTTLChunkErr(err)
 	}
@@ -543,110 +453,51 @@ func buildTTLPlans(
 	tn tenant.Key,
 	now, cutoff time.Time,
 	req TTLChunkRequest,
-) (*plan.Select, *plan.Update, exec.TTLChunkOptions, error) {
+) (*plan.Select, exec.TTLChunkOptions, error) {
+	spec, ok := tbl.RowTTL.Get()
+	if !ok {
+		return nil, exec.TTLChunkOptions{}, dberr.Internal(fmt.Errorf("table %d has no row TTL", tbl.ID))
+	}
 	fullTable := quoteSQLIdent(schemaName) + "." + quoteSQLIdent(tableName)
 	cutoffLit := formatTTLTimestampLiteral(cutoff)
-	var (
-		selectExprs []string
-		whereTerms  []string
-		setClauses  []string
-		colTargets  []exec.TTLColumnTarget
-		hasRowTTL   bool
-		rowExprIdx  int
-	)
-	if spec, ok := tbl.RowTTL.Get(); ok {
-		hasRowTTL = true
-		rowExprIdx = len(selectExprs)
-		selectExprs = append(selectExprs, "("+spec.Expr.SQL+")")
-		whereTerms = append(whereTerms, "("+spec.Expr.SQL+") <= "+cutoffLit)
-	}
-	for pos, col := range tbl.Columns {
-		if col.Stage != catalog.StagePublic {
-			continue
-		}
-		spec, ok := col.TTL.Get()
-		if !ok {
-			continue
-		}
-		exprIdx := len(selectExprs)
-		setIdx := len(setClauses)
-		selectExprs = append(selectExprs, "("+spec.Expr.SQL+")")
-		whereTerms = append(whereTerms, "("+spec.Expr.SQL+") <= "+cutoffLit)
-		setClauses = append(setClauses, quoteSQLIdent(col.Name)+" = "+spec.SetExpr.SQL)
-		colTargets = append(colTargets, exec.TTLColumnTarget{
-			Pos:     catalog.ColPos(pos),
-			Name:    col.Name,
-			ExprIdx: exprIdx,
-			SetIdx:  setIdx,
-		})
-	}
 	pkOrder := make([]string, len(tbl.PrimaryKey.Columns))
 	for i, cid := range tbl.PrimaryKey.Columns {
 		ppos, found := tbl.ColumnIndex(cid)
 		if !found {
-			return nil, nil, exec.TTLChunkOptions{}, dberr.Internal(fmt.Errorf("table %d primary key column %d missing", tbl.ID, cid))
+			return nil, exec.TTLChunkOptions{}, dberr.Internal(fmt.Errorf("table %d primary key column %d missing", tbl.ID, cid))
 		}
 		pkOrder[i] = quoteSQLIdent(tbl.Columns[ppos].Name)
 	}
-	selSQL := "SELECT " + strings.Join(selectExprs, ", ") +
+	selSQL := "SELECT (" + spec.Expr.SQL + ")" +
 		" FROM " + fullTable +
-		" WHERE " + strings.Join(whereTerms, " OR ") +
+		" WHERE (" + spec.Expr.SQL + ") <= " + cutoffLit +
 		" ORDER BY " + strings.Join(pkOrder, ", ")
 
 	parsedSel, perr := syntax.Parse(selSQL)
 	if perr != nil {
-		return nil, nil, exec.TTLChunkOptions{}, perr
+		return nil, exec.TTLChunkOptions{}, perr
 	}
 	cat := bind.Catalog{Uses: tx.Catalog(), Reads: tx.Catalog(), Snapshot: tx.Catalog(), Scan: scan}
 	bReq := bind.Request{Scope: bind.ScopeOf(tn)}
 	boundSel, err := bind.Bind(parsedSel, cat, bReq)
 	if err != nil {
-		return nil, nil, exec.TTLChunkOptions{}, err
+		return nil, exec.TTLChunkOptions{}, err
 	}
 	selPlan, isSel := plan.Build(boundSel.Statement).(*plan.Select)
 	if !isSel {
-		return nil, nil, exec.TTLChunkOptions{}, dberr.Internal(errors.New("TTL select did not produce *plan.Select"))
+		return nil, exec.TTLChunkOptions{}, dberr.Internal(errors.New("TTL select did not produce *plan.Select"))
 	}
 
-	var updPlan *plan.Update
-	if len(setClauses) > 0 {
-		updSQL := "UPDATE " + fullTable + " SET " + strings.Join(setClauses, ", ") + " WHERE FALSE"
-		parsedUpd, uperr := syntax.Parse(updSQL)
-		if uperr != nil {
-			return nil, nil, exec.TTLChunkOptions{}, uperr
-		}
-		boundUpd, uerr := bind.Bind(parsedUpd, cat, bReq)
-		if uerr != nil {
-			return nil, nil, exec.TTLChunkOptions{}, uerr
-		}
-		var isUpd bool
-		updPlan, isUpd = plan.Build(boundUpd.Statement).(*plan.Update)
-		if !isUpd {
-			return nil, nil, exec.TTLChunkOptions{}, dberr.Internal(errors.New("TTL update did not produce *plan.Update"))
-		}
-	}
-
-	var onlyPKs map[string]bool
-	if len(req.OnlyPKs) > 0 {
-		onlyPKs = make(map[string]bool, len(req.OnlyPKs))
-		for _, pk := range req.OnlyPKs {
-			onlyPKs[string(pk)] = true
-		}
-	}
 	opts := exec.TTLChunkOptions{
-		HasRowTTL:            hasRowTTL,
-		RowExprIdx:           rowExprIdx,
-		ColTTLs:              colTargets,
 		Now:                  now,
 		Cutoff:               cutoff,
 		MaxReadBytes:         exec.TTLChunkDefaultReadBytes,
 		MaxWriteBytes:        exec.TTLChunkDefaultWriteBytes,
 		MaxScanRows:          req.MaxScanRows,
 		AfterPK:              req.AfterPK,
-		OnlyPKs:              onlyPKs,
 		ExpireBeforeDeadline: testport.Enabled && testport.Defect(testport.DefectTableTTLExpireBeforeDeadline),
 	}
-	return selPlan, updPlan, opts, nil
+	return selPlan, opts, nil
 }
 
 func mergeTTLOptTime(a, b opt.Val[time.Time]) opt.Val[time.Time] {
@@ -685,7 +536,7 @@ func (c *JobCoordinator) peekTTLFutureAfterCommit(ctx context.Context, p *Proces
 			return false, derr
 		}
 		tbl, isTbl := d.(*catalog.Table)
-		if !isTbl || !tableproj.TableHasTTL(tbl) {
+		if !isTbl || !tbl.RowTTL.IsSome() {
 			return false, nil
 		}
 		return tableTTLHasSharedRef(cat, tbl)
@@ -700,7 +551,7 @@ func (c *JobCoordinator) peekTTLFutureAfterCommit(ctx context.Context, p *Proces
 		return opt.None[time.Time](), err
 	}
 	tbl, isTbl := d.(*catalog.Table)
-	if !isTbl || !tableproj.TableHasTTL(tbl) {
+	if !isTbl || !tbl.RowTTL.IsSome() {
 		return opt.None[time.Time](), nil
 	}
 	fullName, foundName, err := catalog.Scan(s.Scan).ObjectFullNameByID(catalog.KindTable, tableID)
@@ -720,121 +571,55 @@ func peekTTLFutureDeadline(
 	cutoff time.Time,
 	lead exec.Leader,
 ) (opt.Val[time.Time], error) {
+	spec, has := tbl.RowTTL.Get()
+	if !has {
+		return opt.None[time.Time](), nil
+	}
 	fullTable := quoteSQLIdent(schemaName) + "." + quoteSQLIdent(tableName)
 	cutoffLit := formatTTLTimestampLiteral(cutoff)
 	cat := bind.Catalog{Uses: tx.Catalog(), Reads: tx.Catalog(), Snapshot: tx.Catalog()}
 	bReq := bind.Request{Scope: bind.ScopeOf(tn)}
-	var exprs []string
-	if spec, has := tbl.RowTTL.Get(); has {
-		exprs = append(exprs, spec.Expr.SQL)
+	e := spec.Expr.SQL
+	sql := "SELECT (" + e + ") FROM " + fullTable + " WHERE (" + e + ") > " + cutoffLit + " ORDER BY (" + e + ") LIMIT 1"
+	parsed, perr := syntax.Parse(sql)
+	if perr != nil {
+		return opt.None[time.Time](), perr
 	}
-	for _, col := range tbl.Columns {
-		if col.Stage == catalog.StagePublic {
-			if spec, has := col.TTL.Get(); has {
-				exprs = append(exprs, spec.Expr.SQL)
-			}
-		}
+	bound, berr := bind.Bind(parsed, cat, bReq)
+	if berr != nil {
+		return opt.None[time.Time](), berr
 	}
-	var best opt.Val[time.Time]
-	for _, e := range exprs {
-		sql := "SELECT (" + e + ") FROM " + fullTable + " WHERE (" + e + ") > " + cutoffLit + " ORDER BY (" + e + ") LIMIT 1"
-		parsed, perr := syntax.Parse(sql)
-		if perr != nil {
-			return opt.None[time.Time](), perr
+	sp, isSel := plan.Build(bound.Statement).(*plan.Select)
+	if !isSel {
+		return opt.None[time.Time](), dberr.Internal(errors.New("TTL deadline peek did not produce *plan.Select"))
+	}
+	dOpt, derr := exec.EvalTTLFutureDeadline(tx, acct, sp, nil, lead, cutoff)
+	if derr != nil {
+		if _, ok := exec.TTLSkipReasonOf(derr); !ok {
+			return opt.None[time.Time](), derr
 		}
-		bound, berr := bind.Bind(parsed, cat, bReq)
-		if berr != nil {
-			return opt.None[time.Time](), berr
+		// A single row's TTL expression failed (e.g., timestamp overflow):
+		// fall back to a row-by-row scan so valid rows still schedule wake.
+		scanSQL := "SELECT (" + e + ") FROM " + fullTable
+		parsedScan, sperr := syntax.Parse(scanSQL)
+		if sperr != nil {
+			return opt.None[time.Time](), sperr
 		}
-		sp, isSel := plan.Build(bound.Statement).(*plan.Select)
-		if !isSel {
-			return opt.None[time.Time](), dberr.Internal(errors.New("TTL deadline peek did not produce *plan.Select"))
+		boundScan, sberr := bind.Bind(parsedScan, cat, bReq)
+		if sberr != nil {
+			return opt.None[time.Time](), sberr
 		}
-		dOpt, derr := exec.EvalTTLFutureDeadline(tx, acct, sp, nil, lead, cutoff)
+		scanPlan, isScanSel := plan.Build(boundScan.Statement).(*plan.Select)
+		if !isScanSel {
+			return opt.None[time.Time](), dberr.Internal(errors.New("TTL deadline scan did not produce *plan.Select"))
+		}
+		dOpt, derr = exec.EvalTTLFutureDeadlineScan(tx, acct, scanPlan, nil, lead, cutoff)
 		if derr != nil {
-			if _, ok := exec.TTLSkipReasonOf(derr); !ok {
-				return opt.None[time.Time](), derr
-			}
-			// A single row's TTL expression failed (e.g., timestamp overflow):
-			// fall back to a row-by-row scan so valid rows still schedule wake.
-			scanSQL := "SELECT (" + e + ") FROM " + fullTable
-			parsedScan, sperr := syntax.Parse(scanSQL)
-			if sperr != nil {
-				return opt.None[time.Time](), sperr
-			}
-			boundScan, sberr := bind.Bind(parsedScan, cat, bReq)
-			if sberr != nil {
-				return opt.None[time.Time](), sberr
-			}
-			scanPlan, isScanSel := plan.Build(boundScan.Statement).(*plan.Select)
-			if !isScanSel {
-				return opt.None[time.Time](), dberr.Internal(errors.New("TTL deadline scan did not produce *plan.Select"))
-			}
-			dOpt, derr = exec.EvalTTLFutureDeadlineScan(tx, acct, scanPlan, nil, lead, cutoff)
-			if derr != nil {
-				return opt.None[time.Time](), derr
-			}
-		}
-		if d, has := dOpt.Get(); has {
-			if prev, hasPrev := best.Get(); !hasPrev || d.Before(prev) {
-				best = opt.Some(d)
-			}
+			return opt.None[time.Time](), derr
 		}
 	}
-	return best, nil
+	return dOpt, nil
 }
-
-type ttlCommitErrClass uint8
-
-const (
-	ttlCommitErrOther ttlCommitErrClass = iota
-	ttlCommitErrDiskFull
-	ttlCommitErrSizeLimit
-)
-
-var ttlCommitErrClasses = reasons.NewTable(reasons.Cases[ttlCommitErrClass]{
-	DiskFull:              ttlCommitErrDiskFull,
-	SizeLimitExceeded:     ttlCommitErrSizeLimit,
-	BufferFull:            ttlCommitErrOther,
-	TenantQuotaExceeded:   ttlCommitErrOther,
-	TxConflict:            ttlCommitErrOther,
-	LeaderUnavailable:     ttlCommitErrOther,
-	IssuerKeysUnavailable: ttlCommitErrOther,
-	CommitResultUnknown:   ttlCommitErrOther,
-	QueryKilled:           ttlCommitErrOther,
-	AssertionFailed:       ttlCommitErrOther,
-	ReceiptInvalid:        ttlCommitErrOther,
-	WatermarkInvalid:      ttlCommitErrOther,
-	IdempotencyKeyReused:  ttlCommitErrOther,
-	JobInProgress:         ttlCommitErrOther,
-	InvalidState:          ttlCommitErrOther,
-	TenantNotDrained:      ttlCommitErrOther,
-	TenantFenced:          ttlCommitErrOther,
-	CheckViolation:        ttlCommitErrOther,
-	NotNullViolation:      ttlCommitErrOther,
-	ReferenceViolation:    ttlCommitErrOther,
-	DependentsExist:       ttlCommitErrOther,
-	UniqueViolation:       ttlCommitErrOther,
-	NamedEventExists:      ttlCommitErrOther,
-	ObjectAlreadyExists:   ttlCommitErrOther,
-	ObjectNotFound:        ttlCommitErrOther,
-	SqlSyntax:             ttlCommitErrOther,
-	TypeMismatch:          ttlCommitErrOther,
-	TenantMismatch:        ttlCommitErrOther,
-	InvalidRequest:        ttlCommitErrOther,
-	InvalidValue:          ttlCommitErrOther,
-	ValueOutOfRange:       ttlCommitErrOther,
-	DivisionByZero:        ttlCommitErrOther,
-	TxTooLarge:            ttlCommitErrOther,
-	SnapshotExpired:       ttlCommitErrOther,
-	ServerBusy:            ttlCommitErrOther,
-	DeadlineExceeded:      ttlCommitErrOther,
-	Cancelled:             ttlCommitErrOther,
-	PermissionDenied:      ttlCommitErrOther,
-	Unauthenticated:       ttlCommitErrOther,
-	Unimplemented:         ttlCommitErrOther,
-	Internal:              ttlCommitErrOther,
-})
 
 type ttlChunkErrClass uint8
 

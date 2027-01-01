@@ -255,7 +255,7 @@ func dropTables(tx Txn, tables []droppedTable, cascade bool, what dberr.ConstMsg
 
 // checkDropTableTTLDependents fails with DEPENDENTS_EXIST (objectType =
 // "TABLE") when a surviving table transitively linked to d.def references
-// d.def in its row or column TTL LinkedRefs. Tables in dropped are skipped so
+// d.def in its row TTL LinkedRefs. Tables in dropped are skipped so
 // DROP SCHEMA ... CASCADE co-drops a TTL table with its in-schema targets.
 func checkDropTableTTLDependents(tx Txn, d droppedTable, tables []droppedTable, dropped func(catalog.ObjectID) bool, what dberr.ConstMsg) error {
 	targetID := d.def.ID

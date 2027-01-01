@@ -1,8 +1,6 @@
 package check
 
 import (
-	"slices"
-
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/test/harness/check/ttlcheck"
 )
@@ -14,13 +12,5 @@ func TTLSceneNames() []string {
 }
 
 func tableHasTTL(t *catalog.Table) bool {
-	if t == nil {
-		return false
-	}
-	if t.RowTTL.IsSome() {
-		return true
-	}
-	return slices.ContainsFunc(t.Columns, func(c catalog.Column) bool {
-		return c.TTL.IsSome()
-	})
+	return t != nil && t.RowTTL.IsSome()
 }

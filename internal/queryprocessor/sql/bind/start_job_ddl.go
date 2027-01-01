@@ -113,7 +113,7 @@ func isBuiltDDLJobAction(s *syntax.SchemaAlteration) bool {
 	case syntax.AlterDropColumn, syntax.AlterRenameTable, syntax.AlterRenameColumn,
 		syntax.AlterSetDefault, syntax.AlterDropDefault, syntax.AlterDropExpression,
 		syntax.AlterAddField, syntax.AlterRenameField, syntax.AlterDropField,
-		syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL, syntax.AlterDropIndex, syntax.AlterDropConstraint,
+		syntax.AlterDropIndex, syntax.AlterDropConstraint,
 		syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterDropLink:
 		return false
 	}
@@ -205,9 +205,6 @@ func bindStartJobAddCheck(b ddlBinder, s *syntax.SchemaAlteration, a *alteration
 		return nil, err
 	}
 	added := def.Checks[len(def.Checks)-1]
-	if err := checkTTLForAddedCheck(b, def, added, a.full); err != nil {
-		return nil, err
-	}
 	return &DDLJobPlan{
 		NamespaceID: ns,
 		TableID:     oldTbl.ID,
@@ -333,9 +330,6 @@ func bindStartJobAddUnique(b ddlBinder, s *syntax.SchemaAlteration, a *alteratio
 		return nil, err
 	}
 	added := def.Uniques[len(def.Uniques)-1]
-	if err := checkTTLForColumns(b, def, added.Columns, a.full, "ADD UNIQUE"); err != nil {
-		return nil, err
-	}
 	return &DDLJobPlan{
 		NamespaceID: ns,
 		TableID:     oldTbl.ID,

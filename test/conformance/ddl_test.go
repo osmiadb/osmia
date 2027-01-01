@@ -371,9 +371,7 @@ func TestCanonicalDDLAndIntervalCutover(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 
 			cl.execDDL(t,
-				sqlStep("CREATE TABLE zc (id INT64, ts TIMESTAMP, d INTERVAL, note Nullable(STRING) TTL (ts + 1d) SET NULL, PRIMARY KEY (id))"),
-				sqlStep("ALTER TABLE zc ALTER COLUMN note SET TTL (ts + 2d) SET NULL"),
-				sqlStep("ALTER TABLE zc ALTER COLUMN note DROP TTL"),
+				sqlStep("CREATE TABLE zc (id INT64, ts TIMESTAMP, d INTERVAL, note Nullable(STRING), PRIMARY KEY (id))"),
 				sqlStep("CREATE STREAM zc_s (k INT64)"),
 				sqlStep("CREATE QUEUE zc_q (k INT64)"),
 				sqlStep("CREATE CONSUMER zc_c ON zc_s"),
@@ -399,6 +397,10 @@ func TestCanonicalDDLAndIntervalCutover(t *testing.T) {
 				{"CREATE STREAM bad_s (k INT64) WITH (max_age = 1d)", "30"},
 				{"ALTER STREAM zc_s SET (max_age = 1d)", "22"},
 				{"CREATE TABLE bad_t (id INT64, ts TIMESTAMP, PRIMARY KEY (id), TTL (ts + 1d))", "66"},
+				{"CREATE TABLE bad_t (id INT64, ts TIMESTAMP, note Nullable(STRING) TTL (ts + 1d) SET NULL, PRIMARY KEY (id))", "66"},
+				{"ALTER TABLE zc ADD COLUMN extra Nullable(STRING) TTL (ts + 1d) SET NULL", "49"},
+				{"ALTER TABLE zc ALTER COLUMN note SET TTL (ts + 2d) SET NULL", "37"},
+				{"ALTER TABLE zc ALTER COLUMN note DROP TTL", "38"},
 				{"ALTER TABLE zc SET TTL (ts + 1d)", "23"},
 				{"ALTER TABLE zc DROP TTL", "20"},
 				{"CREATE CONSUMER bad_c ON zc_s SET ack_wait = DEFAULT", "45"},

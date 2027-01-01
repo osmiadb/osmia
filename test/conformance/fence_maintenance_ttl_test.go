@@ -28,14 +28,6 @@ func TestFenceTenantMaintenanceDMLAndTTL(t *testing.T) {
 			PRIMARY KEY (id),
 			INDEX (expires_at)
 		) TENANT KEY (tn) SET ttl = expires_at`),
-		sqlStep(`CREATE TABLE fm_col_ttl (
-			tn tk_string,
-			id INT64,
-			expires_at TIMESTAMP,
-			secret STRING TTL (expires_at) SET 'REDACTED',
-			PRIMARY KEY (id),
-			INDEX (expires_at)
-		) TENANT KEY (tn)`),
 		sqlStep("CREATE TABLE fm_aux (tn tk_string, id INT64, note STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
 	)
 
@@ -44,7 +36,6 @@ func TestFenceTenantMaintenanceDMLAndTTL(t *testing.T) {
 	for _, tn := range []string{"ft1", "ft2"} {
 		cl.batchIn(t, tn,
 			sqlStep(fmt.Sprintf("INSERT INTO fm_row_ttl (id, expires_at, note) VALUES (1, TIMESTAMP '%s', 'overdue'), (2, TIMESTAMP '%s', 'live')", expAt, keepAt)),
-			sqlStep(fmt.Sprintf("INSERT INTO fm_col_ttl (id, expires_at, secret) VALUES (1, TIMESTAMP '%s', 'topsecret')", expAt)),
 			sqlStep("INSERT INTO fm_aux (id, note) VALUES (1, 'aux-init')"),
 		)
 	}
@@ -104,8 +95,7 @@ func TestFenceTenantMaintenanceDMLAndTTL(t *testing.T) {
 
 	// Control: unfenced neighbor ft2 expires immediately while ft1 stays untouched.
 	if !procrunner.Until(consumePatience, func() bool {
-		return queryCountInt64(t, cl, "ft2", "SELECT count(*) FROM fm_row_ttl") == 1 &&
-			queryCountInt64(t, cl, "ft2", "SELECT count(*) FROM fm_col_ttl WHERE secret = 'REDACTED'") == 1
+		return queryCountInt64(t, cl, "ft2", "SELECT count(*) FROM fm_row_ttl") == 1
 	}) {
 		t.Fatalf("unfenced neighbor ft2 did not expire overdue TTL rows")
 	}
@@ -115,21 +105,14 @@ func TestFenceTenantMaintenanceDMLAndTTL(t *testing.T) {
 			FenceToken: tok1,
 			Sql:        "SELECT id FROM fm_row_ttl ORDER BY id",
 		})
-		_, cRows := queryRowsMapReq(t, cl, &osmiav1.QueryRequest{
-			Tenant:     tenantKey("ft1"),
-			FenceToken: tok1,
-			Sql:        "SELECT secret FROM fm_col_ttl WHERE id = 1",
-		})
-		return len(rRows) == 2 && len(cRows) == 1 && cRows[0]["secret"].GetStringValue() == "topsecret"
+		return len(rRows) == 2
 	})
 
 	// Zero skip metrics and zero table_ttl_row_skipped warn logs.
-	for _, tbl := range []string{"fm_row_ttl", "fm_col_ttl"} {
-		fams := endpointsScrape(t, s)
-		for _, v := range consumerSeries(fams, "osmia_table_ttl_skipped_rows_total", map[string]string{"table_name": tbl}) {
-			if v != 0 {
-				t.Fatalf("%s osmia_table_ttl_skipped_rows_total = %v while fenced, want 0", tbl, v)
-			}
+	fams := endpointsScrape(t, s)
+	for _, v := range consumerSeries(fams, "osmia_table_ttl_skipped_rows_total", map[string]string{"table_name": "fm_row_ttl"}) {
+		if v != 0 {
+			t.Fatalf("fm_row_ttl osmia_table_ttl_skipped_rows_total = %v while fenced, want 0", v)
 		}
 	}
 	for _, l := range p.logLines() {
@@ -323,12 +306,7 @@ func TestFenceTenantMaintenanceDMLAndTTL(t *testing.T) {
 			FenceToken: tok3,
 			Sql:        "SELECT id FROM fm_row_ttl ORDER BY id",
 		})
-		_, cRows := queryRowsMapReq(t, cl, &osmiav1.QueryRequest{
-			Tenant:     tenantKey("ft1"),
-			FenceToken: tok3,
-			Sql:        "SELECT secret FROM fm_col_ttl WHERE id = 1",
-		})
-		return len(rRows) == 2 && len(cRows) == 1 && cRows[0]["secret"].GetStringValue() == "topsecret"
+		return len(rRows) == 2
 	})
 	if got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{
 		Tenant:     tenantKey("ft1"),
@@ -339,14 +317,12 @@ func TestFenceTenantMaintenanceDMLAndTTL(t *testing.T) {
 	}
 
 	// Immediately after UNFENCE (without advancing the clock or resuming
-	// background), overdue Row & Column TTL rows expire on ft1.
+	// background), overdue row TTL rows expire on ft1.
 	if !procrunner.Until(consumePatience, func() bool {
-		return queryCountInt64(t, cl, "ft1", "SELECT count(*) FROM fm_row_ttl") == 1 &&
-			queryCountInt64(t, cl, "ft1", "SELECT count(*) FROM fm_col_ttl WHERE secret = 'REDACTED'") == 1
+		return queryCountInt64(t, cl, "ft1", "SELECT count(*) FROM fm_row_ttl") == 1
 	}) {
-		t.Fatalf("ft1 overdue TTL rows did not expire after UNFENCE: row=%d col=%d",
-			queryCountInt64(t, cl, "ft1", "SELECT count(*) FROM fm_row_ttl"),
-			queryCountInt64(t, cl, "ft1", "SELECT count(*) FROM fm_col_ttl WHERE secret = 'REDACTED'"))
+		t.Fatalf("ft1 overdue TTL rows did not expire after UNFENCE: row=%d",
+			queryCountInt64(t, cl, "ft1", "SELECT count(*) FROM fm_row_ttl"))
 	}
 
 	// Resuming the job paused by UNFENCE FORCE runs unbound and succeeds now that ft1 is unfenced.

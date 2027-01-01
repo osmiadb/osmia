@@ -6,12 +6,9 @@ import (
 	"bytes"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
@@ -195,62 +192,6 @@ func TestBackfillChunksBoundExternalCellReadsAndWrites(t *testing.T) {
 	}
 	if _, err := coord.FinalizeDDLJob(t.Context(), jidWr, jobWr.Spec.TableID, wrTotal); err != nil {
 		t.Fatal(err)
-	}
-	mustVerifyRowCellsQP(t, l)
-}
-
-// A column TTL that clears a value of an external cell compares the old cell by
-// its mark, reports the column as cleared, and removes the cell.
-func TestColumnTTLClearsExternalCell(t *testing.T) {
-	restore := codec.SetCellSplitForTest(int(codec.CellMinimum))
-	defer restore()
-
-	clk := clock.NewVirtual(clock.Real{})
-	l := newEnv(t, true).start(t, clk)
-	due := clk.WallNow().Time().Truncate(time.Microsecond).Add(-time.Hour)
-	batch(t, l, step("CREATE TABLE ttl_cell (id INT64, exp TIMESTAMP, body Nullable(BYTES) TTL (exp) SET NULL, PRIMARY KEY (id))"))
-	if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
-		step("INSERT INTO ttl_cell (id, exp, body) VALUES (1, "+ttlTS(due)+", $p1)", bval(bytes.Repeat([]byte("x"), 20<<10))),
-	}, nil, nil); err != nil {
-		t.Fatal(err)
-	}
-	tid := tableIDOf(t, l, "ttl_cell")
-	span, err := tablekey.RowCellSpan(tid, keyspace.NoTenant().Scope())
-	if err != nil {
-		t.Fatal(err)
-	}
-	countCells := func() (n int) {
-		t.Helper()
-		s, err := l.confirmedSnapshot(t.Context(), 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = s.Close() }()
-		if err := s.Scan(span.Start, span.End, func(_, _ []byte) error {
-			n++
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
-		return n
-	}
-	if n := countCells(); n != 1 {
-		t.Fatalf("row_cell entries before TTL = %d, want 1", n)
-	}
-
-	out, err := NewJobCoordinator(l).ExecuteTTLChunk(t.Context(), shardmap.GlobalID, TTLChunkRequest{TableID: tid})
-	if err != nil {
-		t.Fatal(err)
-	}
-	c, ok := out.(TTLChunkCommitted)
-	if !ok {
-		t.Fatalf("outcome = %#v, want TTLChunkCommitted", out)
-	}
-	if len(c.ClearedColumns) != 1 || c.ClearedColumns[0].Name != "body" || c.ClearedColumns[0].Count != 1 {
-		t.Fatalf("ClearedColumns = %v, want [{body 1}]", c.ClearedColumns)
-	}
-	if n := countCells(); n != 0 {
-		t.Fatalf("row_cell entries after TTL = %d, want 0", n)
 	}
 	mustVerifyRowCellsQP(t, l)
 }

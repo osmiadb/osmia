@@ -10,7 +10,7 @@ import (
 )
 
 // LinkedTableColumnRef records one link hop and optional target column ID
-// referenced by a row or column TTL expression. TargetColumn is absent for an
+// referenced by a row TTL expression. TargetColumn is absent for an
 // intermediate hop and non-zero when present.
 type LinkedTableColumnRef struct {
 	OwnerTable   ObjectID
@@ -26,14 +26,6 @@ type TableTTLSpec struct {
 	LinkedRefs          []LinkedTableColumnRef
 }
 
-// ColumnTTLSpec is the column-level TTL specification of a Column.
-type ColumnTTLSpec struct {
-	Expr                Expression
-	SetExpr             Expression
-	ReferencedColumnIDs []ColumnID
-	LinkedRefs          []LinkedTableColumnRef
-}
-
 // DMLSlotReservation records an active Meta-owned DML job slot reservation on
 // a Table descriptor.
 type DMLSlotReservation struct {
@@ -42,16 +34,11 @@ type DMLSlotReservation struct {
 	Paused  bool
 }
 
-// HasTTLLinkedRef reports whether any LinkedTableColumnRef in t's row TTL or
-// any column TTL satisfies pred.
+// HasTTLLinkedRef reports whether any LinkedTableColumnRef in t's row TTL
+// satisfies pred.
 func (t *Table) HasTTLLinkedRef(pred func(LinkedTableColumnRef) bool) bool {
 	if spec, ok := t.RowTTL.Get(); ok && slices.ContainsFunc(spec.LinkedRefs, pred) {
 		return true
-	}
-	for _, c := range t.Columns {
-		if spec, ok := c.TTL.Get(); ok && slices.ContainsFunc(spec.LinkedRefs, pred) {
-			return true
-		}
 	}
 	return false
 }
@@ -100,21 +87,6 @@ func fixTTLTableIDs(t *Table, id ObjectID) {
 		}
 		t.RowTTL = opt.Some(spec)
 	}
-	for ci := range t.Columns {
-		spec, ok := t.Columns[ci].TTL.Get()
-		if !ok {
-			continue
-		}
-		for i := range spec.LinkedRefs {
-			if spec.LinkedRefs[i].OwnerTable == 0 {
-				spec.LinkedRefs[i].OwnerTable = id
-			}
-			if spec.LinkedRefs[i].TargetTable == 0 {
-				spec.LinkedRefs[i].TargetTable = id
-			}
-		}
-		t.Columns[ci].TTL = opt.Some(spec)
-	}
 }
 
 func cloneTableTTL(src opt.Val[TableTTLSpec]) opt.Val[TableTTLSpec] {
@@ -127,31 +99,10 @@ func cloneTableTTL(src opt.Val[TableTTLSpec]) opt.Val[TableTTLSpec] {
 	return opt.Some(v)
 }
 
-func cloneColumnTTL(src opt.Val[ColumnTTLSpec]) opt.Val[ColumnTTLSpec] {
-	v, ok := src.Get()
-	if !ok {
-		return opt.None[ColumnTTLSpec]()
-	}
-	v.ReferencedColumnIDs = slices.Clone(v.ReferencedColumnIDs)
-	v.LinkedRefs = slices.Clone(v.LinkedRefs)
-	return opt.Some(v)
-}
-
 func (t *Table) validateTTL() error {
 	if spec, ok := t.RowTTL.Get(); ok {
 		if err := t.validateTTLExpr("row TTL", spec.Expr, spec.ReferencedColumnIDs, spec.LinkedRefs); err != nil {
 			return err
-		}
-	}
-	for _, c := range t.Columns {
-		if spec, ok := c.TTL.Get(); ok {
-			what := fmt.Sprintf("column %q TTL", c.Name)
-			if err := t.validateTTLExpr(what, spec.Expr, spec.ReferencedColumnIDs, spec.LinkedRefs); err != nil {
-				return err
-			}
-			if spec.SetExpr.SQL == "" {
-				return fmt.Errorf("the table %d %s has an empty SET expression", t.ID, what)
-			}
 		}
 	}
 	if res, ok := t.DMLReservation.Get(); ok {
@@ -265,42 +216,6 @@ func tableTTLOf(msg *internalv1.TableTtlSpec) (opt.Val[TableTTLSpec], error) {
 	}
 	return opt.Some(TableTTLSpec{
 		Expr:                expr,
-		ReferencedColumnIDs: columnIDsOf(msg.GetReferencedColumnIds()),
-		LinkedRefs:          linked,
-	}), nil
-}
-
-func columnTTLMessage(src opt.Val[ColumnTTLSpec]) *internalv1.ColumnTtlSpec {
-	v, ok := src.Get()
-	if !ok {
-		return nil
-	}
-	return &internalv1.ColumnTtlSpec{
-		Expr:                expressionMessage(&v.Expr),
-		SetExpr:             expressionMessage(&v.SetExpr),
-		ReferencedColumnIds: columnIDs(v.ReferencedColumnIDs),
-		LinkedRefs:          linkedRefMessages(v.LinkedRefs),
-	}
-}
-
-func columnTTLOf(msg *internalv1.ColumnTtlSpec) (opt.Val[ColumnTTLSpec], error) {
-	if msg == nil {
-		return opt.None[ColumnTTLSpec](), nil
-	}
-	linked, err := linkedRefsOf(msg.GetLinkedRefs())
-	if err != nil {
-		return opt.None[ColumnTTLSpec](), fmt.Errorf("column TTL: %w", err)
-	}
-	var expr, setExpr Expression
-	if x := expression(msg.GetExpr()); x != nil {
-		expr = *x
-	}
-	if x := expression(msg.GetSetExpr()); x != nil {
-		setExpr = *x
-	}
-	return opt.Some(ColumnTTLSpec{
-		Expr:                expr,
-		SetExpr:             setExpr,
 		ReferencedColumnIDs: columnIDsOf(msg.GetReferencedColumnIds()),
 		LinkedRefs:          linked,
 	}), nil

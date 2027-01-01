@@ -778,7 +778,7 @@ SQL の全体と、テーブルの機能を作る。この段階は、規則の�
 * リンクの `ALTER TABLE`（[変更できるもの](design/schema-changes.ja.md#変更できるもの)）。すぐ終わる変更は [Milestone 15](#milestone-15オンラインのスキーマ変更) で、既存の行を確かめるジョブは [Milestone 35](#milestone-35ジョブとバックグラウンドの-ddl) で作る。
 * パスとリンクの作成に要る権限（[リンクと権限](design/security.ja.md#リンクと権限)）。すべての文の権限と同じく、[Milestone 31](#milestone-31認証と権限) で作る。
 * `system.statement_stats` の `max_value_bytes` と `max_memory_bytes`（[`system.statement_stats`](design/system-views.ja.md#systemstatement_stats)）。文の統計と同じく、[Milestone 33](#milestone-33実行中のクエリと文の統計) で作る。
-* DML のジョブの、塊ごとのリンクの検査、および通常テーブルの行と列の `TTL`（[Milestone 36](#milestone-36dml-のジョブとテーブルの-ttl)）。
+* DML のジョブの、塊ごとのリンクの検査、および通常テーブルの行の `TTL`（[Milestone 36](#milestone-36dml-のジョブとテーブルの-ttl)）。
 
 **完了の条件**
 
@@ -928,7 +928,7 @@ SQL の全体と、テーブルの機能を作る。この段階は、規則の�
 
 * `ALTER TABLE` の権限と監査（[Milestone 31](#milestone-31認証と権限)）。
 * バックグラウンドで処理する変更（[Milestone 35](#milestone-35ジョブとバックグラウンドの-ddl)）。
-* 通常テーブルの行と列の `TTL` に関する `SET ttl = <timestamp式>` / `SET ttl = NULL` / `ALTER COLUMN ... SET TTL` / `DROP TTL`（[Milestone 36](#milestone-36dml-のジョブとテーブルの-ttl)）。
+* 通常テーブルの行の `TTL` に関する `SET ttl = <timestamp式>` / `SET ttl = NULL`（[Milestone 36](#milestone-36dml-のジョブとテーブルの-ttl)）。
 
 **完了の条件**
 
@@ -1342,7 +1342,7 @@ Row-Indexed な `INSERT INTO <テーブル>`、`INSERT INTO dead_letters(<consum
 
 * 列投影の `.cpart` を含む、消したデータの物理回収の上限の規模検査と、`DISK_FULL` 中の書き直しの継続（[Milestone 29](#milestone-29ディスクの空き)）。
 * バックアップと復元での列投影の照合（[Milestone 30](#milestone-30バックアップと復元)）。
-* 行の TTL と列の TTL で付く削除と変更の印、および TTL の期限の式でのテナント内定数リンクの畳み込み（[Milestone 36](#milestone-36dml-のジョブとテーブルの-ttl)）。
+* 行の TTL で付く削除の印、および TTL の期限の式でのテナント内定数リンクの畳み込み（[Milestone 36](#milestone-36dml-のジョブとテーブルの-ttl)）。
 * Multi-Raft 構成でのシャード分割・`PIN TENANT`・`UNPIN TENANT` をまたぐ列投影とスケッチの決定論性の維持（[Milestone 42](#milestone-42メンバー変更と復旧)）。
 
 **完了の条件**
@@ -1440,7 +1440,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 
 **後に回すもの**
 
-* テーブルの行の `TTL` と列の `TTL`（どちらも `DISK_FULL` 中は待機）および DDL ジョブの空き回復待機の振る舞い（[Milestone 35](#milestone-35ジョブとバックグラウンドの-ddl)、[Milestone 36](#milestone-36dml-のジョブとテーブルの-ttl)）。
+* テーブルの行の `TTL`（`DISK_FULL` 中は待機）および DDL ジョブの空き回復待機の振る舞い（[Milestone 35](#milestone-35ジョブとバックグラウンドの-ddl)、[Milestone 36](#milestone-36dml-のジョブとテーブルの-ttl)）。
 
 **完了の条件**
 
@@ -1630,7 +1630,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 
 **前提と並行実行**
 
-* **開始の前提：** [Milestone 29](#milestone-29ディスクの空き)（`DISK_FULL` 中の行・列 TTL 待機）、[Milestone 30](#milestone-30バックアップと復元)（復元・複製した DB での未完了ジョブの一時停止）、[Milestone 35](#milestone-35ジョブとバックグラウンドの-ddl)（ジョブ基盤）の完了。
+* **開始の前提：** [Milestone 29](#milestone-29ディスクの空き)（`DISK_FULL` 中の行 TTL 待機）、[Milestone 30](#milestone-30バックアップと復元)（復元・複製した DB での未完了ジョブの一時停止）、[Milestone 35](#milestone-35ジョブとバックグラウンドの-ddl)（ジョブ基盤）の完了。
 * **並行できる Milestone：** [Milestone 32](#milestone-32外部の-jwt)〜[Milestone 34](#milestone-34watch-クエリ)、[Milestone 39](#milestone-39公式-sdk)（前提完了後）、[Milestone 45](#milestone-45osmia-sql-の対話シェル)。
 
 **作るもの**
@@ -1638,18 +1638,18 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 * バックグラウンドの `START JOB [CROSS TENANT] { UPDATE | DELETE }`（対象テーブルの `UPDATE` / `DELETE`・`SELECT` に加えた `JOB` 権限要件、テナント非束縛認証情報による `TENANT KEY` テーブル対象ジョブでの `ANY TENANT` 要件、`Scope ∩ Role` 直交規則に従う単一テナント DML ジョブへのテナント束縛 JWT 許可、および 1 シャード単一パーティション DML 1,000 件上限を含む）（[バックグラウンドの `UPDATE` と `DELETE`](design/jobs.ja.md#バックグラウンドの-update-と-delete)）。
 * バックグラウンドの `START JOB [CROSS TENANT] INSERT INTO ... SELECT ...`（枠を占有する入れる先と読む元の双方に対する `JOB` 権限要件、および `FROM` 先頭での `unsettled_events()` 禁止を含む）（[バックグラウンドの `INSERT ... SELECT`](design/jobs.ja.md#バックグラウンドの-insert--select)）。
 * データシャード単位の世代付きオブジェクト枠リース `table_job_lease(table_id, shard_id) -> lease_epoch`（登録提案中ガード付き）による単一パーティション DML ジョブと全テナント横断 DML ジョブの排他および `DROP TABLE [CASCADE]` / `DROP SCHEMA [CASCADE]` の全ジョブ統合（`CASCADE` によるデータシャード上の `RUNNING`・`PAUSED`・`FAILED` ジョブの `KILLED` 遷移と相手側テーブル枠の解放、およびリース保有健全データシャードへの削除カタログ版 Raft 適用バリア＋Schema Lease 満了フォールバックによる `JB-3` 保証を含む）、Tenant Shard 単一テナント DML ジョブ記録のテナント接頭辞キー `tenant_job` 格納（終了遷移時の実行用パラメータ・主キー位置除去を含む）、`FENCE TENANT` 中の `PAUSE / KILL JOB` 常時受け入れ・有効な `fence_token` 一致時のみの単一テナント `StartJob` / `RESUME JOB` 受け入れ・`FENCE TENANT REPLACE / FORCE` および `UNFENCE TENANT FORCE` での旧遮断束縛ジョブの束縛解除と `PAUSED` 静止・通常 `UNFENCE TENANT` の未完了保守ジョブ `JOB_IN_PROGRESS` ガード、復元・複製した DB でのジョブの `'PAUSED'` 状態、ならびに `PURGE TENANT` のジョブへの拡張（`tenant_job` 範囲削除による 24 時間以内物理消去を含む）（[枠](design/jobs.ja.md#枠)、[状態と操作](design/jobs.ja.md#状態と操作)、[削除](design/schema-changes.ja.md#削除)、[整合性・性能・運用を支える内部設計と周辺部品](design/architecture.ja.md#整合性性能運用を支える内部設計と周辺部品)、[`TRUNCATE` と `PURGE`](design/tenants.ja.md#truncate-と-purge)）。
-* テーブルの行の TTL と列の TTL（閉じ括弧とスコープ句の後の `SET ttl = <timestamp式>` および列の `TTL (<timestamp式>) SET <式>` 宣言、期限の式で定義済みのリンク（既定の非強制 `LINK`、`LINK ... ENFORCED`、および `SHARED` テーブルへのリンク）をたどる参照、宣言のときにたどるすべてのテーブルの `SELECT` 権限を求めることと、使われているリンク・テーブル・列の削除と非互換の変更の拒否（`DEPENDENTS_EXIST`）、期限が `NULL` の行（リンク先がない行を含む）を期限切れにしないこと、`LINK ... ENFORCED` の参照先のテーブルと行の TTL の排他（`DEPENDENTS_EXIST` と `INVALID_REQUEST`）、同じ行の行の TTL と列の TTL の判定と適用の順、バックグラウンドの削除・上書き、`ALTER TABLE ... SET ttl = <timestamp式>` / `SET ttl = NULL` / `ALTER COLUMN ... SET TTL (<timestamp式>) SET <式>` / `DROP TTL`、参照されている列の規則、処理できない行のスキップ（`value_out_of_range`・`check_violation`・`unique_violation`・`shared_data_size`・`buffer_full`）と監視指標、期限の式でのテナント内定数リンクの畳み込み、`DISK_FULL` 中の行・列 TTL 待機）（[行の TTL と列の TTL](design/tables.ja.md#行の-ttl-と列の-ttl)、[リンク](design/tables.ja.md#リンク)、[変更できるもの](design/schema-changes.ja.md#変更できるもの)）。
-* 行の TTL と列の TTL で消えた古い版の値の、168 時間の物理回収の上限（[消したデータが残る時間](design/operations.ja.md#消したデータが残る時間)）。
-* 定義ファイルの更新：`defs/systemviews.txtpb`（`system.tables` の `ttl`、`system.columns` の `ttl_expr` と `ttl_set_expr`、`system.jobs` の `failed_tenant_type` と `failed_tenant`）、`defs/keys.txtpb`（`0x28 tenant_job`、`0x29 table_job_lease`、`0x2a active_dml_job`、`0x2b job_data`）、`defs/metrics.txtpb`（`osmia_table_ttl_*`）、`defs/reasons.txtpb`（`job_params`）、`defs/events.txtpb`（`table_ttl_row_skipped`）。
+* テーブルの行の TTL（閉じ括弧とスコープ句の後の `SET ttl = <timestamp式>` 宣言、期限の式で定義済みのリンク（既定の非強制 `LINK`、`LINK ... ENFORCED`、および `SHARED` テーブルへのリンク）をたどる参照、宣言のときにたどるすべてのテーブルの `SELECT` 権限を求めることと、使われているリンク・テーブル・列の削除と非互換の変更の拒否（`DEPENDENTS_EXIST`）、期限が `NULL` の行（リンク先がない行を含む）を期限切れにしないこと、`LINK ... ENFORCED` の参照先のテーブルと行の TTL の排他（`DEPENDENTS_EXIST` と `INVALID_REQUEST`）、バックグラウンドの削除、`ALTER TABLE ... SET ttl = <timestamp式>` / `SET ttl = NULL`、参照されている列の規則、処理できない行のスキップ（`value_out_of_range`・`division_by_zero`・`invalid_value`・`not_null_violation`・`size_limit_exceeded`）と監視指標、期限の式でのテナント内定数リンクの畳み込み、`DISK_FULL` 中の行 TTL 待機）（[行の TTL](design/tables.ja.md#行の-ttl)、[リンク](design/tables.ja.md#リンク)、[変更できるもの](design/schema-changes.ja.md#変更できるもの)）。
+* 行の TTL で消えた古い版の値の、168 時間の物理回収の上限（[消したデータが残る時間](design/operations.ja.md#消したデータが残る時間)）。
+* 定義ファイルの更新：`defs/systemviews.txtpb`（`system.tables` の `ttl`、`system.jobs` の `failed_tenant_type` と `failed_tenant`）、`defs/keys.txtpb`（`0x28 tenant_job`、`0x29 table_job_lease`、`0x2a active_dml_job`、`0x2b job_data`）、`defs/metrics.txtpb`（`osmia_table_ttl_*`）、`defs/reasons.txtpb`（`job_params`）、`defs/events.txtpb`（`table_ttl_row_skipped`）。
 
 **完了の条件**
 
-* 検証ハーネスに、DML のジョブとテーブルの行・列の TTL を加える。JB-1、JB-2、JB-4、JB-5 の照合を始める。JB-3 を、DML のジョブに広げる。
+* 検証ハーネスに、DML のジョブとテーブルの行の TTL を加える。JB-1、JB-2、JB-4、JB-5 の照合を始める。JB-3 を、DML のジョブに広げる。
 * トランザクションの上限を超える量の行を、ジョブおよびバックグラウンド TTL で処理できる。
-* 仮想時計を進めて、テーブルの行の TTL による削除と列の TTL による上書き（生成列の再計算、索引・ユニーク制約の更新、すでに置換値と一致する行を再書き換えしないこと、`NULL` 期限が期限切れにならないこと）を確かめる。期限の式がリンク（`SHARED` テーブルへのリンクを含む）をたどる場合は、リンク先の 1 行の更新で、その行をたどるすべての行の期限が変わり、リンク先がない行は期限切れにならないことを確かめる。
+* 仮想時計を進めて、テーブルの行の TTL による削除（索引・ユニーク制約の更新、`NULL` 期限が期限切れにならないこと）を確かめる。期限の式がリンク（`SHARED` テーブルへのリンクを含む）をたどる場合は、リンク先の 1 行の更新で、その行をたどるすべての行の期限が変わり、リンク先がない行は期限切れにならないことを確かめる。
 * `LINK ... ENFORCED` の参照先のテーブルへの行の TTL の宣言が `DEPENDENTS_EXIST` で、行の TTL を持つテーブルへの `LINK ... ENFORCED` の宣言が `INVALID_REQUEST` で拒否される。期限の式が使うリンク・テーブル・列の削除が `DEPENDENTS_EXIST` で拒否される。
-* 行の TTL と列の TTL で消えた値にだけ現れるバイト列が、168 時間の上限の後に、データディレクトリのどのファイル（KV・`.cpart`）にも現れない。時計の注入で確かめる。
-* 場面：塊の途中での、プロセスの強制終了。ジョブと並行の、行の追加、削除、書き換え。塊の制約の違反による失敗と、再開。一時停止と、塊の確定の競り合い。未完了のジョブがある時点への復元。テナント ID を指定したジョブ、非テナントのジョブ、および全テナント横断のジョブ（単一テナント枠との排他、失敗時の `failed_tenant` と再開、途中の新規テナント追加と `PURGE TENANT`、`FENCE TENANT` 中のテナントでの非束縛ジョブの `TENANT_FENCED` 停止と有効な `fence_token` による単一テナント保守ジョブの実行・再開・`FENCE TENANT REPLACE` による旧遮断ジョブの一時停止化・未完了保守ジョブ残存時の通常 `UNFENCE TENANT` の `JOB_IN_PROGRESS` 拒否と `UNFENCE TENANT FORCE` による一時停止化、`SHARED` テーブル参照の競合やり直しを含む）。`FENCE TENANT` 中のテナントの行をバックグラウンド TTL がスキップ警告なしに保留し、`UNFENCE TENANT` 後に処理すること。列の TTL が複数列 `CHECK`・生成列 `UNIQUE`・または `SHARED` テーブル `1 GiB` 超過増加行でスキップされ、指標と警告ログに出ること。`DISK_FULL` 中に行の TTL と列の TTL の双方が待機し、空き回復後に再開すること。
+* 行の TTL で消えた値にだけ現れるバイト列が、168 時間の上限の後に、データディレクトリのどのファイル（KV・`.cpart`）にも現れない。時計の注入で確かめる。
+* 場面：塊の途中での、プロセスの強制終了。ジョブと並行の、行の追加、削除、書き換え。塊の制約の違反による失敗と、再開。一時停止と、塊の確定の競り合い。未完了のジョブがある時点への復元。テナント ID を指定したジョブ、非テナントのジョブ、および全テナント横断のジョブ（単一テナント枠との排他、失敗時の `failed_tenant` と再開、途中の新規テナント追加と `PURGE TENANT`、`FENCE TENANT` 中のテナントでの非束縛ジョブの `TENANT_FENCED` 停止と有効な `fence_token` による単一テナント保守ジョブの実行・再開・`FENCE TENANT REPLACE` による旧遮断ジョブの一時停止化・未完了保守ジョブ残存時の通常 `UNFENCE TENANT` の `JOB_IN_PROGRESS` 拒否と `UNFENCE TENANT FORCE` による一時停止化、`SHARED` テーブル参照の競合やり直しを含む）。`FENCE TENANT` 中のテナントの行をバックグラウンド TTL がスキップ警告なしに保留し、`UNFENCE TENANT` 後に処理すること。行の TTL の式がエラーになる行がスキップされ、指標と警告ログに出ること。`DISK_FULL` 中に行の TTL が待機し、空き回復後に再開すること。
 
 ### Milestone 37：マイグレーション
 

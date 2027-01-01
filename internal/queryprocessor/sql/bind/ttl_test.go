@@ -110,17 +110,13 @@ func (s *ttlSchema) apply(sql string) *AlterTable {
 	return a
 }
 
-// Public Bind accepts all valid row and column TTL DDL forms.
+// Public Bind accepts all valid row TTL DDL forms.
 func TestPublicTTLDDLBinds(t *testing.T) {
 	s := newTTLSchema(t, "CREATE TABLE base (id INT64, at TIMESTAMP, memo Nullable(STRING), PRIMARY KEY (id))")
 	for _, sql := range []string{
 		"CREATE TABLE t1 (id INT64, at TIMESTAMP, PRIMARY KEY (id)) SET ttl = at",
-		"CREATE TABLE t2 (id INT64, at TIMESTAMP, memo Nullable(STRING) TTL (at) SET NULL, PRIMARY KEY (id))",
 		"ALTER TABLE base SET ttl = at",
 		"ALTER TABLE base SET ttl = NULL",
-		"ALTER TABLE base ALTER COLUMN memo SET TTL (at) SET NULL",
-		"ALTER TABLE base ALTER COLUMN memo DROP TTL",
-		"ALTER TABLE base ADD COLUMN note Nullable(STRING) TTL (at) SET NULL",
 	} {
 		parsed, perr := syntax.Parse(sql)
 		if perr != nil {
@@ -165,18 +161,13 @@ func TestTTLBindLinksAllThreeKindsAndSelectPrivileges(t *testing.T) {
 	_ = ep.SetPrimaryKey("_pkey", []catalog.ColumnID{epID})
 	pc.add(catalog.PublicID, "enf_parent", ep)
 
-	// 2-hop expression: default LINK -> SHARED table + ENFORCED link + nominal TIMESTAMP.
+	// 2-hop expression: default LINK -> SHARED table + nominal TIMESTAMP.
 	sql := `CREATE TABLE public.usage (
 		id INT64,
 		ws_id INT64,
-		ep_id INT64,
 		received_at TIMESTAMP,
-		raw_body Nullable(STRING) TTL (received_at + 1d) SET NULL,
-		tags Array(STRING) TTL (ep.exp_at) SET ARRAY[],
 		PRIMARY KEY (id),
-		LINK workspace (ws_id) TO public.workspaces,
-		INDEX (ep_id),
-		LINK ep (ep_id) TO public.enf_parent ENFORCED
+		LINK workspace (ws_id) TO public.workspaces
 	) SET ttl = received_at + CASE WHEN workspace.override THEN workspace.custom_for ELSE workspace.plan.history_for END`
 	b, err := bindTTLSQL(t, sql, pc)
 	if err != nil {
@@ -187,9 +178,6 @@ func TestTTLBindLinksAllThreeKindsAndSelectPrivileges(t *testing.T) {
 	}
 	if !hasPriv(b, authz.PrivSelect, authz.TableTarget(pub, vn(t, "table", "plans"))) {
 		t.Errorf("missing SELECT on public.plans: %+v", b.Privileges)
-	}
-	if !hasPriv(b, authz.PrivSelect, authz.TableTarget(pub, vn(t, "table", "enf_parent"))) {
-		t.Errorf("missing SELECT on public.enf_parent: %+v", b.Privileges)
 	}
 	tbl := b.Statement.(*CreateTable).Def
 	tbl.SetID(50)
@@ -234,29 +222,6 @@ func TestTTLBindLinksAllThreeKindsAndSelectPrivileges(t *testing.T) {
 	}
 	if !hasPriv(b, authz.PrivSelect, authz.TableTarget(pub, vn(t, "table", "plans"))) {
 		t.Errorf("ALTER TABLE SET TTL missing SELECT on public.plans: %+v", b.Privileges)
-	}
-
-	// ALTER COLUMN SET TTL and ADD COLUMN ... TTL also record SELECT on every traversed link target.
-	b, err = bindTTLAlterSQL(t, "ALTER TABLE public.usage ALTER COLUMN raw_body SET TTL (received_at + workspace.plan.history_for) SET NULL", pc, pc)
-	if err != nil {
-		t.Fatalf("ALTER COLUMN SET TTL 2-hop: %v", err)
-	}
-	if !hasPriv(b, authz.PrivSelect, authz.TableTarget(pub, vn(t, "table", "workspaces"))) {
-		t.Errorf("ALTER COLUMN SET TTL missing SELECT on public.workspaces: %+v", b.Privileges)
-	}
-	if !hasPriv(b, authz.PrivSelect, authz.TableTarget(pub, vn(t, "table", "plans"))) {
-		t.Errorf("ALTER COLUMN SET TTL missing SELECT on public.plans: %+v", b.Privileges)
-	}
-
-	b, err = bindTTLAlterSQL(t, "ALTER TABLE public.usage ADD COLUMN extra Nullable(STRING) TTL (received_at + workspace.plan.history_for) SET NULL", pc, pc)
-	if err != nil {
-		t.Fatalf("ADD COLUMN TTL 2-hop: %v", err)
-	}
-	if !hasPriv(b, authz.PrivSelect, authz.TableTarget(pub, vn(t, "table", "workspaces"))) {
-		t.Errorf("ADD COLUMN TTL missing SELECT on public.workspaces: %+v", b.Privileges)
-	}
-	if !hasPriv(b, authz.PrivSelect, authz.TableTarget(pub, vn(t, "table", "plans"))) {
-		t.Errorf("ADD COLUMN TTL missing SELECT on public.plans: %+v", b.Privileges)
 	}
 }
 
@@ -327,63 +292,6 @@ func TestTTLBindValidatesNominalAndNullableTimestamps(t *testing.T) {
 	}
 }
 
-func TestTTLBindColumnReplacementRules(t *testing.T) {
-	s := newTTLSchema(t,
-		"CREATE TABLE parent (id INT64, PRIMARY KEY (id))",
-	)
-	for _, tc := range []struct {
-		name string
-		sql  string
-		want reasons.Error
-	}{
-		{"valid string", "CREATE TABLE t (id INT64, at TIMESTAMP, m STRING TTL (at) SET '', PRIMARY KEY (id))", reasons.Error{}},
-		{"valid nullable null", "CREATE TABLE t (id INT64, at TIMESTAMP, m Nullable(STRING) TTL (at) SET NULL, PRIMARY KEY (id))", reasons.Error{}},
-		{"valid array empty", "CREATE TABLE t (id INT64, at TIMESTAMP, tags Array(STRING) TTL (at) SET ARRAY[], PRIMARY KEY (id))", reasons.Error{}},
-		{"valid negative int", "CREATE TABLE t (id INT64, at TIMESTAMP, n INT64 TTL (at) SET -1, PRIMARY KEY (id))", reasons.Error{}},
-		{"valid interval", "CREATE TABLE t (id INT64, at TIMESTAMP, iv INTERVAL TTL (at) SET 1h30m, PRIMARY KEY (id))", reasons.Error{}},
-		{"valid negative interval", "CREATE TABLE t (id INT64, at TIMESTAMP, iv INTERVAL TTL (at) SET -1h30m, PRIMARY KEY (id))", reasons.Error{}},
-		{"valid negative size", "CREATE TABLE t (id INT64, at TIMESTAMP, n INT64 TTL (at) SET -64KiB, PRIMARY KEY (id))", reasons.Error{}},
-		{"valid default link non-null col", "CREATE TABLE t (id INT64, at TIMESTAMP, pid INT64 TTL (at) SET 0, PRIMARY KEY (id), LINK p (pid) TO parent)", reasons.Error{}},
-		{"valid nullable enforced link SET NULL", "CREATE TABLE t (id INT64, at TIMESTAMP, pid Nullable(INT64) TTL (at) SET NULL, PRIMARY KEY (id), INDEX (pid), LINK p (pid) TO parent ENFORCED)", reasons.Error{}},
-		{"valid unique SET NULL", "CREATE TABLE t (id INT64, at TIMESTAMP, u Nullable(INT64) TTL (at) SET NULL, PRIMARY KEY (id), UNIQUE (u))", reasons.Error{}},
-		{"valid unique CAST NULL", "CREATE TABLE t (id INT64, at TIMESTAMP, u Nullable(INT64) TTL (at) SET CAST(NULL AS Nullable(INT64)), PRIMARY KEY (id), UNIQUE (u))", reasons.Error{}},
-		{"valid check allows NULL", "CREATE TABLE t (id INT64, at TIMESTAMP, n Nullable(INT64) TTL (at) SET NULL, PRIMARY KEY (id), CHECK (n > 0))", reasons.Error{}},
-		{"valid multi-col check skipped", "CREATE TABLE t (id INT64, at TIMESTAMP, a INT64 TTL (at) SET 0, b INT64, PRIMARY KEY (id), CHECK (a > b))", reasons.Error{}},
-
-		{"set column ref", "CREATE TABLE t (id INT64, at TIMESTAMP, m STRING TTL (at) SET m, PRIMARY KEY (id))", reasons.InvalidRequest},
-		{"set link ref", "CREATE TABLE t (id INT64, at TIMESTAMP, pid INT64, m INT64 TTL (at) SET p.id, PRIMARY KEY (id), LINK p (pid) TO parent)", reasons.InvalidRequest},
-		{"set NOW", "CREATE TABLE t (id INT64, at TIMESTAMP, m TIMESTAMP TTL (at) SET NOW(), PRIMARY KEY (id))", reasons.InvalidRequest},
-		{"set uuidv7", "CREATE TABLE t (id INT64, at TIMESTAMP, m UUID TTL (at) SET uuidv7(), PRIMARY KEY (id))", reasons.InvalidRequest},
-		{"set subquery", "CREATE TABLE t (id INT64, at TIMESTAMP, m INT64 TTL (at) SET (SELECT max(id) FROM parent), PRIMARY KEY (id))", reasons.InvalidRequest},
-		{"set operator", "CREATE TABLE t (id INT64, at TIMESTAMP, m INT64 TTL (at) SET 1 + 2, PRIMARY KEY (id))", reasons.InvalidRequest},
-		{"set double negated interval", "CREATE TABLE t (id INT64, at TIMESTAMP, iv INTERVAL TTL (at) SET - -1h30m, PRIMARY KEY (id))", reasons.InvalidRequest},
-		{"set param", "CREATE TABLE t (id INT64, at TIMESTAMP, m INT64 TTL (at) SET $p, PRIMARY KEY (id))", reasons.InvalidRequest},
-		{"set type mismatch", "CREATE TABLE t (id INT64, at TIMESTAMP, m INT64 TTL (at) SET 'x', PRIMARY KEY (id))", reasons.TypeMismatch},
-		{"set NULL non-nullable", "CREATE TABLE t (id INT64, at TIMESTAMP, m STRING TTL (at) SET NULL, PRIMARY KEY (id))", reasons.TypeMismatch},
-		{"forbid PK", "CREATE TABLE t (id INT64 TTL (at) SET 0, at TIMESTAMP, PRIMARY KEY (id))", reasons.InvalidRequest},
-		{"forbid TENANT KEY", "CREATE TABLE t (tn tk_string TTL (at) SET 'a', id INT64, at TIMESTAMP, PRIMARY KEY (id)) TENANT KEY (tn)", reasons.InvalidRequest},
-		{"forbid AUTO_INCREMENT", "CREATE TABLE t (id INT64, at TIMESTAMP, n INT64 AUTO_INCREMENT TTL (at) SET 0, PRIMARY KEY (id))", reasons.InvalidRequest},
-		{"forbid generated", "CREATE TABLE t (id INT64, at TIMESTAMP, g INT64 AS (id) STORED TTL (at) SET 0, PRIMARY KEY (id))", reasons.InvalidRequest},
-		{"forbid non-null enforced link SET 0", "CREATE TABLE t (id INT64, at TIMESTAMP, pid INT64 TTL (at) SET 0, PRIMARY KEY (id), INDEX (pid), LINK p (pid) TO parent ENFORCED)", reasons.InvalidRequest},
-		{"forbid non-null enforced link SET NULL", "CREATE TABLE t (id INT64, at TIMESTAMP, pid INT64 TTL (at) SET NULL, PRIMARY KEY (id), INDEX (pid), LINK p (pid) TO parent ENFORCED)", reasons.InvalidRequest},
-		{"forbid nullable enforced link non-NULL", "CREATE TABLE t (id INT64, at TIMESTAMP, pid Nullable(INT64) TTL (at) SET 0, PRIMARY KEY (id), INDEX (pid), LINK p (pid) TO parent ENFORCED)", reasons.InvalidRequest},
-		{"forbid unique non-NULL", "CREATE TABLE t (id INT64, at TIMESTAMP, u Nullable(INT64) TTL (at) SET 0, PRIMARY KEY (id), UNIQUE (u))", reasons.InvalidRequest},
-		{"forbid single-col check violated", "CREATE TABLE t (id INT64, at TIMESTAMP, n INT64 TTL (at) SET 0, PRIMARY KEY (id), CHECK (n > 0))", reasons.InvalidRequest},
-		{"forbid IS NOT NULL check violated", "CREATE TABLE t (id INT64, at TIMESTAMP, n Nullable(INT64) TTL (at) SET NULL, PRIMARY KEY (id), CHECK (n IS NOT NULL))", reasons.InvalidRequest},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := bindTTLSQL(t, tc.sql, s.tabs)
-			if tc.want == (reasons.Error{}) {
-				if err != nil {
-					t.Fatalf("%s: unexpected error: %v", tc.sql, err)
-				}
-				return
-			}
-			wantError(t, tc.sql, err, tc.want, nil)
-		})
-	}
-}
-
 func TestRowTTLVersusEnforcedLinks(t *testing.T) {
 	s := newTTLSchema(t,
 		"CREATE TABLE parent (id INT64, at TIMESTAMP, note STRING, PRIMARY KEY (id))",
@@ -395,10 +303,6 @@ func TestRowTTLVersusEnforcedLinks(t *testing.T) {
 		"objectType": "LINK",
 		"objectName": "public.child.p",
 	})
-	// Column TTL on target of ENFORCED link succeeds.
-	if _, err := s.alter("ALTER TABLE parent ALTER COLUMN note SET TTL (at) SET ''"); err != nil {
-		t.Fatalf("column TTL on enforced link target: %v", err)
-	}
 	// Self-link ENFORCED + row TTL in CREATE TABLE fails with INVALID_REQUEST.
 	_, err = bindTTLSQL(t, "CREATE TABLE self_enf (id INT64, pid Nullable(INT64), at TIMESTAMP, PRIMARY KEY (id), INDEX (pid), LINK self (pid) TO self_enf ENFORCED) SET ttl = at", s.tabs)
 	wantError(t, "CREATE TABLE self ENFORCED + row TTL", err, reasons.InvalidRequest, nil)
@@ -406,7 +310,6 @@ func TestRowTTLVersusEnforcedLinks(t *testing.T) {
 	// ENFORCED link to a table with row TTL fails with INVALID_REQUEST (CREATE TABLE, ALTER, START JOB).
 	s2 := newTTLSchema(t,
 		"CREATE TABLE exp_parent (id INT64, at TIMESTAMP, note STRING, PRIMARY KEY (id)) SET ttl = at",
-		"CREATE TABLE col_parent (id INT64, at TIMESTAMP, note STRING TTL (at) SET '', PRIMARY KEY (id))",
 		"CREATE TABLE existing_child (id INT64, pid INT64, PRIMARY KEY (id), INDEX (pid))",
 	)
 	_, err = bindTTLSQL(t, "CREATE TABLE bad_child (id INT64, pid INT64, PRIMARY KEY (id), INDEX (pid), LINK p (pid) TO exp_parent ENFORCED)", s2.tabs)
@@ -417,17 +320,13 @@ func TestRowTTLVersusEnforcedLinks(t *testing.T) {
 	if _, err := bindTTLSQL(t, "CREATE TABLE ok_child (id INT64, pid INT64, PRIMARY KEY (id), LINK p (pid) TO exp_parent)", s2.tabs); err != nil {
 		t.Fatalf("default LINK to row-TTL table: %v", err)
 	}
-	// ENFORCED link to column-TTL-only table succeeds.
-	if _, err := bindTTLSQL(t, "CREATE TABLE ok_enf (id INT64, pid INT64, PRIMARY KEY (id), INDEX (pid), LINK p (pid) TO col_parent ENFORCED)", s2.tabs); err != nil {
-		t.Fatalf("ENFORCED LINK to column-TTL table: %v", err)
-	}
 }
 
 func TestTTLDependenciesAndDropFirst(t *testing.T) {
 	s := newTTLSchema(t,
 		"CREATE TABLE grand (id INT64, exp TIMESTAMP, meta Struct(at TIMESTAMP, keep INT64), PRIMARY KEY (id))",
 		"CREATE TABLE parent (id INT64, gid INT64, PRIMARY KEY (id), LINK gp (gid) TO grand)",
-		"CREATE TABLE child (id INT64, pid INT64, ref_at TIMESTAMP, memo Nullable(STRING) TTL (ref_at) SET NULL, opt_n Nullable(INT64) TTL (ref_at) SET 1, PRIMARY KEY (id), LINK p (pid) TO parent) SET ttl = p.gp.meta.at",
+		"CREATE TABLE child (id INT64, pid INT64, ref_at TIMESTAMP, PRIMARY KEY (id), LINK p (pid) TO parent) SET ttl = p.gp.meta.at",
 	)
 	wantChild := map[string]string{"objectType": "TABLE", "objectName": "public.child"}
 
@@ -444,49 +343,19 @@ func TestTTLDependenciesAndDropFirst(t *testing.T) {
 	_, err = s.alter("ALTER TABLE grand ALTER COLUMN meta DROP FIELD at")
 	wantError(t, "DROP FIELD grand.meta.at", err, reasons.DependentsExist, wantChild)
 	_, err = s.alter("ALTER TABLE child DROP COLUMN ref_at")
-	wantError(t, "DROP COLUMN child.ref_at", err, reasons.DependentsExist, wantChild)
-	_, err = bindTTLAlterSQL(t, "ALTER TABLE child ALTER COLUMN memo SET DATA TYPE STRING", s.tabs, tables{})
-	wantError(t, "SET NOT NULL on SET NULL TTL col", err, reasons.DependentsExist, wantChild)
-	_, err = bindTTLAlterSQL(t, "ALTER TABLE child ADD UNIQUE (opt_n)", s.tabs, tables{})
-	wantError(t, "ADD UNIQUE on non-NULL TTL col", err, reasons.DependentsExist, wantChild)
-
-	// ADD UNIQUE on a SET NULL column TTL succeeds (in same-tx creation context).
-	sNew := newTTLSchema(t,
-		"CREATE TABLE fresh (id INT64, at TIMESTAMP, memo Nullable(STRING) TTL (at) SET NULL, PRIMARY KEY (id))",
-	)
-	if _, err := bindTTLAlterSQL(t, "ALTER TABLE fresh ADD UNIQUE (memo)", sNew.tabs, tables{}); err != nil {
-		t.Fatalf("ADD UNIQUE on SET NULL TTL col: %v", err)
+	if err != nil {
+		t.Fatalf("DROP unused child.ref_at: %v", err)
 	}
-	// SET NOT NULL on a SET NULL column TTL in same-tx creation context fails with DEPENDENTS_EXIST.
-	_, err = bindTTLAlterSQL(t, "ALTER TABLE fresh ALTER COLUMN memo SET DATA TYPE STRING", sNew.tabs, tables{})
-	wantError(t, "same-tx SET NOT NULL on SET NULL TTL col", err, reasons.DependentsExist, map[string]string{
-		"objectType": "TABLE",
-		"objectName": "public.fresh",
-	})
-	// START JOB SET NOT NULL on existing table with SET NULL TTL col fails with DEPENDENTS_EXIST.
-	_, err = s.alter("START JOB ALTER TABLE child ALTER COLUMN memo SET DATA TYPE STRING")
-	wantError(t, "START JOB SET NOT NULL on SET NULL TTL col", err, reasons.DependentsExist, wantChild)
-	// START JOB ADD UNIQUE on non-NULL TTL col fails with DEPENDENTS_EXIST.
-	_, err = s.alter("START JOB ALTER TABLE child ADD UNIQUE (opt_n)")
-	wantError(t, "START JOB ADD UNIQUE on non-NULL TTL col", err, reasons.DependentsExist, wantChild)
-
-	// DROP COLUMN c drops c's own column TTL cleanly.
-	a := s.apply("ALTER TABLE child DROP COLUMN opt_n")
-	if _, found := a.Def.ColumnIndexByName("opt_n"); found {
-		t.Fatalf("opt_n still present after DROP COLUMN")
-	}
-	// Dropping row TTL and column TTL first allows DROP LINK / DROP COLUMN.
+	// Dropping row TTL first allows DROP LINK.
 	s.apply("ALTER TABLE child SET ttl = NULL")
-	s.apply("ALTER TABLE child ALTER COLUMN memo DROP TTL")
 	s.apply("ALTER TABLE child DROP LINK p")
-	s.apply("ALTER TABLE child DROP COLUMN ref_at")
 }
 
 func TestTTLRenameColumnAndRenameField(t *testing.T) {
 	s := newTTLSchema(t,
 		"CREATE TABLE grand (id INT64, exp TIMESTAMP, meta Struct(at TIMESTAMP, keep INT64), PRIMARY KEY (id))",
 		"CREATE TABLE parent (id INT64, gid INT64, PRIMARY KEY (id), LINK gp (gid) TO grand)",
-		"CREATE TABLE child (id INT64, pid INT64, local_at TIMESTAMP, local_meta Struct(ts TIMESTAMP), note Nullable(STRING) TTL (local_meta.ts) SET NULL, PRIMARY KEY (id), LINK p (pid) TO parent) SET ttl = p.gp.meta.at",
+		"CREATE TABLE child (id INT64, pid INT64, local_at TIMESTAMP, local_meta Struct(ts TIMESTAMP), PRIMARY KEY (id), LINK p (pid) TO parent) SET ttl = p.gp.meta.at",
 	)
 	// Rename target column referenced through 2-hop link.
 	a := s.apply("ALTER TABLE grand RENAME COLUMN meta TO info")
@@ -504,129 +373,6 @@ func TestTTLRenameColumnAndRenameField(t *testing.T) {
 	rowSpec, ok = child.RowTTL.Get()
 	if !ok || rowSpec.Expr.SQL != "p.gp.info.deadline" {
 		t.Fatalf("after RENAME FIELD at->deadline, child RowTTL = (%+v, %t), want %q", rowSpec, ok, "p.gp.info.deadline")
-	}
-	// Rename local column and local struct field used by column TTL.
-	s.apply("ALTER TABLE child RENAME COLUMN local_meta TO lm")
-	s.apply("ALTER TABLE child ALTER COLUMN lm RENAME FIELD ts TO due")
-	child = s.tabs["child"]
-	noteCol := columnNamed(t, child, "note")
-	noteSpec, ok := noteCol.TTL.Get()
-	if !ok || noteSpec.Expr.SQL != "lm.due" {
-		t.Fatalf("after local RENAME COLUMN/FIELD, note TTL = (%+v, %t), want %q", noteSpec, ok, "lm.due")
-	}
-}
-
-// A table with a column TTL and no row TTL depends on the targets of a two-hop
-// path in the same way as a table with a row TTL.
-func TestColumnOnlyTTLAcrossTwoHops(t *testing.T) {
-	s := newTTLSchema(t,
-		"CREATE TABLE grand (id INT64, meta Struct(at TIMESTAMP, keep INT64), PRIMARY KEY (id))",
-		"CREATE TABLE parent (id INT64, gid INT64, PRIMARY KEY (id), LINK gp (gid) TO grand)",
-		"CREATE TABLE child (id INT64, pid INT64, memo Nullable(STRING) TTL (p.gp.meta.at) SET NULL, PRIMARY KEY (id), LINK p (pid) TO parent)",
-	)
-	wantChild := map[string]string{"objectType": "TABLE", "objectName": "public.child"}
-	for _, sql := range []string{
-		"ALTER TABLE child DROP LINK p",
-		"ALTER TABLE parent DROP LINK gp",
-		"ALTER TABLE grand DROP COLUMN meta",
-		"ALTER TABLE grand ALTER COLUMN meta DROP FIELD at",
-	} {
-		t.Run(sql, func(t *testing.T) {
-			_, err := s.alter(sql)
-			wantError(t, sql, err, reasons.DependentsExist, wantChild)
-		})
-	}
-	for _, tc := range []struct {
-		sql  string
-		want string
-	}{
-		{"ALTER TABLE grand RENAME COLUMN meta TO info", "p.gp.info.at"},
-		{"ALTER TABLE grand ALTER COLUMN info RENAME FIELD at TO deadline", "p.gp.info.deadline"},
-	} {
-		s.apply(tc.sql)
-		spec, ok := columnNamed(t, s.tabs["child"], "memo").TTL.Get()
-		if !ok || spec.Expr.SQL != tc.want {
-			t.Fatalf("after %q, memo TTL = (%+v, %t), want %q", tc.sql, spec, ok, tc.want)
-		}
-	}
-}
-
-func TestTTLAfterAddEnforcedLink(t *testing.T) {
-	s := newTTLSchema(t,
-		"CREATE TABLE parent (id INT64, PRIMARY KEY (id))",
-		"CREATE TABLE nn (id INT64, at TIMESTAMP, pid INT64 TTL (at) SET 0, PRIMARY KEY (id), INDEX (pid))",
-		"CREATE TABLE opt_bad (id INT64, at TIMESTAMP, pid Nullable(INT64) TTL (at) SET 0, PRIMARY KEY (id), INDEX (pid))",
-		"CREATE TABLE opt_ok (id INT64, at TIMESTAMP, pid Nullable(INT64) TTL (at) SET NULL, PRIMARY KEY (id), INDEX (pid))",
-	)
-	for _, tc := range []struct {
-		name     string
-		sql      string
-		snapshot catalog.Reader
-		wantObj  string
-	}{
-		{"sametx non-null", "ALTER TABLE nn ADD LINK p (pid) TO parent ENFORCED", tables{}, "public.nn"},
-		{"job non-null", "START JOB ALTER TABLE nn ADD LINK p (pid) TO parent ENFORCED", s.tabs, "public.nn"},
-		{"sametx nullable SET 0", "ALTER TABLE opt_bad ADD LINK p (pid) TO parent ENFORCED", tables{}, "public.opt_bad"},
-		{"job nullable SET 0", "START JOB ALTER TABLE opt_bad ADD LINK p (pid) TO parent ENFORCED", s.tabs, "public.opt_bad"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := bindTTLAlterSQL(t, tc.sql, s.tabs, tc.snapshot)
-			wantError(t, tc.sql, err, reasons.DependentsExist, map[string]string{
-				"objectType": "TABLE",
-				"objectName": tc.wantObj,
-			})
-		})
-	}
-	for _, tc := range []struct {
-		name     string
-		sql      string
-		snapshot catalog.Reader
-	}{
-		{"sametx nullable SET NULL", "ALTER TABLE opt_ok ADD LINK p (pid) TO parent ENFORCED", tables{}},
-		{"job nullable SET NULL", "START JOB ALTER TABLE opt_ok ADD LINK p (pid) TO parent ENFORCED", s.tabs},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if _, err := bindTTLAlterSQL(t, tc.sql, s.tabs, tc.snapshot); err != nil {
-				t.Fatalf("%s: unexpected error: %v", tc.sql, err)
-			}
-		})
-	}
-}
-
-func TestTTLAfterAddCheck(t *testing.T) {
-	s := newTTLSchema(t,
-		"CREATE TABLE nums (id INT64, at TIMESTAMP, n INT64 TTL (at) SET 0, b INT64, PRIMARY KEY (id))",
-	)
-	for _, tc := range []struct {
-		name     string
-		sql      string
-		snapshot catalog.Reader
-	}{
-		{"sametx ADD CHECK violation", "ALTER TABLE nums ADD CONSTRAINT pos CHECK (n > 0)", tables{}},
-		{"job ADD CHECK violation", "START JOB ALTER TABLE nums ADD CONSTRAINT pos CHECK (n > 0)", s.tabs},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := bindTTLAlterSQL(t, tc.sql, s.tabs, tc.snapshot)
-			wantError(t, tc.sql, err, reasons.DependentsExist, map[string]string{
-				"objectType": "TABLE",
-				"objectName": "public.nums",
-			})
-		})
-	}
-	for _, tc := range []struct {
-		name     string
-		sql      string
-		snapshot catalog.Reader
-	}{
-		{"sametx ADD CHECK satisfied", "ALTER TABLE nums ADD CONSTRAINT nonneg CHECK (n >= 0)", tables{}},
-		{"job ADD CHECK satisfied", "START JOB ALTER TABLE nums ADD CONSTRAINT nonneg CHECK (n >= 0)", s.tabs},
-		{"sametx ADD CHECK multi-column", "ALTER TABLE nums ADD CONSTRAINT cmp CHECK (n > b)", tables{}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if _, err := bindTTLAlterSQL(t, tc.sql, s.tabs, tc.snapshot); err != nil {
-				t.Fatalf("%s: unexpected error: %v", tc.sql, err)
-			}
-		})
 	}
 }
 
@@ -679,19 +425,12 @@ func TestTTLRenameFieldPropagatesCatalogErrors(t *testing.T) {
 	wantError(t, "renameFieldInTTLs missing link target", err, reasons.Internal, nil)
 }
 
-func TestTTLConstantMessageMatchesCastRule(t *testing.T) {
-	cat := tables{}
-	_, err := bindTTLSQL(t, "CREATE TABLE t (id INT64, at TIMESTAMP, n INT64 TTL (at) SET 1 + 2, PRIMARY KEY (id))", cat)
-	wantError(t, "TTL SET operator", err, reasons.InvalidRequest, nil)
-	if strings.Contains(err.Error(), "to a scalar type") {
-		t.Fatalf("TTL SET error unexpectedly restricts CAST to scalar types: %v", err)
-	}
-
+func TestConstantRejectsNonScalarCast(t *testing.T) {
 	expr, perr := syntax.ParseExpression("CAST(NULL AS Nullable(INT64))")
 	if perr != nil {
 		t.Fatal(perr)
 	}
-	_, _, err = Constant(expr)
+	_, _, err := Constant(expr)
 	wantError(t, "Constant non-scalar CAST", err, reasons.InvalidRequest, nil)
 	if !strings.Contains(err.Error(), "scalar type") {
 		t.Fatalf("Constant error missing scalar type restriction: %v", err)

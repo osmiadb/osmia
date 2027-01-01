@@ -288,7 +288,7 @@ func (b ddlBinder) checkNotNullTableLinks(a *alteration, colID catalog.ColumnID)
 
 // checkDependents binds each expression that the object of a keeps again
 // with the definition after the change: each DEFAULT, each generated
-// column, each CHECK constraint, and each row or column TTL expression
+// column, each CHECK constraint, and each row TTL expression
 // (including cross-table TTLs referencing changedCol, which report
 // objectType = "TABLE"). The first that does not bind fails
 // the statement, which changes the column column, with DEPENDENTS_EXIST.

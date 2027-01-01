@@ -227,8 +227,6 @@ type Column struct {
 	// Stage is the online schema transition stage of the column. Its zero
 	// value is StagePublic.
 	Stage SchemaStage
-	// TTL holds the column-level TTL specification, when declared.
-	TTL opt.Val[ColumnTTLSpec]
 }
 
 // NewColumn returns a Column with ID id, validated name, and type typ.
@@ -604,7 +602,6 @@ func columnMessages(cols []Column) ([]*internalv1.ColumnDescriptor, error) {
 			HasOriginDefault:     c.HasOriginDefault,
 			OriginDefaultPayload: c.OriginDefault,
 			Stage:                schemaStageMessage(c.Stage),
-			Ttl:                  columnTTLMessage(c.TTL),
 		}
 	}
 	return out, nil
@@ -1015,10 +1012,6 @@ func columnsOf(owner string, msgs []*internalv1.ColumnDescriptor) ([]Column, err
 		if err != nil {
 			return nil, fmt.Errorf("the column %q of %s: %w", c.GetName(), owner, err)
 		}
-		colTTL, err := columnTTLOf(c.GetTtl())
-		if err != nil {
-			return nil, fmt.Errorf("the column %q of %s: %w", c.GetName(), owner, err)
-		}
 		out[i] = Column{
 			ID:               ColumnID(c.GetId()),
 			Name:             c.GetName(),
@@ -1030,7 +1023,6 @@ func columnsOf(owner string, msgs []*internalv1.ColumnDescriptor) ([]Column, err
 			HasOriginDefault: c.GetHasOriginDefault(),
 			OriginDefault:    c.GetOriginDefaultPayload(),
 			Stage:            stage,
-			TTL:              colTTL,
 		}
 	}
 	return out, nil

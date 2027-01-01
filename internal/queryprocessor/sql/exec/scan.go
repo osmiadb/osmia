@@ -377,6 +377,10 @@ func (sc *tableScanner) scanKVWhere(s *plan.Scan, where opt.Val[bind.EvalExpr], 
 	}})
 }
 
+func (sc *tableScanner) scanKVWhereByPK(s *plan.Scan, need codec.Need, afterPK opt.Val[[]byte], env *bind.Env, fn func(row codec.KVRow, size int) (bool, error)) error {
+	return sc.scanExec(sc.acct, s, env, nil, kvExecSink{need: need, sortMatchesByPK: true, afterPK: afterPK, fn: fn})
+}
+
 func (sc *tableScanner) scanExec(scanAcct *account.Statement, s *plan.Scan, env *bind.Env, left []types.Value, sink execScanSink) error {
 	c := sc.cursors.claim(scanCursor{s})
 	defer c.release()

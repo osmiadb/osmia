@@ -312,7 +312,7 @@ func (d *fenceDrive) script(_ workload.TxLoad, p *workload.Planner) []workload.T
 	pl.siblingEmit = emitting(sib, "", fenceEvents)
 	pl.fencedEmit = emitting(f, t1, fenceEvents)
 	if d.kind == fenceCut {
-		ttlSpec := workload.PlanTTLOp(workload.TTLOpFenceInsert, f, 201, "2020-01-01T00:00:00Z", "2020-01-01T00:00:00Z")
+		ttlSpec := workload.PlanTTLOp(workload.TTLOpFenceInsert, f, 201, "2020-01-01T00:00:00Z")
 		pl.fencedTTL = batch(f, t1, history.Step{SQL: ttlSpec.SQL, Params: ttlSpec.Params})
 		pl.fencedTTL.MinLatestCatalog = true
 	}

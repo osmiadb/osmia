@@ -144,7 +144,7 @@ func mustJobID(n uint64) ids.JobID {
 	return id
 }
 
-func makeTestTable(id ids.ObjectID, hasTTL, hasColTTL, nonPublicColTTL, hasTenant, shared bool, pending []catalog.PendingDDL, dmlRes opt.Val[catalog.DMLSlotReservation]) *catalog.Table {
+func makeTestTable(id ids.ObjectID, hasTTL, nonPublicBackfill, hasTenant, shared bool, pending []catalog.PendingDDL, dmlRes opt.Val[catalog.DMLSlotReservation]) *catalog.Table {
 	cols := []catalog.Column{
 		{ID: 1, Name: "id", Type: types.Of(types.Int64), Stage: catalog.StagePublic},
 		{ID: 2, Name: "k", Type: types.Of(types.Int64), Stage: catalog.StagePublic},
@@ -163,29 +163,18 @@ func makeTestTable(id ids.ObjectID, hasTTL, hasColTTL, nonPublicColTTL, hasTenan
 			Stage: catalog.StagePublic,
 		})
 	}
-	if hasColTTL || nonPublicColTTL {
+	if nonPublicBackfill {
 		maxCol++
-		stage := catalog.StagePublic
-		var def *catalog.Expression
-		if !hasColTTL && nonPublicColTTL {
-			stage = catalog.StageWriteOnly
-			def = &catalog.Expression{SQL: "'x'"}
-			pending = append(pending, catalog.PendingBackfillColumn{
-				Header:   catalog.PendingDDLHeader{JobID: mustJobID(1000 + uint64(id)), Stage: catalog.StageWriteOnly, StopSeq: 1},
-				ColumnID: maxCol,
-			})
-		}
+		pending = append(pending, catalog.PendingBackfillColumn{
+			Header:   catalog.PendingDDLHeader{JobID: mustJobID(1000 + uint64(id)), Stage: catalog.StageWriteOnly, StopSeq: 1},
+			ColumnID: maxCol,
+		})
 		cols = append(cols, catalog.Column{
 			ID:      maxCol,
 			Name:    "secret",
 			Type:    typestest.Nullable(types.Of(types.String)),
-			Stage:   stage,
-			Default: def,
-			TTL: opt.Some(catalog.ColumnTTLSpec{
-				Expr:                catalog.Expression{SQL: "INTERVAL '1' DAY"},
-				SetExpr:             catalog.Expression{SQL: "NULL"},
-				ReferencedColumnIDs: []catalog.ColumnID{1},
-			}),
+			Stage:   catalog.StageWriteOnly,
+			Default: &catalog.Expression{SQL: "'x'"},
 		})
 	}
 	var indexes []catalog.Index
@@ -323,7 +312,7 @@ func referenceOracle(t *testing.T, storage snapshots.Storage, owns func(bool) bo
 	seenDDL := map[ids.ObjectID]PendingDDLCandidate{}
 	for _, n := range named {
 		tbl := n.Def
-		if TableHasTTL(tbl) && owns(tbl.HasTenant()) {
+		if tbl.RowTTL.IsSome() && owns(tbl.HasTenant()) {
 			if _, exists := seenTTL[tbl.ID]; !exists {
 				sn, _ := types.ParseName("schema", n.Namespace)
 				on, _ := types.ParseName("object", n.Name)
@@ -335,7 +324,6 @@ func referenceOracle(t *testing.T, storage snapshots.Storage, owns func(bool) bo
 					TableIdent:   dberr.IdentOf(on),
 					HasTenant:    tbl.HasTenant(),
 					TenantTypeID: tbl.TenantTypeID(),
-					HasRowTTL:    tbl.RowTTL.IsSome(),
 					IsShared:     tbl.Shared,
 				}
 			}
@@ -430,12 +418,9 @@ func TestTableProjSwapsRenamesDropCreateAndKinds(t *testing.T) {
 	proj := New()
 	ownsAll := func(bool) bool { return true }
 
-	tA := makeTestTable(10, true, false, false, true, false, nil, opt.Some(catalog.DMLSlotReservation{JobID: mustJobID(1), StopSeq: 1}))
-	tB := makeTestTable(20, false, true, false, true, false, nil, opt.Some(catalog.DMLSlotReservation{JobID: mustJobID(1), StopSeq: 1}))
-	tZ := makeTestTable(30, false, false, true, false, false, nil, opt.None[catalog.DMLSlotReservation]())
-	if TableHasTTL(tZ) {
-		t.Fatal("non-public column TTL must not satisfy TableHasTTL")
-	}
+	tA := makeTestTable(10, true, false, true, false, nil, opt.Some(catalog.DMLSlotReservation{JobID: mustJobID(1), StopSeq: 1}))
+	tB := makeTestTable(20, true, false, true, false, nil, opt.Some(catalog.DMLSlotReservation{JobID: mustJobID(1), StopSeq: 1}))
+	tZ := makeTestTable(30, false, true, false, false, nil, opt.None[catalog.DMLSlotReservation]())
 
 	var initMuts []logentry.Mutation
 	initMuts = append(initMuts, putNS(catalog.PublicID, catalog.PublicName)...)
@@ -467,7 +452,7 @@ func TestTableProjSwapsRenamesDropCreateAndKinds(t *testing.T) {
 	assertParity(t, "rename_a_to_z", proj, sm, ownsAll)
 
 	// Same-LSN DROP TABLE a_tbl; CREATE TABLE a_tbl.
-	tANew := makeTestTable(40, true, false, false, true, false, nil, opt.Some(catalog.DMLSlotReservation{JobID: mustJobID(2), StopSeq: 2}))
+	tANew := makeTestTable(40, true, false, true, false, nil, opt.Some(catalog.DMLSlotReservation{JobID: mustJobID(2), StopSeq: 2}))
 	var sameDropCreate []logentry.Mutation
 	sameDropCreate = append(sameDropCreate, logentry.TableDelete{Key: catalog.DescriptorKey(20)})
 	sameDropCreate = append(sameDropCreate, putTable(catalog.PublicID, "a_tbl", tANew)...)
@@ -480,7 +465,7 @@ func TestTableProjSwapsRenamesDropCreateAndKinds(t *testing.T) {
 		logentry.TableDelete{Key: catalog.DescriptorKey(40)},
 	)
 	assertParity(t, "separate_drop", proj, sm, ownsAll)
-	tANew2 := makeTestTable(50, false, true, false, false, true, nil, opt.None[catalog.DMLSlotReservation]())
+	tANew2 := makeTestTable(50, true, false, false, true, nil, opt.None[catalog.DMLSlotReservation]())
 	sm.apply(t, putTable(catalog.PublicID, "a_tbl", tANew2)...)
 	assertParity(t, "separate_recreate", proj, sm, ownsAll)
 
@@ -501,7 +486,7 @@ func TestTableProjSwapsRenamesDropCreateAndKinds(t *testing.T) {
 	assertParity(t, "separate_stream_b", proj, sm, ownsAll)
 
 	// DROP SCHEMA s CASCADE; CREATE SCHEMA s.
-	tS := makeTestTable(80, true, false, false, false, false, nil, opt.None[catalog.DMLSlotReservation]())
+	tS := makeTestTable(80, true, false, false, false, nil, opt.None[catalog.DMLSlotReservation]())
 	var createS []logentry.Mutation
 	createS = append(createS, putNS(2, "s")...)
 	createS = append(createS, putTable(2, "inside", tS)...)
@@ -515,7 +500,7 @@ func TestTableProjSwapsRenamesDropCreateAndKinds(t *testing.T) {
 		logentry.TableDelete{Key: catalog.DescriptorKey(2)},
 	)
 	assertParity(t, "drop_schema_s", proj, sm, ownsAll)
-	tS2 := makeTestTable(90, false, true, false, false, false, nil, opt.None[catalog.DMLSlotReservation]())
+	tS2 := makeTestTable(90, true, false, false, false, nil, opt.None[catalog.DMLSlotReservation]())
 	var recreateS []logentry.Mutation
 	recreateS = append(recreateS, putNS(3, "s")...)
 	recreateS = append(recreateS, putTable(3, "inside", tS2)...)
@@ -532,7 +517,7 @@ func TestTableProjPendingDDLStageTransitionsAndPausedRetention(t *testing.T) {
 	var initMuts []logentry.Mutation
 	initMuts = append(initMuts, putNS(catalog.PublicID, catalog.PublicName)...)
 	// StageDeleteOnly must not appear.
-	tDel := makeTestTable(10, false, false, false, false, false, []catalog.PendingDDL{
+	tDel := makeTestTable(10, false, false, false, false, []catalog.PendingDDL{
 		catalog.PendingAddIndex{
 			Header:  catalog.PendingDDLHeader{JobID: jid, Stage: catalog.StageDeleteOnly, StopSeq: 1},
 			IndexID: 1,
@@ -543,7 +528,7 @@ func TestTableProjPendingDDLStageTransitionsAndPausedRetention(t *testing.T) {
 	assertParity(t, "delete_only", proj, sm, ownsAll)
 
 	// Transition to StageWriteOnly (unpaused).
-	tWO := makeTestTable(10, false, false, false, false, false, []catalog.PendingDDL{
+	tWO := makeTestTable(10, false, false, false, false, []catalog.PendingDDL{
 		catalog.PendingAddIndex{
 			Header:  catalog.PendingDDLHeader{JobID: jid, Stage: catalog.StageWriteOnly, StopSeq: 2},
 			IndexID: 1,
@@ -553,7 +538,7 @@ func TestTableProjPendingDDLStageTransitionsAndPausedRetention(t *testing.T) {
 	assertParity(t, "write_only", proj, sm, ownsAll)
 
 	// Transition to StageWriteOnly (paused) — must remain retained in summary.
-	tPaused := makeTestTable(10, false, false, false, false, false, []catalog.PendingDDL{
+	tPaused := makeTestTable(10, false, false, false, false, []catalog.PendingDDL{
 		catalog.PendingAddIndex{
 			Header:  catalog.PendingDDLHeader{JobID: jid, Stage: catalog.StageWriteOnly, StopSeq: 3, Paused: true},
 			IndexID: 1,
@@ -563,7 +548,7 @@ func TestTableProjPendingDDLStageTransitionsAndPausedRetention(t *testing.T) {
 	assertParity(t, "write_only_paused", proj, sm, ownsAll)
 
 	// Remove PendingDDL.
-	tDone := makeTestTable(10, false, false, false, false, false, nil, opt.None[catalog.DMLSlotReservation]())
+	tDone := makeTestTable(10, false, false, false, false, nil, opt.None[catalog.DMLSlotReservation]())
 	sm.apply(t, putTable(catalog.PublicID, "t", tDone)...)
 	assertParity(t, "pending_removed", proj, sm, ownsAll)
 }
@@ -575,7 +560,7 @@ func TestTableProjNonTableCatalogWritesSkipTableDecode(t *testing.T) {
 
 	var initMuts []logentry.Mutation
 	initMuts = append(initMuts, putNS(catalog.PublicID, catalog.PublicName)...)
-	initMuts = append(initMuts, putTable(catalog.PublicID, "t", makeTestTable(10, true, false, false, false, false, nil, opt.None[catalog.DMLSlotReservation]()))...)
+	initMuts = append(initMuts, putTable(catalog.PublicID, "t", makeTestTable(10, true, false, false, false, nil, opt.None[catalog.DMLSlotReservation]()))...)
 	sm.apply(t, initMuts...)
 	if _, err := proj.ListTTLTables(t.Context(), sm, ownsAll); err != nil {
 		t.Fatal(err)
@@ -615,7 +600,7 @@ func TestTableProjMissingDescriptorOrderAndAtomicStaging(t *testing.T) {
 	var initMuts []logentry.Mutation
 	initMuts = append(initMuts, putNS(catalog.PublicID, catalog.PublicName)...)
 	initMuts = append(initMuts, putNS(2, "alpha")...)
-	initMuts = append(initMuts, putTable(catalog.PublicID, "ok_t", makeTestTable(10, true, false, false, false, false, nil, opt.None[catalog.DMLSlotReservation]()))...)
+	initMuts = append(initMuts, putTable(catalog.PublicID, "ok_t", makeTestTable(10, true, false, false, false, nil, opt.None[catalog.DMLSlotReservation]()))...)
 	sm.apply(t, initMuts...)
 	if got, err := proj.ListTTLTables(t.Context(), sm, ownsAll); err != nil || len(got) != 1 {
 		t.Fatalf("initial warm = (%+v, %v)", got, err)
@@ -626,7 +611,7 @@ func TestTableProjMissingDescriptorOrderAndAtomicStaging(t *testing.T) {
 	proj2 := New()
 	var baseMuts []logentry.Mutation
 	baseMuts = append(baseMuts, putNS(catalog.PublicID, catalog.PublicName)...)
-	baseMuts = append(baseMuts, putTable(catalog.PublicID, "ok_t", makeTestTable(10, true, false, false, false, false, nil, opt.None[catalog.DMLSlotReservation]()))...)
+	baseMuts = append(baseMuts, putTable(catalog.PublicID, "ok_t", makeTestTable(10, true, false, false, false, nil, opt.None[catalog.DMLSlotReservation]()))...)
 	lsn1 := sm2.apply(t, baseMuts...)
 	if got, err := proj2.ListTTLTables(t.Context(), sm2, ownsAll); err != nil || len(got) != 1 {
 		t.Fatalf("warm sm2 = (%+v, %v)", got, err)
@@ -637,7 +622,7 @@ func TestTableProjMissingDescriptorOrderAndAtomicStaging(t *testing.T) {
 	}
 	defer func() { _ = v1.Close() }()
 
-	tNew := makeTestTable(11, true, false, false, false, false, nil, opt.None[catalog.DMLSlotReservation]())
+	tNew := makeTestTable(11, true, false, false, false, nil, opt.None[catalog.DMLSlotReservation]())
 	var badDelta []logentry.Mutation
 	badDelta = append(badDelta, putTable(catalog.PublicID, "new_ok", tNew)...)
 	badDelta = append(badDelta, logentry.TablePut{Key: catalog.DescriptorKey(99), Value: []byte{0xff}})
@@ -676,7 +661,7 @@ func TestTableProjInstallSnapshotAndRingOverflowFallback(t *testing.T) {
 
 		var base []logentry.Mutation
 		base = append(base, putNS(catalog.PublicID, catalog.PublicName)...)
-		base = append(base, putTable(catalog.PublicID, "t1", makeTestTable(10, true, false, false, false, false, nil, opt.None[catalog.DMLSlotReservation]()))...)
+		base = append(base, putTable(catalog.PublicID, "t1", makeTestTable(10, true, false, false, false, nil, opt.None[catalog.DMLSlotReservation]()))...)
 		dst.apply(t, base...)
 		if got, err := proj.ListTTLTables(t.Context(), dst, ownsAll); err != nil || len(got) != 1 {
 			t.Fatalf("warm dst = (%+v, %v)", got, err)
@@ -684,9 +669,9 @@ func TestTableProjInstallSnapshotAndRingOverflowFallback(t *testing.T) {
 
 		var srcMuts []logentry.Mutation
 		srcMuts = append(srcMuts, putNS(catalog.PublicID, catalog.PublicName)...)
-		srcMuts = append(srcMuts, putTable(catalog.PublicID, "t1", makeTestTable(10, true, false, false, false, false, nil, opt.None[catalog.DMLSlotReservation]()))...)
+		srcMuts = append(srcMuts, putTable(catalog.PublicID, "t1", makeTestTable(10, true, false, false, false, nil, opt.None[catalog.DMLSlotReservation]()))...)
 		src.apply(t, srcMuts...)
-		src.apply(t, putTable(catalog.PublicID, "t2", makeTestTable(20, true, false, false, false, false, nil, opt.None[catalog.DMLSlotReservation]()))...)
+		src.apply(t, putTable(catalog.PublicID, "t2", makeTestTable(20, true, false, false, false, nil, opt.None[catalog.DMLSlotReservation]()))...)
 		snap, err := srcM.TakeSnapshot()
 		if err != nil {
 			t.Fatal(err)
@@ -712,7 +697,7 @@ func TestTableProjInstallSnapshotAndRingOverflowFallback(t *testing.T) {
 		proj := New()
 		var base []logentry.Mutation
 		base = append(base, putNS(catalog.PublicID, catalog.PublicName)...)
-		base = append(base, putTable(catalog.PublicID, "t1", makeTestTable(10, true, false, false, false, false, nil, opt.None[catalog.DMLSlotReservation]()))...)
+		base = append(base, putTable(catalog.PublicID, "t1", makeTestTable(10, true, false, false, false, nil, opt.None[catalog.DMLSlotReservation]()))...)
 		sm.apply(t, base...)
 		if got, err := proj.ListTTLTables(t.Context(), sm, ownsAll); err != nil || len(got) != 1 {
 			t.Fatalf("warm overflow = (%+v, %v)", got, err)
@@ -862,8 +847,7 @@ func TestTableProjRandomizedDDLParity50Seeds(t *testing.T) {
 		randomTable := func(id ids.ObjectID) *catalog.Table {
 			hasTenant := rng.IntN(2) == 0
 			hasTTL := rng.IntN(3) == 0
-			hasColTTL := rng.IntN(3) == 0
-			nonPubColTTL := rng.IntN(4) == 0
+			nonPubBackfill := rng.IntN(4) == 0
 			shared := !hasTenant && rng.IntN(3) == 0
 			var pending []catalog.PendingDDL
 			if rng.IntN(3) == 0 {
@@ -884,7 +868,7 @@ func TestTableProjRandomizedDDLParity50Seeds(t *testing.T) {
 				res = opt.Some(catalog.DMLSlotReservation{JobID: jid, StopSeq: nextJob, Paused: rng.IntN(4) == 0})
 				nextJob++
 			}
-			return makeTestTable(id, hasTTL, hasColTTL, nonPubColTTL, hasTenant, shared, pending, res)
+			return makeTestTable(id, hasTTL, nonPubBackfill, hasTenant, shared, pending, res)
 		}
 
 		pickSchema := func() (ids.ObjectID, string) {
@@ -1234,7 +1218,7 @@ func TestTableProjKindTableDecodeDescriptorError(t *testing.T) {
 					t.Fatalf("warm: %v", err)
 				}
 			}
-			tbl := makeTestTable(21, false, false, false, false, false, nil, opt.None[catalog.DMLSlotReservation]())
+			tbl := makeTestTable(21, false, false, false, false, nil, opt.None[catalog.DMLSlotReservation]())
 			muts := putTable(catalog.PublicID, "bad_inner", tbl)
 			good := muts[1].(logentry.TablePut).Value
 			bad := []byte{good[0], 0x01, 0xff}
@@ -1258,7 +1242,7 @@ func TestTableProjCancelInsideDescriptorScan(t *testing.T) {
 	sm, _ := newSMStorage(t, "s")
 	sm.apply(t, putNS(catalog.PublicID, catalog.PublicName)...)
 	for i := range 3 {
-		tbl := makeTestTable(ids.ObjectID(10+i), true, false, false, false, false, nil, opt.None[catalog.DMLSlotReservation]())
+		tbl := makeTestTable(ids.ObjectID(10+i), true, false, false, false, nil, opt.None[catalog.DMLSlotReservation]())
 		sm.apply(t, putTable(catalog.PublicID, string(rune('a'+i)), tbl)...)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
@@ -1279,7 +1263,7 @@ func TestTableProjDeltaDeduplicatesRepeatedKeys(t *testing.T) {
 	sm, _ := newSMStorage(t, "dedup")
 	proj := New()
 	ownsAll := func(bool) bool { return true }
-	tbl := makeTestTable(10, true, false, false, false, false, nil, opt.None[catalog.DMLSlotReservation]())
+	tbl := makeTestTable(10, true, false, false, false, nil, opt.None[catalog.DMLSlotReservation]())
 	var base []logentry.Mutation
 	base = append(base, putNS(catalog.PublicID, catalog.PublicName)...)
 	base = append(base, putTable(catalog.PublicID, "t", tbl)...)
@@ -1309,7 +1293,7 @@ func TestTableProjMultiNamedAndUnnamedLiveTables(t *testing.T) {
 		sm, _ := newSMStorage(t, "multiname")
 		proj := New()
 		res := opt.Some(catalog.DMLSlotReservation{JobID: mustJobID(7), StopSeq: 1})
-		tbl := makeTestTable(10, true, false, false, true, false, nil, res)
+		tbl := makeTestTable(10, true, false, true, false, nil, res)
 		var initMuts []logentry.Mutation
 		initMuts = append(initMuts, putNS(2, "alpha")...)
 		initMuts = append(initMuts, putNS(3, "zebra")...)
@@ -1359,8 +1343,8 @@ func TestTableProjMultiNamedAndUnnamedLiveTables(t *testing.T) {
 				},
 			}
 		}
-		tUnnamed := makeTestTable(50, true, false, false, true, false, pending(50), opt.Some(catalog.DMLSlotReservation{JobID: mustJobID(51), StopSeq: 1}))
-		tOrphanNS := makeTestTable(51, true, false, false, true, false, pending(52), opt.Some(catalog.DMLSlotReservation{JobID: mustJobID(53), StopSeq: 1}))
+		tUnnamed := makeTestTable(50, true, false, true, false, pending(50), opt.Some(catalog.DMLSlotReservation{JobID: mustJobID(51), StopSeq: 1}))
+		tOrphanNS := makeTestTable(51, true, false, true, false, pending(52), opt.Some(catalog.DMLSlotReservation{JobID: mustJobID(53), StopSeq: 1}))
 		dv50, err := catalog.EncodeDescriptor(tUnnamed)
 		if err != nil {
 			t.Fatal(err)

@@ -32,11 +32,6 @@ const (
 	AlterRenameField
 	// AlterDropField is ALTER COLUMN <column> DROP FIELD <field>.
 	AlterDropField
-	// AlterSetColumnTTL is ALTER COLUMN <column> SET TTL (<expression>) SET
-	// <expression>.
-	AlterSetColumnTTL
-	// AlterDropColumnTTL is ALTER COLUMN <column> DROP TTL.
-	AlterDropColumnTTL
 	// AlterAddIndex is ADD INDEX (<column>).
 	AlterAddIndex
 	// AlterDropIndex is DROP INDEX (<column>).
@@ -73,8 +68,6 @@ var alterActionNames = [...]string{
 	AlterAddField:          "ALTER COLUMN ... ADD FIELD",
 	AlterRenameField:       "ALTER COLUMN ... RENAME FIELD",
 	AlterDropField:         "ALTER COLUMN ... DROP FIELD",
-	AlterSetColumnTTL:      "ALTER COLUMN ... SET TTL",
-	AlterDropColumnTTL:     "ALTER COLUMN ... DROP TTL",
 	AlterAddIndex:          "ADD INDEX",
 	AlterDropIndex:         "DROP INDEX",
 	AlterRebuildIndex:      "REBUILD INDEX",
@@ -136,11 +129,10 @@ type SchemaAlteration struct {
 	// last token.
 	Default     Expr
 	DefaultText string
-	// TTL is the expression of SET TTL of the table or of a column, and
-	// TTLSet the expression after SET of the TTL of a column. TTLText and
-	// TTLSetText hold their SQL text (without the outer parentheses of TTL).
-	TTL, TTLSet         Expr
-	TTLText, TTLSetText string
+	// TTL is the expression of SET ttl = <expression> of the table, and
+	// TTLText holds its SQL text.
+	TTL     Expr
+	TTLText string
 }
 
 // Pos returns the offset of ALTER.
@@ -262,10 +254,8 @@ func (p *parser) alterColumn(a *SchemaAlteration) {
 		case p.acceptKeyword("DATA"):
 			p.expectKeyword("TYPE")
 			a.Action, a.Type = AlterSetDataType, p.typ()
-		case p.acceptKeyword("TTL"):
-			parseAlterSetColumnTTL(p, a)
 		default:
-			p.unexpected("DEFAULT, DATA TYPE, or TTL")
+			p.unexpected("DEFAULT or DATA TYPE")
 		}
 	case p.acceptKeyword("DROP"):
 		switch {
@@ -275,10 +265,8 @@ func (p *parser) alterColumn(a *SchemaAlteration) {
 			a.Action = AlterDropExpression
 		case p.acceptKeyword("FIELD"):
 			a.Action, a.Field = AlterDropField, p.fieldPath()
-		case p.acceptKeyword("TTL"):
-			a.Action = AlterDropColumnTTL
 		default:
-			p.unexpected("DEFAULT, EXPRESSION, FIELD, or TTL")
+			p.unexpected("DEFAULT, EXPRESSION, or FIELD")
 		}
 	case p.acceptKeyword("ADD"):
 		p.expectKeyword("FIELD")

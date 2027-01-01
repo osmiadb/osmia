@@ -292,6 +292,15 @@ func boundarySpan(t codec.Table, k catalog.Key, b *PageBoundary) (keyspace.Span,
 	return keyspace.Span{Start: key, End: codec.KeyAfter(key)}, nil
 }
 
+// pageInternalOpts carries internal fast-path state passed by sibling access
+// functions without widening PageScanOptions. When whereBM is non-nil, the
+// caller retains ownership of its bitmap and must pass no lazy links.
+type pageInternalOpts struct {
+	// clipLower raises the inclusive lower KV bound of a forward scan.
+	clipLower opt.Val[[]byte]
+	whereBM   *trackedbm.Bitmap
+}
+
 // ScanPage performs a key-ordered paginated scan over the spans of sel in t.
 // It clips spans against opts.Boundary, skips non-overlapping spans without
 // scanning or recording them, enforces the per-page scanned-byte cutoff
@@ -299,10 +308,10 @@ func boundarySpan(t codec.Table, k catalog.Key, b *PageBoundary) (keyspace.Span,
 // excluded from the byte cutoff, and records only the touched half-open KV
 // range and fetched base row point reads in tx under src.
 func ScanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, sel Selection, need codec.Need, src catalog.ReadSource, opts PageScanOptions, fn func(row codec.Row, size int) (PageAction, error)) (PageScanResult, error) {
-	return scanPage(tx, acct, t, sel, need, src, opts, anyPageSink{fn: fn})
+	return scanPage(tx, acct, t, sel, need, src, opts, pageInternalOpts{}, anyPageSink{fn: fn})
 }
 
-func scanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, sel Selection, need codec.Need, src catalog.ReadSource, opts PageScanOptions, out pageRowSink) (PageScanResult, error) {
+func scanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, sel Selection, need codec.Need, src catalog.ReadSource, opts PageScanOptions, internal pageInternalOpts, out pageRowSink) (PageScanResult, error) {
 	key := sel.selectionKey()
 	limitBytes, hasLimit := opts.ScanLimit.resolve().Get()
 	var clipLower, clipUpper []byte
@@ -323,6 +332,12 @@ func scanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, sel 
 			} else {
 				clipUpper = bSpan.Start
 			}
+		}
+	}
+
+	if lower, ok := internal.clipLower.Get(); ok && !opts.Reverse {
+		if clipLower == nil || bytes.Compare(lower, clipLower) > 0 {
+			clipLower = lower
 		}
 	}
 
@@ -351,7 +366,12 @@ func scanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, sel 
 	defer func() {
 		acct.AddScanBytes(uint64(res.ScannedBytes))
 	}()
-	if opts.Where != nil || len(opts.LazyLinks) > 0 {
+	if internal.whereBM != nil && len(opts.LazyLinks) > 0 {
+		return res, fmt.Errorf("scan page on table %d: precomputed whereBM cannot be combined with lazy links", t.Def.ID)
+	}
+	if internal.whereBM != nil {
+		whereBM = internal.whereBM
+	} else if opts.Where != nil || len(opts.LazyLinks) > 0 {
 		adaptScope := acct.Scope()
 		defer adaptScope.Release()
 		if !catalog.HasPublicBitmapIndexes(t.Def) {

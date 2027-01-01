@@ -62,13 +62,6 @@ func (b ddlBinder) addColumn(s *syntax.SchemaAlteration, a *alteration) (Stateme
 			dberr.Field(reasons.MetadataObjectType, catalog.ObjectColumn),
 			dberr.FieldIdent(reasons.MetadataObjectName, dberr.Qualified(fullID, colID)))
 	}
-	if c.TTL != nil {
-		if t, isTable := a.def.table(); isTable {
-			if err := recordAlterTableTTLSelects(b.s.out, b.s.cfg.catalog.Uses, t, schemaNameOf(a.name), a.name.Name.Name, c.TTL, c.TTLSet); err != nil {
-				return nil, err
-			}
-		}
-	}
 	typ, err := b.bindColumnType(c.Type)
 	if err != nil {
 		return nil, err
@@ -115,11 +108,6 @@ func (b ddlBinder) addColumn(s *syntax.SchemaAlteration, a *alteration) (Stateme
 				held = dberr.Sprintf("events")
 			}
 			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("ADD COLUMN %s of the %s %s gives no value to the %s that are there: the column does not allow NULL, and has no DEFAULT; add the column with a DEFAULT, and run DROP DEFAULT after it to keep no DEFAULT", colID, objectKindWord(a.kind), fullID, held))
-		}
-	}
-	if c.TTL != nil {
-		if err := bindAddColumnTTL(b, a, c, pos); err != nil {
-			return nil, err
 		}
 	}
 	if err := b.checkAlterClass(s, a, class); err != nil {
@@ -339,7 +327,7 @@ func (b ddlBinder) dropColumn(s *syntax.SchemaAlteration, a *alteration) error {
 	use := nameUse{table: a.def.objectID(), column: col.ID}
 	err = b.keptNames(a.old, full, func(k keptText, names []namedAt) error {
 		switch k := k.(type) {
-		case keptRowTTL, keptColumnTTL:
+		case keptRowTTL:
 			return nil
 		case keptGenerated:
 			if k.col == int(pos) || !slices.ContainsFunc(names, func(n namedAt) bool { return n.use == use }) {

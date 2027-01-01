@@ -16,30 +16,20 @@ type TableTTLSkipReason string
 // The closed set of reason label values for osmia_table_ttl_skipped_rows_total.
 const (
 	TableTTLSkipValueOutOfRange  TableTTLSkipReason = "value_out_of_range"
-	TableTTLSkipCheckViolation   TableTTLSkipReason = "check_violation"
-	TableTTLSkipUniqueViolation  TableTTLSkipReason = "unique_violation"
 	TableTTLSkipNotNullViolation TableTTLSkipReason = "not_null_violation"
 	TableTTLSkipSizeLimit        TableTTLSkipReason = "size_limit_exceeded"
-	TableTTLSkipSharedDataSize   TableTTLSkipReason = "shared_data_size"
-	TableTTLSkipBufferFull       TableTTLSkipReason = "buffer_full"
 	TableTTLSkipDivisionByZero   TableTTLSkipReason = "division_by_zero"
 	TableTTLSkipInvalidValue     TableTTLSkipReason = "invalid_value"
-	TableTTLSkipDependentsExist  TableTTLSkipReason = "dependents_exist"
 )
 
 // Valid reports whether r is one of the defined TableTTLSkipReason values.
 func (r TableTTLSkipReason) Valid() bool {
 	switch r {
 	case TableTTLSkipValueOutOfRange,
-		TableTTLSkipCheckViolation,
-		TableTTLSkipUniqueViolation,
 		TableTTLSkipNotNullViolation,
 		TableTTLSkipSizeLimit,
-		TableTTLSkipSharedDataSize,
-		TableTTLSkipBufferFull,
 		TableTTLSkipDivisionByZero,
-		TableTTLSkipInvalidValue,
-		TableTTLSkipDependentsExist:
+		TableTTLSkipInvalidValue:
 		return true
 	default:
 		return false
@@ -49,13 +39,12 @@ func (r TableTTLSkipReason) Valid() bool {
 // TableTTLStats holds the leader-only osmia_table_ttl_* metric values for one
 // table on one shard.
 type TableTTLStats struct {
-	ShardID        ids.ShardID
-	SchemaName     string
-	TableName      string
-	DeletedRows    uint64
-	ClearedColumns map[string]uint64
-	SkippedRows    map[TableTTLSkipReason]uint64
-	OldestOverdue  time.Duration
+	ShardID       ids.ShardID
+	SchemaName    string
+	TableName     string
+	DeletedRows   uint64
+	SkippedRows   map[TableTTLSkipReason]uint64
+	OldestOverdue time.Duration
 }
 
 // ObserveTableTTL makes osmia_table_ttl_* read from read on each scrape.
@@ -83,20 +72,6 @@ func registerTableTTL(r *Registry) error {
 		return nil
 	}); err != nil {
 		return fmt.Errorf("register osmia_table_ttl_deleted_rows_total: %w", err)
-	}
-	if err := r.reg.RegisterOsmiaTableTtlClearedColumnsTotalFunc(func(add func(shardID, schemaName, tableName, columnName string, n float64)) error {
-		rows, err := readTableTTL(r)
-		if err != nil {
-			return err
-		}
-		for _, s := range rows {
-			for _, col := range slices.Sorted(maps.Keys(s.ClearedColumns)) {
-				add(string(s.ShardID), s.SchemaName, s.TableName, col, float64(s.ClearedColumns[col]))
-			}
-		}
-		return nil
-	}); err != nil {
-		return fmt.Errorf("register osmia_table_ttl_cleared_columns_total: %w", err)
 	}
 	if err := r.reg.RegisterOsmiaTableTtlSkippedRowsTotalFunc(func(add func(shardID, schemaName, tableName, reason string, n float64)) error {
 		rows, err := readTableTTL(r)

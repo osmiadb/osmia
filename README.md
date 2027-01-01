@@ -39,7 +39,7 @@ OsmiaDB replaces both sprawling external middleware and queues or history bolted
 | Plumbing you usually maintain | Built into OsmiaDB |
 | --- | --- |
 | Outbox table, CDC / Debezium, separate broker, and DLQ admin tools | `EMIT` and `ACK` in one transaction, cross-tenant `EMIT ASYNC INTO`, retries, ordering keys, and SQL-queryable DLQ |
-| Separate cron service, delayed job queue, and cleanup scripts | `SCHEDULE` (with manual `TRIGGER`), `VISIBLE AFTER`, and row/column `TTL` |
+| Separate cron service, delayed job queue, and cleanup scripts | `SCHEDULE` (with manual `TRIGGER`), `VISIBLE AFTER`, and row `TTL` |
 | `WHERE tenant_id = $tenant_id`, fair event scheduling, and manual sharding | `TENANT KEY` isolation, fair delivery and Stream/Queue limits per tenant, and automatic sharding (not implemented) |
 | Separate analytics DB for in-app dashboards and audit logs | Plain tables with an automatic internal columnar projection for fast range aggregates |
 | Slow `OFFSET` queries and hand-rolled cursor pagination | Native forward and backward cursor pagination on every query |
@@ -52,7 +52,7 @@ OsmiaDB organizes everything into five first-class objects inside SQL namespaces
 
 | Object | Role | What you use it for |
 | --- | --- | --- |
-| **Table** (`CREATE TABLE`) | State and records | App data, activity history, audit logs, and usage records with primary keys, `LINK` relationships, constraints, `SHARED` lookup tables, and row/column `TTL`. Large tables get an automatic columnar projection for fast range aggregates |
+| **Table** (`CREATE TABLE`) | State and records | App data, activity history, audit logs, and usage records with primary keys, `LINK` relationships, constraints, `SHARED` lookup tables, and row `TTL`. Large tables get an automatic columnar projection for fast range aggregates |
 | **Stream** (`CREATE STREAM`) | Domain event log | Durable 1-to-many event logs for domain facts and replayable projections (`EMIT`, `VISIBLE AFTER` / `AT`) |
 | **Queue** (`CREATE QUEUE`) | Competing work queue | Single-object 1-to-1 job queues with built-in retries, `ORDERING KEY`, per-tenant fairness, DLQ, and immediate cleanup on `ACK` |
 | **Consumer** (`CREATE CONSUMER`) | Stream subscriber group | Subscribes independently to a Stream (`START AT`) with retries, fairness, and its own DLQ |
@@ -188,7 +188,7 @@ OsmiaDB separates time-based work into three dedicated features so you always ha
 
 | What you want to do | Feature | Why it fits |
 | --- | --- | --- |
-| Delete expired rows, wipe PII columns, or age out historical records | Row/Column `TTL` | Expiry runs in the database with no worker code (for example, expire sessions, clear `address` 90 days after shipping while keeping the order row, or keep history as long as the tenant's plan allows). For rows with external files, run `DELETE` and `EMIT` in one transaction |
+| Delete expired rows or age out historical records | Row `TTL` | Expiry runs in the database with no worker code (for example, expire sessions or keep history as long as the tenant's plan allows). For rows with external files, run `DELETE` and `EMIT` in one transaction |
 | Schedule a per-user or per-record deadline or reminder | `EMIT ... VISIBLE AFTER` / `VISIBLE AT` | Commits atomically with your tenant data and can be canceled with `CANCEL` |
 | Run a system-wide recurring job (daily digest, API polling) | `CREATE SCHEDULE` | Workers consume its ticks directly, without external cron or distributed locks. A run that is still going skips the next one instead of piling up, and `PAUSE` / `RESUME` work during maintenance |
 

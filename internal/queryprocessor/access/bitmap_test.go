@@ -890,6 +890,52 @@ func TestBitmapReverseOrderBySortsBeforeFetchingRows(t *testing.T) {
 	}
 }
 
+// A primary-key-ordered scan of too many matches to sort streams table_row,
+// and its bound excludes the row of afterPK, which can still exist and match.
+func TestScanBitmapKVByPKFallbackExcludesAfterPKRow(t *testing.T) {
+	tbl := bitmapItemsTable(t, 26, false)
+	m := newBitmapMemTxn()
+	const afterID = 10
+	var rowKeys [][]byte
+	for id := range int64(pkOrderBitmapSortLimit) + 100 {
+		r := encoded(t, tbl, makeItemValues(false, "", id+1, types.StringValue("open"), types.Null(), strArray(), types.Null(), types.Null()))
+		if err := rowwrite.Apply(m, statement(t), &tbl, "VALUES", rowwrite.Change{New: r}); err != nil {
+			t.Fatal(err)
+		}
+		rowKeys = append(rowKeys, r.Key())
+	}
+	afterKey, nextKey := rowKeys[afterID-1], rowKeys[afterID]
+	_, _, afterPK, err := tablekey.DecodeTableRowPrefix(afterKey, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.resetCounters()
+
+	var first []byte
+	err = ScanBitmapKVByPK(source.TransactionalScan(m, m), statement(t), tbl, codec.None(), BitmapScanOptions{
+		Where:      EqPred{IndexID: 1, Source: namedSource("status"), Value: types.StringValue("open")},
+		OrderByKey: true,
+		RowSource:  namedSource("rows"),
+	}, opt.Some(afterPK), func(row codec.KVRow, _ int) (bool, error) {
+		first = bytes.Clone(row.Key())
+		return false, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k := range m.getCounts {
+		if kind, ok := keys.KindOf([]byte(k)); ok && kind == keys.RowIdMap {
+			t.Fatalf("read row_id_map %x: the scan sorted the matches instead of streaming table_row", k)
+		}
+	}
+	if !bytes.Equal(first, nextKey) {
+		t.Fatalf("first delivered row = %x, want %x (the row after afterPK)", first, nextKey)
+	}
+	if m.readsOverlapKey(afterKey) {
+		t.Fatalf("scan read the table_row key %x of afterPK", afterKey)
+	}
+}
+
 // TestScanBitmapPageForwardBackwardTiesCutoffLookaheadOCC exhaustively tests
 // key-order ScanBitmapPage:
 //   - forward & backward pagination across all 4 (Desc, NullsFirst) combos,

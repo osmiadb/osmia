@@ -68,7 +68,7 @@ func TestDeletionIgnoresDDefectPattern1(t *testing.T) {
 		t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 		future := t0.Add(24 * time.Hour).Format(time.RFC3339)
 		script := func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
-			rowSpec := workload.PlanTTLOp(workload.TTLOpRowDelete, "", 101, future, "")
+			rowSpec := workload.PlanTTLOp(workload.TTLOpRowDelete, "", 101, future)
 			rowOp := workload.ExecuteTxOp("", p.Marked([]history.Step{{SQL: rowSpec.SQL, Params: rowSpec.Params}})...)
 			rowOp.MinLatestCatalog = true
 			return []workload.TxOp{rowOp}
@@ -154,7 +154,7 @@ func TestDeletionIgnoresDDefectPattern4(t *testing.T) {
 		t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 		future := t0.Add(24 * time.Hour).Format(time.RFC3339)
 		script := func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
-			rowSpec := workload.PlanTTLOp(workload.TTLOpRowDelete, "", 101, future, "")
+			rowSpec := workload.PlanTTLOp(workload.TTLOpRowDelete, "", 101, future)
 			rowOp := workload.ExecuteTxOp("", p.Marked([]history.Step{{SQL: rowSpec.SQL, Params: rowSpec.Params}})...)
 			rowOp.MinLatestCatalog = true
 			return []workload.TxOp{rowOp}

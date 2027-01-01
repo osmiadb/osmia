@@ -205,10 +205,6 @@ func alterActionMsg(a syntax.AlterAction) dberr.Msg {
 		return dberr.Sprintf("ALTER COLUMN ... RENAME FIELD")
 	case syntax.AlterDropField:
 		return dberr.Sprintf("ALTER COLUMN ... DROP FIELD")
-	case syntax.AlterSetColumnTTL:
-		return dberr.Sprintf("ALTER COLUMN ... SET TTL")
-	case syntax.AlterDropColumnTTL:
-		return dberr.Sprintf("ALTER COLUMN ... DROP TTL")
 	case syntax.AlterAddIndex:
 		return dberr.Sprintf("ADD INDEX")
 	case syntax.AlterDropIndex:

@@ -53,17 +53,6 @@ func ttlSkipMetric(t *testing.T, s *osmiaServer, table, reason string) float64 {
 	return total
 }
 
-func ttlClearedMetric(t *testing.T, s *osmiaServer, table, col string) float64 {
-	t.Helper()
-	fams := endpointsScrape(t, s)
-	series := consumerSeries(fams, "osmia_table_ttl_cleared_columns_total", map[string]string{"table_name": table, "column_name": col})
-	var total float64
-	for _, v := range series {
-		total += v
-	}
-	return total
-}
-
 func ttlOldestOverdue(t *testing.T, s *osmiaServer, table string) float64 {
 	t.Helper()
 	fams := endpointsScrape(t, s)
@@ -85,7 +74,7 @@ func advanceTTLClock(control func(string), d time.Duration) {
 	control(`{"op":"clock","name":"` + faultOSClock + `","advance":"` + d.String() + `"}`)
 }
 
-func TestTableTTLRowColumnSameRowIdempotenceAndMetrics(t *testing.T) {
+func TestTableTTLRowIdempotenceAndMetrics(t *testing.T) {
 	parallel(t)
 	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	s, _, control, cl := startTTLControlled(t, base)
@@ -94,27 +83,17 @@ func TestTableTTLRowColumnSameRowIdempotenceAndMetrics(t *testing.T) {
 		sqlStep(`CREATE TABLE sessions (
 			id INT64,
 			expires_at TIMESTAMP,
-			note STRING TTL (expires_at - 10s) SET '',
+			note STRING,
 			PRIMARY KEY (id),
 			INDEX (expires_at)
 		) SET ttl = expires_at`),
-		sqlStep(`CREATE TABLE masks (
-			id INT64,
-			a_exp TIMESTAMP,
-			b_exp TIMESTAMP,
-			a INT64 TTL (a_exp) SET 0,
-			b INT64 TTL (b_exp) SET 0,
-			sum_ab INT64 AS (a + b) STORED,
-			PRIMARY KEY (id),
-			CHECK (a = b)
-		)`),
 		// SET ttl = NULL no-op on table without TTL succeeds.
 		sqlStep(`CREATE TABLE plain_t (id INT64, PRIMARY KEY (id))`),
 		sqlStep(`ALTER TABLE plain_t SET ttl = NULL`),
 	)
 
-	// Row 1: expires_at = base+25s (column TTL expires at base+15s, row TTL at base+25s).
-	// Row 2: expires_at = base+15s (neither expired at base; jumping to base+15s expires BOTH together!).
+	// Row 1: expires_at = base+25s.
+	// Row 2: expires_at = base+15s.
 	// Row 3: expires_at = base+100s (future row).
 	cl.batch(t,
 		sqlStep(fmt.Sprintf(`INSERT INTO sessions (id, expires_at, note) VALUES
@@ -124,16 +103,6 @@ func TestTableTTLRowColumnSameRowIdempotenceAndMetrics(t *testing.T) {
 			base.Add(25*time.Second).Format(time.RFC3339),
 			base.Add(15*time.Second).Format(time.RFC3339),
 			base.Add(100*time.Second).Format(time.RFC3339),
-		)),
-		// masks row 1: both a and b expire at base+15s with CHECK (a = b) -> replaced in one update!
-		// masks row 2: already holds replacement values (0, 0) and generated sum_ab=0 -> idempotent no-rewrite!
-		sqlStep(fmt.Sprintf(`INSERT INTO masks (id, a_exp, b_exp, a, b) VALUES
-			(1, TIMESTAMP '%s', TIMESTAMP '%s', 5, 5),
-			(2, TIMESTAMP '%s', TIMESTAMP '%s', 0, 0)`,
-			base.Add(15*time.Second).Format(time.RFC3339),
-			base.Add(15*time.Second).Format(time.RFC3339),
-			base.Add(15*time.Second).Format(time.RFC3339),
-			base.Add(15*time.Second).Format(time.RFC3339),
 		)),
 	)
 
@@ -151,39 +120,20 @@ func TestTableTTLRowColumnSameRowIdempotenceAndMetrics(t *testing.T) {
 	}
 
 	// Advance clock to base+15s on an idle shard (zero client writes):
-	// - sessions row 2 is deleted (row TTL wins over column TTL -> deleted=1, note NOT cleared for row 2).
-	// - sessions row 1 has note cleared '' -> cleared(note)=1.
-	// - sessions row 3 stays intact.
-	// - masks row 1 replaces a and b in one update (passes CHECK a=b, recomputes sum_ab=0).
-	// - masks row 2 is idempotent no-rewrite (cleared(a)=1, cleared(b)=1 total, NOT 2).
+	// row 2 is deleted while rows 1 and 3 remain.
 	advanceTTLClock(control, 11*time.Second)
 	if !procrunner.Until(consumePatience, func() bool {
-		sRows := queryOK(t, cl, "SELECT id, note FROM sessions ORDER BY id").GetRows()
-		mRows := queryOK(t, cl, "SELECT id, a, b, sum_ab FROM masks ORDER BY id").GetRows()
+		sRows := queryOK(t, cl, "SELECT id FROM sessions ORDER BY id").GetRows()
 		return len(sRows) == 2 &&
 			sRows[0].GetValues()[0].GetInt64Value() == 1 &&
-			sRows[0].GetValues()[1].GetStringValue() == "" &&
-			sRows[1].GetValues()[0].GetInt64Value() == 3 &&
-			len(mRows) == 2 &&
-			mRows[0].GetValues()[1].GetInt64Value() == 0 &&
-			mRows[0].GetValues()[3].GetInt64Value() == 0
+			sRows[1].GetValues()[0].GetInt64Value() == 3
 	}) {
-		t.Fatalf("TTL did not apply at base+15s: sessions=%v masks=%v",
-			queryOK(t, cl, "SELECT id, note FROM sessions ORDER BY id").GetRows(),
-			queryOK(t, cl, "SELECT id, a, b, sum_ab FROM masks ORDER BY id").GetRows())
+		t.Fatalf("TTL did not apply at base+15s: sessions=%v",
+			queryOK(t, cl, "SELECT id, note FROM sessions ORDER BY id").GetRows())
 	}
 
 	if got := ttlMetricSum(t, s, "osmia_table_ttl_deleted_rows_total", "sessions"); got != 1 {
 		t.Fatalf("sessions deleted_rows_total = %v, want 1", got)
-	}
-	if got := ttlClearedMetric(t, s, "sessions", "note"); got != 1 {
-		t.Fatalf("sessions cleared(note) = %v, want 1 (row TTL must win without clearing row 2)", got)
-	}
-	if got := ttlClearedMetric(t, s, "masks", "a"); got != 1 {
-		t.Fatalf("masks cleared(a) = %v, want 1 (idempotent row 2 must not rewrite)", got)
-	}
-	if got := ttlClearedMetric(t, s, "masks", "b"); got != 1 {
-		t.Fatalf("masks cleared(b) = %v, want 1 (idempotent row 2 must not rewrite)", got)
 	}
 	if got := ttlOldestOverdue(t, s, "sessions"); got != 0 {
 		t.Fatalf("sessions oldest_overdue_seconds = %v, want 0", got)
@@ -204,7 +154,7 @@ func TestTableTTLRowColumnSameRowIdempotenceAndMetrics(t *testing.T) {
 	if !procrunner.Until(consumePatience, func() bool {
 		return len(queryOK(t, cl, "SELECT id FROM sessions ORDER BY id").GetRows()) == 1
 	}) {
-		t.Fatalf("sessions row 1 did not expire on idle shard at base+20s")
+		t.Fatalf("sessions row 1 did not expire on idle shard at base+25s")
 	}
 	if got := ttlMetricSum(t, s, "osmia_table_ttl_deleted_rows_total", "sessions"); got != 2 {
 		t.Fatalf("sessions deleted_rows_total after second expiry = %v, want 2", got)
@@ -214,7 +164,16 @@ func TestTableTTLRowColumnSameRowIdempotenceAndMetrics(t *testing.T) {
 func TestTableTTLSkipReasonsAndWarnLog(t *testing.T) {
 	parallel(t)
 	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-	s, p, control, cl := startTTLControlled(t, base)
+	s, p, _, cl := startTTLControlled(t, base)
+
+	wideFields := make([]string, 256)
+	for i := range wideFields {
+		wideFields[i] = fmt.Sprintf("f%d Nullable(INT64)", i)
+	}
+	wideStructType := "Struct(" + strings.Join(wideFields, ", ") + ")"
+	// 9000 empty JSON objects expand to ~35 MiB of 256-field Struct values,
+	// exceeding the 32 MiB computed_value limit without storing a large row.
+	wideJSON := "[" + strings.Repeat("{},", 8999) + "{}]"
 
 	cl.execDDL(t,
 		sqlStep(`CREATE TABLE skip_overflow (
@@ -223,67 +182,38 @@ func TestTableTTLSkipReasonsAndWarnLog(t *testing.T) {
 			days INT64,
 			PRIMARY KEY (id)
 		) SET ttl = at + CASE WHEN days > 0 THEN 1000d ELSE 0s END`),
-		sqlStep(`CREATE TABLE skip_check (
-			id INT64,
-			at TIMESTAMP,
-			a INT64 TTL (at) SET 0,
-			b INT64,
-			PRIMARY KEY (id),
-			CHECK (a > b)
-		)`),
-		sqlStep(`CREATE TABLE skip_unique (
-			id INT64,
-			at TIMESTAMP,
-			secret Nullable(STRING) TTL (at) SET NULL,
-			key_col INT64 AS (CASE WHEN secret IS NULL THEN 1 ELSE id END) STORED,
-			PRIMARY KEY (id),
-			UNIQUE (key_col)
-		)`),
 		sqlStep(`CREATE TABLE skip_divzero (
 			id INT64,
 			at TIMESTAMP,
-			n INT64 TTL (at) SET 0,
-			ratio INT64 AS (10 / COALESCE(NULLIF(n, 0), 0)) STORED,
+			n INT64,
 			PRIMARY KEY (id)
-		)`),
+		) SET ttl = CASE WHEN (10 / n) > 0 THEN at ELSE at END`),
 		sqlStep(`CREATE TABLE skip_notnull (
 			id INT64,
-			at TIMESTAMP,
-			raw STRING TTL (at) SET '{}',
-			parsed INT64 AS (CAST(CAST(raw AS JSON)->>'n' AS INT64)) STORED,
+			e Nullable(TIMESTAMP),
 			PRIMARY KEY (id)
-		)`),
+		) SET ttl = non_null(e)`),
 		sqlStep(`CREATE TABLE skip_invalid (
 			id INT64,
 			at TIMESTAMP,
-			raw STRING TTL (at) SET 'bad',
-			parsed INT64 AS (CAST(raw AS INT64)) STORED,
+			raw STRING,
 			PRIMARY KEY (id)
-		)`),
+		) SET ttl = CASE WHEN CAST(raw AS INT64) > 0 THEN at ELSE at END`),
 		sqlStep(fmt.Sprintf(`CREATE TABLE skip_sizelimit (
 			id INT64,
 			at TIMESTAMP,
-			s STRING TTL (at) SET '%s',
-			big STRING AS (%s) STORED,
+			raw STRING,
 			PRIMARY KEY (id)
-		)`, strings.Repeat("x", 530*1024), strings.Join(func() []string {
-			xs := make([]string, 64)
-			for i := range xs {
-				xs[i] = "s"
-			}
-			return xs
-		}(), " || "))),
+		) SET ttl = CASE WHEN length(CAST(CAST(raw AS JSON) AS Array(%s))) > 0 THEN at ELSE at END`, wideStructType)),
 	)
 
 	past := base.Add(-10 * time.Second).Format(time.RFC3339)
 	cl.batch(t,
 		sqlStep(`INSERT INTO skip_overflow (id, at, days) VALUES (1, TIMESTAMP '9999-12-31T00:00:00Z', 1000)`),
-		sqlStep(fmt.Sprintf(`INSERT INTO skip_check (id, at, a, b) VALUES (1, TIMESTAMP '%s', 10, 5)`, past)),
-		sqlStep(fmt.Sprintf(`INSERT INTO skip_unique (id, at, secret) VALUES (1, TIMESTAMP '%s', 's1'), (2, TIMESTAMP '%s', 's2')`, past, past)),
-		sqlStep(fmt.Sprintf(`INSERT INTO skip_divzero (id, at, n) VALUES (1, TIMESTAMP '%s', 2)`, past)),
-		sqlStep(fmt.Sprintf(`INSERT INTO skip_notnull (id, at, raw) VALUES (1, TIMESTAMP '%s', '{"n": 1}')`, past)),
-		sqlStep(fmt.Sprintf(`INSERT INTO skip_invalid (id, at, raw) VALUES (1, TIMESTAMP '%s', '42')`, past)),
-		sqlStep(fmt.Sprintf(`INSERT INTO skip_sizelimit (id, at, s) VALUES (1, TIMESTAMP '%s', 'a')`, past)),
+		sqlStep(fmt.Sprintf(`INSERT INTO skip_divzero (id, at, n) VALUES (1, TIMESTAMP '%s', 0)`, past)),
+		sqlStep(`INSERT INTO skip_notnull (id, e) VALUES (1, NULL)`),
+		sqlStep(fmt.Sprintf(`INSERT INTO skip_invalid (id, at, raw) VALUES (1, TIMESTAMP '%s', 'bad')`, past)),
+		sqlStep(fmt.Sprintf(`INSERT INTO skip_sizelimit (id, at, raw) VALUES (1, TIMESTAMP '%s', $p1)`, past), stringValue(wideJSON)),
 	)
 
 	wants := []struct {
@@ -291,8 +221,6 @@ func TestTableTTLSkipReasonsAndWarnLog(t *testing.T) {
 		reason string
 	}{
 		{"skip_overflow", "value_out_of_range"},
-		{"skip_check", "check_violation"},
-		{"skip_unique", "unique_violation"},
 		{"skip_divzero", "division_by_zero"},
 		{"skip_notnull", "not_null_violation"},
 		{"skip_invalid", "invalid_value"},
@@ -313,11 +241,6 @@ func TestTableTTLSkipReasonsAndWarnLog(t *testing.T) {
 		t.FailNow()
 	}
 
-	// oldest_overdue_seconds includes skipped rows.
-	if got := ttlOldestOverdue(t, s, "skip_check"); got < 10 {
-		t.Fatalf("skip_check oldest_overdue_seconds = %v, want >= 10", got)
-	}
-
 	// Warn log table_ttl_row_skipped contains only shard_id, schema_name, table_name, reason (no PK or data values).
 	logs := awaitLogLines(t, p, len(wants), eventLine("table_ttl_row_skipped"))
 	for _, l := range logs {
@@ -329,17 +252,8 @@ func TestTableTTLSkipReasonsAndWarnLog(t *testing.T) {
 				t.Errorf("table_ttl_row_skipped missing field %q: %+v", key, l.fields)
 			}
 		}
-		if strings.Contains(l.text, "secret") || strings.Contains(l.text, "s1") || strings.Contains(l.text, "s2") {
+		if strings.Contains(l.text, "bad") {
 			t.Errorf("table_ttl_row_skipped leaked row value: %s", l.text)
 		}
-	}
-
-	// Clearing the failing row drops oldest_overdue_seconds back to 0.
-	cl.batch(t, sqlStep("DELETE FROM skip_check WHERE id = 1"))
-	advanceTTLClock(control, time.Second)
-	if !procrunner.Until(consumePatience, func() bool {
-		return ttlOldestOverdue(t, s, "skip_check") == 0
-	}) {
-		t.Fatalf("skip_check oldest_overdue_seconds = %v, want 0 after delete", ttlOldestOverdue(t, s, "skip_check"))
 	}
 }

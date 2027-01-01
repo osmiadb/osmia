@@ -41,7 +41,7 @@ CREATE QUEUE billing.payment_retries ( ... );
 | **定義** | `CREATE TABLE`（`PRIMARY KEY` 必須） | `CREATE STREAM` ＋ `CREATE CONSUMER`（`0` 個以上） | `CREATE QUEUE`（単一消費状態・DLQ を一体内包） | `CREATE SCHEDULE`（cron 発火器・単一消費状態・DLQ を一体内包） |
 | **書き込み・起動** | `INSERT` / `UPDATE` / `DELETE` | `EMIT [ASYNC] INTO <stream>`、`CANCEL` | `EMIT [ASYNC] INTO <queue>`（`VISIBLE AT / AFTER` を含む）、`CANCEL` | cron による自動発火、`TRIGGER SCHEDULE`（`EMIT` は書けない） |
 | **読み出し・消費** | `SELECT`（主キー・単一列ビットマップ索引・列投影による範囲集計）、`Watch` | 配信は Consumer。履歴参照は `SELECT ... FROM <stream>`、購読別の未決着調査は `unsettled_events(<consumer>)` | 配信は Queue 自身。未決着調査は `unsettled_events(<queue>)` | 配信は Schedule 自身。未決着調査は `unsettled_events(<schedule>)` |
-| **寿命・回収** | 業務が続く限り（行と列の `TTL` も可） | 消費状態とは無関係に `max_age`・`max_bytes`・`on_full` で回収 | `ACK` または DLQ 隔離の時点で本体から即時破棄 | `ACK` または DLQ 隔離の時点で本体から即時破棄 |
+| **寿命・回収** | 業務が続く限り（行の `TTL` も可） | 消費状態とは無関係に `max_age`・`max_bytes`・`on_full` で回収 | `ACK` または DLQ 隔離の時点で本体から即時破棄 | `ACK` または DLQ 隔離の時点で本体から即時破棄 |
 | **スコープ** | 後置 `TENANT KEY (<列>)`・`SHARED`・省略（`GLOBAL`） | 後置 `TENANT KEY (<列>)`・省略（`GLOBAL`） | 後置 `TENANT KEY (<列>)`・省略（`GLOBAL`） | 常に `GLOBAL`（Global Shard） |
 | **仕様** | [テーブル](tables.ja.md)、[列指向ストレージ](columnar-storage.ja.md) | [Stream](streams.ja.md)、[Consumer](consumers.ja.md) | [Queue](queues.ja.md) | [Schedule](schedules.ja.md) |
 

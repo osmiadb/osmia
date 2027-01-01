@@ -1,7 +1,6 @@
 package bind
 
 import (
-	"errors"
 	"fmt"
 	"slices"
 
@@ -99,7 +98,7 @@ func ttlExprRule(t *catalog.Table, what dberr.Msg, collector *ttlExprCollector, 
 	}
 }
 
-// bindTTLExpr validates e as a row or column TTL expiration expression on t
+// bindTTLExpr validates e as a row TTL expiration expression on t
 // (whose qualified name is full), records SELECT privileges for every
 // traversed link target when out is non-nil, and returns deduplicated local
 // column IDs and linked table/column references.
@@ -120,120 +119,6 @@ func bindTTLExpr(b ddlBinder, t *catalog.Table, full string, e syntax.Expr, what
 		return nil, nil, typerule.Mismatch(e.Pos(), dberr.Sprintf("%s has the type %s; a TTL expression has the type TIMESTAMP, a nominal type over TIMESTAMP, or Nullable thereof", what, dberr.IdentOf(x.typ)))
 	}
 	return collector.refCols, collector.linked, nil
-}
-
-func columnInUnique(t *catalog.Table, colID catalog.ColumnID) bool {
-	for _, u := range t.Uniques {
-		if slices.Contains(u.Columns, colID) {
-			return true
-		}
-	}
-	return false
-}
-
-func columnInEnforcedLink(t *catalog.Table, colID catalog.ColumnID) bool {
-	for _, l := range t.Links {
-		if l.Enforced && slices.Contains(l.Columns, colID) {
-			return true
-		}
-	}
-	return false
-}
-
-func checkColumnAllowsTTL(t *catalog.Table, col catalog.Column, full string) error {
-	fullID := qualifiedIdent(full)
-	colID := dberr.IdentOf(col)
-	switch {
-	case slices.Contains(t.PrimaryKey.Columns, col.ID):
-		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s of the table %s is a column of its primary key and takes no column TTL", colID, fullID))
-	case col.ID == t.TenantColumn:
-		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s of the table %s is the column of its TENANT KEY and takes no column TTL", colID, fullID))
-	case col.AutoIncrement:
-		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s of the table %s is an AUTO_INCREMENT column and takes no column TTL", colID, fullID))
-	case col.Generated != nil:
-		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s of the table %s is a generated column and takes no column TTL", colID, fullID))
-	case !col.Type.Nullable() && columnInEnforcedLink(t, col.ID):
-		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s of the table %s is a non-Nullable column of an ENFORCED link and takes no column TTL", colID, fullID))
-	}
-	return nil
-}
-
-// bindTTLSetExpr validates the replacement expression setExpr for col on t,
-// checking column eligibility, constant-only syntax, type compatibility,
-// UNIQUE and nullable ENFORCED link SET NULL-only rules, and single-column
-// CHECK constraints.
-func bindTTLSetExpr(b ddlBinder, t *catalog.Table, full string, colPos catalog.ColPos, setExpr syntax.Expr) (types.Value, error) {
-	col := t.Columns[colPos]
-	if err := checkColumnAllowsTTL(t, col, full); err != nil {
-		return types.Value{}, err
-	}
-	if err := checkConstant(setExpr, anyCastTarget); err != nil {
-		return types.Value{}, err
-	}
-	cb := newBinder(bindConfig{catalog: b.s.cfg.catalog, scope: b.s.cfg.scope}, nil, 0)
-	x, err := cb.assigned(setExpr, col, &scope{})
-	if err != nil {
-		return types.Value{}, err
-	}
-	val, err := x.Eval(nil, &Env{Work: unbounded{}})
-	if err != nil {
-		return types.Value{}, err
-	}
-	fullID := qualifiedIdent(full)
-	colID := dberr.IdentOf(col)
-	if val.IsNull() && !col.Type.Nullable() {
-		return types.Value{}, typerule.Mismatch(setExpr.Pos(), dberr.Sprintf("the column %s of the table %s does not allow NULL, so its column TTL cannot use SET NULL", colID, fullID))
-	}
-	if !val.IsNull() {
-		if columnInUnique(t, col.ID) {
-			return types.Value{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s of the table %s belongs to a UNIQUE constraint, so its column TTL allows only SET NULL", colID, fullID))
-		}
-		if col.Type.Nullable() && columnInEnforcedLink(t, col.ID) {
-			return types.Value{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s of the table %s is a Nullable column of an ENFORCED link, so its column TTL allows only SET NULL", colID, fullID))
-		}
-	}
-	if err := checkSingleColumnChecks(b, t, full, colPos, val); err != nil {
-		return types.Value{}, err
-	}
-	return val, nil
-}
-
-func checkSingleColumnChecks(b ddlBinder, t *catalog.Table, full string, colPos catalog.ColPos, val types.Value) error {
-	if len(t.Checks) == 0 {
-		return nil
-	}
-	row := make([]types.Value, len(t.Columns))
-	for i := range row {
-		row[i] = types.Null()
-	}
-	row[colPos] = val
-	col := t.Columns[colPos]
-	for _, ck := range t.Checks {
-		e, err := parseKept(tableDef{t}, ck.Condition.SQL)
-		if err != nil {
-			return err
-		}
-		reads := map[int]bool{}
-		x, err := b.checkCondition(e, defRow(tableDef{t}, full), reads)
-		if err != nil {
-			return err
-		}
-		if len(reads) != 1 || !reads[int(colPos)] {
-			continue
-		}
-		compiled := Check{Name: ck.Name, NameIdent: dberr.IdentOf(ck), Condition: x.AsEval()}
-		ok, err := compiled.Holds(row, &Env{Work: unbounded{}})
-		if err != nil {
-			if de, isDB := errors.AsType[*dberr.Error](err); isDB && de.Reason() == reasons.Internal {
-				return err
-			}
-			continue
-		}
-		if !ok {
-			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column TTL replacement of the column %s of the table %s always breaks the CHECK constraint %s", dberr.IdentOf(col), qualifiedIdent(full), dberr.IdentOf(ck)))
-		}
-	}
-	return nil
 }
 
 func bindCreateTableTTL(b ddlBinder, t *catalog.Table, s *syntax.CreateTable, full string) error {
@@ -261,27 +146,6 @@ func bindCreateTableTTL(b ddlBinder, t *catalog.Table, s *syntax.CreateTable, fu
 				LinkedRefs:          linked,
 			})
 		}
-	}
-	for i, c := range s.Columns {
-		if c.TTL == nil {
-			continue
-		}
-		colPos := catalog.ColPos(i)
-		col := t.Columns[colPos]
-		if _, err := bindTTLSetExpr(b, t, full, colPos, c.TTLSet); err != nil {
-			return err
-		}
-		what := dberr.Sprintf("the TTL of the column %s of the table %s", dberr.IdentOf(col), qualifiedIdent(full))
-		refCols, linked, err := bindTTLExpr(b, t, full, c.TTL, what, b.s.out, nil)
-		if err != nil {
-			return err
-		}
-		t.Columns[colPos].TTL = opt.Some(catalog.ColumnTTLSpec{
-			Expr:                catalog.Expression{SQL: c.TTLText},
-			SetExpr:             catalog.Expression{SQL: c.TTLSetText},
-			ReferencedColumnIDs: refCols,
-			LinkedRefs:          linked,
-		})
 	}
 	return nil
 }

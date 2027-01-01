@@ -257,9 +257,6 @@ func (b ddlBinder) addTableLink(d schemaDef, ld *syntax.LinkDef, s *syntax.Creat
 		if err := checkLinkIndexes(t, added, full); err != nil {
 			return err
 		}
-		if added.Enforced {
-			return checkTTLForColumns(b, t, added.Columns, full, "ADD LINK")
-		}
 	}
 	return nil
 }

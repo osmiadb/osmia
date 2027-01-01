@@ -173,11 +173,9 @@ func TestTableTTLFencePauseAndDiskFullHolds(t *testing.T) {
 		sqlStep(`CREATE TABLE hold_skip (
 			id INT64,
 			at TIMESTAMP,
-			a INT64 TTL (at) SET 0,
-			b INT64,
-			PRIMARY KEY (id),
-			CHECK (a > b)
-		)`),
+			days INT64,
+			PRIMARY KEY (id)
+		) SET ttl = at + CASE WHEN days > 0 THEN 1000d ELSE 0s END`),
 		sqlStep(`CREATE TABLE hold_live (
 			id INT64,
 			at TIMESTAMP,
@@ -230,31 +228,39 @@ func TestTableTTLFencePauseAndDiskFullHolds(t *testing.T) {
 		t.Fatal("un-fenced tenant did not expire")
 	}
 
-	// Seed a skipped row (known overdue deadline = base-10s) and a live row expiring at base+15s.
+	// Seed a skipped row and a live row expiring at base+15s.
 	cl.batch(t,
-		sqlStep(fmt.Sprintf("INSERT INTO hold_skip (id, at, a, b) VALUES (1, TIMESTAMP '%s', 10, 5)", past)),
+		sqlStep(`INSERT INTO hold_skip (id, at, days) VALUES (1, TIMESTAMP '9999-12-31T00:00:00Z', 1000)`),
 		sqlStep(fmt.Sprintf("INSERT INTO hold_live (id, at) VALUES (1, TIMESTAMP '%s')", soon)),
 	)
 	if !procrunner.Until(consumePatience, func() bool {
-		return ttlSkipMetric(t, s, "hold_skip", "check_violation") >= 1 && ttlOldestOverdue(t, s, "hold_skip") >= 10
+		return ttlSkipMetric(t, s, "hold_skip", "value_out_of_range") >= 1
 	}) {
-		t.Fatalf("hold_skip not yet observed: skip=%v overdue=%v", ttlSkipMetric(t, s, "hold_skip", "check_violation"), ttlOldestOverdue(t, s, "hold_skip"))
+		t.Fatalf("hold_skip not yet observed: skip=%v", ttlSkipMetric(t, s, "hold_skip", "value_out_of_range"))
 	}
-	skipsAtHold := ttlSkipMetric(t, s, "hold_skip", "check_violation")
-	overdueAtHold := ttlOldestOverdue(t, s, "hold_skip")
+	skipsAtHold := ttlSkipMetric(t, s, "hold_skip", "value_out_of_range")
 
-	// PAUSE BACKGROUND hold: advance clock past soon (base+30s).
+	// PAUSE BACKGROUND hold: advance clock past soon (base+25s, then base+45s).
 	// hold_live must NOT expire; skip count must NOT grow; oldest_overdue MUST keep growing.
 	controlled(t, cl, "PAUSE BACKGROUND", true)
-	advanceTTLClock(control, 30*time.Second)
+	advanceTTLClock(control, 25*time.Second)
+	if !procrunner.Until(consumePatience, func() bool {
+		return ttlOldestOverdue(t, s, "hold_live") >= 10
+	}) {
+		t.Fatalf("hold_live oldest_overdue_seconds = %v while paused, want >= 10", ttlOldestOverdue(t, s, "hold_live"))
+	}
+	overdueAtHold := ttlOldestOverdue(t, s, "hold_live")
+	advanceTTLClock(control, 20*time.Second)
 	if n := len(queryOK(t, cl, "SELECT id FROM hold_live").GetRows()); n != 1 {
 		t.Fatalf("hold_live rows while paused = %d, want 1", n)
 	}
-	if got := ttlSkipMetric(t, s, "hold_skip", "check_violation"); got != skipsAtHold {
+	if got := ttlSkipMetric(t, s, "hold_skip", "value_out_of_range"); got != skipsAtHold {
 		t.Fatalf("hold_skip count changed while paused: %v -> %v", skipsAtHold, got)
 	}
-	if got := ttlOldestOverdue(t, s, "hold_skip"); got < overdueAtHold+25 {
-		t.Fatalf("oldest_overdue_seconds did not grow while paused: before=%v after=%v", overdueAtHold, got)
+	if !procrunner.Until(consumePatience, func() bool {
+		return ttlOldestOverdue(t, s, "hold_live") >= overdueAtHold+15
+	}) {
+		t.Fatalf("oldest_overdue_seconds did not grow while paused: before=%v after=%v", overdueAtHold, ttlOldestOverdue(t, s, "hold_live"))
 	}
 
 	// RESUME BACKGROUND -> hold_live expires promptly.
@@ -266,7 +272,7 @@ func TestTableTTLFencePauseAndDiskFullHolds(t *testing.T) {
 	}
 
 	// DISK_FULL hold: insert another live row, enter DISK_FULL, advance clock past its deadline.
-	later := base.Add(45 * time.Second).Format(time.RFC3339)
+	later := base.Add(60 * time.Second).Format(time.RFC3339)
 	cl.batch(t, sqlStep(fmt.Sprintf("INSERT INTO hold_live (id, at) VALUES (2, TIMESTAMP '%s')", later)))
 	stopBytes := uint64(gauge(t, s, "osmia_disk_write_stop_bytes"))
 	if stopBytes == 0 {
@@ -278,17 +284,25 @@ func TestTableTTLFencePauseAndDiskFullHolds(t *testing.T) {
 	}) {
 		t.Fatal("disk_free_bytes did not drop below stopBytes")
 	}
-	skipsBeforeDF := ttlSkipMetric(t, s, "hold_skip", "check_violation")
-	overdueBeforeDF := ttlOldestOverdue(t, s, "hold_skip")
-	advanceTTLClock(control, 30*time.Second)
+	skipsBeforeDF := ttlSkipMetric(t, s, "hold_skip", "value_out_of_range")
+	advanceTTLClock(control, 25*time.Second)
+	if !procrunner.Until(consumePatience, func() bool {
+		return ttlOldestOverdue(t, s, "hold_live") >= 10
+	}) {
+		t.Fatalf("hold_live oldest_overdue_seconds = %v during DISK_FULL, want >= 10", ttlOldestOverdue(t, s, "hold_live"))
+	}
+	overdueBeforeDF := ttlOldestOverdue(t, s, "hold_live")
+	advanceTTLClock(control, 20*time.Second)
 	if n := len(queryOK(t, cl, "SELECT id FROM hold_live").GetRows()); n != 1 {
 		t.Fatalf("hold_live rows during DISK_FULL = %d, want 1", n)
 	}
-	if got := ttlSkipMetric(t, s, "hold_skip", "check_violation"); got != skipsBeforeDF {
+	if got := ttlSkipMetric(t, s, "hold_skip", "value_out_of_range"); got != skipsBeforeDF {
 		t.Fatalf("hold_skip count changed during DISK_FULL: %v -> %v", skipsBeforeDF, got)
 	}
-	if got := ttlOldestOverdue(t, s, "hold_skip"); got < overdueBeforeDF+25 {
-		t.Fatalf("oldest_overdue_seconds did not grow during DISK_FULL: before=%v after=%v", overdueBeforeDF, got)
+	if !procrunner.Until(consumePatience, func() bool {
+		return ttlOldestOverdue(t, s, "hold_live") >= overdueBeforeDF+15
+	}) {
+		t.Fatalf("oldest_overdue_seconds did not grow during DISK_FULL: before=%v after=%v", overdueBeforeDF, ttlOldestOverdue(t, s, "hold_live"))
 	}
 
 	// Recover disk space -> hold_live row 2 expires promptly.
@@ -303,84 +317,15 @@ func TestTableTTLFencePauseAndDiskFullHolds(t *testing.T) {
 func TestTableTTLDependentsExistAndEnforcedRowTTLRejected(t *testing.T) {
 	parallel(t)
 	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-	s, p, control, cl := startTTLControlled(t, base)
+	_, _, _, cl := startTTLControlled(t, base)
 
 	cl.execDDL(t,
-		sqlStep(`CREATE TABLE par_col (id INT64, at TIMESTAMP, code Nullable(STRING) TTL (at) SET NULL, PRIMARY KEY (id), UNIQUE (code))`),
-		sqlStep(`CREATE TABLE chi_col (id INT64, code Nullable(STRING), PRIMARY KEY (id), INDEX (code), LINK p (code) TO par_col (code) ENFORCED)`),
 		sqlStep(`CREATE TABLE par_row (id INT64, at TIMESTAMP, PRIMARY KEY (id)) SET ttl = at`),
 		sqlStep(`CREATE TABLE par_enf (id INT64, at TIMESTAMP, PRIMARY KEY (id))`),
 		sqlStep(`CREATE TABLE chi_enf (id INT64, pid INT64, PRIMARY KEY (id), INDEX (pid), LINK p (pid) TO par_enf ENFORCED)`),
 	)
 	cl.execDDLFails(t, invalidRequest, sqlStep(`CREATE TABLE chi_row (id INT64, pid INT64, PRIMARY KEY (id), INDEX (pid), LINK p (pid) TO par_row ENFORCED)`))
 	cl.execDDLFails(t, dependentsExist("LINK", "public.chi_enf.p"), sqlStep(`ALTER TABLE par_enf SET ttl = at`))
-	past := base.Add(-time.Hour).Format(time.RFC3339)
-	cl.batch(t,
-		sqlStep(fmt.Sprintf(`INSERT INTO par_col (id, at, code) VALUES (1, TIMESTAMP '%s', 'a'), (2, TIMESTAMP '%s', 'b')`, past, past)),
-		sqlStep(`INSERT INTO chi_col (id, code) VALUES (1, 'a')`),
-	)
-	setTTLClock(control, base)
-	if !procrunner.Until(consumePatience, func() bool {
-		return ttlSkipMetric(t, s, "par_col", "dependents_exist") >= 1
-	}) {
-		t.Fatalf("dependents_exist metric: par_col=%v", ttlSkipMetric(t, s, "par_col", "dependents_exist"))
-	}
-	colRows := queryOK(t, cl, "SELECT id, code FROM par_col ORDER BY id").GetRows()
-	_, row2Null := colRows[1].GetValues()[1].GetKind().(*osmiav1.Value_Null)
-	if len(colRows) != 2 || colRows[0].GetValues()[1].GetStringValue() != "a" || !row2Null {
-		t.Fatalf("par_col rows = %v, want (1,'a') and (2,NULL)", colRows)
-	}
-	cl.batch(t, sqlStep("INSERT INTO chi_col (id, code) VALUES (2, 'a')"))
-	logs := awaitLogLines(t, p, 1, eventLine("table_ttl_row_skipped"))
-	if logs[0].fields["reason"] != "dependents_exist" || logs[0].fields["table_name"] != "par_col" {
-		t.Fatalf("expected dependents_exist warn log for par_col, got %+v", logs)
-	}
-}
-
-func TestTableTTLSameRowReplacedBase(t *testing.T) {
-	parallel(t)
-	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-	_, _, control, cl := startTTLControlled(t, base)
-	cl.execDDL(t, sqlStep("CREATE TABLE rb (id INT64, at TIMESTAMP, trial_end TIMESTAMP, keep Nullable(INTERVAL) TTL (trial_end) SET 1m, PRIMARY KEY (id)) SET ttl = at + keep"))
-	cl.batch(t, sqlStep(fmt.Sprintf("INSERT INTO rb (id, at, trial_end, keep) VALUES (1, TIMESTAMP '%s', TIMESTAMP '%s', NULL)", base.Format(time.RFC3339), base.Add(15*time.Second).Format(time.RFC3339))))
-	advanceTTLClock(control, 15*time.Second)
-	if !procrunner.Until(consumePatience, func() bool {
-		rows := queryOK(t, cl, "SELECT keep IS NULL FROM rb").GetRows()
-		return len(rows) == 1 && !rows[0].GetValues()[0].GetBoolValue()
-	}) {
-		t.Fatal("setup: keep was not replaced")
-	}
-	advanceTTLClock(control, 10*time.Minute-15*time.Second)
-	if !procrunner.Until(consumePatience, func() bool { return len(queryOK(t, cl, "SELECT id FROM rb").GetRows()) == 0 }) {
-		t.Fatal("row did not expire at at+1m on the idle shard")
-	}
-}
-
-func TestTableTTLSharedTargetReplacedByColumnTTL(t *testing.T) {
-	parallel(t)
-	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-	_, _, control, cl := startTTLControlled(t, base)
-	cl.execDDL(t,
-		sqlStep("CREATE TENANT TYPE ws_id AS STRING"),
-		sqlStep("CREATE TABLE plans (plan_code STRING, promo_end TIMESTAMP, history_for Nullable(INTERVAL) TTL (promo_end) SET 1d, PRIMARY KEY (plan_code)) SHARED"),
-		sqlStep("CREATE TABLE usage_d (ws ws_id, id INT64, plan_code STRING, at TIMESTAMP, PRIMARY KEY (id), LINK plan (plan_code) TO plans) TENANT KEY (ws) SET ttl = at + plan.history_for"),
-	)
-	cl.batch(t, sqlStep(fmt.Sprintf("INSERT INTO plans (plan_code, promo_end, history_for) VALUES ('pro', TIMESTAMP '%s', 30d)", base.Add(15*time.Second).Format(time.RFC3339))))
-	tn := ofType("ws_id", "a")
-	cl.batchIn(t, tn, sqlStep(fmt.Sprintf("INSERT INTO usage_d (ws, id, plan_code, at) VALUES ('a', 1, 'pro', TIMESTAMP '%s')", base.Add(-48*time.Hour).Format(time.RFC3339))))
-	advanceTTLClock(control, 15*time.Second)
-	if !procrunner.Until(consumePatience, func() bool {
-		rows := queryOK(t, cl, "SELECT history_for = 1d FROM plans").GetRows()
-		return len(rows) == 1 && rows[0].GetValues()[0].GetBoolValue()
-	}) {
-		t.Fatal("setup: plans.history_for was not replaced")
-	}
-	if !procrunner.Until(consumePatience, func() bool {
-		_, res := cl.query(t, &osmiav1.QueryRequest{Tenant: tenantKey(tn), Sql: "SELECT id FROM usage_d"})
-		return len(res.GetRows()) == 0
-	}) {
-		t.Fatal("usage_d row did not expire after column TTL shortened plan.history_for")
-	}
 }
 
 func TestTableTTLOverdueStartsWhilePaused(t *testing.T) {
@@ -403,8 +348,8 @@ func TestTableTTLGaugeOfDeletedRowWhilePaused(t *testing.T) {
 	parallel(t)
 	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	s, _, control, cl := startTTLControlled(t, base)
-	cl.execDDL(t, sqlStep("CREATE TABLE ses (id INT64, at TIMESTAMP, expires TIMESTAMP, raw Nullable(STRING) TTL (at + 1h) SET NULL, PRIMARY KEY (id)) SET ttl = expires"))
-	cl.batch(t, sqlStep(fmt.Sprintf("INSERT INTO ses (id, at, expires, raw) VALUES (1, TIMESTAMP '%s', TIMESTAMP '%s', 'a')", base.Format(time.RFC3339), base.Add(15*time.Second).Format(time.RFC3339))))
+	cl.execDDL(t, sqlStep("CREATE TABLE ses (id INT64, at TIMESTAMP, expires TIMESTAMP, PRIMARY KEY (id)) SET ttl = expires"))
+	cl.batch(t, sqlStep(fmt.Sprintf("INSERT INTO ses (id, at, expires) VALUES (1, TIMESTAMP '%s', TIMESTAMP '%s')", base.Format(time.RFC3339), base.Add(15*time.Second).Format(time.RFC3339))))
 	advanceTTLClock(control, 15*time.Second)
 	if !procrunner.Until(consumePatience, func() bool { return ttlMetricSum(t, s, "osmia_table_ttl_deleted_rows_total", "ses") >= 1 }) {
 		t.Fatal("setup: the row was not deleted")

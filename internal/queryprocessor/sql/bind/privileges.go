@@ -522,14 +522,6 @@ func recordCreateTableTTLSelects(out *stmtOutput, uses catalog.Reader, s *syntax
 	if ttl, ok := s.RowTTL.Get(); ok {
 		exprs = append(exprs, ttl.Expr)
 	}
-	for _, c := range s.Columns {
-		if c.TTL != nil {
-			exprs = append(exprs, c.TTL)
-		}
-		if c.TTLSet != nil {
-			exprs = append(exprs, c.TTLSet)
-		}
-	}
 	if len(exprs) == 0 {
 		return nil
 	}

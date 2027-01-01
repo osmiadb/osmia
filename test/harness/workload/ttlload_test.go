@@ -11,8 +11,8 @@ import (
 
 func TestTTLLoadParsesAndUsesExternalCells(t *testing.T) {
 	steps := workload.TTLCreateSteps()
-	if len(steps) != 3 {
-		t.Fatalf("TTLCreateSteps len = %d, want 3", len(steps))
+	if len(steps) != 2 {
+		t.Fatalf("TTLCreateSteps len = %d, want 2", len(steps))
 	}
 	for _, st := range steps {
 		if _, err := syntax.Parse(st.SQL); err != nil {
@@ -27,10 +27,6 @@ func TestTTLLoadParsesAndUsesExternalCells(t *testing.T) {
 	if err != nil || len(raw) <= 512 {
 		t.Fatalf("TTLBigBytes decoded len = %d err = %v, want > 512", len(raw), err)
 	}
-	bigStr := workload.TTLBigString("k")
-	if bigStr.String == nil || len(*bigStr.String) <= 512 {
-		t.Fatalf("TTLBigString len = %v, want > 512", bigStr.String)
-	}
 	qs := workload.TTLQuiesceSteps(1, "2020-01-01T00:00:00Z")
 	if len(qs) != 3 || !qs[0].IsControl || qs[1].IsControl || !qs[2].IsControl {
 		t.Fatalf("TTLQuiesceSteps = %+v, want [pause, row insert, resume]", qs)
@@ -38,7 +34,7 @@ func TestTTLLoadParsesAndUsesExternalCells(t *testing.T) {
 	defaultLoad := workload.NewTxLoad(1, sqlmodel.DefaultTenantLayout())
 	for _, op := range defaultLoad.Setup {
 		for _, st := range op.Steps() {
-			if st.SQL == steps[0].SQL || st.SQL == steps[1].SQL || st.SQL == steps[2].SQL {
+			if st.SQL == steps[0].SQL || st.SQL == steps[1].SQL {
 				t.Fatalf("NewTxLoad unexpectedly includes TTL DDL %q", st.SQL)
 			}
 		}

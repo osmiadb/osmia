@@ -3,7 +3,6 @@ package catalog
 import (
 	"fmt"
 	"math"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -188,13 +187,13 @@ func (c CommitTime) Time() (ids.EpochMicros, bool) { return c.known.Get() }
 // IsPending reports whether the commit sets the time of c.
 func (c CommitTime) IsPending() bool { return !c.known.IsSome() }
 
-// commit returns c with the commit time commitTime in place of a pending
-// commit time.
-func (c CommitTime) commit(commitTime time.Time) CommitTime {
-	if c.IsPending() {
-		return CommitTimeAt(ids.EpochMicrosOf(commitTime))
+// validate rejects a known CommitTime equal to atCommitMicros, which is the
+// wire placeholder of a pending commit time.
+func (c CommitTime) validate(owner, field string) error {
+	if t, ok := c.known.Get(); ok && int64(t) == atCommitMicros {
+		return fmt.Errorf("%s has %s %d, which is reserved for a pending commit time", owner, field, t)
 	}
-	return c
+	return nil
 }
 
 // atCommitMicros is the wire placeholder of a pending commit time. A time

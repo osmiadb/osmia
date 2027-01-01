@@ -2,7 +2,6 @@ package catalog
 
 import (
 	"fmt"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -184,19 +183,6 @@ func (c *Consumer) FillsCommitTime() bool {
 	return ok && s.CommittedAt.IsPending()
 }
 
-// AtCommit returns a copy of c with its START AT TIMESTAMP commit time set to
-// commitTime when FillsCommitTime is true, and c itself otherwise.
-func (c *Consumer) AtCommit(commitTime time.Time) *Consumer {
-	if !c.FillsCommitTime() {
-		return c
-	}
-	d := c.Clone()
-	s := d.Start.(StartTime)
-	s.CommittedAt = CommitTimeAt(ids.EpochMicrosOf(commitTime))
-	d.Start = s
-	return d
-}
-
 // CommittedStartTime returns the committed START AT TIMESTAMP value and
 // whether later events are always taken (At <= CommittedAt). It fails when c
 // does not use StartTime or its commit time is still pending.
@@ -232,6 +218,15 @@ func (c *Consumer) validate() error {
 		return fmt.Errorf("the consumer %d has a dead_letter_max_bytes_per_tenant and a stream without TENANT KEY", c.ID)
 	}
 	owner := fmt.Sprintf("the consumer %d", c.ID)
+	if err := MatchConsumerStart(c.Start, ConsumerStartCases[error]{
+		Earliest: func(StartEarliest) error { return nil },
+		Latest:   func(StartLatest) error { return nil },
+		Time: func(s StartTime) error {
+			return s.CommittedAt.validate(owner, "start_committed_at_micros")
+		},
+	}); err != nil {
+		return err
+	}
 	if err := c.DeliveryPolicy.validate(owner); err != nil {
 		return err
 	}

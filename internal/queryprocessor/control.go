@@ -619,10 +619,6 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, class bind
 		tenanted bool
 		next     catalog.Descriptor
 	)
-	pausedAt := opt.None[ids.EpochMicros]()
-	if pause {
-		pausedAt = opt.Some(ids.EpochMicros(0))
-	}
 	switch d := d.(type) {
 	case *catalog.Consumer:
 		paused = d.PausedAt.IsSome()
@@ -636,19 +632,25 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, class bind
 		}
 		tenanted = stream.Schema.HasTenant()
 		c := d.Clone()
-		c.PausedAt = pausedAt
+		if !pause {
+			c.PausedAt = opt.None[ids.EpochMicros]()
+		}
 		next = c
 	case *catalog.Queue:
 		paused, tenanted = d.PausedAt.IsSome(), d.Schema.HasTenant()
 		q := d.Clone()
-		q.PausedAt = pausedAt
+		if !pause {
+			q.PausedAt = opt.None[ids.EpochMicros]()
+		}
 		next = q
 	case *catalog.Schedule:
 		paused = d.PausedAt.IsSome()
 		s := d.Clone()
-		s.PausedAt = pausedAt
-		if !pause && !defectOn(defectResumeKeepsAnchor) {
-			s.Anchor = catalog.PendingCommitTime()
+		if !pause {
+			s.PausedAt = opt.None[ids.EpochMicros]()
+			if !defectOn(defectResumeKeepsAnchor) {
+				s.Anchor = catalog.PendingCommitTime()
+			}
 		}
 		next = s
 	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Stream:
@@ -715,9 +717,10 @@ type catalogMutator interface {
 
 // putPaused writes def in tx after checking the limits of one definition and
 // of the catalog on it, as a DDL statement checks a definition that it
-// changes. When pause is true, paused_at_micros is filled at commit time; when
-// pause is false, any pending commit time on def (such as Schedule.Anchor on
-// RESUME SCHEDULE) is filled at commit time.
+// changes. When pause is true, def holds no paused time yet and
+// paused_at_micros is filled at commit time; when pause is false, any pending
+// commit time on def (such as Schedule.Anchor on RESUME SCHEDULE) is filled at
+// commit time.
 func putPaused(tx catalogMutator, def catalog.Descriptor, full dberr.Ident, pause bool) error {
 	var (
 		tmpl  commitrequest.ValueTemplate

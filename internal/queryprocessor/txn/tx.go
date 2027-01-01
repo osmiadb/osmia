@@ -361,31 +361,25 @@ func (t *Tx) Reads() []Read { return t.occ.reads.reads }
 // Writes returns the writes of t, as the mutations of its entry, in the
 // order of the keys.
 func (t *Tx) Writes() []logentry.Mutation {
-	mutations, fills, _ := t.writes.mutations(t.writes.keys(everyKey))
-	if len(fills) == 0 {
-		return mutations
+	keys := t.writes.keys(everyKey)
+	n := len(keys)
+	for _, d := range t.writes.deletes {
+		n += len(d.ranges)
 	}
-	out := make([]logentry.Mutation, 0, len(mutations)+len(fills))
-	fillIdx := 0
-	for _, m := range mutations {
-		var key []byte
-		switch v := m.(type) {
-		case logentry.TablePut:
-			key = v.Key
-		case logentry.TableDelete:
-			key = v.Key
-		case logentry.TableDeleteRange, logentry.StreamAppend, logentry.StreamDelete:
+	out := make([]logentry.Mutation, 0, n)
+	for _, d := range t.writes.deletes {
+		for _, r := range d.ranges {
+			out = append(out, r.deleteRange())
 		}
-		if key != nil {
-			for fillIdx < len(fills) && bytes.Compare(fills[fillIdx].Key, key) < 0 {
-				out = append(out, logentry.TablePut{Key: fills[fillIdx].Key, Value: fills[fillIdx].Template.Placeholder()})
-				fillIdx++
-			}
-		}
-		out = append(out, m)
 	}
-	for ; fillIdx < len(fills); fillIdx++ {
-		out = append(out, logentry.TablePut{Key: fills[fillIdx].Key, Value: fills[fillIdx].Template.Placeholder()})
+	for _, k := range keys {
+		w := t.writes.writes[k]
+		key := []byte(k)
+		if w.deleted {
+			out = append(out, logentry.TableDelete{Key: key})
+		} else {
+			out = append(out, logentry.TablePut{Key: key, Value: w.value})
+		}
 	}
 	return out
 }

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -114,10 +115,10 @@ func TestTheCatalogRefusesAScheduleThatABuildCannotUse(t *testing.T) {
 	}
 }
 
-// AtCommit sets an anchor at the commit to the commit time, and keeps
-// another anchor. The definition with the commit time has the size of the
-// definition with the anchor at the commit, so a transaction can write it in
-// the place of the other at its commit.
+// EncodeDescriptorCommitFill produces a fixed-size ValueTemplate for a
+// pending schedule anchor, and reports no fill for a known anchor.
+// Materializing the template replaces the pending placeholder with the commit
+// time while keeping the encoded size unchanged.
 func TestAScheduleTakesTheCommitTimeInPlaceOfAtCommit(t *testing.T) {
 	commit := time.Date(2026, 12, 15, 9, 30, 0, 123_000, time.UTC)
 	anchor := newSchedule(4).Anchor
@@ -139,19 +140,36 @@ func TestAScheduleTakesTheCommitTimeInPlaceOfAtCommit(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got := s.AtCommit(commit)
-		if got.Anchor != c.wantAnchor {
-			t.Errorf("%s: AtCommit gives the anchor %+v, want %+v", c.name, got.Anchor, c.wantAnchor)
+		tmpl, fills, err := EncodeDescriptorCommitFill(s)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if s.Anchor != c.anchor {
-			t.Errorf("%s: AtCommit changed its schedule to %+v", c.name, s)
+		if fills != c.fills {
+			t.Fatalf("%s: EncodeDescriptorCommitFill fills = %v, want %v", c.name, fills, c.fills)
 		}
-		value, err := EncodeDescriptor(got)
+		if !fills {
+			continue
+		}
+		if tmpl.PlaceholderLen() != tmpl.MaxEncodedLen() {
+			t.Fatalf("%s: PlaceholderLen=%d != MaxEncodedLen=%d", c.name, tmpl.PlaceholderLen(), tmpl.MaxEncodedLen())
+		}
+		value, err := tmpl.Materialize(ids.EpochMicrosOf(commit), commitrequest.CommitPos{})
 		if err != nil {
 			t.Fatal(err)
 		}
 		if len(value) != len(placeholder) {
 			t.Errorf("%s: the definition at the commit has %d bytes, and with the anchor at the commit %d", c.name, len(value), len(placeholder))
+		}
+		if s.Anchor != c.anchor {
+			t.Errorf("%s: EncodeDescriptorCommitFill changed its schedule to %+v", c.name, s)
+		}
+		dec, err := DecodeDescriptor(s.ID, value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := dec.(*Schedule)
+		if got.Anchor != c.wantAnchor {
+			t.Errorf("%s: materialized anchor = %+v, want %+v", c.name, got.Anchor, c.wantAnchor)
 		}
 	}
 }

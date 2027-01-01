@@ -159,7 +159,19 @@ func TestSavepointRestoresWritesDeletesReadsSchemaEventsCountersAndAccounts(t *t
 	if err := tx.Put([]byte("k2"), []byte("v2")); err != nil {
 		t.Fatal(err)
 	}
-	if err := tx.PutOnCommit([]byte("k3"), fixedTimeTemplate(t, []byte("12345678"), 0)); err != nil {
+	if err := tx.Put([]byte("kPlain"), []byte("plain")); err != nil {
+		t.Fatal(err)
+	}
+	k3Tmpl := fixedTimeTemplate(t, []byte("12345678"), 0)
+	if err := tx.PutOnCommit([]byte("k3"), k3Tmpl); err != nil {
+		t.Fatal(err)
+	}
+	k3DelTmpl := fixedTimeTemplate(t, []byte("87654321"), 0)
+	if err := tx.PutOnCommit([]byte("k3del"), k3DelTmpl); err != nil {
+		t.Fatal(err)
+	}
+	k3RngTmpl := fixedTimeTemplate(t, []byte("11223344"), 0)
+	if err := tx.PutOnCommit([]byte("k3rng"), k3RngTmpl); err != nil {
 		t.Fatal(err)
 	}
 	deleteRange(t, tx, []byte("r0"), []byte("r9"))
@@ -208,6 +220,7 @@ func TestSavepointRestoresWritesDeletesReadsSchemaEventsCountersAndAccounts(t *t
 	preWrites := tx.Account().Writes()
 	preReads := tx.Account().ReadRecord()
 	preMuts := slices.Clone(tx.Writes())
+	_, preFills, _ := tx.writes.mutations(tx.writes.keys(everyKey))
 	preReadsList := slices.Clone(tx.Reads())
 	preRevEncoded := preReadsList[2].ReverseRows().EncodedLen()
 	preDeletes := len(tx.writes.deletes)
@@ -234,6 +247,16 @@ func TestSavepointRestoresWritesDeletesReadsSchemaEventsCountersAndAccounts(t *t
 		t.Fatal(err)
 	}
 	if err := tx.Delete([]byte("k2")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Put([]byte("k3"), []byte("plain-overwrite")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Delete([]byte("k3del")); err != nil {
+		t.Fatal(err)
+	}
+	deleteRange(t, tx, []byte("k3rn"), []byte("k3ro"))
+	if err := tx.PutOnCommit([]byte("kPlain"), fixedTimeTemplate(t, []byte("99887766"), 0)); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Put([]byte("kNew"), []byte("new-value")); err != nil {
@@ -309,8 +332,27 @@ func TestSavepointRestoresWritesDeletesReadsSchemaEventsCountersAndAccounts(t *t
 	if len(tx.writes.deletes) != preDeletes {
 		t.Fatalf("len(deletes) = %d, want %d", len(tx.writes.deletes), preDeletes)
 	}
-	if !tx.writes.writes["k3"].template.IsSome() {
-		t.Fatal("k3 write.template lost after Rollback")
+	for _, tc := range []struct {
+		key  string
+		want commitrequest.ValueTemplate
+	}{
+		{"k3", k3Tmpl},
+		{"k3del", k3DelTmpl},
+		{"k3rng", k3RngTmpl},
+	} {
+		got, ok := tx.writes.writes[tc.key].template.Get()
+		if !ok {
+			t.Fatalf("%s write.template lost after Rollback", tc.key)
+		}
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Fatalf("%s write.template = %+v, want %+v", tc.key, got, tc.want)
+		}
+	}
+	if tx.writes.writes["kPlain"].template.IsSome() {
+		t.Fatal("kPlain write.template survived Rollback")
+	}
+	if _, gotFills, _ := tx.writes.mutations(tx.writes.keys(everyKey)); !reflect.DeepEqual(gotFills, preFills) {
+		t.Fatalf("CommitFills after Rollback = %+v, want %+v", gotFills, preFills)
 	}
 	if tx.Wrote([]byte("kNew")) || tx.Wrote([]byte("k4")) {
 		t.Fatal("new writes survived Rollback")
@@ -657,7 +699,11 @@ func TestSavepointDifferentialReplayMatchesDirectRun(t *testing.T) {
 		if err := tx.Put([]byte("kDel"), []byte("gone-in-x")); err != nil {
 			t.Fatal(err)
 		}
-		if err := tx.PutOnCommit([]byte("kStamp"), fixedTimeTemplate(t, []byte("12345678"), 0)); err != nil {
+		if err := tx.Put([]byte("kPlain"), []byte("plain")); err != nil {
+			t.Fatal(err)
+		}
+		kStampTmpl := fixedTimeTemplate(t, []byte("12345678"), 0)
+		if err := tx.PutOnCommit([]byte("kStamp"), kStampTmpl); err != nil {
 			t.Fatal(err)
 		}
 		if err := tx.PutRow(rowKeyPrior, []byte("r1"), fromRows{def: def1}); err != nil {
@@ -738,6 +784,12 @@ func TestSavepointDifferentialReplayMatchesDirectRun(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := tx.Delete([]byte("k2")); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Put([]byte("kStamp"), []byte("overwritten-in-x")); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.PutOnCommit([]byte("kPlain"), fixedTimeTemplate(t, []byte("wxyz1234"), 0)); err != nil {
 				t.Fatal(err)
 			}
 			if err := tx.PutOnCommit([]byte("kStamp2"), fixedTimeTemplate(t, []byte("abcdefgh"), 0)); err != nil {
@@ -885,6 +937,12 @@ func TestSavepointDifferentialReplayMatchesDirectRun(t *testing.T) {
 			if got, ok, err := tx.Lookup([]byte("kDel")); err != nil || !ok || !bytes.Equal(got, []byte("gone-in-x")) {
 				t.Fatalf("kDel after Rollback = (%q, %v, %v), want gone-in-x", got, ok, err)
 			}
+			if got, ok := tx.writes.writes["kStamp"].template.Get(); !ok || !reflect.DeepEqual(got, kStampTmpl) {
+				t.Fatalf("kStamp write.template after Rollback = (%+v, %v), want (%+v, true)", got, ok, kStampTmpl)
+			}
+			if tx.writes.writes["kPlain"].template.IsSome() {
+				t.Fatal("kPlain write.template survived Rollback")
+			}
 			if !slices.Contains(tx.writes.keys(everyKey), "kDel") {
 				t.Fatal("kDel missing from write order after Rollback")
 			}
@@ -971,5 +1029,65 @@ func TestSavepointDifferentialReplayMatchesDirectRun(t *testing.T) {
 	}
 	if !reflect.DeepEqual(txA.writes.bitmapKeys(everyKey), txB.writes.bitmapKeys(everyKey)) {
 		t.Fatalf("bitmap keys mismatch: A=%q B=%q", txA.writes.bitmapKeys(everyKey), txB.writes.bitmapKeys(everyKey))
+	}
+}
+
+func TestSavepointRestoresRequestCommitFills(t *testing.T) {
+	k3Tmpl := fixedTimeTemplate(t, []byte("12345678"), 0)
+	k3DelTmpl := fixedTimeTemplate(t, []byte("87654321"), 0)
+	k3RngTmpl := fixedTimeTemplate(t, []byte("11223344"), 0)
+	setup := func(t *testing.T) *Tx {
+		t.Helper()
+		tx := New(newSnapshot(1), &counter{}, request(t))
+		if err := tx.Put([]byte("kPlain"), []byte("plain")); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.PutOnCommit([]byte("k3"), k3Tmpl); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.PutOnCommit([]byte("k3del"), k3DelTmpl); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.PutOnCommit([]byte("k3rng"), k3RngTmpl); err != nil {
+			t.Fatal(err)
+		}
+		return tx
+	}
+
+	wantTx := setup(t)
+	wantReq, wantFail, err := wantTx.Request()
+	if err != nil || wantFail != nil {
+		t.Fatalf("want Request = (%v, %v)", wantFail, err)
+	}
+
+	gotTx := setup(t)
+	sp, err := gotTx.Savepoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gotTx.Put([]byte("k3"), []byte("plain-overwrite")); err != nil {
+		t.Fatal(err)
+	}
+	if err := gotTx.Delete([]byte("k3del")); err != nil {
+		t.Fatal(err)
+	}
+	deleteRange(t, gotTx, []byte("k3rn"), []byte("k3ro"))
+	if err := gotTx.PutOnCommit([]byte("kPlain"), fixedTimeTemplate(t, []byte("99887766"), 0)); err != nil {
+		t.Fatal(err)
+	}
+	sp.Rollback()
+
+	gotReq, gotFail, err := gotTx.Request()
+	if err != nil || gotFail != nil {
+		t.Fatalf("got Request = (%v, %v)", gotFail, err)
+	}
+	if !reflect.DeepEqual(gotReq.CommitFills, wantReq.CommitFills) {
+		t.Fatalf("Request().CommitFills after Rollback = %+v, want %+v", gotReq.CommitFills, wantReq.CommitFills)
+	}
+	if !reflect.DeepEqual(gotReq.Mutations, wantReq.Mutations) {
+		t.Fatalf("Request().Mutations after Rollback = %+v, want %+v", gotReq.Mutations, wantReq.Mutations)
+	}
+	if !reflect.DeepEqual(gotReq.Writes, wantReq.Writes) {
+		t.Fatalf("Request().Writes after Rollback = %+v, want %+v", gotReq.Writes, wantReq.Writes)
 	}
 }

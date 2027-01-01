@@ -348,3 +348,43 @@ func TestEncodeDescriptorAndControlStateCommitFillEdges(t *testing.T) {
 		t.Error("expected truncated tag error")
 	}
 }
+
+func TestCommitTimeRejectsPendingWireSentinel(t *testing.T) {
+	// math.MinInt64 collides with the pending wire sentinel, so EncodeDescriptor
+	// must reject it instead of letting DecodeDescriptor return PendingCommitTime.
+	c := newConsumer(71)
+	c.Start = StartTime{At: 42, CommittedAt: CommitTimeAt(ids.EpochMicros(math.MinInt64))}
+	if _, err := EncodeDescriptor(c); err == nil {
+		t.Error("Consumer EncodeDescriptor accepted CommitTimeAt(math.MinInt64), want error")
+	}
+	c.Start = StartTime{At: 42, CommittedAt: CommitTimeAt(ids.EpochMicros(math.MinInt64 + 1))}
+	raw, err := EncodeDescriptor(c)
+	if err != nil {
+		t.Fatalf("Consumer EncodeDescriptor(math.MinInt64+1): %v", err)
+	}
+	dec, err := DecodeDescriptor(c.ID, raw)
+	if err != nil {
+		t.Fatalf("Consumer DecodeDescriptor(math.MinInt64+1): %v", err)
+	}
+	if got := dec.(*Consumer).Start.(StartTime).CommittedAt; got != CommitTimeAt(ids.EpochMicros(math.MinInt64+1)) || got.IsPending() {
+		t.Errorf("Consumer math.MinInt64+1 round-trip = %+v (pending=%v)", got, got.IsPending())
+	}
+
+	s := newSchedule(72)
+	s.Anchor = CommitTimeAt(ids.EpochMicros(math.MinInt64))
+	if _, err := EncodeDescriptor(s); err == nil {
+		t.Error("Schedule EncodeDescriptor accepted CommitTimeAt(math.MinInt64), want error")
+	}
+	s.Anchor = CommitTimeAt(ids.EpochMicros(math.MinInt64 + 1))
+	raw, err = EncodeDescriptor(s)
+	if err != nil {
+		t.Fatalf("Schedule EncodeDescriptor(math.MinInt64+1): %v", err)
+	}
+	dec, err = DecodeDescriptor(s.ID, raw)
+	if err != nil {
+		t.Fatalf("Schedule DecodeDescriptor(math.MinInt64+1): %v", err)
+	}
+	if got := dec.(*Schedule).Anchor; got != CommitTimeAt(ids.EpochMicros(math.MinInt64+1)) || got.IsPending() {
+		t.Errorf("Schedule math.MinInt64+1 round-trip = %+v (pending=%v)", got, got.IsPending())
+	}
+}

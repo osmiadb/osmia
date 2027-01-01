@@ -2,11 +2,9 @@ package catalog
 
 import (
 	"fmt"
-	"time"
-
-	"github.com/osmiadb/osmia/internal/format/ids"
 
 	"github.com/osmiadb/osmia/internal/cron"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
 )
@@ -66,14 +64,6 @@ func (s *Schedule) Clone() *Schedule {
 // the transaction that writes s.
 func (s *Schedule) FillsCommitTime() bool { return s.Anchor.IsPending() }
 
-// AtCommit returns a copy of s with the anchor commitTime when the anchor
-// of s is pending.
-func (s *Schedule) AtCommit(commitTime time.Time) *Schedule {
-	c := s.Clone()
-	c.Anchor = c.Anchor.commit(commitTime)
-	return c
-}
-
 // CommittedAnchor returns the anchor of s, a committed definition. It fails
 // when the anchor is at the commit, which no committed definition has.
 func (s *Schedule) CommittedAnchor() (ids.EpochMicros, error) {
@@ -102,6 +92,9 @@ func (s *Schedule) validate() error {
 		return fmt.Errorf("%s has a max_bytes of %d bytes, less than the lowest %d", owner, s.MaxSizeBytes, StreamMaxSizeMinBytes)
 	case !s.MaxInflight.IsSome():
 		return fmt.Errorf("%s has no max_delivering", owner)
+	}
+	if err := s.Anchor.validate(owner, "anchor_micros"); err != nil {
+		return err
 	}
 	return s.DeliveryPolicy.validate(owner)
 }

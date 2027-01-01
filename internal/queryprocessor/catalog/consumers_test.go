@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -370,43 +371,39 @@ func TestConsumerStartTimeFillsCommitTimeWithFixedSize(t *testing.T) {
 	if _, _, err := pendingDec.(*Consumer).CommittedStartTime(); err == nil {
 		t.Fatal("decoded pending consumer CommittedStartTime should fail")
 	}
-	pastEnc, err := EncodeDescriptor(c.AtCommit(time.UnixMicro(1_000_000)))
-	if err != nil {
-		t.Fatal(err)
+	tmpl, fills, err := EncodeDescriptorCommitFill(c)
+	if err != nil || !fills {
+		t.Fatalf("EncodeDescriptorCommitFill = (fills=%v, err=%v), want (true, nil)", fills, err)
 	}
-	futureEnc, err := EncodeDescriptor(c.AtCommit(time.UnixMicro(999_999)))
-	if err != nil {
-		t.Fatal(err)
+	if tmpl.PlaceholderLen() != tmpl.MaxEncodedLen() {
+		t.Fatalf("PlaceholderLen=%d != MaxEncodedLen=%d", tmpl.PlaceholderLen(), tmpl.MaxEncodedLen())
 	}
-	epochEnc, err := EncodeDescriptor(c.AtCommit(time.Unix(0, 0)))
-	if err != nil {
-		t.Fatal(err)
+	if len(pendingEnc) != tmpl.PlaceholderLen() {
+		t.Fatalf("pendingEnc len=%d != PlaceholderLen=%d", len(pendingEnc), tmpl.PlaceholderLen())
 	}
-	if len(pendingEnc) != len(pastEnc) || len(pendingEnc) != len(futureEnc) || len(pendingEnc) != len(epochEnc) {
-		t.Fatalf("encoded sizes differ: pending=%d past=%d future=%d epoch=%d", len(pendingEnc), len(pastEnc), len(futureEnc), len(epochEnc))
-	}
-	past, err := DecodeDescriptor(7, pastEnc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	at, tl, err := past.(*Consumer).CommittedStartTime()
-	if err != nil || at != 1_000_000 || !tl {
-		t.Fatalf("past CommittedStartTime = (%d, %v, %v), want (1000000, true, nil)", at, tl, err)
-	}
-	future, err := DecodeDescriptor(7, futureEnc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	at, tl, err = future.(*Consumer).CommittedStartTime()
-	if err != nil || at != 1_000_000 || tl {
-		t.Fatalf("future CommittedStartTime = (%d, %v, %v), want (1000000, false, nil)", at, tl, err)
-	}
-	epoch, err := DecodeDescriptor(7, epochEnc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	at, tl, err = epoch.(*Consumer).CommittedStartTime()
-	if err != nil || at != 1_000_000 || tl {
-		t.Fatalf("epoch CommittedStartTime = (%d, %v, %v), want (1000000, false, nil)", at, tl, err)
+	for _, tc := range []struct {
+		name           string
+		commitTime     time.Time
+		wantTakesLater bool
+	}{
+		{"past", time.UnixMicro(1_000_000), true},
+		{"future", time.UnixMicro(999_999), false},
+		{"epoch", time.Unix(0, 0), false},
+	} {
+		mat, err := tmpl.Materialize(ids.EpochMicrosOf(tc.commitTime), commitrequest.CommitPos{})
+		if err != nil {
+			t.Fatalf("%s Materialize: %v", tc.name, err)
+		}
+		if len(mat) != len(pendingEnc) {
+			t.Fatalf("%s encoded sizes differ: pending=%d materialized=%d", tc.name, len(pendingEnc), len(mat))
+		}
+		dec, err := DecodeDescriptor(7, mat)
+		if err != nil {
+			t.Fatalf("%s DecodeDescriptor: %v", tc.name, err)
+		}
+		at, tl, err := dec.(*Consumer).CommittedStartTime()
+		if err != nil || at != 1_000_000 || tl != tc.wantTakesLater {
+			t.Fatalf("%s CommittedStartTime = (%d, %v, %v), want (1000000, %v, nil)", tc.name, at, tl, err, tc.wantTakesLater)
+		}
 	}
 }

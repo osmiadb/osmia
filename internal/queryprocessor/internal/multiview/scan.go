@@ -2,6 +2,7 @@ package multiview
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
@@ -86,12 +88,15 @@ func (mv *MultiView) scanSingleReverseWith(sn *shardSnap, lower, upper []byte, f
 func scanReverseChunkFromSnap(ctx context.Context, sn *shardSnap, lower, upper []byte, getScanner func(*shardSnap) (scanner, error)) (chunk, error) {
 	var c chunk
 	err := sn.read(func(snapshots.View) error {
-		if err := ctx.Err(); err != nil {
-			return err
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
 		}
 		sc, err := getScanner(sn)
 		if err != nil {
 			return err
+		}
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
 		}
 		cs := chunkedScanner{Mode: scanReverse}
 		c, err = cs.Finish(sc.ScanReverse(lower, upper, cs.Visitor(ctx)))
@@ -133,12 +138,15 @@ func scanChunkFromSnap(ctx context.Context, sn *shardSnap, lower, upper []byte, 
 		mode = scanForwardDeferLarge
 	}
 	err := sn.read(func(snapshots.View) error {
-		if err := ctx.Err(); err != nil {
-			return err
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
 		}
 		sc, err := getScanner(sn)
 		if err != nil {
 			return err
+		}
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
 		}
 		cs := chunkedScanner{Mode: mode}
 		c, err = cs.Finish(sc.Scan(lower, upper, cs.Visitor(ctx)))
@@ -215,30 +223,38 @@ func (mv *MultiView) scanMerged(shards []*shardSnap, lower, upper []byte, fn fun
 		return mv.scanSingleWith(shards[0], lower, upper, fn, getScanner)
 	}
 
-	scanCtx, cancelScan := context.WithCancel(mv.ctx)
-	defer cancelScan()
+	scanCtx, cancelScan := context.WithCancelCause(mv.ctx)
+	defer cancelScan(nil)
 
 	initChunks := make([]chunk, len(shards))
 	background.ForkJoin(len(shards), func(i int) {
 		c, err := scanChunkFromSnap(scanCtx, shards[i], lower, upper, true, getScanner)
 		if err != nil {
 			c.Err = err
-			cancelScan()
+			cancelScan(err)
 		}
 		initChunks[i] = c
 	})
 
+	var firstErr, cancelErr error
+	for _, c := range initChunks {
+		switch {
+		case c.Err == nil:
+		case errors.Is(c.Err, context.Canceled), mv.ctx.Err() != nil && errors.Is(c.Err, context.Cause(mv.ctx)):
+			cancelErr = cmp.Or(cancelErr, c.Err)
+		default:
+			firstErr = cmp.Or(firstErr, c.Err)
+		}
+	}
+	if err := cmp.Or(firstErr, cancelErr); err != nil {
+		return err
+	}
+	if err := mv.acct.Check(); err != nil {
+		return err
+	}
+
 	heap := make([]*shardStream, 0, len(shards))
 	for i, c := range initChunks {
-		if err := mv.acct.Check(); err != nil {
-			return err
-		}
-		if c.Err != nil {
-			if aerr := mv.acct.Check(); aerr != nil {
-				return aerr
-			}
-			return c.Err
-		}
 		if len(c.Ends) == 0 {
 			continue
 		}
@@ -262,9 +278,6 @@ func (mv *MultiView) scanMerged(shards []*shardSnap, lower, upper []byte, fn fun
 				val, found, gerr = v.Get(key)
 				return gerr
 			}); err != nil {
-				if aerr := mv.acct.Check(); aerr != nil {
-					return aerr
-				}
 				return err
 			}
 			if !found {
@@ -274,16 +287,10 @@ func (mv *MultiView) scanMerged(shards []*shardSnap, lower, upper []byte, fn fun
 			val = top.value()
 		}
 		if err := fn(key, val); err != nil {
-			if aerr := mv.acct.Check(); aerr != nil {
-				return aerr
-			}
 			return err
 		}
 		ok, err := top.advance(scanCtx, upper, getScanner)
 		if err != nil {
-			if aerr := mv.acct.Check(); aerr != nil {
-				return aerr
-			}
 			return err
 		}
 		if ok {
@@ -545,15 +552,28 @@ func scanTempShard(ctx context.Context, acct *account.Transaction, yield func(),
 	}, fn)
 }
 
+// readLSN is snapshots.ReadLSN for a ctx whose cancellation cause is an error
+// of the query: it reports the cancellation of ctx as that cause.
+func readLSN(ctx context.Context, j snapshots.Journal) (logentry.LSN, error) {
+	lsn, err := snapshots.ReadLSN(ctx, j)
+	if err != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+		return 0, context.Cause(ctx)
+	}
+	return lsn, err
+}
+
 func openTempShardSnapshot(ctx context.Context, sh Shard) (*shardSnap, error) {
-	lsn, err := snapshots.ReadLSN(ctx, sh.Journal())
+	lsn, err := readLSN(ctx, sh.Journal())
 	if err != nil {
 		return nil, err
 	}
 	select {
 	case <-sh.Storage().Wait(lsn):
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, context.Cause(ctx)
+	}
+	if ctx.Err() != nil {
+		return nil, context.Cause(ctx)
 	}
 	if _, err := sh.Storage().Applied(); err != nil {
 		return nil, snapshots.StateStopped()
@@ -562,7 +582,7 @@ func openTempShardSnapshot(ctx context.Context, sh Shard) (*shardSnap, error) {
 	if err != nil {
 		return nil, snapshots.StateStopped()
 	}
-	return &shardSnap{shard: sh, view: view, taken: sh.LeaderTime(), takenMono: sh.MonoNow()}, nil
+	return &shardSnap{shard: sh, view: view, catVer: view.CatalogVersion(), taken: sh.LeaderTime(), takenMono: sh.MonoNow()}, nil
 }
 
 // SystemShardLookupFunc builds a sysview.ShardLookupFunc reading tn's local

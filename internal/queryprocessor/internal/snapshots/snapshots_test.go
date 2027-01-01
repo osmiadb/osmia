@@ -1,7 +1,9 @@
 package snapshots
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -177,5 +179,23 @@ func TestHandleCloseReleasesRegistryCatalogAndViewOnce(t *testing.T) {
 	cats.Release(newer)
 	if reg.Len() != 0 || cats.Len() != 1 || v.closes != 1 {
 		t.Fatalf("after double Close and newer version: reg=%d cats=%d viewCloses=%d, want 0, 1, 1", reg.Len(), cats.Len(), v.closes)
+	}
+}
+
+type canceledJournal struct{}
+
+func (canceledJournal) ReadLSN(ctx context.Context) (logentry.LSN, error) {
+	return 0, fmt.Errorf("confirm leadership: %w", ctx.Err())
+}
+
+// A caller that cancels with its own cause still finds context.Canceled in the
+// error, so that it does not take the cancellation for a failure.
+func TestReadLSNKeepsTheErrorOfACanceledContext(t *testing.T) {
+	stopped := errors.New("stopped by the caller")
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(stopped)
+	_, err := ReadLSN(ctx, canceledJournal{})
+	if !errors.Is(err, context.Canceled) || errors.Is(err, stopped) {
+		t.Fatalf("ReadLSN = %v, want context.Canceled and not the cause", err)
 	}
 }

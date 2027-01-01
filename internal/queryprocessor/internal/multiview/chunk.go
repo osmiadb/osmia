@@ -16,8 +16,15 @@
 //   - Scatter registers its root and per-shard expiry watches atomically via
 //     snapshots.Registry.Track and closes every opened view and registry entry
 //     in MultiView.Close.
-//   - openShardsParallel cancels sibling opens on failure and returns the
-//     first non-cancellation error when the parent context is still live.
+//   - MultiView cancels its internal query context via context.WithCancelCause,
+//     and its chunked scans and shard opens report a cancellation as that
+//     cause. The first expiry cause is the one that closes the shards.
+//   - openShardsParallel and scanMerged cancel sibling operations via
+//     context.WithCancelCause and return the first non-cancellation error
+//     before any cancellation error. A scan returns the error of a shard or a
+//     callback as it is, also when the snapshot expired meanwhile.
+//   - The view of a shard is read only under the lock of the shard once the
+//     expiry watch of the query is registered, because expiry closes it.
 //   - Each restricted view returned by MultiView.ShardViews reads only keys
 //     belonging to its single assigned Data Shard.
 //   - Key-routed reads (SnapshotLookup* and SnapshotCursor), of MultiView and
@@ -99,11 +106,12 @@ type chunkedScanner struct {
 }
 
 // Visitor returns a scan callback that appends entries into cs.Chunk until the
-// chunk limit is reached or ctx is canceled.
+// chunk limit is reached or ctx is canceled, returning context.Cause(ctx) on
+// cancellation.
 func (cs *chunkedScanner) Visitor(ctx context.Context) func(key, value []byte) error {
 	return func(key, value []byte) error {
-		if err := ctx.Err(); err != nil {
-			return err
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
 		}
 		c := &cs.Chunk
 		if len(c.Ends) > 0 && (len(c.Ends) == 2*chunkKeys || c.Lazy || len(c.Buf)+len(key)+len(value) > chunkBytes) {

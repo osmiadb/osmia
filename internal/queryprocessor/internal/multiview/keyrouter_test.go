@@ -99,7 +99,7 @@ func TestShardViewsReturnsNilUnlessCrossTenantWithMultipleShards(t *testing.T) {
 }
 
 func TestExpireClosesUnlockedShardAndRecordsError(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
+	ctx, cancel := context.WithCancelCause(t.Context())
 	sn := &shardSnap{id: "shard_1", view: closingView{}}
 	mv := &MultiView{ctx: ctx, cancel: cancel, all: []*shardSnap{sn}}
 	boom := errors.New("expired")
@@ -107,11 +107,19 @@ func TestExpireClosesUnlockedShardAndRecordsError(t *testing.T) {
 	if !errors.Is(ctx.Err(), context.Canceled) {
 		t.Fatalf("after expire: ctx.Err() = %v, want context.Canceled", ctx.Err())
 	}
+	if !errors.Is(context.Cause(ctx), boom) {
+		t.Fatalf("after expire: context.Cause(ctx) = %v, want %v", context.Cause(ctx), boom)
+	}
 	if !sn.closed || !errors.Is(sn.err, boom) {
 		t.Fatalf("after expire: closed=%t err=%v, want true, %v", sn.closed, sn.err, boom)
 	}
 	if err := mv.checkExpired(); !errors.Is(err, boom) {
 		t.Fatalf("checkExpired = %v, want %v", err, boom)
+	}
+	// A second expire keeps the first cause across context, shard, and checkExpired.
+	mv.expire(errors.New("second expiry"))
+	if !errors.Is(context.Cause(ctx), boom) || !errors.Is(mv.checkExpired(), boom) {
+		t.Fatalf("after second expire: cause=%v checkExpired=%v, want %v", context.Cause(ctx), mv.checkExpired(), boom)
 	}
 }
 

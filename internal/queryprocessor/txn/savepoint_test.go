@@ -2,6 +2,7 @@ package txn
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"maps"
 	"reflect"
@@ -231,6 +232,9 @@ func TestSavepointRestoresWritesDeletesReadsSchemaEventsCountersAndAccounts(t *t
 	preReceipts := maps.Clone(tx.events.receipts)
 	preCanceled := maps.Clone(tx.events.names.canceled)
 	preSettledSeen := maps.Clone(tx.events.caused.settledSeen)
+	if tx.events.complete.IsSome() {
+		t.Fatal("events.complete already set before savepoint")
+	}
 	preDefs := len(tx.schema.definitions)
 	preColUses := len(tx.schema.columnUses)
 	preLinkUses := len(tx.schema.linkUses)
@@ -310,6 +314,11 @@ func TestSavepointRestoresWritesDeletesReadsSchemaEventsCountersAndAccounts(t *t
 	if err := tx.Cancel(rc2, rt2); err != nil {
 		t.Fatal(err)
 	}
+	tx.CompleteEmits(func(context.Context, commitrequest.AssignedEmits, [][16]byte) error {
+		return nil
+	}, func() ([]byte, error) {
+		return []byte("sp"), nil
+	})
 	if err := tx.RaiseOnCommit(mPre, 100, 50); err != nil {
 		t.Fatal(err)
 	}
@@ -401,6 +410,9 @@ func TestSavepointRestoresWritesDeletesReadsSchemaEventsCountersAndAccounts(t *t
 	if !maps.Equal(tx.events.caused.settledSeen, preSettledSeen) {
 		t.Fatalf("caused_by tracker not restored: seen=%v/%v",
 			tx.events.caused.settledSeen, preSettledSeen)
+	}
+	if tx.events.complete.IsSome() {
+		t.Fatal("new events.complete survived Rollback")
 	}
 
 	// Counters: mPre floor restored, mNewIdle removed, mNewTaken kept with taken=1 and floor=0.
@@ -635,7 +647,7 @@ func TestSavepointDifferentialReplayMatchesDirectRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	run := func(t *testing.T, withRollback bool) (*Tx, string) {
+	run := func(t *testing.T, withRollback bool) (*Tx, string, string) {
 		t.Helper()
 		s := newSnapshot(1,
 			"rk1", "rv1", "rk2", "rv2",
@@ -683,13 +695,22 @@ func TestSavepointDifferentialReplayMatchesDirectRun(t *testing.T) {
 		rc2 := streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: 3, EventID: [16]byte{20}, Token: streamkey.NewReceiptToken(2), Tenant: kt}
 		owner := DeadLetterOwner{ID: 9, Stream: 3, Kind: catalog.KindConsumer, Name: "public.c"}
 		finishTag := ""
-		priorFinish := func(commitrequest.Finalized, [][16]byte) error {
+		respTag := ""
+		priorComplete := func(context.Context, commitrequest.AssignedEmits, [][16]byte) error {
 			finishTag = "prior"
 			return nil
 		}
-		spFinish := func(commitrequest.Finalized, [][16]byte) error {
+		priorResponse := func() ([]byte, error) {
+			respTag = "prior"
+			return []byte("prior"), nil
+		}
+		spComplete := func(context.Context, commitrequest.AssignedEmits, [][16]byte) error {
 			finishTag = "sp"
 			return nil
+		}
+		spResponse := func() ([]byte, error) {
+			respTag = "sp"
+			return []byte("sp"), nil
 		}
 
 		// Populate prior-step state across every domain.
@@ -754,7 +775,7 @@ func TestSavepointDifferentialReplayMatchesDirectRun(t *testing.T) {
 		if err := tx.Cancel(rc1, rt1); err != nil {
 			t.Fatal(err)
 		}
-		tx.Finish(priorFinish)
+		tx.CompleteEmits(priorComplete, priorResponse)
 		if err := tx.RaiseOnCommit(mPre, 100, 10); err != nil {
 			t.Fatal(err)
 		}
@@ -883,7 +904,7 @@ func TestSavepointDifferentialReplayMatchesDirectRun(t *testing.T) {
 			}
 			tx.TruncateStream(3, "public.s", qualifiedIdent("public.s"), tn2)
 			tx.PurgeStreams(tn2, false)
-			tx.Finish(spFinish)
+			tx.CompleteEmits(spComplete, spResponse)
 			if err := tx.RaiseOnCommit(mPre, 100, 50); err != nil {
 				t.Fatal(err)
 			}
@@ -928,11 +949,25 @@ func TestSavepointDifferentialReplayMatchesDirectRun(t *testing.T) {
 				t.Fatalf("caused_by tracker after Rollback = %v, want %v",
 					tx.events.caused.settledSeen, preSettledSeen)
 			}
-			if err := tx.events.finish(commitrequest.Finalized{}, nil); err != nil {
+			hook, ok := tx.events.complete.Get()
+			if !ok {
+				t.Fatal("events.complete missing after Rollback, want prior")
+			}
+			if err := hook.complete(t.Context(), commitrequest.AssignedEmits{CommitPos: commitrequest.CommitPos{}, Emits: nil}, nil); err != nil {
 				t.Fatal(err)
 			}
 			if finishTag != "prior" {
-				t.Fatalf("events.finish after Rollback invoked %q, want prior", finishTag)
+				t.Fatalf("events.complete after Rollback invoked %q, want prior", finishTag)
+			}
+			if hook.response == nil {
+				t.Fatal("events.complete.response missing after Rollback, want prior")
+			}
+			gotResp, err := hook.response()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if respTag != "prior" || string(gotResp) != "prior" {
+				t.Fatalf("events.complete.response after Rollback = (%q, tag=%q), want prior", gotResp, respTag)
 			}
 			if got, ok, err := tx.Lookup([]byte("kDel")); err != nil || !ok || !bytes.Equal(got, []byte("gone-in-x")) {
 				t.Fatalf("kDel after Rollback = (%q, %v, %v), want gone-in-x", got, ok, err)
@@ -957,31 +992,50 @@ func TestSavepointDifferentialReplayMatchesDirectRun(t *testing.T) {
 				t.Fatalf("DLQ event 8 still marked Taken after Rollback: taken=%v err=%v", taken, err)
 			}
 			finishTag = ""
+			respTag = ""
 		}
 
 		stepX()
-		if err := tx.events.finish(commitrequest.Finalized{}, nil); err != nil {
+		hook, ok := tx.events.complete.Get()
+		if !ok {
+			t.Fatal("events.complete missing after stepX, want sp")
+		}
+		if err := hook.complete(t.Context(), commitrequest.AssignedEmits{CommitPos: commitrequest.CommitPos{}, Emits: nil}, nil); err != nil {
 			t.Fatal(err)
 		}
+		if hook.response == nil {
+			t.Fatal("events.complete.response missing after stepX, want sp")
+		}
+		gotResp, err := hook.response()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotResp) != "sp" {
+			t.Fatalf("events.complete.response after stepX = %q, want sp", gotResp)
+		}
 		recount(t, fmt.Sprintf("withRollback=%v", withRollback), tx)
-		return tx, finishTag
+		return tx, finishTag, respTag
 	}
 
-	txA, finishA := run(t, false)
-	txB, finishB := run(t, true)
+	txA, finishA, respA := run(t, false)
+	txB, finishB, respB := run(t, true)
 
 	if finishA != finishB || finishA != "sp" {
 		t.Fatalf("final finish tags: A=%q B=%q, want sp", finishA, finishB)
+	}
+	if respA != respB || respA != "sp" {
+		t.Fatalf("final response tags: A=%q B=%q, want sp", respA, respB)
 	}
 	reqA, failA, errA := txA.Request()
 	reqB, failB, errB := txB.Request()
 	if errA != nil || errB != nil || failA != nil || failB != nil {
 		t.Fatalf("Request errors: A=(%v,%v) B=(%v,%v)", failA, errA, failB, errB)
 	}
-	if (reqA.Finalize == nil) != (reqB.Finalize == nil) {
-		t.Fatalf("Finalize presence mismatch: A=%v B=%v", reqA.Finalize == nil, reqB.Finalize == nil)
+	if reqA.EmitCompletion.IsSome() != reqB.EmitCompletion.IsSome() {
+		t.Fatalf("EmitCompletion presence mismatch: A=%v B=%v", reqA.EmitCompletion.IsSome(), reqB.EmitCompletion.IsSome())
 	}
-	reqA.Finalize, reqB.Finalize = nil, nil
+	reqA.EmitCompletion = opt.None[commitrequest.EmitCompletion]()
+	reqB.EmitCompletion = opt.None[commitrequest.EmitCompletion]()
 	if !reflect.DeepEqual(reqA, reqB) {
 		t.Fatalf("Request() mismatch after savepoint rollback+replay:\nA: %+v\nB: %+v", reqA, reqB)
 	}

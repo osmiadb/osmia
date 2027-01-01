@@ -153,7 +153,7 @@ func TestCausedByCompleteRunsBeforeFitExact64MiB(t *testing.T) {
 	}
 	baseSize := proto.Size(encodeStepResults(t, makeResults(16, baseRes)))
 	completed := makeResults(16, baseRes)
-	if err := completed[1].Complete([]commitrequest.AssignedEmit{{Seq: ids.StreamSeq(1), EmittedAt: at, VisibleAt: at}}, causes); err != nil {
+	if _, err := completed[1].Complete(t.Context(), []commitrequest.AssignedEmit{{Seq: ids.StreamSeq(1), EmittedAt: at, VisibleAt: at}}, causes); err != nil {
 		t.Fatal(err)
 	}
 	if got := len(completed[1].Rows[0][0].Elems()); got != len(causes) {
@@ -169,7 +169,7 @@ func TestCausedByCompleteRunsBeforeFitExact64MiB(t *testing.T) {
 		padLen := testResponseMaxBytes + over - (baseSize + delta - 16)
 		for range 4 {
 			trial := makeResults(padLen, execEmitCausedBy(t, p, emitSQL))
-			if err := trial[1].Complete([]commitrequest.AssignedEmit{{Seq: ids.StreamSeq(1), EmittedAt: at, VisibleAt: at}}, causes); err != nil {
+			if _, err := trial[1].Complete(t.Context(), []commitrequest.AssignedEmit{{Seq: ids.StreamSeq(1), EmittedAt: at, VisibleAt: at}}, causes); err != nil {
 				t.Fatal(err)
 			}
 			diff := (testResponseMaxBytes + over) - proto.Size(encodeStepResults(t, trial))
@@ -187,7 +187,7 @@ func TestCausedByCompleteRunsBeforeFitExact64MiB(t *testing.T) {
 		if err := fitFn(out); err != nil {
 			t.Fatalf("over=%d: pre-completion fit failed: %v", over, err)
 		}
-		err = complete(out, commitrequest.Finalized{Emits: []commitrequest.AssignedEmit{{Seq: ids.StreamSeq(1), EmittedAt: at, VisibleAt: at}}}, causes, fitFn)
+		err = complete(t.Context(), out, []commitrequest.AssignedEmit{{Seq: ids.StreamSeq(1), EmittedAt: at, VisibleAt: at}}, causes, fitFn)
 		if over == 0 {
 			if err != nil {
 				t.Fatalf("exact 64 MiB response failed: %v", err)
@@ -244,18 +244,31 @@ func TestExecuteBatchFailedFitAfterCompleteCommitsNothing(t *testing.T) {
 	}
 }
 
-type causedByFinalizeSpy struct {
+type causedByCompletionSpy struct {
 	Adjudicator
 	ops []commitrequest.StreamOp
 }
 
-func (s *causedByFinalizeSpy) Commit(_ context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+func (s *causedByCompletionSpy) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
 	s.ops = req.StreamOps
-	if req.Finalize != nil {
-		if _, err := req.Finalize(commitrequest.Finalized{
-			CommitTime: t0,
-			Emits:      []commitrequest.AssignedEmit{{Seq: ids.StreamSeq(1), EmittedAt: t0, VisibleAt: t0}},
-		}); err != nil {
+	if ec, ok := req.EmitCompletion.Get(); ok {
+		ae := commitrequest.AssignedEmits{
+			CommitPos: commitrequest.CommitPos{},
+			Emits:     []commitrequest.AssignedEmit{{Seq: ids.StreamSeq(1), EmittedAt: t0, VisibleAt: t0}},
+		}
+		err, matched := ec.Match(commitrequest.EmitCompletionCases[error]{
+			Results: func(fn func(context.Context, commitrequest.AssignedEmits) error) error {
+				return fn(ctx, ae)
+			},
+			Record: func(_ commitrequest.Mark, fn func(context.Context, commitrequest.AssignedEmits) ([]byte, error)) error {
+				_, rerr := fn(ctx, ae)
+				return rerr
+			},
+		})
+		if !matched {
+			return commitrequest.Answer{}, errors.New("uninitialized EmitCompletion")
+		}
+		if err != nil {
 			return commitrequest.Answer{}, err
 		}
 	}
@@ -263,7 +276,7 @@ func (s *causedByFinalizeSpy) Commit(_ context.Context, req commitrequest.Reques
 }
 
 // TestExecuteBatchPopulatesReturnedCausedBy verifies that ExecuteBatch wires
-// the caused_by slice derived by txn through Finish and complete into
+// the caused_by slice derived by txn through CompleteEmits and complete into
 // RETURNING _caused_by and attaches the same slice to StreamEmit.
 func TestExecuteBatchPopulatesReturnedCausedBy(t *testing.T) {
 	e := newEnv(t, true)
@@ -292,7 +305,7 @@ func TestExecuteBatchPopulatesReturnedCausedBy(t *testing.T) {
 	r1, r2 := encode(id1, 1), encode(id2, 2)
 
 	origAdj := p.adj
-	spy := &causedByFinalizeSpy{Adjudicator: origAdj}
+	spy := &causedByCompletionSpy{Adjudicator: origAdj}
 	p.adj = spy
 	defer func() { p.adj = origAdj }()
 

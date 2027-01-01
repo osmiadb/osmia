@@ -1,6 +1,7 @@
 package exec
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -1029,20 +1030,61 @@ func (ret *eventReturning) add(values []types.Value, env *bind.Env) error {
 	return nil
 }
 
+const (
+	// latePassWork matches account.passWork so deferred RETURNING checks ctx
+	// cancellation once per 1024 work units without reading snapshot clocks or
+	// acquiring heavy-statement seats.
+	latePassWork      = 1024
+	latePassUnitBytes = 1024
+)
+
+// lateReturningWork counts deferred RETURNING expression evaluation work after
+// EnterCommit has succeeded. Pass checks only ctx.Err() every latePassWork
+// units; RecordComputedValue forwards to acct without calling Hold.
+type lateReturningWork struct {
+	ctx   context.Context
+	acct  *account.Statement
+	since int
+	total int
+}
+
+func (w *lateReturningWork) Pass(size int) error {
+	units := 1 + max(size, 0)/latePassUnitBytes
+	w.since += units
+	w.total += units
+	if w.since >= latePassWork {
+		w.since = 0
+		if err := w.ctx.Err(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *lateReturningWork) RecordComputedValue(size int) {
+	w.acct.RecordComputedValue(size)
+}
+
 // complete returns the function that completes the rows of RETURNING with
 // the values that the commit gives the events and the transaction's
 // deduplicated settled event IDs. The events of the statement are the events
-// of the transaction from the index first, in the order of the rows.
-func (ret *eventReturning) complete(first int, env *bind.Env) func([]commitrequest.AssignedEmit, [][16]byte) error {
-	return func(emits []commitrequest.AssignedEmit, causedBy [][16]byte) error {
+// of the transaction from the index first, in the order of the rows. It
+// evaluates deferred expressions against a fresh bind.Env backed by
+// lateReturningWork so completion never reads snapshot clocks, seats, IDs, or
+// subqueries, and returns the counted work units even when it fails.
+func (ret *eventReturning) complete(first int, env *bind.Env) func(context.Context, []commitrequest.AssignedEmit, [][16]byte) (int, error) {
+	params, omitted, now := env.Params, env.Omitted, env.Now
+	return func(ctx context.Context, emits []commitrequest.AssignedEmit, causedBy [][16]byte) (int, error) {
+		work := &lateReturningWork{ctx: ctx, acct: ret.acct}
+		evalEnv := bind.Env{Params: params, Omitted: omitted, Now: now, Work: work}
 		if first+len(ret.rows) > len(emits) {
-			return fmt.Errorf("the commit gave %d events, and the statement returned the events %d to %d", len(emits), first, first+len(ret.rows))
+			return work.total, fmt.Errorf("the commit gave %d events, and the statement returned the events %d to %d", len(emits), first, first+len(ret.rows))
 		}
 		causedByVal := access.CausedByValue(causedBy)
 		for i, row := range ret.rows {
 			committed, err := ret.committed(emits[first+i], causedByVal)
 			if err != nil {
-				return err
+				return work.total, err
 			}
 			var event []types.Value
 			if ret.events != nil {
@@ -1061,14 +1103,14 @@ func (ret *eventReturning) complete(first int, env *bind.Env) func([]commitreque
 						continue
 					}
 				}
-				v, err := x.Eval(event, env)
+				v, err := x.Eval(event, &evalEnv)
 				if err != nil {
-					return err
+					return work.total, err
 				}
 				row[j] = v
 			}
 		}
-		return nil
+		return work.total, nil
 	}
 }
 

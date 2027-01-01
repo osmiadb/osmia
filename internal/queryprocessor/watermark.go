@@ -62,11 +62,7 @@ func requireDatabaseID(r ShardRouter) (ids.DatabaseHistory, error) {
 	return h, nil
 }
 
-func encodeWatermark(r ShardRouter, tn tenant.Key, pos watermark.Pos) (string, error) {
-	dh, err := requireDatabaseID(r)
-	if err != nil {
-		return "", err
-	}
+func encodeWatermarkFromHistory(dh ids.DatabaseHistory, tn tenant.Key, pos watermark.Pos) (string, error) {
 	tok, err := watermark.Encode(watermark.Token{
 		DatabaseHistory: dh,
 		Partition:       sharedrefs.RefTenant(tn),
@@ -78,13 +74,29 @@ func encodeWatermark(r ShardRouter, tn tenant.Key, pos watermark.Pos) (string, e
 	return tok, nil
 }
 
-func encodeCommitPos(r ShardRouter, tn tenant.Key, cp commitrequest.CommitPos) (string, error) {
-	return encodeWatermark(r, tn, watermark.Pos{
+func encodeWatermark(r ShardRouter, tn tenant.Key, pos watermark.Pos) (string, error) {
+	dh, err := requireDatabaseID(r)
+	if err != nil {
+		return "", err
+	}
+	return encodeWatermarkFromHistory(dh, tn, pos)
+}
+
+func encodeCommitPosFromHistory(dh ids.DatabaseHistory, tn tenant.Key, cp commitrequest.CommitPos) (string, error) {
+	return encodeWatermarkFromHistory(dh, tn, watermark.Pos{
 		LSN:            cp.LSN,
 		RefLSN:         cp.RefLSN,
 		CatalogVersion: cp.CatalogVersion,
 		ShardMapEpoch:  cp.ShardMapEpoch,
 	})
+}
+
+func encodeCommitPos(r ShardRouter, tn tenant.Key, cp commitrequest.CommitPos) (string, error) {
+	dh, err := requireDatabaseID(r)
+	if err != nil {
+		return "", err
+	}
+	return encodeCommitPosFromHistory(dh, tn, cp)
 }
 
 func encodeSnapshotWatermark(r ShardRouter, tn tenant.Key, sLSN, ansLSN logentry.LSN, sharedLSN opt.Val[logentry.LSN], catVer logentry.LSN) (string, error) {

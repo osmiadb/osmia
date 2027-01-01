@@ -220,7 +220,7 @@ func TestResultDeferredFlags(t *testing.T) {
 				now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 				cause1 := [16]byte{0x01, 15: 0xaa}
 				cause2 := [16]byte{0x02, 15: 0xbb}
-				if err := res.Complete([]commitrequest.AssignedEmit{{Seq: 42, EmittedAt: now, VisibleAt: now}}, [][16]byte{cause1, cause2}); err != nil {
+				if _, err := res.Complete(t.Context(), []commitrequest.AssignedEmit{{Seq: 42, EmittedAt: now, VisibleAt: now}}, [][16]byte{cause1, cause2}); err != nil {
 					t.Errorf("Complete: %v", err)
 				}
 				for colIdx, col := range res.Columns {

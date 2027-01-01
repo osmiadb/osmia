@@ -1063,7 +1063,7 @@ func (a *lateCommitAdj) Commit(ctx context.Context, req commitrequest.Request) (
 	return a.testAdjudicator.Commit(ctx, req)
 }
 
-func TestBatchLateReturningFinalizeDetachesSeat(t *testing.T) {
+func TestBatchLateReturningCompletionDetachesSeat(t *testing.T) {
 	emitSteps := []Step{
 		step("SELECT count(*) FROM big"),
 		step("EMIT INTO s (type) VALUES (b.payload || b.payload || b.payload || b.payload || b.payload || b.payload || b.payload || b.payload) FROM big AS b WHERE b.id <= 3000 RETURNING lower(type || CAST(_seq AS STRING)) AS k"),
@@ -1082,7 +1082,7 @@ func TestBatchLateReturningFinalizeDetachesSeat(t *testing.T) {
 		return p, ta, pool
 	}
 
-	t.Run("no_seat_leak_after_finalize", func(t *testing.T) {
+	t.Run("no_seat_leak_after_completion", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			p, _, pool := setup(t)
 			if _, err := p.ExecuteTx(t.Context(), tenant.Key{}, emitSteps, nil, nil); err != nil {
@@ -1094,7 +1094,7 @@ func TestBatchLateReturningFinalizeDetachesSeat(t *testing.T) {
 		})
 	})
 
-	t.Run("finalize_does_not_reacquire_or_stall_commits", func(t *testing.T) {
+	t.Run("completion_does_not_reacquire_or_stall_commits", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			p, ta, pool := setup(t)
 			var holder seats.Turn
@@ -1116,7 +1116,7 @@ func TestBatchLateReturningFinalizeDetachesSeat(t *testing.T) {
 				done <- err
 			}()
 			<-entered
-			waitUntilBubble(t, func() bool { return len(done) == 1 }, "heavy batch blocked waiting for seat inside Finalize while holding serial token")
+			waitUntilBubble(t, func() bool { return len(done) == 1 }, "heavy batch blocked waiting for seat inside EmitCompletion while holding serial token")
 			if sn := pool.Snapshot(); sn.Waiting != 0 || sn.Running != 1 {
 				holder.Release()
 				drainErr(t, "heavy emit batch", done)
@@ -1128,7 +1128,7 @@ func TestBatchLateReturningFinalizeDetachesSeat(t *testing.T) {
 				_, err := p.ExecuteTx(t.Context(), tenant.Key{}, []Step{step("INSERT INTO tiny (id) VALUES (1)")}, nil, nil)
 				short <- err
 			}()
-			waitUntilBubble(t, func() bool { return len(short) == 1 }, "light 1-row INSERT blocked while heavy batch finalized")
+			waitUntilBubble(t, func() bool { return len(short) == 1 }, "light 1-row INSERT blocked while heavy batch completed")
 			holder.Release()
 			if err := <-done; err != nil {
 				t.Fatalf("heavy emit batch err: %v", err)

@@ -290,7 +290,7 @@ func TestLiveSnapshotLeavesMetadataCloseRequestAndBuildAgainUnguarded(t *testing
 	mem2.catalog = catalog.NewVersions().Take(9)
 	ctx2, cancel2 := context.WithCancel(t.Context())
 	tx2 := New(mem2, &counter{}, account.NewRequest(ctx2, tenant.Key{}, account.User))
-	if err := tx2.Record(commitrequest.Mark{Key: []byte("idem"), Value: commitrequest.LeaderTime}, nil); err != nil {
+	if err := tx2.Record(commitrequest.Mark{Key: []byte("idem"), Value: commitrequest.LeaderTime}); err != nil {
 		t.Fatal(err)
 	}
 	mem2.expired = dberr.New(reasons.SnapshotExpired, "snapshot expired")

@@ -1,11 +1,13 @@
 package txn
 
 import (
+	"context"
 	"errors"
 	"iter"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -66,7 +68,9 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 	if t.writes.empty() && len(t.alloc.counterOrder) == 0 && len(t.events.ops) == 0 && t.fence.transition == (commitrequest.FenceTransition{}) && hasRecord {
 		req = commitrequest.Request{Snapshot: t.snaps.LSN(), Reads: []commitrequest.Range{commitrequest.Point(rec.Key)}, BaseCatalogVersion: ids.CatalogVersion(t.snaps.CatalogVersion())}
 		req.FencePrecondition, req.FenceTransition = fencePre, t.fence.transition
-		t.addRecord(&req, nil)
+		if err := t.addRecord(&req, nil); err != nil {
+			return commitrequest.Request{}, nil, err
+		}
 		t.occ.checked, t.occ.onlyRecord = nil, true
 		return req, nil, nil
 	}
@@ -109,7 +113,9 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 	if req.StreamOps, causedBy, err = t.buildStreamOps(s, cat, logentry.LSN(req.BaseCatalogVersion), nil); err != nil {
 		return commitrequest.Request{}, nil, err
 	}
-	t.addRecord(&req, causedBy)
+	if err := t.addRecord(&req, causedBy); err != nil {
+		return commitrequest.Request{}, nil, err
+	}
 	if slices.ContainsFunc(req.Mutations, logentry.ChangesCatalog) ||
 		slices.ContainsFunc(req.Marks, func(m commitrequest.Mark) bool { return logentry.ChangesCatalog(logentry.TablePut{Key: m.Key}) }) ||
 		slices.ContainsFunc(req.CommitFills, func(cf commitrequest.CommitFill) bool { return logentry.ChangesCatalog(logentry.TablePut{Key: cf.Key}) }) {
@@ -266,21 +272,48 @@ func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version, 
 	return req, nil
 }
 
-// addRecord adds to req the mark of the record of the idempotency key of t,
-// and the key of the record to the writes of req, when t has a record. When
-// the operations of req on the Streams have events, req has the Finalize of
-// t in place of the mark: it completes the results of t, and writes the
-// record with them.
-func (t *Tx) addRecord(req *commitrequest.Request, causedBy [][16]byte) {
-	rec, ok := t.idem.mark.Get()
-	if hasEmit(req.StreamOps) {
-		req.Finalize = t.finalize(causedBy)
-	} else if ok {
-		req.Marks = append(req.Marks, rec)
+// addRecord adds to req the idempotency record of t and any commit-time event
+// completion registered via CompleteEmits. It returns an internal error when
+// a registered hook has a nil complete callback, or when req has both an
+// idempotency record and an emitting stream operation with a nil response
+// callback. When req carries an emitting stream operation and t has a
+// completion hook, req.EmitCompletion is set (wrapping the idempotency record
+// with CompleteEmitRecord when present, else CompleteEmitResults). Otherwise
+// req.EmitCompletion stays None and any idempotency record is appended
+// directly to req.Marks. Whenever t has a record, its key is appended to
+// req.Writes.
+func (t *Tx) addRecord(req *commitrequest.Request, causedBy [][16]byte) error {
+	rec, hasRec := t.idem.mark.Get()
+	hook, hasHook := t.events.complete.Get()
+	if hasHook && hook.complete == nil {
+		return dberr.Internal(errors.New("emit completion callback is missing"))
 	}
-	if ok {
+	if hasHook && hasEmit(req.StreamOps) {
+		if hasRec {
+			if hook.response == nil {
+				return dberr.Internal(errors.New("emit completion response callback is missing for idempotency record"))
+			}
+			req.EmitCompletion = opt.Some(commitrequest.CompleteEmitRecord(rec, func(ctx context.Context, ae commitrequest.AssignedEmits) ([]byte, error) {
+				if err := hook.complete(ctx, ae, causedBy); err != nil {
+					return nil, err
+				}
+				return hook.response()
+			}))
+		} else {
+			req.EmitCompletion = opt.Some(commitrequest.CompleteEmitResults(func(ctx context.Context, ae commitrequest.AssignedEmits) error {
+				return hook.complete(ctx, ae, causedBy)
+			}))
+		}
+	} else {
+		req.EmitCompletion = opt.None[commitrequest.EmitCompletion]()
+		if hasRec {
+			req.Marks = append(req.Marks, rec)
+		}
+	}
+	if hasRec {
 		req.Writes = append(req.Writes, commitrequest.Point(rec.Key))
 	}
+	return nil
 }
 
 // emptyRange is a non-nil empty range used to preserve unified statement-order

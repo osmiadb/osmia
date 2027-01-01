@@ -248,12 +248,7 @@ func startDDLJobOnce(p *Processor, ctx context.Context, req StartJobRequest, par
 		if err != nil {
 			return StartJobResult{}, TxMeta{}, err
 		}
-		txAcct := tx.Account()
-		accounted := len(privBytes) + len(response)
-		completed := func() ([]byte, error) {
-			return idempotency.FinalizeResponse(txAcct, keyState.record, keyState.fence, privBytes, &accounted, &keyState.size, keyState.Response)
-		}
-		if err := tx.Record(idempotency.RecordMark(keyState.record, keyState.kind, keyState.fence, keyState.Hash, keyState.TTL, privBytes, response), completed); err != nil {
+		if err := tx.Record(idempotency.RecordMark(keyState.record, keyState.kind, keyState.fence, keyState.Hash, keyState.TTL, privBytes, response)); err != nil {
 			recordOutcome(err, tx.Account())
 			return StartJobResult{}, TxMeta{}, err
 		}

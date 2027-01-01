@@ -549,7 +549,7 @@ func TestTheRequestOfATransactionWithARecordWritesTheRecord(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if err := tx.Record(mark, nil); err != nil {
+		if err := tx.Record(mark); err != nil {
 			t.Fatal(err)
 		}
 		if tx.WroteNothing() {
@@ -579,13 +579,13 @@ func TestTheRequestOfATransactionWithARecordWritesTheRecord(t *testing.T) {
 func TestATransactionHasOneRecordOfTheLeaderTime(t *testing.T) {
 	tx := New(newSnapshot(7), &counter{}, request(t))
 	key := []byte("\x05\x00k")
-	if err := tx.Record(commitrequest.Mark{Key: key, Value: commitrequest.HighestObjectID}, nil); err == nil {
+	if err := tx.Record(commitrequest.Mark{Key: key, Value: commitrequest.HighestObjectID}); err == nil {
 		t.Error("Record took a mark of the highest object ID")
 	}
-	if err := tx.Record(commitrequest.Mark{Key: key, Value: commitrequest.LeaderTime}, nil); err != nil {
+	if err := tx.Record(commitrequest.Mark{Key: key, Value: commitrequest.LeaderTime}); err != nil {
 		t.Fatal(err)
 	}
-	if err := tx.Record(commitrequest.Mark{Key: key, Value: commitrequest.LeaderTime}, nil); err == nil {
+	if err := tx.Record(commitrequest.Mark{Key: key, Value: commitrequest.LeaderTime}); err == nil {
 		t.Error("Record took a second record")
 	}
 }
@@ -596,7 +596,7 @@ func TestARecordOverTheWriteLimitFails(t *testing.T) {
 	tx := New(newSnapshot(7), &counter{}, request(t))
 	key := []byte("\x05\x00k")
 	over := account.WritesMax - len(key) - 2*commitrequest.LeaderTimeBytes + 1
-	err := tx.Record(commitrequest.Mark{Key: key, Value: commitrequest.LeaderTime, Plus: []uint64{1}, Suffix: make([]byte, over)}, nil)
+	err := tx.Record(commitrequest.Mark{Key: key, Value: commitrequest.LeaderTime, Plus: []uint64{1}, Suffix: make([]byte, over)})
 	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.TxTooLarge {
 		t.Fatalf("Record over the limit = %v, want TX_TOO_LARGE", err)
 	}
@@ -853,7 +853,7 @@ func TestTheRecordNamesEachReadByItsSource(t *testing.T) {
 	if _, _, err := keyed.Get(first, []byte("k")); err != nil {
 		t.Fatal(err)
 	}
-	if err := keyed.Record(commitrequest.Mark{Key: []byte("r"), Value: commitrequest.LeaderTime}, nil); err != nil {
+	if err := keyed.Record(commitrequest.Mark{Key: []byte("r"), Value: commitrequest.LeaderTime}); err != nil {
 		t.Fatal(err)
 	}
 	req, _, err := keyed.Request()
@@ -961,8 +961,8 @@ func TestAPutOnCommitWritesTheValueOfTheCommitTime(t *testing.T) {
 	if err != nil || failure != nil {
 		t.Fatalf("Request = %v, %v, want nil", failure, err)
 	}
-	if req.Finalize != nil {
-		t.Fatal("Request with PutOnCommit set Finalize, want declarative CommitFills")
+	if req.Finalize != nil || req.EmitCompletion.IsSome() {
+		t.Fatal("Request with PutOnCommit set Finalize or EmitCompletion, want declarative CommitFills")
 	}
 	if !req.CatalogChange.IsSome() {
 		t.Error("the request of a put of a descriptor does not change the catalog")
@@ -1000,8 +1000,8 @@ func TestAPutOnCommitKeepsItsSize(t *testing.T) {
 	if err := tx.Put(key, []byte("v")); err != nil {
 		t.Fatal(err)
 	}
-	if req, _, err := tx.Request(); err != nil || len(req.CommitFills) != 0 || req.Finalize != nil {
-		t.Fatalf("Request after a put over the put on the commit = %v, fills=%d, finalize=%v, want none", err, len(req.CommitFills), req.Finalize != nil)
+	if req, _, err := tx.Request(); err != nil || len(req.CommitFills) != 0 || req.Finalize != nil || req.EmitCompletion.IsSome() {
+		t.Fatalf("Request after a put over the put on the commit = %v, fills=%d, finalize=%v, emitCompletion=%v, want none", err, len(req.CommitFills), req.Finalize != nil, req.EmitCompletion.IsSome())
 	}
 
 	tx = New(newSnapshot(1), &counter{}, request(t))
@@ -1034,8 +1034,8 @@ func TestAPutOnCommitFillsTheMutationsBuiltAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	req, _, err := tx.Request()
-	if err != nil || len(req.CommitFills) != 1 || req.Finalize != nil {
-		t.Fatalf("Request = %v, fills=%d, finalize=%v", err, len(req.CommitFills), req.Finalize != nil)
+	if err != nil || len(req.CommitFills) != 1 || req.Finalize != nil || req.EmitCompletion.IsSome() {
+		t.Fatalf("Request = %v, fills=%d, finalize=%v, emitCompletion=%v", err, len(req.CommitFills), req.Finalize != nil, req.EmitCompletion.IsSome())
 	}
 	if req.CatalogChange.IsSome() {
 		t.Fatalf("non-catalog CommitFill key %x set req.CatalogChange", dataKey)

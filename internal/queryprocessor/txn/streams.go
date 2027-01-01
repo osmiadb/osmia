@@ -1,6 +1,7 @@
 package txn
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -67,11 +68,11 @@ import (
 // releases names, and an event of the request that holds no name in the
 // transaction is visible at the commit, so the Adjudicator finds no conflict
 // on the names of the events of the request. The transaction owns the
-// decision: the Adjudicator checks the names again, and a commit where it
-// finds a conflict fails, with NAMED_EVENT_EXISTS or in Finalize. Where the
-// transaction found a conflict that the Adjudicator would not find, the
-// request has no event of the EMIT, so the Adjudicator has nothing to
-// disagree with.
+// decision: snapshot-verified ON CONFLICT IGNORE named events are translated
+// to NameConflictInvariant in buildStreamOps, so the Adjudicator rejects any
+// unexpected conflict as an internal invariant error. Where the transaction
+// found a conflict that the Adjudicator would not find, the request has no
+// event of the EMIT, so the Adjudicator has nothing to disagree with.
 //
 // A CANCEL by name finds its event as the check of a name does, and then
 // cancels it by its receipt: the transaction reads the token of the receipt
@@ -83,16 +84,23 @@ import (
 // schedule, which the statement gives. The Adjudicator gives the event the
 // same receipt.
 //
-// When the transaction emits events, the values that the commit gives them
-// complete its results: the request has a Finalize, which runs the function
-// that Finish gave with what the Adjudicator gave the events, and then
-// builds the record of the idempotency key of the transaction, whose
-// response holds the completed results. Without events, the record is a
-// mark, as before.
+// When the caller registers CompleteEmits and the request emits events,
+// req.EmitCompletion runs the completion callback with the commit-assigned
+// event results (and writes the idempotency record via CompleteEmitRecord when
+// keyed). Otherwise req.EmitCompletion is None and any idempotency record is
+// emitted directly in req.Marks.
+
+// emitCompletionHook holds the commit-time event completion callback and the
+// optional post-completion idempotency response builder.
+type emitCompletionHook struct {
+	complete func(context.Context, commitrequest.AssignedEmits, [][16]byte) error
+	response func() ([]byte, error)
+}
 
 // eventTxBuffer holds the uncommitted Stream, Queue, Schedule, Consumer, DLQ,
 // and outbox operations of a transaction, along with their accounted size,
-// scheduled-event name state, named receipts, and commit finalizer.
+// scheduled-event name state, named receipts, and optional commit completion
+// hook.
 type eventTxBuffer struct {
 	ops          []eventOp
 	emits        int
@@ -102,7 +110,7 @@ type eventTxBuffer struct {
 	outboxLimits commitrequest.OutboxLimits
 	names        streamNames
 	receipts     map[string]struct{}
-	finish       func(commitrequest.Finalized, [][16]byte) error
+	complete     opt.Val[emitCompletionHook]
 	dlq          dlqTaken
 }
 
@@ -807,12 +815,16 @@ func (t *Tx) StreamEventAt(streamID logentry.StreamID, _ []byte, pos uint64) ([]
 	return s.StreamEvent(streamID, pos)
 }
 
-// Finish makes fn run when the Adjudicator has decided that t commits, with
-// what it gave the events of t, when t emitted events. fn completes the
-// results of t with them. It runs while the Adjudicator decides no other
-// request, so it does a bounded amount of work, and reads no state. When it
-// fails, t does not commit, and the commit returns its error.
-func (t *Tx) Finish(fn func(commitrequest.Finalized, [][16]byte) error) { t.events.finish = fn }
+// CompleteEmits registers commit-time event completion for t when the commit
+// request emits events. complete must be non-nil; it receives the
+// commit-assigned event results and derived caused_by IDs before the Journal
+// append. When t also carries an idempotency record and emits events, response
+// must be non-nil and computes the post-completion record suffix. Request
+// rejects a nil complete callback, or a nil response callback on a keyed
+// emitting request.
+func (t *Tx) CompleteEmits(complete func(context.Context, commitrequest.AssignedEmits, [][16]byte) error, response func() ([]byte, error)) {
+	t.events.complete = opt.Some(emitCompletionHook{complete: complete, response: response})
+}
 
 // buildStreamOps returns the operations of t on the Streams, built in the
 // catalog c of the state view, and the transaction's derived caused_by IDs.
@@ -836,7 +848,11 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader, version logentry.LSN, 
 			if err != nil {
 				return err
 			}
-			ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(op.stream), Name: op.nameIdent, Limits: l.limits, Event: withCausedBy(op.event, causedBy), Schedule: op.schedule, TickAtCommit: op.tickAtCommit})
+			sch := op.schedule
+			if op.event.HasName && sch.NameConflict == commitrequest.NameConflictIgnore {
+				sch.NameConflict = commitrequest.NameConflictInvariant
+			}
+			ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(op.stream), Name: op.nameIdent, Limits: l.limits, Event: withCausedBy(op.event, causedBy), Schedule: sch, TickAtCommit: op.tickAtCommit})
 			return nil
 		},
 		emitAsync: func(op *opEmitAsync) error {
@@ -1066,47 +1082,6 @@ func adjudicatorLimits(l catalog.Limits) commitrequest.StreamLimits {
 // INTO, or of an INSERT INTO dead_letters().
 func hasEmit(ops []commitrequest.StreamOp) bool {
 	return slices.ContainsFunc(ops, commitrequest.StreamOp.AssignsEmit)
-}
-
-// finalize returns the Finalize of the request of t, whose operations on the
-// Streams have events: it runs the function of Finish, and then returns the
-// write of the record of the idempotency key of t, when t has one. It fails
-// when the Adjudicator ignored an event of the request: t emits only events
-// whose names it found free, so the commit would not agree with the results
-// of t.
-func (t *Tx) finalize(causedBy [][16]byte) func(commitrequest.Finalized) ([]logentry.Mutation, error) {
-	finish, record, response := t.events.finish, t.idem.mark, t.idem.response
-	return func(f commitrequest.Finalized) ([]logentry.Mutation, error) {
-		for i, a := range f.Emits {
-			if a.Ignored {
-				return nil, fmt.Errorf("the commit found a scheduled event with the name of the event %d of the transaction, whose name the transaction found free", i)
-			}
-		}
-		if finish != nil {
-			if err := finish(f, causedBy); err != nil {
-				return nil, err
-			}
-		}
-		rec, hasRecord := record.Get()
-		if !hasRecord {
-			return nil, nil
-		}
-		suffix := opt.None[[]byte]()
-		if response != nil {
-			r, err := response()
-			if err != nil {
-				return nil, err
-			}
-			suffix = opt.Some(r)
-		}
-		var val []byte
-		if rec.Value == commitrequest.MarkCommitPos {
-			val = rec.FillCommitPos(f.CommitTime, f.CommitPos, suffix)
-		} else {
-			val = rec.FillLeaderTime(f.CommitTime, suffix)
-		}
-		return []logentry.Mutation{logentry.TablePut{Key: rec.Key, Value: val}}, nil
-	}
 }
 
 // catalogObjects is the definitions of the tables, the Streams, the Queues,

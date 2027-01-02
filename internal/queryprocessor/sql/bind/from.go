@@ -151,9 +151,9 @@ func (b binder) fromItem(ref syntax.TableRef, sc *scope) (Source, error) {
 			return b.eventLogSource(name, sc)
 		case catalog.KindStream:
 			return b.streamSource(name, sc)
-		case catalog.KindQueue, catalog.KindConsumer, catalog.KindSchedule:
+		case catalog.KindQueue, catalog.KindConsumer:
 			return nil, bareEvents(name, target.Kind, b.s.cfg.catalog.Uses)
-		case catalog.KindNamespace, catalog.KindTable, catalog.KindType:
+		case catalog.KindNamespace, catalog.KindTable, catalog.KindType, catalog.KindSchedule:
 		}
 	}
 	t, err := b.useTable(name.Name)

@@ -2,7 +2,7 @@
 
 ## DDL の設定項目の書き方
 
-オブジェクトの保持・容量・配信・発火・検証に関する可変の運用設定と、テーブルの行 TTL は、すべての対象オブジェクト（テーブル、Stream、Queue、Consumer、Schedule、トークン、トークン発行元）で共通して、作成時も変更時も括弧なしの `SET <項目> = <値>, ...` で書く。値の型は項目ごとに決まっている。
+オブジェクトの保持・容量・配信・発火・検証に関する可変の運用設定と、テーブルの行 TTL は、すべての対象オブジェクト（テーブル、Stream、Queue、Consumer、トークン、トークン発行元）で共通して、作成時も変更時も括弧なしの `SET <項目> = <値>, ...` で書く。値の型は項目ごとに決まっている。
 
 ```sql
 CREATE TABLE <table> (<列・制約・リンク・索引>, ...) [TENANT KEY (<列>) | SHARED] [SET ttl = <timestamp式>];
@@ -13,8 +13,6 @@ CREATE QUEUE <queue> [(<列・制約・リンク>, ...) [TENANT KEY (<列>)]] [S
 ALTER QUEUE <queue> SET <項目> = <値>, ...;
 CREATE CONSUMER <consumer> ON <stream> [START AT ...] [SET <項目> = <値>, ...];
 ALTER CONSUMER <consumer> SET <項目> = <値>, ...;
-CREATE SCHEDULE <schedule> SET <項目> = <値>, ...;
-ALTER SCHEDULE <schedule> SET <項目> = <値>, ...;
 CREATE TOKEN <トークン> SET <項目> = <値>, ...;
 ALTER TOKEN <トークン> SET <項目> = <値>, ...;
 CREATE TOKEN ISSUER <発行元> FOR <issuer文字列リテラル> SET <項目> = <値>, ...;
@@ -22,7 +20,7 @@ ALTER TOKEN ISSUER <発行元> SET <項目> = <値>, ...;
 ```
 
 * DDL は 3 層構造に従う。(1) `(...)` 内の構造要素（列、`ADD` / `DROP` / `RENAME` / `ALTER COLUMN`、制約、リンク、索引）、(2) 閉じ括弧の後のスコープ・対象句（`ON <stream>`、`START AT ...`、`FOR '<issuer>'`、`TENANT KEY (<列>)`、`SHARED`）、(3) 括弧なしの `SET <列> = <式>, ...`（`CREATE` と `ALTER` の両方で使い、`system.*` の設定列と 1 対 1 に対応する。`WITH` は CTE の `WITH name AS (...)` 専用とする）。
-* 作成する文でも変更する文でも、括弧なしの `SET <項目> = <値>, ...` を書く（空の `SET` と `SET <項目> = DEFAULT` は `SQL_SYNTAX` とする）。`WITH (...)` や括弧付きの `SET (...)` も `SQL_SYNTAX` とする。作成時に書かなかった項目は、既定値になる。項目を 1 つも書かない場合は、`SET` ごと省く（必須項目を持たないテーブル、Stream、Queue、Consumer に限る。必須項目を持つ Schedule、トークン、トークン発行元では `SET` を必須とする）。
+* 作成する文でも変更する文でも、括弧なしの `SET <項目> = <値>, ...` を書く（空の `SET` と `SET <項目> = DEFAULT` は `SQL_SYNTAX` とする）。`WITH (...)` や括弧付きの `SET (...)` も `SQL_SYNTAX` とする。作成時に書かなかった項目は、既定値になる。項目を 1 つも書かない場合は、`SET` ごと省く（必須項目を持たないテーブル、Stream、Queue、Consumer に限る。必須項目を持つトークン、トークン発行元では `SET` を必須とする）。
 * 変更する文では、Meta Shard の `ExecuteCatalogTx` で即座に完了し、`START JOB` は付けられない（`ALTER ... SET` に `START JOB` を付けた場合は `INVALID_REQUEST`）。書かなかった項目は、変わらない。引用符なしの設定名は小文字に畳み込んで照合し、二重引用符付き `"..."` は大文字・小文字を区別して照合する。
 * 知らない項目、適用できない項目、または同じ項目の重複を書いた場合は、エラー（`INVALID_REQUEST`）とする。
 * 整数は、`5` のように、整数のリテラルで書く。
@@ -428,7 +426,7 @@ DDL は Meta Shard の Schema Lease により、クラスタ内で同時に使�
 ## 削除
 
 ```sql
-DROP { SCHEMA | TYPE | TABLE | STREAM | QUEUE | CONSUMER | SCHEDULE } [IF EXISTS] <名前> [CASCADE];
+DROP { SCHEMA | TYPE | TABLE | STREAM | QUEUE | CONSUMER } [IF EXISTS] <名前> [CASCADE];
 ```
 
 依存するオブジェクトや、中のオブジェクトが残っている場合の `DROP` は、既定でエラー（`DEPENDENTS_EXIST`）とする。まとめて削除したい場合は `CASCADE` を明示する（[広く定着した標準に従う](../principles.ja.md#広く定着した標準に従う)、[既定値を有用かつ安全にする](../principles.ja.md#既定値を有用かつ安全にする)）。行やイベントのようなデータは、残っていてもオブジェクトと一緒に削除する。
@@ -440,10 +438,9 @@ DROP { SCHEMA | TYPE | TABLE | STREAM | QUEUE | CONSUMER | SCHEDULE } [IF EXISTS
 | `DROP STREAM` | その Stream に Consumer が残っていればエラーとする。なければ削除し、まだ見えていないイベントの `receipt` は無効になる（送信元シャードの Outbox に残っていたその Stream 宛ての未配送 `EMIT ASYNC INTO` イベントは配送試行時に破棄される） | その Stream の Consumer（その DLQ を含む）も削除する（別の名前空間にあっても削除する） |
 | `DROP QUEUE` | Queue とその未決着イベント・未可視イベント・DLQ を削除し、有効だった `receipt` はすべて無効になる（送信元シャードの Outbox に残っていたその Queue 宛ての未配送 `EMIT ASYNC INTO` イベントは配送試行時に破棄される） | 既定と同じ |
 | `DROP CONSUMER` | Consumer と、その消費状態・DLQ を削除する。処理中のイベントの `receipt` は無効になる（購読先 Stream のイベント自体は変わらない） | 既定と同じ |
-| `DROP SCHEDULE` | Schedule と、その未決着のティック・DLQ を削除し、有効だった `receipt` はすべて無効になる | 既定と同じ |
-| `DROP SCHEMA` | 中に名目型、テーブル、Stream、Queue、Consumer、Schedule が残っていればエラーとする。空であれば削除する | 中の名目型、テーブル、Stream、Queue、Consumer、Schedule のすべてを削除する |
+| `DROP SCHEMA` | 中に名目型、テーブル、Stream、Queue、Consumer が残っていればエラーとする。空であれば削除する | 中の名目型、テーブル、Stream、Queue、Consumer のすべてを削除する |
 
-* Consumer、Queue、または Schedule を削除すると（`DROP STREAM ... CASCADE` や `DROP SCHEMA ... CASCADE` で一緒に削除された場合も含む）、その対象を購読している `Consume` ストリームをエラー（`OBJECT_NOT_FOUND`、`objectType` はそれぞれ `"CONSUMER"`・`"QUEUE"`・`"SCHEDULE"`、`objectName` は `"<namespace>.<name>"`）で終了する。
+* Consumer または Queue を削除すると（`DROP STREAM ... CASCADE` や `DROP SCHEMA ... CASCADE` で一緒に削除された場合も含む）、その対象を購読している `Consume` ストリームをエラー（`OBJECT_NOT_FOUND`、`objectType` はそれぞれ `"CONSUMER"`・`"QUEUE"`、`objectName` は `"<namespace>.<name>"`）で終了する。
 * 既定の名前空間 `public` と予約名前空間 `system` は削除できない。
 * 他のテーブルの [`FOREIGN KEY`](tables.ja.md#外部キー制約foreign-key)（`metadata` は `objectType = "CONSTRAINT"`・`objectName = "<子スキーマ>.<子テーブル>.<制約名>"`）、他テーブルの [`SET ttl`](tables.ja.md#宣言の規則) 内の [`@<table><key>`](expressions.ja.md#候補キー参照関数tablekey)（`objectType = "TABLE"`・`objectName = "<ttl_schema>.<ttl_table>"`）、または廃止前のリンク（`objectType = "LINK"`・`objectName = "<名前空間>.<オブジェクト>.<リンク名>"`）が指すテーブルの `DROP TABLE` と `DROP SCHEMA` は、カタログ内に存在しない対象テーブルを指す壊れた定義を残さないため、エラー（`DEPENDENTS_EXIST`）とする。その制約・`SET ttl`・リンクを持つオブジェクトを同じ文（`DROP SCHEMA ... CASCADE`）が一緒に削除する場合は、成功する。それ以外では `CASCADE` を付けても同じであり、`CASCADE` は削除対象外のオブジェクトの定義を勝手に書き換えない。他の名前空間のテーブル・`EVENT`・`TASK`・Stream・Queue の列が使っている名目型を含む名前空間の `DROP SCHEMA ... CASCADE` も、同様にエラー（`DEPENDENTS_EXIST`、`metadata` はその列を示す）とする。
   * 理由：オブジェクトを削除する文が、削除対象の外にある別のオブジェクトの定義を黙って変えないようにするためである（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。指している `FOREIGN KEY`（`ALTER TABLE ... DROP CONSTRAINT`）・`SET ttl`（`ALTER TABLE ... SET ttl = NULL`）・リンク（`DROP LINK`）またはそのオブジェクト・列を先に削除・解除すれば、同じ `ExecuteCatalogTx` で削除できる。
@@ -459,7 +456,7 @@ DROP { SCHEMA | TYPE | TABLE | STREAM | QUEUE | CONSUMER | SCHEDULE } [IF EXISTS
 DDL によって削除されたオブジェクトや索引のデータは、Schema Lease の遷移が `ABSENT` に到達したカタログ版を各データシャードが適用するエントリで、ストレージの範囲の削除により回収する。消し方と、それより前のスナップショットからの読み取りは、[スナップショットと範囲の削除](architecture.ja.md#スナップショットと範囲の削除)にある。
 
 * 消す範囲と、消す時点は、次のとおりである。範囲は、[キーの種類](architecture.ja.md#キーの種類)にある。
-  * オブジェクトや要素の削除で消えるキーの範囲（テーブルの行、大きな列の値、Row ID 対応表、`ALTER TABLE ... DROP INDEX`・`DROP COLUMN` で一緒に消える単一列索引を含む索引のエントリ、ユニーク制約の削除を含むユニーク制約のエントリ、`DROP COLUMN` を含む `AUTO_INCREMENT` の列のカウンタ、Stream と Queue のセグメントおよび索引、Consumer と Queue の消費状態、Schedule の状態（未決着のティック・DLQ を含む）、およびテーブルの列投影（[列指向ストレージ](columnar-storage.ja.md)の `.cpart` と、その削除と変更の印））。Meta Shard で削除が確定し、Schema Lease の満了を経て `ABSENT` になったカタログ版を各データシャードが適用するエントリで消す。
+  * オブジェクトや要素の削除で消えるキーの範囲（テーブルの行、大きな列の値、Row ID 対応表、`ALTER TABLE ... DROP INDEX`・`DROP COLUMN` で一緒に消える単一列索引を含む索引のエントリ、ユニーク制約の削除を含むユニーク制約のエントリ、`DROP COLUMN` を含む `AUTO_INCREMENT` の列のカウンタ、Stream と Queue のセグメントおよび索引、Consumer と Queue の消費状態、およびテーブルの列投影（[列指向ストレージ](columnar-storage.ja.md)の `.cpart` と、その削除と変更の印））。Meta Shard で削除が確定し、Schema Lease の満了を経て `ABSENT` になったカタログ版を各データシャードが適用するエントリで消す。
   * 作り直しが入れ替えた古い索引と古いユニーク制約のエントリ（[キーの符号化の版](architecture.ja.md#キーの符号化の版)）、および失敗または強制終了した DDL ジョブが作っていた途中の索引・制約のエントリ（[ジョブの種類](jobs.ja.md#ジョブの種類)）。同様に、不要化が確定したカタログ版を各データシャードが適用するエントリで消す。
 * 各データシャードの範囲削除を「`ABSENT` 遷移の適用エントリ」で決定論的に実行することで、シャード内の全レプリカと復元後の状態が完全に一致し（OP-3）、2 相コミットなしで領域回収を完結できる。
 * `TRUNCATE { TABLE | STREAM | QUEUE }` と `PURGE TENANT` は単一シャード内の DML であるため、そのコミットのエントリで即座に範囲を消す（[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)）。消したデータが、ディスク、WAL、バックアップから消えるまでの上限は、[消したデータが残る時間](operations.ja.md#消したデータが残る時間)にある。

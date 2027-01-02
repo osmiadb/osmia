@@ -35,7 +35,7 @@ const (
 	PrivTargetStream     PrivilegeTargetKind = 6
 	PrivTargetQueue      PrivilegeTargetKind = 7
 	PrivTargetConsumer   PrivilegeTargetKind = 8
-	PrivTargetSchedule   PrivilegeTargetKind = 9
+	// 9 is unused; persisted records reserve it.
 	PrivTargetSystemView PrivilegeTargetKind = 10
 	PrivTargetEvent      PrivilegeTargetKind = 11
 )
@@ -143,7 +143,7 @@ func (e PrivilegeEntry) Valid() bool {
 
 func isObjectTargetKind(k PrivilegeTargetKind) bool {
 	switch k {
-	case PrivTargetTable, PrivTargetStream, PrivTargetQueue, PrivTargetConsumer, PrivTargetSchedule, PrivTargetEvent:
+	case PrivTargetTable, PrivTargetStream, PrivTargetQueue, PrivTargetConsumer, PrivTargetEvent:
 		return true
 	case PrivTargetAdmin, PrivTargetInstance, PrivTargetSchema, PrivTargetTenantType, PrivTargetSystemView:
 		return false
@@ -354,7 +354,7 @@ func decodePrivileges(b []byte) ([]PrivilegeEntry, int, error) {
 			}
 			at += vn
 			entry = TenantTypePrivilege(priv, ids.TenantTypeID(id))
-		case PrivTargetTable, PrivTargetStream, PrivTargetQueue, PrivTargetConsumer, PrivTargetSchedule, PrivTargetEvent:
+		case PrivTargetTable, PrivTargetStream, PrivTargetQueue, PrivTargetConsumer, PrivTargetEvent:
 			if !priv.Valid() {
 				return nil, 0, fmt.Errorf("decode the privileges of an idempotency key: object entry %d has invalid privilege %d", i, priv)
 			}

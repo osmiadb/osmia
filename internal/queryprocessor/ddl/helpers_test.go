@@ -5,11 +5,9 @@ import (
 	"errors"
 	"sort"
 	"testing"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -27,8 +25,7 @@ var (
 )
 
 // memTxn is a Txn over a map of keys. Its writes go to the map at once. A
-// put of PutOnCommit writes its placeholder, and commit materializes its
-// template.
+// put of PutOnCommit writes its placeholder.
 type memTxn struct {
 	keys   map[string][]byte
 	fills  map[string]commitrequest.ValueTemplate
@@ -88,23 +85,6 @@ func (m *memTxn) PutOnCommit(key []byte, tmpl commitrequest.ValueTemplate) error
 	return nil
 }
 
-// commit materializes each put of PutOnCommit at commit time at, as the
-// commit of a transaction does. It fails the test when a value does not have
-// the length of its placeholder.
-func (m *memTxn) commit(t *testing.T, at time.Time) {
-	t.Helper()
-	for k, tmpl := range m.fills {
-		v, err := tmpl.Materialize(ids.EpochMicrosOf(at), commitrequest.CommitPos{})
-		if err != nil {
-			t.Fatalf("the value of %q at the commit: %v", k, err)
-		}
-		if len(v) != len(m.keys[k]) {
-			t.Fatalf("the value of %q at the commit has %d bytes, and its placeholder %d", k, len(v), len(m.keys[k]))
-		}
-		m.keys[k] = v
-	}
-	m.fills = nil
-}
 func (m *memTxn) DeleteRange([]byte, opt.Val[[]byte]) error { return nil }
 func (m *memTxn) CatalogBytes() (int64, error)              { return catalog.Scan(m.scan).Bytes() }
 func (m *memTxn) TenantTypes() (int, error)                 { return catalog.Scan(m.scan).TenantTypes() }

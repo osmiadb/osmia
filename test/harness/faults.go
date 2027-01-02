@@ -213,7 +213,6 @@ func faultVariants(fault string) []faultVariant {
 				faultVariant{"a kill of a server in the middle of a merge of the storage engine", []string{check.SceneKillInMerge}, ignoreOcc(serverFaultRun(stepKill(StepMerge)))},
 				faultVariant{"a kill of a server in the middle of a compaction of the Stream Store", []string{SceneKillInStreamCompact}, ignoreOcc(serverFaultRun(planServerStreamCompactKill))},
 				faultVariant{"a kill of a server in the middle of an EVENT compaction of the Stream Store", []string{SceneKillInStreamCompact}, ignoreOcc(serverFaultRun(planServerEventStreamCompactKill))},
-				faultVariant{"a kill of a server right after the firing of a Schedule", check.ScheduleKillScenes, ignoreOcc(scheduleFaultRun(scheduleKill))},
 				faultVariant{"a kill of a server between the store of an event of EMIT ASYNC INTO and its removal from the outbox", []string{check.SceneOutboxRedeliveredAfterKill}, ignoreOcc(outboxFaultRun(outboxKillSteps))},
 				faultVariant{"a kill of a server with active RUNNING and PAUSED online DDL jobs across pause barrier, abort, and BuildAgain", jobKillScenes(), ignoreOcc(jobKillFaultRun)},
 				faultVariant{"a kill of a server with a scheduled VISIBLE AFTER event promoted after restart", []string{check.SceneVisibleAfterKill}, ignoreOcc(visibleAfterKillFaultRun)},
@@ -272,7 +271,6 @@ func faultVariants(fault string) []faultVariant {
 				faultVariant{"jumps of the clock of the operating system, as a server reads it", []string{check.SceneClockBack}, serverFaultRunWithTTL(func(s Seed, occ int) []serverLife {
 					return planServerClockPattern(s, occ%clockPatternCount)
 				})},
-				faultVariant{"a jump back of the clock of the operating system under the firing of the Schedules", check.ScheduleClockScenes, ignoreOcc(scheduleFaultRun(scheduleClock))},
 				faultVariant{"a jump back of the clock of the operating system under the delivery and the sweeps of the outboxes", outboxClockScenes, ignoreOcc(outboxFaultRun(outboxClockSteps))},
 				faultVariant{"a clock jump under idle Watch snapshot release and trimmed history convergence", watchClockScenes(), ignoreOcc(watchClockFaultRun)},
 				faultVariant{"age and node-cap CommitHistory drops under held Watch", historyDropScenes(), ignoreOcc(historyDropFaultRun)},
@@ -298,7 +296,6 @@ func faultVariants(fault string) []faultVariant {
 		}
 		vs = []faultVariant{
 			{"a simulated disk-full window across mixed writes, reclaim, recovery, and SIGKILL on a server", []string{check.SceneDiskFullRejected, check.SceneDiskFullReclaimAdmitted, check.SceneDiskFullResumed}, ignoreOcc(diskFullFaultRun(diskFullMidLoadVariant))},
-			{"a simulated disk-full window blocking a Schedule until free space recovers on a server", []string{check.SceneDiskFullResumed, check.SceneScheduleBlockedDiskFull}, ignoreOcc(diskFullFaultRun(diskFullScheduleVariant))},
 			{"a simulated disk-full window followed by query-cancellation, slot-bypass, and statistics overflow/flush scenes on a server", slices.Concat([]string{check.SceneDiskFullResumed}, check.M33SceneNames()), ignoreOcc(diskFullFaultRun(diskFullStatsVariant))},
 			{"a simulated disk-full window verifying KILL WATCH admission and causal recovery", watchDiskFullScenes(), ignoreOcc(watchDiskFullFaultRun)},
 			{"a simulated disk-full window rejecting StartJob until free space recovers", jobDiskFullScenes(), ignoreOcc(jobDiskFullFaultRun)},

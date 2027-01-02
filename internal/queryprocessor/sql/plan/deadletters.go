@@ -130,15 +130,12 @@ func deadLetterReadName(d bind.DeadLetters) catalog.ReadName {
 }
 
 // ownerType returns the type of the object of the kind kind whose DLQ or
-// unsettled events a statement reads, as EXPLAIN names it: CONSUMER, QUEUE,
-// or SCHEDULE.
+// unsettled events a statement reads, as EXPLAIN names it: CONSUMER or QUEUE.
 func ownerType(kind catalog.ObjectKind) string {
 	switch kind {
 	case catalog.KindQueue:
 		return catalog.ObjectQueue
-	case catalog.KindSchedule:
-		return catalog.ObjectSchedule
-	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindConsumer, catalog.KindType, catalog.KindEvent:
+	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindConsumer, catalog.KindType, catalog.KindSchedule, catalog.KindEvent:
 	}
 	return catalog.ObjectConsumer
 }

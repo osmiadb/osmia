@@ -45,7 +45,6 @@ var statementPrivModes = statements.NewTable(statements.Cases[stmtPrivMode]{
 	TruncateEvent:          stmtPrivUnmodelled,
 	TruncateStream:         stmtPrivUnmodelled,
 	TruncateQueue:          stmtPrivUnmodelled,
-	TriggerSchedule:        stmtPrivUnmodelled,
 	PurgeTenant:            stmtPrivUnmodelled,
 	FenceTenant:            stmtPrivUnmodelled,
 	UnfenceTenant:          stmtPrivUnmodelled,
@@ -68,9 +67,6 @@ var statementPrivModes = statements.NewTable(statements.Cases[stmtPrivMode]{
 	CreateConsumer:         stmtPrivModelled,
 	AlterConsumer:          stmtPrivModelled,
 	DropConsumer:           stmtPrivModelled,
-	CreateSchedule:         stmtPrivModelled,
-	AlterSchedule:          stmtPrivModelled,
-	DropSchedule:           stmtPrivModelled,
 	CreateRole:             stmtPrivModelled,
 	DropRole:               stmtPrivModelled,
 	Grant:                  stmtPrivModelled,
@@ -89,8 +85,6 @@ var statementPrivModes = statements.NewTable(statements.Cases[stmtPrivMode]{
 	ResumeConsumer:         stmtPrivUnmodelled,
 	PauseQueue:             stmtPrivUnmodelled,
 	ResumeQueue:            stmtPrivUnmodelled,
-	PauseSchedule:          stmtPrivUnmodelled,
-	ResumeSchedule:         stmtPrivUnmodelled,
 	PauseOutbox:            stmtPrivUnmodelled,
 	ResumeOutbox:           stmtPrivUnmodelled,
 	PauseBackground:        stmtPrivUnmodelled,
@@ -318,8 +312,6 @@ func stmtPriv(sn authObsSnapshot, roles []authz.RoleName, hasAdmin bool, st synt
 			out = combinePriv(out, objectReqOutcome(snap, roles, authz.PrivSubscribe, authz.StreamTarget, s.Stream))
 		}
 		return out
-	case *syntax.CreateSchedule:
-		return schemaReqOutcome(snap, roles, authz.PrivCreate, s.Name)
 	case *syntax.AlterTable:
 		out := schemaReqOutcome(snap, roles, authz.PrivAlter, s.Name)
 		if s.Action == syntax.AlterAddLink || alterHasTTL(&s.SchemaAlteration) {
@@ -340,8 +332,6 @@ func stmtPriv(sn authObsSnapshot, roles []authz.RoleName, hasAdmin bool, st synt
 		return out
 	case *syntax.AlterConsumer:
 		return schemaReqOutcome(snap, roles, authz.PrivAlter, s.Name)
-	case *syntax.AlterSchedule:
-		return schemaReqOutcome(snap, roles, authz.PrivAlter, s.Name)
 	case *syntax.DropTable:
 		return dropSchemaOutcome(snap, roles, s.Name, s.Cascade)
 	case *syntax.DropType:
@@ -351,8 +341,6 @@ func stmtPriv(sn authObsSnapshot, roles []authz.RoleName, hasAdmin bool, st synt
 	case *syntax.DropQueue:
 		return dropSchemaOutcome(snap, roles, s.Name, s.Cascade)
 	case *syntax.DropConsumer:
-		return dropSchemaOutcome(snap, roles, s.Name, s.Cascade)
-	case *syntax.DropSchedule:
 		return dropSchemaOutcome(snap, roles, s.Name, s.Cascade)
 	case *syntax.CreateRole, *syntax.DropRole, *syntax.Grant, *syntax.Revoke,
 		*syntax.CreateToken, *syntax.AlterToken, *syntax.DropToken,

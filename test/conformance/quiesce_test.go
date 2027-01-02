@@ -94,30 +94,40 @@ func TestQuiesceFlagPersistsAcrossRestartAndStopsAutonomousWork(t *testing.T) {
 	}
 }
 
-func TestBackgroundPauseKeepsInflightReceiptsValidAndLiquidatesSchedules(t *testing.T) {
+func TestBackgroundPauseKeepsInflightReceiptsValidAndHoldsScheduledEvents(t *testing.T) {
 	parallel(t)
-	runScenario(t, settleClockScenario(BatchOnly("batch checks receipt and schedule promises"), func(t *testing.T, cl, worker *client, adv func(time.Duration) time.Time) {
+	runScenario(t, settleClockScenario(BatchOnly("batch checks receipt and scheduled-event promises"), func(t *testing.T, cl, worker *client, adv func(time.Duration) time.Time) {
 		cl.execDDL(t,
 			sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"),
 			sqlStep("CREATE CONSUMER w ON jobs SET ack_wait = 10s, max_deliver = 5"),
-			sqlStep("CREATE SCHEDULE s SET cron = '* * * * *'"),
+			sqlStep("CREATE QUEUE q (type Nullable(STRING), payload Nullable(BYTES))"),
 		)
-		cl.emitIn(t, "", emitStep("first"), emitStep("second"))
+		cl.emitIn(t, "",
+			emitStep("first"),
+			emitStep("second"),
+			sqlStep("EMIT INTO q (type, payload) VALUES ('later', X'01') VISIBLE AFTER 1m"),
+		)
 		cs := worker.consume(t, "w")
 		cs.credit(t, 2)
 		got := byType(t, cs.take(t, 2))
 		rFirst, rSecond := got["first"].GetReceipt(), got["second"].GetReceipt()
 
-		// Pause background work before advancing the clock so deliveries stay
-		// INFLIGHT past ack_wait while schedule boundaries pass.
-		controlled(t, cl, "PAUSE BACKGROUND", true)
-		// Advance 3 minutes: far past ack_wait (10s) and 3 schedule boundaries.
-		adv(3 * time.Minute)
-		if got := cl.queryNotRecorded(t, "", "SELECT count(*) FROM unsettled_events(s)")[0].GetValues()[0].GetInt64Value(); got != 0 {
-			t.Fatalf("schedule fired %d ticks while paused, want 0", got)
+		readQ := func() (pending, scheduled uint64) {
+			rows := cl.queryNotRecorded(t, "", "SELECT pending_count, scheduled_event_count FROM system.queue_stats WHERE queue_name = 'q'")
+			if len(rows) != 1 || len(rows[0].GetValues()) != 2 {
+				t.Fatalf("system.queue_stats(q) = %v, want 1 row with 2 columns", rows)
+			}
+			vs := rows[0].GetValues()
+			return vs[0].GetUint64Value(), vs[1].GetUint64Value()
 		}
-		if skipped := cl.scheduleStat(t, "s", "skipped_count")[0].GetUint64Value(); skipped != 0 {
-			t.Fatalf("schedule skipped %d times during pause, want 0", skipped)
+
+		// Pause background work before advancing the clock so deliveries stay
+		// INFLIGHT past ack_wait while the scheduled event becomes due.
+		controlled(t, cl, "PAUSE BACKGROUND", true)
+		// Advance 3 minutes: far past ack_wait (10s) and VISIBLE AFTER (1m).
+		adv(3 * time.Minute)
+		if p, sc := readQ(); p != 0 || sc != 1 {
+			t.Fatalf("queue_stats(q) while paused = (pending=%d, scheduled=%d), want (0, 1)", p, sc)
 		}
 		// Extend and ACK on INFLIGHT receipt succeed while paused even past ack_wait.
 		if ext := cl.extend(t, &osmiav1.ExtendRequest{Receipt: rFirst, Target: &osmiav1.ExtendRequest_Delivery{Delivery: "w"}}); ext.code != 0 {
@@ -126,8 +136,8 @@ func TestBackgroundPauseKeepsInflightReceiptsValidAndLiquidatesSchedules(t *test
 		if r := cl.settleReasons(t, ackAction(rFirst).onLease("w", "")); r[0] != "" {
 			t.Fatalf("ACK while paused past ack_wait = %q, want OK", r)
 		}
-		// Resume background: schedule does not fire paused minutes immediately;
-		// rSecond expires once ConsumerExpire commits, then stale ACK fails with RECEIPT_INVALID.
+		// Resume background: rSecond expires once ConsumerExpire commits, then stale ACK
+		// fails with RECEIPT_INVALID, and the overdue scheduled event becomes visible.
 		controlled(t, cl, "RESUME BACKGROUND", true)
 		var lastDelivering []*osmiav1.Row
 		if !procrunner.Until(consumePatience, func() bool {
@@ -139,20 +149,12 @@ func TestBackgroundPauseKeepsInflightReceiptsValidAndLiquidatesSchedules(t *test
 		if r := cl.settleReasons(t, ackAction(rSecond).onLease("w", "")); r[0] != "RECEIPT_INVALID" {
 			t.Fatalf("ACK after resume and committed expiry = %q, want RECEIPT_INVALID", r)
 		}
-		// Confirm schedule still has 0 ticks and 0 skipped immediately after resume, then fires 1 tick next minute.
-		if skipped := cl.scheduleStat(t, "s", "skipped_count")[0].GetUint64Value(); skipped != 0 {
-			t.Fatalf("schedule skipped %d times after resume, want 0", skipped)
-		}
-		adv(time.Minute)
-		var lastTicks []*osmiav1.Row
+		var p, sc uint64
 		if !procrunner.Until(consumePatience, func() bool {
-			lastTicks = cl.queryNotRecorded(t, "", "SELECT count(*) FROM unsettled_events(s)")
-			return len(lastTicks) == 1 && lastTicks[0].GetValues()[0].GetInt64Value() == 1
+			p, sc = readQ()
+			return p == 1 && sc == 0
 		}) {
-			t.Fatalf("unsettled_events(s) did not reach 1 one minute after resume: last rows=%v", lastTicks)
-		}
-		if n := cl.queryNotRecorded(t, "", "SELECT count(*) FROM unsettled_events(s)")[0].GetValues()[0].GetInt64Value(); n != 1 {
-			t.Fatalf("schedule ticks one minute after resume = %d, want 1", n)
+			t.Fatalf("queue_stats(q) after RESUME BACKGROUND = (pending=%d, scheduled=%d), want (1, 0)", p, sc)
 		}
 	}))
 }

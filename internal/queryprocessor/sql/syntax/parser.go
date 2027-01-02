@@ -622,14 +622,6 @@ func (p *parser) statement() Statement {
 		return p.alterConsumer()
 	case isWord(t, "DROP") && isWord(p.peekAt(1), "CONSUMER"):
 		return p.dropConsumer()
-	case isWord(t, "CREATE") && isWord(p.peekAt(1), "SCHEDULE"):
-		return p.createSchedule()
-	case isWord(t, "ALTER") && isWord(p.peekAt(1), "SCHEDULE"):
-		return p.alterSchedule()
-	case isWord(t, "DROP") && isWord(p.peekAt(1), "SCHEDULE"):
-		return p.dropSchedule()
-	case isWord(t, "TRIGGER") && isWord(p.peekAt(1), "SCHEDULE"):
-		return p.triggerSchedule()
 	case (isWord(t, "PAUSE") || isWord(t, "RESUME")) && isWord(p.peekAt(1), "OUTBOX"):
 		return p.pauseOutbox()
 	case (isWord(t, "PAUSE") || isWord(t, "RESUME")) && isWord(p.peekAt(1), "BACKGROUND"):

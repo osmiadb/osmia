@@ -14,7 +14,6 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check/fencecheck"
 	"github.com/osmiadb/osmia/test/harness/check/idempotency"
 	"github.com/osmiadb/osmia/test/harness/check/probecheck"
-	"github.com/osmiadb/osmia/test/harness/check/schedulecheck"
 	"github.com/osmiadb/osmia/test/harness/check/streamcheck"
 	"github.com/osmiadb/osmia/test/harness/check/txmodel"
 	"github.com/osmiadb/osmia/test/harness/history"
@@ -192,7 +191,6 @@ func (h *streamHistory) checker() *TxChecker {
 		streams:   streamcheck.NewChecker(),
 		consumers: consumercheck.NewChecker(),
 		fences:    fencecheck.NewChecker(sqlmodel.DefaultTenantLayout()),
-		schedules: schedulecheck.NewChecker(),
 	}
 	c.idem.Index().Group = make([]int, len(h.ops))
 	if err := c.probes.ReadRequests(c.ops, c.idem.Index(), &c.findings, func(*history.Request, []syntax.Statement) (string, string) { return "", "" }); err != nil {
@@ -305,7 +303,6 @@ func TestStreamCheckRejectsAppendWithoutBatch(t *testing.T) {
 		streams:   streamcheck.NewChecker(),
 		consumers: consumercheck.NewChecker(),
 		fences:    fencecheck.NewChecker(sqlmodel.DefaultTenantLayout()),
-		schedules: schedulecheck.NewChecker(),
 	}
 	if err := c.streams.Apply(c.streamEnv(), 1, -1, streamcheck.ApplyChanges{Events: app}); err != nil {
 		t.Fatal(err)

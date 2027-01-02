@@ -278,7 +278,6 @@ metadata_fields {
   values: "EVENT"
   values: "QUEUE"
   values: "CONSUMER"
-  values: "SCHEDULE"
   values: "COLUMN"
   values: "LINK"
   values: "INDEX"

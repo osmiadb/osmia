@@ -48,7 +48,6 @@ func newFuzzCatalog(t testing.TB) fuzzCatalog {
 		evID       catalog.ObjectID = 20
 		jobsID     catalog.ObjectID = 21
 		workerID   catalog.ObjectID = 30
-		schedID    catalog.ObjectID = 40
 	)
 	tkType := types.NominalOf(types.NominalTarget{ID: tkID, Schema: "public", Name: "tk_string", IsTenant: true}, types.Of(types.String))
 	dec122, err := types.DecimalOf(12, 2)
@@ -250,18 +249,10 @@ func newFuzzCatalog(t testing.TB) fuzzCatalog {
 		TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](16)},
 	}
 
-	sched := &catalog.Schedule{
-		ID:             schedID,
-		Cron:           "0 * * * *",
-		TimeZone:       "UTC",
-		MaxSizeBytes:   catalog.StreamMaxSizeMinBytes,
-		DeliveryPolicy: catalog.DeliveryPolicy{AckWait: 30_000_000, MaxDeliver: 5, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000},
-	}
-
 	tk := &catalog.NominalType{ID: tkID, Base: types.Of(types.String), IsTenant: true}
 	amt := &catalog.NominalType{ID: amountID, Base: dec122}
 
-	descs := []catalog.Descriptor{tk, amt, plans, orgs, items, settings, ev, jobs, worker, sched}
+	descs := []catalog.Descriptor{tk, amt, plans, orgs, items, settings, ev, jobs, worker}
 	byID := make(map[catalog.ObjectID]catalog.Descriptor, len(descs))
 	for _, d := range descs {
 		byID[d.Object().ID] = d
@@ -276,7 +267,6 @@ func newFuzzCatalog(t testing.TB) fuzzCatalog {
 		"ev":        ev.Object(),
 		"jobs":      jobs.Object(),
 		"w":         worker.Object(),
-		"sched":     sched.Object(),
 	}
 	return fuzzCatalog{byName: byName, byID: byID}
 }
@@ -313,7 +303,6 @@ var parseBindPlanSeeds = []parseBindPlanSeed{
 	{sql: "ACK ON w $receipt", mode: 2},
 	{sql: "DEFER ON w $receipt DELAY 30s REASON 'retry'", mode: 2},
 	{sql: "CANCEL ON ev NAMED 'n'", mode: 2},
-	{sql: "TRIGGER SCHEDULE sched AT $at RETURNING _event_id, _scheduled_at", mode: 5},
 	{sql: "CROSS TENANT SELECT id, code FROM items WHERE org_id = $org_id ORDER BY id", mode: 3},
 	{sql: "CROSS TENANT EXCLUDING FENCED SELECT id, score FROM items ORDER BY id", mode: 3},
 	{sql: "EXPLAIN SELECT id, org.name FROM items WHERE score > $min ORDER BY SWITCH $s WHEN 'a' THEN id END", mode: 1},
@@ -325,7 +314,6 @@ var parseBindPlanSeeds = []parseBindPlanSeed{
 	{sql: "CREATE STREAM s2 (tn public.tk_string, x INT64) TENANT KEY (tn)", mode: 5},
 	{sql: "CREATE QUEUE q2 (tn public.tk_string, x INT64) TENANT KEY (tn)", mode: 5},
 	{sql: "CREATE CONSUMER w2 ON ev START AT EARLIEST SET max_deliver = 5", mode: 5},
-	{sql: "CREATE SCHEDULE sc2 SET cron = '0 * * * *', time_zone = 'UTC', max_bytes = 1MiB, max_delivering = 4", mode: 5},
 }
 
 func fuzzBindRequests(t testing.TB) []bind.Request {

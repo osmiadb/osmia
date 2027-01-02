@@ -58,8 +58,8 @@
 // definitions.go the views of the namespaces, the types, the tables, and
 // the columns, indexes, links, and constraints of the tables, the Streams,
 // and the Queues, streams.go the views of the Streams, queues.go the views
-// of the Queues, consumers.go the views of the Consumers, schedules.go the
-// views of the Schedules, tenant_fences.go the view of the fences,
+// of the Queues, consumers.go the views of the Consumers, tenant_fences.go
+// the view of the fences,
 // auto_increments.go the view of the counters, outbox.go the view of
 // the outboxes, and jobs.go the view of the jobs.
 package sysview
@@ -512,14 +512,6 @@ func (handlers) ConsumerTenants(systemviews.View) systemviews.Reader[*Context, s
 
 func (handlers) Outbox(systemviews.View) systemviews.Reader[*Context, systemviews.OutboxRow[types.Value]] {
 	return readOutbox
-}
-
-func (handlers) Schedules(systemviews.View) systemviews.Reader[*Context, systemviews.SchedulesRow[types.Value]] {
-	return readSchedules
-}
-
-func (handlers) ScheduleStats(systemviews.View) systemviews.Reader[*Context, systemviews.ScheduleStatsRow[types.Value]] {
-	return readScheduleStats
 }
 
 func (handlers) Jobs(systemviews.View) systemviews.Reader[*Context, systemviews.JobsRow[types.Value]] {

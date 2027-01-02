@@ -69,20 +69,16 @@ func newM33BindCatalog(t *testing.T) m33BindCatalog {
 	q.Schema.TenantColumn = 1
 	q.Schema.TenantType = typestest.TenantTypeID
 
-	sched := &catalog.Schedule{ID: 204}
-
 	return m33BindCatalog{
 		names: map[string]catalog.NameTarget{
 			workload.CwFanStream: {Kind: catalog.KindStream, ID: st.ID},
 			workload.CwFanName:   {Kind: catalog.KindConsumer, ID: c.ID},
 			"m33_q":              {Kind: catalog.KindQueue, ID: q.ID},
-			"m33_sched":          {Kind: catalog.KindSchedule, ID: sched.ID},
 		},
 		descs: map[catalog.ObjectID]catalog.Descriptor{
-			st.ID:    st,
-			c.ID:     c,
-			q.ID:     q,
-			sched.ID: sched,
+			st.ID: st,
+			c.ID:  c,
+			q.ID:  q,
 		},
 	}
 }

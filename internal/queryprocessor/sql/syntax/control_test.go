@@ -16,9 +16,6 @@ func TestPauseAndResume(t *testing.T) {
 		{"RESUME CONSUMER app.w", "(resume consumer app.w)", statements.ResumeConsumer},
 		{"pause queue jobs;", "(pause queue jobs)", statements.PauseQueue},
 		{"RESUME QUEUE billing.jobs", "(resume queue billing.jobs)", statements.ResumeQueue},
-		{"PAUSE SCHEDULE billing.daily_report", "(pause schedule billing.daily_report)", statements.PauseSchedule},
-		{"resume schedule billing.daily_report", "(resume schedule billing.daily_report)", statements.ResumeSchedule},
-		{"PAUSE SCHEDULE schedule", "(pause schedule schedule)", statements.PauseSchedule},
 		{"RESUME QUEUE pause", "(resume queue pause)", statements.ResumeQueue},
 		{"PAUSE JOB $p1", "(pause-job $p1)", statements.PauseJob},
 		{"RESUME JOB $p1", "(resume-job $p1)", statements.ResumeJob},
@@ -44,10 +41,8 @@ func TestPauseAndResumeErrors(t *testing.T) {
 	}{
 		{"PAUSE CONSUMER", "", "expected the name of a consumer, found the end of the statement"},
 		{"PAUSE QUEUE", "", "expected the name of a queue, found the end of the statement"},
-		{"RESUME SCHEDULE", "", "expected the name of a schedule, found the end of the statement"},
 		{"PAUSE CONSUMER w TO 1", "TO", "expected the end of the statement, found a reserved word"},
 		{"PAUSE QUEUE a, b", ",", "expected the end of the statement, found ','"},
-		{"RESUME SCHEDULE s NOW", "NOW", "expected the end of the statement, found a name"},
 		{"PAUSE TABLE t", "TABLE", "expected the kind of the statement, found a reserved word"},
 	}
 	for _, tt := range tests {

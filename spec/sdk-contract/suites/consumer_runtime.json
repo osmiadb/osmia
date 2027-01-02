@@ -11230,8 +11230,8 @@
       }
     },
     {
-      "id": "cr_is_last_attempt_consumer_queue_schedule",
-      "description": "Exposes deliver_count, max_deliver, and is_last_attempt on Consumer (max_deliver=1 error-path AckTx compensation), Queue (deliver_count=2 crash-recovery AckTx compensation), and Schedule (cron tick with deliver_count=1, max_deliver=2).",
+      "id": "cr_is_last_attempt_consumer_queue",
+      "description": "Exposes deliver_count, max_deliver, and is_last_attempt on Consumer (max_deliver=1 error-path AckTx compensation) and Queue (deliver_count=2 crash-recovery AckTx compensation).",
       "server_script": {
         "surrogate": {
           "match_mode": "SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO",
@@ -11538,107 +11538,6 @@
                     }
                   }
                 ]
-              }
-            },
-            {
-              "interaction_id": "consume_sched_tick",
-              "procedure": "RPC_PROCEDURE_CONSUME",
-              "bidi_stream": {
-                "steps": [
-                  {
-                    "expect_client": {
-                      "consume": {
-                        "init": {
-                          "target": "public.daily_sched"
-                        }
-                      }
-                    }
-                  },
-                  {
-                    "send_server": {
-                      "consume": {
-                        "subscribed": {
-                          "target": "public.daily_sched",
-                          "max_deliver": "2"
-                        }
-                      }
-                    }
-                  },
-                  {
-                    "expect_client": {
-                      "consume": {
-                        "credit": {
-                          "count": 1
-                        }
-                      }
-                    }
-                  },
-                  {
-                    "send_server": {
-                      "consume": {
-                        "message": {
-                          "receipt": "rcpt-ls-1",
-                          "event_id": "01950000-0000-7000-8000-000000000136",
-                          "seq": "1",
-                          "deliver_count": "1",
-                          "max_deliver": "2",
-                          "ack_wait": "30s",
-                          "scheduled_at": "2026-12-26T09:00:00Z",
-                          "trigger": "cron"
-                        }
-                      }
-                    }
-                  },
-                  {
-                    "expect_client": {
-                      "consume": {
-                        "credit": {
-                          "count": 1
-                        }
-                      }
-                    }
-                  },
-                  {
-                    "expect_client_half_close": true
-                  },
-                  {
-                    "terminate": {
-                      "stream_eof": true
-                    }
-                  }
-                ]
-              }
-            },
-            {
-              "interaction_id": "ack_sched_tick",
-              "procedure": "RPC_PROCEDURE_EXECUTE_TX",
-              "unary": {
-                "request": {
-                  "execute_tx": {
-                    "steps": [
-                      {
-                        "sql": "ACK ON public.daily_sched $receipt",
-                        "params": {
-                          "receipt": {
-                            "string_value": "rcpt-ls-1"
-                          }
-                        }
-                      }
-                    ]
-                  },
-                  "idempotency_key": {
-                    "capture_auto_slot": "ls_ack_key"
-                  }
-                },
-                "outcome": {
-                  "ok_unary": {
-                    "execute_tx": {
-                      "results": [
-                        {}
-                      ]
-                    }
-                  }
-                }
               }
             }
           ]
@@ -12088,136 +11987,6 @@
               "stream_eof": true
             }
           }
-        },
-        {
-          "step_id": "open_s",
-          "client_id": "worker_1",
-          "open_bidi": {
-            "stream_id": "s1",
-            "procedure": "RPC_PROCEDURE_CONSUME"
-          }
-        },
-        {
-          "step_id": "init_s",
-          "client_id": "worker_1",
-          "send_bidi": {
-            "stream_id": "s1",
-            "consume": {
-              "init": {
-                "target": "public.daily_sched"
-              }
-            }
-          }
-        },
-        {
-          "step_id": "sub_s",
-          "client_id": "worker_1",
-          "recv_bidi": {
-            "stream_id": "s1",
-            "expect": {
-              "ok_message": {
-                "consume": {
-                  "subscribed": {
-                    "target": "public.daily_sched",
-                    "max_deliver": "2"
-                  }
-                }
-              }
-            }
-          }
-        },
-        {
-          "step_id": "cred_s",
-          "client_id": "worker_1",
-          "send_bidi": {
-            "stream_id": "s1",
-            "consume": {
-              "credit": {
-                "count": 1
-              }
-            }
-          }
-        },
-        {
-          "step_id": "msg_s",
-          "client_id": "worker_1",
-          "recv_bidi": {
-            "stream_id": "s1",
-            "expect": {
-              "ok_message": {
-                "consume": {
-                  "message": {
-                    "deliver_count": "1",
-                    "max_deliver": "2",
-                    "scheduled_at": "2026-12-26T09:00:00Z",
-                    "trigger": "cron"
-                  }
-                }
-              },
-              "capture_receipt_slot": "rs"
-            }
-          }
-        },
-        {
-          "step_id": "ack_s",
-          "client_id": "worker_1",
-          "unary_call": {
-            "procedure": "RPC_PROCEDURE_EXECUTE_TX",
-            "request": {
-              "execute_tx": {
-                "steps": [
-                  {
-                    "sql": "ACK ON public.daily_sched $receipt",
-                    "params": {
-                      "receipt": {
-                        "string_value": "$slot:rs"
-                      }
-                    }
-                  }
-                ]
-              }
-            },
-            "expect": {
-              "ok_message": {
-                "execute_tx": {
-                  "results": [
-                    {}
-                  ]
-                }
-              }
-            },
-            "idempotency_key_slot": "ls_ack_key"
-          }
-        },
-        {
-          "step_id": "ref_s",
-          "client_id": "worker_1",
-          "send_bidi": {
-            "stream_id": "s1",
-            "consume": {
-              "credit": {
-                "count": 1
-              }
-            }
-          }
-        },
-        {
-          "step_id": "hc_s",
-          "client_id": "worker_1",
-          "close_bidi": {
-            "stream_id": "s1",
-            "half_close_only": true
-          }
-        },
-        {
-          "step_id": "eof_s",
-          "client_id": "worker_1",
-          "recv_bidi": {
-            "stream_id": "s1",
-            "expect": {
-              "stream_eof": true
-            }
-          }
         }
       ],
       "sdk_expectations": {
@@ -12250,29 +12019,15 @@
               {
                 "sql": "UPDATE public.jobs SET status = 'RECOVERED_FAILED' WHERE id = 2"
               }
-            ],
-            "expect": {
-              "expected_callback_runs": 1,
-              "check_callback_runs": true,
-              "expected_deliver_count": 2,
-              "expected_max_deliver": 2,
-              "expected_is_last_attempt": true,
-              "check_is_last_attempt": true
-            }
-          },
-          {
-            "kind": "Consume",
-            "consumer_target": "public.daily_sched",
-            "consumer_concurrency": 1,
-            "consumer_handler_mode": "return_ok"
+            ]
           }
         ],
         "outcome": {
           "expected_callback_runs": 1,
           "check_callback_runs": true,
-          "expected_deliver_count": 1,
+          "expected_deliver_count": 2,
           "expected_max_deliver": 2,
-          "expected_is_last_attempt": false,
+          "expected_is_last_attempt": true,
           "check_is_last_attempt": true
         }
       }

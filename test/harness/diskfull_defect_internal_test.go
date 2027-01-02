@@ -30,12 +30,3 @@ func TestRunFaultsDiskFullBlocksReclaim(t *testing.T) {
 		diskFullMidLoadDefectRun,
 	)
 }
-
-func TestRunFaultsScheduleSkipsWhenDiskFull(t *testing.T) {
-	checkDefect(
-		t,
-		testport.ScheduleSkipsWhenDiskFull,
-		ofViolation("CR-3", "with no tick and none still running"),
-		scheduleKindRun(scheduleDiskFull, false),
-	)
-}

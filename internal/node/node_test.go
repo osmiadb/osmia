@@ -233,17 +233,6 @@ func waitTestShardApplied(t *testing.T, sh *shardUnit, target logentry.LSN) {
 	}
 }
 
-// waitTestShardCatalogApplied waits until sh has applied its latest
-// committed or appended catalog LSN.
-func waitTestShardCatalogApplied(t *testing.T, sh *shardUnit) {
-	t.Helper()
-	target := sh.log.CommittedLSN()
-	if adj := sh.currentAdj(); adj != nil {
-		target = max(target, adj.CatalogLSN())
-	}
-	waitTestShardApplied(t, sh, target)
-}
-
 // isClosed reports whether ch is closed, without a wait.
 func isClosed(ch <-chan struct{}) bool {
 	select {

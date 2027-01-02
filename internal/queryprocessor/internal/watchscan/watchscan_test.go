@@ -96,7 +96,7 @@ func newTestCat(t *testing.T) testCat {
 	if _, err := local.AddLink(catalog.NewLink(shName, []catalog.ColumnID{2}, shared.ID, pub, sharedName, false, 0)); err != nil {
 		t.Fatal(err)
 	}
-	for _, ln := range []string{"version", "ev_col", "msg", "_event_id", "_seq", "_receipt", "_state", "_scheduled_at", "_outcome", "ws", "unnest", "b"} {
+	for _, ln := range []string{"version", "ev_col", "msg", "_event_id", "_seq", "_receipt", "_state", "_outcome", "ws", "unnest", "b"} {
 		lname, err := types.ParseName("link", ln)
 		if err != nil {
 			t.Fatal(err)
@@ -116,7 +116,6 @@ func newTestCat(t *testing.T) testCat {
 	_, _ = q.Schema.AddColumn("msg", str)
 	cn := catalog.NewConsumer(st.ID, catalog.PublicName, "s")
 	cn.ID = 22
-	sch := &catalog.Schedule{ID: 23}
 
 	ts := catalog.NewStream(24)
 	wsID, _ := ts.Schema.AddColumn("ws", str)
@@ -168,7 +167,6 @@ func newTestCat(t *testing.T) testCat {
 			{ns: catalog.PublicID, name: "s"}:                   st.Object(),
 			{ns: catalog.PublicID, name: "q"}:                   q.Object(),
 			{ns: catalog.PublicID, name: "c"}:                   cn.Object(),
-			{ns: catalog.PublicID, name: "sched"}:               sch.Object(),
 			{ns: catalog.PublicID, name: "ts"}:                  ts.Object(),
 			{ns: catalog.PublicID, name: "tc"}:                  tc.Object(),
 			{ns: catalog.PublicID, name: "cte"}:                 shadowed.Object(),
@@ -184,7 +182,6 @@ func newTestCat(t *testing.T) testCat {
 			st.ID:       st,
 			q.ID:        q,
 			cn.ID:       cn,
-			sch.ID:      sch,
 			ts.ID:       ts,
 			tc.ID:       tc,
 			shadowed.ID: shadowed,
@@ -735,14 +732,6 @@ func TestSurvivingSelectPrivileges(t *testing.T) {
 			want: []string{
 				mustTarget(authz.TableTarget, pub, "local"),
 				mustTarget(authz.QueueTarget, pub, "q"),
-			},
-		},
-		{
-			name: "schedule dead_letters system column shadows outer link",
-			sql:  "SELECT 1 FROM local WHERE EXISTS (SELECT 1 FROM dead_letters(sched) WHERE _scheduled_at = 't')",
-			want: []string{
-				mustTarget(authz.TableTarget, pub, "local"),
-				mustTarget(authz.ScheduleTarget, pub, "sched"),
 			},
 		},
 		{

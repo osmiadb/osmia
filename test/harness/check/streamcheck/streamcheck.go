@@ -479,8 +479,6 @@ func (sc *Checker) batchEventsWithSteps(env Env, i int) ([]wantEvent, []truncati
 				return nil, nil, nil, err
 			}
 			out = append(out, ws...)
-		case *syntax.TriggerSchedule:
-			out = append(out, wantEvent{Stream: s.Name.Name.Name, Tick: checkcore.TickTrigger(logentry.TickManual), Step: j})
 		case *syntax.TruncateStream:
 			t := truncation{step: j, stream: s.Stream.Name.Name}
 			if tn, ok := op.Request.Tenant.Get(); ok {

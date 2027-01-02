@@ -5,7 +5,6 @@ import (
 	"maps"
 	"slices"
 	"testing"
-	"time"
 
 	"connectrpc.com/connect/v2"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
@@ -298,81 +297,6 @@ func TestCausedByEmitAsyncMultiHop(t *testing.T) {
 			csA.close(t)
 			csB.close(t)
 			csC.close(t)
-		},
-	})
-}
-
-// TestCausedByTriggerScheduleAndAutoTick verifies that TRIGGER SCHEDULE carries
-// the transaction's settled _event_ids in _caused_by and DeliveredMessage.caused_by,
-// while automatic cron ticks have empty _caused_by.
-func TestCausedByTriggerScheduleAndAutoTick(t *testing.T) {
-	parallel(t)
-	runScenario(t, scenario{
-		entry:  GRPCOnly("Consume uses HTTP/2 bidirectional streaming"),
-		config: InMemoryOnly("FreezeClock and AdvanceClock are served only with --in-memory"),
-		send:   BatchOnly("RETURNING _caused_by requires ExecuteTx"),
-		run: func(t *testing.T, c combination) {
-			s := startIn(t, c.configuration)
-			cl := newClient(t, s, c.entryPoint)
-			frozen := freezeClock(t, cl)
-			delta, err := frozenScheduleStartDelta(frozen)
-			if err != nil {
-				t.Fatal(err)
-			}
-			start := advance(t, cl, delta)
-			cl.execDDL(t,
-				sqlStep("CREATE STREAM src (n INT64)"),
-				sqlStep("CREATE CONSUMER w ON src"),
-				sqlStep("CREATE SCHEDULE sc SET cron = '* * * * *', max_delivering = 2"),
-			)
-			cl.batch(t, sqlStep("EMIT INTO src (n) VALUES (1)"))
-			cs := cl.consume(t, "w")
-			cs.credit(t, 1)
-			msg := cs.next(t)
-			want := []string{msg.GetEventId()}
-
-			res := cl.batch(t,
-				sqlStep("TRIGGER SCHEDULE sc RETURNING _event_id, _trigger, _caused_by"),
-				sqlStep("ACK ON w $p1", stringValue(msg.GetReceipt())),
-			)
-			manualID := res[0].GetRows().GetRows()[0].GetValues()[0].GetUuidValue()
-			checkResult(t, "TRIGGER SCHEDULE RETURNING _caused_by", res[0], []*osmiav1.Column{
-				{Name: "_event_id", Type: "UUID"},
-				{Name: "_trigger", Type: "STRING"},
-				{Name: "_caused_by", Type: "Array(UUID)"},
-			}, []*osmiav1.Row{
-				values(uuidValue(manualID), stringValue("manual"), causedByArray(want...)),
-			}, true)
-
-			// Advance past the next minute boundary to trigger an automatic cron tick.
-			due := start.Add(30 * time.Second)
-			advance(t, cl, due.Sub(start))
-			cl.waitSchedule(t, "sc", []string{"pending_count"}, func(v []*osmiav1.Value) bool {
-				return v[0].GetUint64Value() >= 2
-			})
-
-			scs := cl.consume(t, "sc")
-			scs.credit(t, 2)
-			ticks := scs.take(t, 2)
-			sawManual, sawCron := false, false
-			for _, tk := range ticks {
-				switch tk.GetTrigger() {
-				case "manual":
-					sawManual = true
-					checkCausedBySlice(t, "manual tick DeliveredMessage", tk.GetCausedBy(), want)
-				case "cron":
-					sawCron = true
-					checkCausedBySlice(t, "cron tick DeliveredMessage", tk.GetCausedBy(), nil)
-				default:
-					t.Fatalf("unexpected trigger %q", tk.GetTrigger())
-				}
-			}
-			if !sawManual || !sawCron {
-				t.Fatalf("sawManual=%v sawCron=%v, want both", sawManual, sawCron)
-			}
-			scs.quiet(t)
-			scs.close(t)
-			cs.close(t)
 		},
 	})
 }

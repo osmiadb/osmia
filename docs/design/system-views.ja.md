@@ -3,7 +3,7 @@
 システムビューは、予約された読み取り専用の名前空間 `system` に配置する仮想テーブルである。標準の `SELECT` クエリで参照でき、主要な監視指標は `/metrics`（Prometheus 形式）からも取得できる（[監視指標](operations.ja.md#監視指標)）。
 
 * `system` 名前空間はシステムが予約しており、オブジェクトの作成・変更・削除や `DROP SCHEMA system` はできない（[オブジェクトと名前空間](objects.ja.md#インスタンスと名前空間)）。
-* Meta Shard の静的なカタログ定義ビュー（`system.tables`、`system.streams`、`system.queues`、`system.consumers`、`system.schedules`、`system.token_issuers` など）と、データシャードや各ノードの稼働状態を集約する `system.*_stats` ビュー、およびテナント別の `system.*_tenants` ビューを構造的に分離する。これにより、定義の取得がデータシャードや他ノードへのファンアウトを起こさず、かつ全体集計とテナント別の `SUM()` 二重計上を防ぐ。
+* Meta Shard の静的なカタログ定義ビュー（`system.tables`、`system.streams`、`system.queues`、`system.consumers`、`system.token_issuers` など）と、データシャードや各ノードの稼働状態を集約する `system.*_stats` ビュー、およびテナント別の `system.*_tenants` ビューを構造的に分離する。これにより、定義の取得がデータシャードや他ノードへのファンアウトを起こさず、かつ全体集計とテナント別の `SUM()` 二重計上を防ぐ。
 * 各ビューの実行モード（モード ① `tenant` 指定、モード ② `tenant` 省略通常 SQL、モード ③ `CROSS TENANT <query>`。なお `system.*` ビューを参照するクエリへの `EXCLUDING FENCED` 指定はすべて `INVALID_REQUEST`）と送れる RPC（単一シャードの読み取り専用スナップショットでも読める `system.auto_increments` のモード ①・② を除き、すべて読み取り専用の `Query` RPC 専用であり、書き込みトランザクションからはすべての `system.*` が `INVALID_REQUEST`）は[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)に、必要な権限（`TN-3` による全か無かの静的判定）は[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)にある。
 * 各ビューの列の定義は [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) にある。
 
@@ -120,7 +120,7 @@ Meta Shard のカタログに定義されたテーブルごとに 1 行を返す
 
 * [`EVENT`](events.ja.md) と [`TASK`](tasks.ja.md) を実装する各 Milestone 以降、`system.columns` と `system.constraints` は `object_type` が `'EVENT'`・`'TASK'` の行も返し、`system.indexes` と `system.auto_increments` は `TASK` の行も返す（`system.auto_increments` では `table_name` に `TASK` の名前が入る。`EVENT` と `TASK` は `LINK` を持たないため `system.links` に行を持たない）。
 
-## EVENT・TASK・Stream・Queue・Consumer・Schedule
+## EVENT・TASK・Stream・Queue・Consumer
 
 ### `system.events`
 
@@ -215,18 +215,6 @@ Consumer ごとの一時停止状態と全体稼働集計を 1 行ずつ返す�
 [`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) によって送信元シャードに保持されている未配送の Outbox イベントが 1 件以上ある送信元・宛先オブジェクト（Stream または Queue）・宛先テナントの組ごとに 1 行を返す（テナント横断専用運用ビューであり、`tenant` を省略した `Query` RPC の `CROSS TENANT <query>` でのみ全データシャードを横断して参照できる。[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)、[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）。
 
 * 列は、`shard_id`（`STRING`：`'global'`、`'shard_1'` など）、`source_tenant_type`（`Nullable(STRING)`）、`source_tenant`（`Nullable(STRING)`）、`target_type`（`STRING`：`'STREAM'` または `'QUEUE'`）、`target_schema`（`STRING`）、`target_name`（`STRING`）、`target_tenant_type`（`Nullable(STRING)`）、`target_tenant`（`Nullable(STRING)`）、`pending_count`（`UINT64`）、`pending_bytes`（`UINT64`）、`oldest_emitted_at`（`TIMESTAMP`）、`last_error_reason`（`Nullable(STRING)`、直近の配送試行が一時待機となった理由。未失敗なら `NULL`）とする（Global Shard が送信元、もしくはグローバル Stream・グローバル Queue が宛先の場合は該当する `*_tenant_type` と `*_tenant` が `NULL`。実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
-
-### `system.schedules`
-
-Meta Shard のカタログに定義された Schedule ごとに 1 行を返す（[`CREATE SCHEDULE`](schedules.ja.md#create-schedule)。静的な定義ビューであり、一時停止状態、発火の進み具合、および稼働集計は [`system.schedule_stats`](#systemschedule_stats) で返す）。
-
-* 列は、`schema_name`（`STRING`）、`schedule_name`（`STRING`）、および設定列（`cron` `STRING`、`time_zone` `STRING`、`max_bytes` `UINT64`、`max_delivering` `UINT64`、`ack_wait` `INTERVAL`、`max_deliver` `UINT64`、`max_defer` `UINT64`、`retry_delay_min` `INTERVAL`、`retry_delay_max` `INTERVAL`、`dead_letter_max_age` `Nullable(INTERVAL)`、`dead_letter_max_bytes` `Nullable(UINT64)`）である。設定列は `SET` の項目と 1 対 1 に対応する。
-
-### `system.schedule_stats`
-
-Schedule ごとの一時停止状態、発火の進み具合、および全体稼働集計を 1 行ずつ返す（クラスタ・全体稼働ビュー。配信・DLQ に関わる列は [`system.queue_stats`](#systemqueue_stats) の同じ名前の列と同じ意味を持つ。実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
-
-* 列は、`schema_name`（`STRING`）、`schedule_name`（`STRING`）、`state`（`STRING`：`'ACTIVE'` または `'PAUSED'`。[一時停止](schedules.ja.md#一時停止)）、`paused_at`（`Nullable(TIMESTAMP)`）、`next_at`（`Nullable(TIMESTAMP)`：次の予定の時刻。過去の時刻は、積めずに待っていることを表す）、`blocked_reason`（`Nullable(STRING)`：`'BUFFER_FULL'`、`'DISK_FULL'`、または `NULL`）、`last_scheduled_at`（`Nullable(TIMESTAMP)`：最後に数えた予定の時刻）、`skipped_count`（`UINT64`：[自動発火の規則](schedules.ja.md#自動発火の規則)が数える出さなかった回の累計）、`last_skip_reason`（`Nullable(STRING)`：最後に出さなかった回の理由。`'MISSED'`、`'STILL_RUNNING'`、または出さなかった回がなければ `NULL`）、`worker_count`（`UINT64`）、`pending_count`（`UINT64`）、`inflight_count`（`UINT64`：処理中合計 `delivering_count + retry_waiting_count + deferred_count`）、`delivering_count`（`UINT64`）、`retry_waiting_count`（`UINT64`）、`deferred_count`（`UINT64`）、`size_bytes`（`UINT64`）、`utilization_pct`（`FLOAT64`：`max_bytes` に対する使用率 `0..100`）、`oldest_pending_age`（`Nullable(INTERVAL)`）、`dead_letter_count`（`UINT64`）、`dead_letter_size_bytes`（`UINT64`）、`dead_letter_dropped_count`（`UINT64`）である。
 
 ## ジョブ・実行中クエリ
 
@@ -386,8 +374,8 @@ GROUP BY fingerprint, statement, reason;
   * `execution_time_us`（`UINT64`）：`Query` とトランザクション（やり直した試行と DML のジョブの塊を含む）の実行時間の合計（マイクロ秒）。
   * `scan_bytes`（`UINT64`）：`Query` とトランザクション（やり直した試行と DML のジョブの塊を含む）が走査したバイト数の合計（バイト）。
   * `write_bytes`（`UINT64`）：コミットしたトランザクション（コミットした DML のジョブの塊を含む）が書き込んだバイト数の合計（バイト）。
-  * `emitted_event_count`（`UINT64`）：送信元のコミットで確定した `EMIT` イベント（`EMIT ASYNC INTO`、`TRIGGER SCHEDULE`、および Schedule の自動発火を含む）の件数。
-  * `delivered_event_count`（`UINT64`）：Consumer、Queue、および Schedule が配信したイベント（再配信を含む）の件数。
+  * `emitted_event_count`（`UINT64`）：送信元のコミットで確定した `EMIT` イベント（`EMIT ASYNC INTO` を含む）の件数。
+  * `delivered_event_count`（`UINT64`）：Consumer および Queue が配信したイベント（再配信を含む）の件数。
   * `settled_event_count`（`UINT64`）：コミットしたトランザクションで適用した決着（`ACK`、`NAK`、`DEFER`、`TERM`）の件数。
 
 ```sql
@@ -407,16 +395,16 @@ LIMIT 20;
 
 ### テナントの統計の数え方
 
-* 対象は、Global Shard・各 Tenant Shard で実行した読み取り専用 `Query`、`Watch` の初回評価（`execution_time_us` と `scan_bytes` に初回評価分だけを計上し、`query_count` と変更待機時間は含めない）、一括トランザクション、対話型トランザクション、DML のジョブの塊、Schedule の自動発火、および Consumer・Queue・Schedule の配信である。DML のジョブの塊（全テナント横断の DML のジョブが各シャードで実行するテナントごとの塊を含む）は、その塊が対象とするテナント（非テナントオブジェクトの DML のジョブの塊は `tenant` が `NULL`、`is_other` が `FALSE`）に数える。
+* 対象は、Global Shard・各 Tenant Shard で実行した読み取り専用 `Query`、`Watch` の初回評価（`execution_time_us` と `scan_bytes` に初回評価分だけを計上し、`query_count` と変更待機時間は含めない）、一括トランザクション、対話型トランザクション、DML のジョブの塊、および Consumer・Queue の配信である。DML のジョブの塊（全テナント横断の DML のジョブが各シャードで実行するテナントごとの塊を含む）は、その塊が対象とするテナント（非テナントオブジェクトの DML のジョブの塊は `tenant` が `NULL`、`is_other` が `FALSE`）に数える。
 * Meta Shard で実行する DDL・認証・権限のトランザクションと全テナント横断の DML のジョブの登録・進行管理、`Control` および `ControlJob` で送った文、`Extend` で送った期限延長、およびテーブル・Stream・DLQ のバックグラウンドの期限切れ削除は、数えない。休止しているテナントがバックグラウンドの期限切れ削除だけで行を持たないようにするためである。
 * 認証の失敗、リクエスト開始時の権限不足（`PERMISSION_DENIED`）、スナップショットを取る前の `SERVER_BUSY`、`LEADER_UNAVAILABLE`、`TENANT_FENCED`、リクエストの形式やテナント ID の規則違反、および冪等キーの記録済みの応答を返した再生（[冪等キー](transactions.ja.md#冪等キーidempotency_key)）は、数えない。権限のない呼び出しが偽のテナント ID を送って区切りの記録枠を埋めるのを防ぐためである。
 * `PURGE TENANT` をコミットしたトランザクション自身と、そのコミットより前のスナップショットで開始していたそのテナントの操作は、コミットの後に終わっても数えない。消したテナントの行が、進行中だった操作の完了で再び現れないようにするためである。
-* どの区切り（`period_start`）に数えるかは、担当シャードのリーダーの OS の時計で決める（[時刻](transactions.ja.md#時刻)の 2）。コミットしたトランザクション（DML のジョブの塊と決着を含む）、Schedule の自動発火、および Consumer・Queue・Schedule の配信は、確定エントリのコミット時刻が属する区切りに一括で数える。読み取り専用 `Query`（スナップショットを取った後に途中で失敗したものを含む）とコミットせずに終わったトランザクションは、スナップショットを取得した時刻に実行の経過時間を足した完了時刻が属する区切りに一括で数える。
+* どの区切り（`period_start`）に数えるかは、担当シャードのリーダーの OS の時計で決める（[時刻](transactions.ja.md#時刻)の 2）。コミットしたトランザクション（DML のジョブの塊と決着を含む）および Consumer・Queue の配信は、確定エントリのコミット時刻が属する区切りに一括で数える。読み取り専用 `Query`（スナップショットを取った後に途中で失敗したものを含む）とコミットせずに終わったトランザクションは、スナップショットを取得した時刻に実行の経過時間を足した完了時刻が属する区切りに一括で数える。
 * 一括トランザクション（および DML のジョブの塊）をサーバーが自動でやり直した場合は、途中の競合を `tx_conflict_count` に数え、やり直した試行の実行時間と走査量も `execution_time_us` と `scan_bytes` に足し合わせる。`tx_commit_count` と `tx_abort_count` は最終結果で 1 回だけ数え、`write_bytes`、`emitted_event_count`、`settled_event_count` はコミットした最終試行の分だけを数える。
 * `execution_time_us` は、サーバーが `Query`、一括トランザクションの各試行、対話型トランザクションの各ステップ、DML のジョブの各塊を実行していた時間の合計である。対話型トランザクションでクライアントの次の要求を待つ時間、Consumer がイベントを待つ時間、およびコミットの確定を待つ時間は含まない。
 * `scan_bytes` は、ページングの有無にかかわらず、`Query` とトランザクションの文がストレージから読んだ量を、[大きさと時間の上限](limits.ja.md#大きさと時間の上限)の走査量と同じ対象と単位で足し合わせた値である。テナント ID を指定したリクエストが `SHARED` テーブルを読んだ分もそのテナントに数え、システムビューの読み取りは `0` とする。
 * `write_bytes` は、コミットしたトランザクション（DML のジョブの塊を含む）について、[大きさと時間の上限](limits.ja.md#大きさと時間の上限)のトランザクションの書き込みと同じ数え方で数える（`TRUNCATE` と `PURGE TENANT` が消す量は含めない）。コミットしたトランザクションの中で適用した `ACK`・`NAK`・`DEFER`・`TERM` の件数は、そのトランザクションの対象テナント（テナントなしの Global Shard トランザクションでは `tenant` が `NULL`、`is_other` が `FALSE`）の `settled_event_count` に数える。
-* Schedule の自動発火は、`tenant` が `NULL`、`is_other` が `FALSE` の行の `emitted_event_count` にだけ数える（`TRIGGER SCHEDULE` は Global Shard のトランザクションとして数える）。Consumer・Queue・Schedule の配信は、配信したイベントが属するテナント（テナントなしのイベントは `tenant` が `NULL`、`is_other` が `FALSE`）の `delivered_event_count` に数える。
+* Consumer・Queue の配信は、配信したイベントが属するテナント（テナントなしのイベントは `tenant` が `NULL`、`is_other` が `FALSE`）の `delivered_event_count` に数える。
 * **[`EVENT`](events.ja.md) と [`TASK`](tasks.ja.md) の計上と休止テナント保護：** `EMIT INTO <event>` で確定したイベント件数は `emitted_event_count` に、`TASK` のワーカーへの貸出件数（本処理・補償・再配信を含む）は `delivered_event_count` に、コミットしたトランザクションで適用した `TASK` の決着（`ACK`・`NAK`・`DEFER`・`TERM`）は `settled_event_count` に数え、`TASK` を対象とする DML ジョブの塊は該当テナント（Global では `tenant IS NULL`）のトランザクションとして数える。一方、`TASK` の `ON EVENT` 背景写しと定期自動発火、WAL を書かない `Renew`、ならびに `EVENT` の背景 `max_age` 削除と `TASK` の `dead_max_age` / `settled_max_*` 背景削除は、休止しているテナントが背景処理や期限切れ削除だけで行を持たないよう `system.tenant_stats` に数えない。
 * `CROSS TENANT` クエリは、Global Shard の `tenant` が `NULL`、`is_other` が `FALSE` の行に、`query_count` をリクエスト全体で 1 回、`execution_time_us` と `scan_bytes` を実行したすべてのシャードの合計で数える。システムビューを読むために入口ノードが他のノードへ送る内部の転送は、`query_count` に数えない。
 
@@ -525,7 +513,7 @@ Meta Shard のカタログに登録された外部 JWT 発行元（`TOKEN ISSUER
 
 ### `system.grants`
 
-`GRANT` で与えた権限ごとに 1 行を返す（[権限](security.ja.md#権限)。`object_type` には `'QUEUE'`、`'SCHEDULE'`、および `ON TENANT TYPE <型名>` で付与した `'TYPE'` を含む）。
+`GRANT` で与えた権限ごとに 1 行を返す（[権限](security.ja.md#権限)。`object_type` には `'QUEUE'` および `ON TENANT TYPE <型名>` で付与した `'TYPE'` を含む）。
 
 
 * 1 つの `GRANT` に複数の権限を書いた場合は、権限ごとに 1 行になる。

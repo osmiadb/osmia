@@ -139,7 +139,7 @@ func TestCloneOfflineFirstAdminLockedSourceAndFlags(t *testing.T) {
 			sqlStep("GRANT SELECT ON TABLE public.items TO r_keep"),
 			sqlStep("CREATE TOKEN tok_prod SET role = 'r_keep', sha256 = '" + prodDig + "'"),
 			sqlStep("CREATE TOKEN ISSUER iss_prod FOR 'https://prod.example' SET jwks_url = '" + jwksSrv.URL() + "', audience = 'osmia', roles = ARRAY['r_keep']"),
-			sqlStep("CREATE SCHEDULE sch SET cron = '* * * * *'"),
+			sqlStep("CREATE QUEUE q_due (kind STRING)"),
 		},
 	}); err != nil {
 		t.Fatalf("source DDL: %v", err)
@@ -147,6 +147,7 @@ func TestCloneOfflineFirstAdminLockedSourceAndFlags(t *testing.T) {
 	cl.batch(t,
 		sqlStep("INSERT INTO items (id, body) VALUES (1, 'alpha'), (2, 'beta')"),
 		sqlStep("EMIT INTO evs (kind) VALUES ('boot')"),
+		sqlStep("EMIT INTO q_due (kind) VALUES ('due') VISIBLE AFTER 2m"),
 	)
 	t0, err := time.Parse(time.RFC3339, clockStart)
 	if err != nil {
@@ -283,10 +284,10 @@ func TestCloneOfflineFirstAdminLockedSourceAndFlags(t *testing.T) {
 	if len(itemRows) != 2 || itemRows[0].GetValues()[1].GetStringValue() != "alpha" {
 		t.Fatalf("clone items = %v, want 2 rows", itemRows)
 	}
-	// Ensure zero autonomous delivery/ticks occurred while paused.
-	schRows := ccl.queryNotRecorded(t, "", "SELECT skipped_count FROM system.schedule_stats WHERE schedule_name = 'sch'")
-	if len(schRows) != 1 || schRows[0].GetValues()[0].GetUint64Value() != 0 {
-		t.Fatalf("clone schedule skipped_count = %v, want 0 while paused", schRows)
+	// Ensure zero autonomous delivery/promotion occurred while paused.
+	qRows := ccl.queryNotRecorded(t, "", "SELECT pending_count, scheduled_event_count FROM system.queue_stats WHERE queue_name = 'q_due'")
+	if len(qRows) != 1 || qRows[0].GetValues()[0].GetUint64Value() != 0 || qRows[0].GetValues()[1].GetUint64Value() != 1 {
+		t.Fatalf("clone queue_stats(q_due) = %v, want (pending=0, scheduled=1) while paused", qRows)
 	}
 	evRows := ccl.queryNotRecorded(t, "", "SELECT kind FROM evs")
 	if len(evRows) != 1 || evRows[0].GetValues()[0].GetStringValue() != "boot" {

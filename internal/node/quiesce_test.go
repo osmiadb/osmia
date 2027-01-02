@@ -17,6 +17,43 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
+// mustSQL runs the statements on the leader of n, and fails the test on an
+// error.
+func mustSQL(t *testing.T, n *Node, sql ...string) {
+	t.Helper()
+	if err := runSQL(t, n.leader, sql...); err != nil {
+		t.Fatalf("%s: %v", sql[0], err)
+	}
+}
+
+// advanceTo moves the frozen virtual clock v to at, and runs the
+// transitions of n.
+func advanceTo(t *testing.T, n *Node, v *clock.Virtual, at time.Time) {
+	t.Helper()
+	if d := at.Sub(v.WallNow().Time()); d > 0 {
+		if _, err := v.Advance(d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := n.AdvanceTransitions(t.Context(), v.WallNow().Time()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// countScheduled returns the count of not-yet-visible scheduled events in the
+// tenantless queue or stream named name.
+func countScheduled(t *testing.T, n *Node, name string) int64 {
+	t.Helper()
+	var rows collectRows
+	if err := n.leader.Query(t.Context(), tenant.Key{}, "SELECT count(*) FROM scheduled_events("+name+")", nil, &rows); err != nil {
+		t.Fatal(err)
+	}
+	if len(rows.rows) != 1 {
+		t.Fatalf("scheduled_events(%s) returned %d rows, want 1", name, len(rows.rows))
+	}
+	return rows.rows[0][0].AsInt64()
+}
+
 func scrapeMetricLine(t *testing.T, reg *metrics.Registry, name string) string {
 	t.Helper()
 	rec := httptest.NewRecorder()
@@ -61,14 +98,11 @@ func TestQuiesceFlagPersistsBeforeWorkersAndMetricTracksPauseState(t *testing.T)
 			t.Fatalf("global ControlState after --quiesce = (%+v, %v), want paused with timestamp", ctrl, cerr)
 		}
 
-		mustSQL(t, n, "CREATE SCHEDULE tick SET cron = '* * * * *'", "CREATE STREAM s (n INT64)")
-		next := v.WallNow().Time().Truncate(time.Minute).Add(time.Minute)
-		advanceTo(t, n, v, next.Add(2*time.Minute))
-		if ticks := mustTicks(t, n.leader, "tick"); len(ticks) != 0 {
-			t.Fatalf("schedule fired while quiesced: %+v", ticks)
-		}
-		if skipped := scheduleStat(t, n.leader, "tick", "skipped_count").AsUint64(); skipped != 0 {
-			t.Fatalf("skipped_count during quiesce = %d, want 0", skipped)
+		mustSQL(t, n, "CREATE QUEUE q (n INT64)", "CREATE STREAM s (n INT64)")
+		mustSQL(t, n, "EMIT INTO q (n) VALUES (1) VISIBLE AFTER 1m")
+		advanceTo(t, n, v, v.WallNow().Time().Add(2*time.Minute))
+		if got := countScheduled(t, n, "q"); got != 1 {
+			t.Fatalf("scheduled event became visible while quiesced: scheduled=%d, want 1", got)
 		}
 
 		// Drop still syncs and retires while background_paused is true.
@@ -86,7 +120,7 @@ func TestQuiesceFlagPersistsBeforeWorkersAndMetricTracksPauseState(t *testing.T)
 			t.Fatalf("dropped stream still present on Global while quiesced: found=%t err=%v", found, ferr)
 		}
 
-		// Resume clears background_paused, updates metric to 0, and fires only after resume.
+		// Resume clears background_paused, updates metric to 0, and promotes due events.
 		if _, err := n.leader.Control(t.Context(), "RESUME BACKGROUND", nil, internalcap.MintLoopbackControl()); err != nil {
 			t.Fatal(err)
 		}
@@ -96,12 +130,15 @@ func TestQuiesceFlagPersistsBeforeWorkersAndMetricTracksPauseState(t *testing.T)
 		if err := n.AdvanceTransitions(t.Context(), v.WallNow().Time()); err != nil {
 			t.Fatal(err)
 		}
-		if ticks := mustTicks(t, n.leader, "tick"); len(ticks) != 0 {
-			t.Fatalf("schedule fired paused ticks immediately on RESUME: %+v", ticks)
+		if got := countScheduled(t, n, "q"); got != 0 {
+			t.Fatalf("due scheduled event stayed hidden after RESUME: scheduled=%d, want 0", got)
 		}
-		advanceTo(t, n, v, v.WallNow().Time().Truncate(time.Minute).Add(time.Minute))
-		if ticks := mustTicks(t, n.leader, "tick"); len(ticks) != 1 {
-			t.Fatalf("schedule ticks one minute after RESUME = %+v, want 1", ticks)
+		var rows collectRows
+		if err := n.leader.Query(t.Context(), tenant.Key{}, "SELECT count(*) FROM unsettled_events(q)", nil, &rows); err != nil {
+			t.Fatal(err)
+		}
+		if len(rows.rows) != 1 || rows.rows[0][0].AsInt64() != 1 {
+			t.Fatalf("after RESUME, expected 1 unsettled event in q, got %+v", rows.rows)
 		}
 	})
 }
@@ -117,14 +154,15 @@ func TestBackgroundPausedIgnoredDefectLetsTransitionPassRun(t *testing.T) {
 		v := clock.NewVirtual(clock.Real{})
 		v.Freeze()
 		n := leadNode(t, withExecutor(t, Options{InMemory: true, Clock: v, Quiesce: true}))
-		mustSQL(t, n, "CREATE SCHEDULE tick SET cron = '* * * * *'")
-		advanceTo(t, n, v, v.WallNow().Time().Truncate(time.Minute).Add(time.Minute))
+		mustSQL(t, n, "CREATE QUEUE q (n INT64)")
+		mustSQL(t, n, "EMIT INTO q (n) VALUES (1) VISIBLE AFTER 1m")
+		advanceTo(t, n, v, v.WallNow().Time().Add(time.Minute))
 		var rows collectRows
-		if err := n.leader.Query(t.Context(), tenant.Key{}, "SELECT count(*) FROM unsettled_events(tick)", nil, &rows); err != nil {
+		if err := n.leader.Query(t.Context(), tenant.Key{}, "SELECT count(*) FROM unsettled_events(q)", nil, &rows); err != nil {
 			t.Fatal(err)
 		}
 		if len(rows.rows) != 1 || rows.rows[0][0].AsInt64() != 1 {
-			t.Fatalf("with defect, expected 1 tick while quiesced, got %+v", rows.rows)
+			t.Fatalf("with defect, expected 1 promoted event while quiesced, got %+v", rows.rows)
 		}
 	})
 }

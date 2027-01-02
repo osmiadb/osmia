@@ -82,7 +82,6 @@ func TestSchemasMatchSystemViewsSettings(t *testing.T) {
 		{&Stream, reflect.TypeFor[systemviews.StreamsSettings[Setting]]().NumField()},
 		{&Queue, reflect.TypeFor[systemviews.QueuesSettings[Setting]]().NumField()},
 		{&Consumer, reflect.TypeFor[systemviews.ConsumersSettings[Setting]]().NumField()},
-		{&Schedule, reflect.TypeFor[systemviews.SchedulesSettings[Setting]]().NumField()},
 		{&Token, reflect.TypeFor[systemviews.TokensSettings[Setting]]().NumField()},
 		{&TokenIssuer, reflect.TypeFor[systemviews.TokenIssuersSettings[Setting]]().NumField()},
 	} {

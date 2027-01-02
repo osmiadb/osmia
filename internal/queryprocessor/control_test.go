@@ -70,12 +70,10 @@ func TestPauseAndResumeChangeTheStateOnce(t *testing.T) {
 		step("CREATE STREAM events (n INT64)"),
 		step("CREATE CONSUMER w ON events"),
 		step("CREATE QUEUE jobs (tn tk_string, n INT64) TENANT KEY (tn)"),
-		step("CREATE SCHEDULE tick SET cron = '0 * * * *'"),
 	)
 	for i, o := range []struct{ kind, name, view, alter string }{
 		{"CONSUMER", "w", "SELECT consumer_name, state, paused_at FROM system.consumer_stats", "ALTER CONSUMER w SET max_deliver = 7"},
 		{"QUEUE", "jobs", "SELECT queue_name, state, paused_at FROM system.queue_stats", "ALTER QUEUE jobs SET max_deliver = 7"},
-		{"SCHEDULE", "tick", "SELECT schedule_name, state, paused_at FROM system.schedule_stats", "ALTER SCHEDULE tick SET max_deliver = 7"},
 	} {
 		// The leader time does not go back, so each object starts later.
 		base := t0.Add(time.Duration(i) * 3 * time.Hour)
@@ -120,8 +118,7 @@ func TestPauseAndResumeChangeTheStateOnce(t *testing.T) {
 // fails before the statement reads the catalog.
 func TestControlFindsItsObjectByKind(t *testing.T) {
 	l := newEnv(t, true).start(t, &fixedClock{t0})
-	batch(t, l, step("CREATE STREAM events (n INT64)"), step("CREATE CONSUMER w ON events"), step("CREATE QUEUE jobs (n INT64)"),
-		step("CREATE SCHEDULE tick SET cron = '0 * * * *'"))
+	batch(t, l, step("CREATE STREAM events (n INT64)"), step("CREATE CONSUMER w ON events"), step("CREATE QUEUE jobs (n INT64)"))
 	for _, c := range []struct {
 		sql, objectType string
 	}{
@@ -130,9 +127,6 @@ func TestControlFindsItsObjectByKind(t *testing.T) {
 		{"PAUSE QUEUE events", "QUEUE"},
 		{"PAUSE CONSUMER none", "CONSUMER"},
 		{"PAUSE CONSUMER other.w", "SCHEMA"},
-		{"PAUSE SCHEDULE jobs", "SCHEDULE"},
-		{"RESUME SCHEDULE none", "SCHEDULE"},
-		{"PAUSE QUEUE tick", "QUEUE"},
 	} {
 		_, err := l.Control(t.Context(), c.sql, nil, internalcap.MintLoopbackControl())
 		e, ok := errors.AsType[*dberr.Error](err)
@@ -185,7 +179,6 @@ func TestControlWaitsForTheShardsOfTheObject(t *testing.T) {
 		step("CREATE CONSUMER tw ON tev"),
 		step("CREATE QUEUE gq (n INT64)"),
 		step("CREATE QUEUE tq (tn tk_string, n INT64) TENANT KEY (tn)"),
-		step("CREATE SCHEDULE gs SET cron = '0 * * * *'"),
 	)
 	every := append([]ids.ShardID{shardmap.GlobalID}, shardmap.DefaultDataShardIDs()...)
 	for _, c := range []struct {
@@ -196,8 +189,6 @@ func TestControlWaitsForTheShardsOfTheObject(t *testing.T) {
 		{"PAUSE CONSUMER tw", every},
 		{"PAUSE QUEUE gq", []ids.ShardID{shardmap.GlobalID}},
 		{"PAUSE QUEUE tq", every},
-		{"PAUSE SCHEDULE gs", []ids.ShardID{shardmap.GlobalID}},
-		{"RESUME SCHEDULE gs", []ids.ShardID{shardmap.GlobalID}},
 	} {
 		for i := range 2 {
 			e.router.catchUpCalls = nil
@@ -217,52 +208,6 @@ func TestControlWaitsForTheShardsOfTheObject(t *testing.T) {
 	}
 	_, err = e.query.Control(WithMinCatalogVersion(t.Context(), uint64(ver)+1), "RESUME CONSUMER gw", nil, internalcap.MintLoopbackControl())
 	wantReason(t, "RESUME CONSUMER after a catalog version ahead of Meta", err, reasons.InvalidValue)
-}
-
-// nextAtOf returns the next_at of the Schedule name in
-// system.schedule_stats.
-func nextAtOf(t *testing.T, l *Processor, name string) types.Value {
-	t.Helper()
-	for _, r := range query(t, l, "SELECT schedule_name, next_at FROM system.schedule_stats").Rows {
-		if r[0].AsString() == name {
-			return r[1]
-		}
-	}
-	t.Fatalf("system.schedule_stats has no row of %s", name)
-	return types.Value{}
-}
-
-// RESUME SCHEDULE writes its commit time as the anchor of the Schedule, so
-// the next scheduled time is the first one after the RESUME, and none of
-// the times of the pause. A paused Schedule has no next scheduled time. A
-// RESUME of a Schedule that runs keeps the anchor.
-func TestResumeScheduleMovesTheAnchorOnce(t *testing.T) {
-	c := &fixedClock{t0}
-	l := newEnv(t, true).start(t, c)
-	batch(t, l, step("CREATE SCHEDULE tick SET cron = '0 * * * *'"))
-	if got, want := nextAtOf(t, l, "tick"), timestampAt(t, t0.Add(time.Hour)); !types.Equal(got, want) {
-		t.Fatalf("after CREATE SCHEDULE at %v, next_at is %v, want %v", t0, got, want)
-	}
-	c.now = t0.Add(90 * time.Minute)
-	control(t, l, "PAUSE SCHEDULE tick")
-	if got := nextAtOf(t, l, "tick"); !got.IsNull() {
-		t.Fatalf("a paused schedule has next_at %v, want NULL", got)
-	}
-	c.now = t0.Add(5*time.Hour + 30*time.Minute)
-	if res := control(t, l, "RESUME SCHEDULE tick"); res != (ControlResult{Changed: true}) {
-		t.Fatalf("RESUME SCHEDULE = %+v, want a change", res)
-	}
-	want := timestampAt(t, t0.Add(6*time.Hour))
-	if got := nextAtOf(t, l, "tick"); !types.Equal(got, want) {
-		t.Fatalf("after RESUME SCHEDULE at %v, next_at is %v, want %v", c.now, got, want)
-	}
-	c.now = t0.Add(7*time.Hour + 10*time.Minute)
-	if res := control(t, l, "RESUME SCHEDULE tick"); res != (ControlResult{}) {
-		t.Fatalf("a second RESUME SCHEDULE = %+v, want no change", res)
-	}
-	if got := nextAtOf(t, l, "tick"); !types.Equal(got, want) {
-		t.Fatalf("after a second RESUME SCHEDULE, next_at is %v, want %v from the anchor of the first", got, want)
-	}
 }
 
 // outboxPausedOf returns outbox_paused of system.server.
@@ -341,7 +286,6 @@ func TestDropOutboxChecksItsStatement(t *testing.T) {
 		step("CREATE STREAM ints (ik tk_int64, n INT64) TENANT KEY (ik)"),
 		step("CREATE STREAM g (n INT64)"),
 		step("CREATE TABLE tbl (id INT64, PRIMARY KEY (id))"),
-		step("CREATE SCHEDULE tick SET cron = '0 * * * *'"),
 	)
 	ev, q, g := ids.ObjectID(metaObjectID(t, e, "ev")), ids.ObjectID(metaObjectID(t, e, "q")), ids.ObjectID(metaObjectID(t, e, "g"))
 	tenantKeyOf := func(typ, id string) (keyspace.Tenant, tenant.Key) {
@@ -408,7 +352,6 @@ func TestDropOutboxChecksItsStatement(t *testing.T) {
 		{"DROP OUTBOX TO TENANT tk_string (SELECT 'a')", nil, reasons.InvalidRequest},
 		{"DROP OUTBOX TO TENANT tk_string 'a' ON nope", nil, reasons.ObjectNotFound},
 		{"DROP OUTBOX TO TENANT tk_string 'a' ON tbl", nil, reasons.ObjectNotFound},
-		{"DROP OUTBOX FROM GLOBAL ON tick", nil, reasons.ObjectNotFound},
 		{"DROP OUTBOX TO TENANT tk_string 'a' ON g", nil, reasons.InvalidRequest},
 		{"DROP OUTBOX TO TENANT tk_string 'a' ON ints", nil, reasons.InvalidRequest},
 		{"DROP OUTBOX TO GLOBAL ON ev", nil, reasons.InvalidRequest},

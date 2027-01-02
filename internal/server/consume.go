@@ -21,18 +21,17 @@ import (
 	"github.com/osmiadb/osmia/internal/server/internal/session"
 )
 
-// Consume attaches the stream to a Consumer, a Queue, or a Schedule as a
-// worker. The client sends SubscribeInit first, with the name of the target
-// and optionally a tenant, receives one SubscribeResult frame carrying the
+// Consume attaches the stream to a Consumer or a Queue as a worker. The
+// client sends SubscribeInit first, with the name of the target and
+// optionally a tenant, receives one SubscribeResult frame carrying the
 // canonical qualified target name and current max_deliver, and then sends
 // PullCredit messages, each of which adds credits: the server sends one event
 // for each credit. With a tenant, the stream takes only the events of that
-// tenant. A tick of a Schedule has its scheduled time and its trigger. A first
-// message that is not SubscribeInit, a second SubscribeInit, a message with no
-// action, credits whose sum passes the largest uint64, and a tenant of a
-// target whose events are not in its partition, such as any tenant of a
-// Schedule, fail with INVALID_REQUEST. A target that is no Consumer, no Queue,
-// and no Schedule fails with OBJECT_NOT_FOUND. The end of the stream leaves
+// tenant. A first message that is not SubscribeInit, a second SubscribeInit,
+// a message with no action, credits whose sum passes the largest uint64, and
+// a tenant of a target whose events are not in its partition fail with
+// INVALID_REQUEST. A target that is no Consumer and no Queue fails with
+// OBJECT_NOT_FOUND. The end of the stream leaves
 // the deliveries in progress until their ack_wait passes. When the server
 // stops, it ends the stream with LEADER_UNAVAILABLE after the requests that
 // are not Consume streams ended, also a stream that has not sent SubscribeInit
@@ -285,13 +284,6 @@ func deliveredMessage(d delivery.Delivered) *osmiav1.DeliveredMessage {
 	}
 	if dt, ok := d.Tenant.Get(); ok {
 		m.Tenant = &osmiav1.TenantKey{Type: dt.TypeName, Id: dt.ID}
-	}
-	if tk, ok := d.Tick.Get(); ok {
-		trigger := "cron"
-		if tk.Trigger == delivery.TickManual {
-			trigger = "manual"
-		}
-		m.ScheduledAt, m.Trigger = timestamppb.New(tk.ScheduledAt), &trigger
 	}
 	if len(d.Headers) > 0 {
 		m.Headers = make(map[string]string, len(d.Headers))

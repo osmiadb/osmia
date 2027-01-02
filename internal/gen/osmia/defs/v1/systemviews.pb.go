@@ -32,7 +32,7 @@ const (
 	SettingGroup_SETTING_GROUP_RATE SettingGroup = 1
 	// Retention and authentication-binding settings.
 	SettingGroup_SETTING_GROUP_RETENTION SettingGroup = 2
-	// Schedule firing settings.
+	// Periodic firing settings.
 	SettingGroup_SETTING_GROUP_FIRING SettingGroup = 3
 	// Buffer capacity and age-eviction settings.
 	SettingGroup_SETTING_GROUP_CAPACITY SettingGroup = 4

@@ -1,6 +1,6 @@
 # Stream
 
-Table・Stream・Queue・Schedule の関係と使い分けは[オブジェクトと名前空間](objects.ja.md#streamconsumerqueueschedule)に、1 オブジェクト完結の競合ワークキューは[Queue](queues.ja.md)に、Stream の購読・配信・DLQ は[Consumer](consumers.ja.md)に、DDL の設定項目の書き方とオンラインでの変更は[スキーマの変更](schema-changes.ja.md#ddl-の設定項目の書き方)にある。
+Table・Stream・Queue の関係と使い分けは[オブジェクトと名前空間](objects.ja.md#streamconsumerqueue)に、1 オブジェクト完結の競合ワークキューは[Queue](queues.ja.md)に、Stream の購読・配信・DLQ は[Consumer](consumers.ja.md)に、DDL の設定項目の書き方とオンラインでの変更は[スキーマの変更](schema-changes.ja.md#ddl-の設定項目の書き方)にある。
 
 ## `CREATE STREAM`
 
@@ -70,7 +70,7 @@ CREATE STREAM directory.plan_catalog_changed (
   * 1 つのテナントが `max_bytes_per_tenant` に達した場合は、そのテナントへのイベント格納だけが `on_full` の対象になる。
   * まだ見えていない時刻指定のイベントも Stream の容量の上限（`max_bytes`・`max_bytes_per_tenant`）に数える（一方、元イベントが Stream 本体から削除された後または直接投入された後に Consumer で `REDRIVE` された本体外未決着イベントは、上流の `EMIT` を塞がないようその Consumer 自身の `dead_letter_max_bytes_per_tenant` と `dead_letter_max_bytes` の枠に数える。[再投入](consumers.ja.md#再投入)）。`'DROP_OLDEST'` は見えるようになった順に古い可視イベントから削除し、まだ見えていない時刻指定イベントは削除しない（未可視イベントだけで上限に達しているときの新たな同期発行は `'DROP_OLDEST'` でも `BUFFER_FULL` または `TENANT_QUOTA_EXCEEDED` となり、Outbox 配送は空きができるまで待機する）。
   * `ALTER STREAM` で `max_bytes` または `max_bytes_per_tenant` を現在の保持量を下回る値へ引き下げた場合、`on_full = 'REJECT'` では既存イベントを破棄せず下回るまで該当スコープへの新規の同期 `EMIT INTO` を `BUFFER_FULL` または `TENANT_QUOTA_EXCEEDED` で拒否し（Outbox 配送は待機）、`on_full = 'DROP_OLDEST'` では上限付きのバッチで対象スコープの古い可視イベントから新しい上限以下になるまで削除する（残った未可視イベントだけで新上限を超えている間は DDL を失敗させずそのまま保持し、下回るまで新規発行の拒否・待機を行う）。変更できる保持設定（`SET` の 4 項目すべて）と、列・リンク・制約の即時オンライン変更の規則は、[変更できるもの](schema-changes.ja.md#変更できるもの)にある。`TENANT KEY` は作成後に変更できない。
-* cron 式が表す時刻ごとに処理を起動したい場合は、Stream ではなく [Schedule](schedules.ja.md) を使う。Schedule は Stream と Queue にイベントを発行しない。
+* 定期実行には [`TASK`](tasks.ja.md)（[`ON SCHEDULE` / `ON TABLE ... SCHEDULE`](tasks.ja.md#定期の自動発火on-schedule-と-on-table--schedule)）と [`SCHEDULE`](types.ja.md#schedule) 値型を使う。`TASK` の定期発火が使えるようになるまでは、ワーカーが `ACK` と同じトランザクションで次回の実行を `EMIT INTO <queue> ... VISIBLE AT ... NAMED ...` で予約するか、外部のタイマーから `TABLE` への書き込みまたは `EMIT INTO <queue>` を送る。
 
 ## イベントの構造
 
@@ -138,7 +138,7 @@ EMIT [ASYNC] INTO <stream|queue> [ (<列>, ...) VALUES (<式>, ...), ... ]
 | `RETURNING` | 任意 | 出したイベントの列を返す（下記） |
 
 * **同一パーティションへの同期発行（`EMIT INTO`）：**
-  * 対象は同じ名前空間内一意の名前で解決される Stream または Queue である（テーブルや Consumer 等を指定した場合は `OBJECT_NOT_FOUND`、Schedule を指定した場合は `INVALID_REQUEST`。[受け取りと決着](schedules.ja.md#受け取りと決着)）。
+  * 対象は同じ名前空間内一意の名前で解決される Stream または Queue である（テーブルや Consumer 等を指定した場合は `OBJECT_NOT_FOUND`）。
   * 対象が `TENANT KEY (<col>)` を宣言した Stream または Queue の場合は、同じテナント型をリクエストの `tenant` に指定したトランザクションからのみ実行できる（テナント未指定または異なるテナント型のトランザクションからは `INVALID_REQUEST`）。`(<列>, ...)` で `<col>` を省略するとトランザクションの `tenant.id` が自動で設定され、明示した値が `tenant.id` と異なる場合は `TENANT_MISMATCH`（`NULL` は `NOT_NULL_VIOLATION`）とする。
   * 対象がグローバル Stream またはグローバル Queue（`TENANT KEY` なし）の場合は、テナントを指定しないトランザクション（Global Shard）からのみ実行できる（テナントを指定したトランザクションからは `INVALID_REQUEST`）。
 * **列と値の検証（同期・非同期に共通）：**
@@ -268,7 +268,7 @@ CANCEL ON orders.payment_timers NAMED 'order:123:expire';
 
 * `CANCEL` は、指定した Stream または Queue のまだ見えていないイベントを単一パーティションのトランザクション（`ExecuteTx` または `Transaction`）の中で取り消す。対象オブジェクト名と選択子の種類（`RECEIPT` または `NAMED`）を必ず明示する。
   * `receipt` とイベント名はどちらも `STRING` 型でありながら、対象不在時の挙動（`RECEIPT` は `RECEIPT_INVALID` でアボート、`NAMED` は件数 `0` で成功）と OCC 読取範囲の有無が異なるため、`NAMED` の書き忘れが型検査をすり抜けて実行時の `RECEIPT_INVALID` になる誤用を構文で防ぐ（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。あわせて、対象名の明示により [`osmia lint`](cli.ja.md#osmia-lint)・[`osmia query check`](cli.ja.md#osmia-query-check)・[文の統計](system-views.ja.md#文の統計)が SQL とスキーマだけで対象の存在・パーティション軸・`EMIT` 権限を静的に検証・集計できる。
-* 対象が存在しない（または Stream、Queue、Schedule のどれでもない）場合は `OBJECT_NOT_FOUND`、Schedule の場合は `INVALID_REQUEST`（[受け取りと決着](schedules.ja.md#受け取りと決着)）、トランザクションのパーティション軸（`TENANT KEY` 対象では同じテナント型の `tenant`、グローバル対象では Global Shard）と合わない場合は `INVALID_REQUEST` とする。`RECEIPT` と `NAMED` の値は `STRING` の式で書く。`NULL` が渡った場合（または空文字列の `receipt` / `name` で無効な場合はそれぞれ `RECEIPT_INVALID` / `INVALID_VALUE`）はエラー（`NULL` は `INVALID_VALUE`）とする。
+* 対象が存在しない（または Stream と Queue のどれでもない）場合は `OBJECT_NOT_FOUND`、トランザクションのパーティション軸（`TENANT KEY` 対象では同じテナント型の `tenant`、グローバル対象では Global Shard）と合わない場合は `INVALID_REQUEST` とする。`RECEIPT` と `NAMED` の値は `STRING` の式で書く。`NULL` が渡った場合（または空文字列の `receipt` / `name` で無効な場合はそれぞれ `RECEIPT_INVALID` / `INVALID_VALUE`）はエラー（`NULL` は `INVALID_VALUE`）とする。
 * `CANCEL` はコミットしたときにだけ効く。トランザクションがアボートした場合、イベントは取り消されない。
 * 取り消したイベントの件数を返す（[文の結果](sql.ja.md#文の結果)）。`RECEIPT` を指定した場合は `1` である。`NAMED` を指定した場合は `0` または `1` であり、どちらも [`assert`](sql.ja.md#assert) で検証できる。
 * 名前を指定した場合の対象は、`TENANT KEY` 対象ではトランザクションの `tenant.id` に属する該当名の未可視イベント、グローバル対象では該当名の未可視イベントである。同じトランザクションで先に同期 `EMIT INTO` したイベントを含め、同じトランザクションで先に `CANCEL` したイベントを含めない。
@@ -295,8 +295,6 @@ ORDER BY e._seq;
 | Stream または Queue のまだ見えていない、時刻指定のイベント | `FROM scheduled_events(<stream\|queue>)` | `Query`、`ExecuteTx`、`Transaction`、`Watch` |
 | Consumer または Queue の未決着の可視イベント（待機・配信中・再配信待ち・先送り待ち） | `FROM unsettled_events(<consumer\|queue>)`（[未決着イベントを読む](consumers.ja.md#未決着イベントを読む)、[Queue を読む](queues.ja.md#queue-を読む)） | `Query`、読み取り専用の `ExecuteTx` / `Transaction` |
 | Consumer または Queue の DLQ | `FROM dead_letters(<consumer\|queue>)`（[DLQ](consumers.ja.md#dlq)） | `Query`、`ExecuteTx`、`Transaction`、`Watch` |
-
-Schedule のティックも、`unsettled_events(<schedule>)` と `dead_letters(<schedule>)` で同じ RPC から読める。列の並びは [Schedule の受け取りと決着](schedules.ja.md#受け取りと決着)にある。
 
 すべてのイベント読み取り面は、**`_` で始まるシステム列を固定の順で先頭に並べ、保持している利用者定義の列（`TENANT KEY` の列を含む）を DDL の定義順でその後ろに並べる**という単一の列順規則に従う。4 つの読み取り面（`FROM <stream>`、`scheduled_events(<stream|queue>)`、`unsettled_events(<consumer|queue>)`、`dead_letters(<consumer|queue>)`）は、次の共通の基本システム列 8 列（面ごとに固有の追加システム列がある場合はその直後）の後ろに対象 Stream または Queue のすべての定義列を返す。暗黙の `_tenant` システム列は持たず、`_` で始まる列名は DB が予約しているため（[名前の規則](limits.ja.md#名前の規則)）、利用者が定義する列名とは決して衝突しない。
 

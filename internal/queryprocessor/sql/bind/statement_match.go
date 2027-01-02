@@ -36,7 +36,6 @@ type StatementCases[R any] struct {
 	TruncateQueue     func(*TruncateQueue) R
 	Emit              func(*Emit) R
 	Cancel            func(*Cancel) R
-	TriggerSchedule   func(*TriggerSchedule) R
 	Settle            func(*Settle) R
 	InsertDeadLetters func(*InsertDeadLetters) R
 	Redrive           func(*Redrive) R
@@ -44,9 +43,6 @@ type StatementCases[R any] struct {
 	CreateConsumer    func(*CreateConsumer) R
 	AlterConsumer     func(*AlterConsumer) R
 	DropConsumer      func(*DropConsumer) R
-	CreateSchedule    func(*CreateSchedule) R
-	AlterSchedule     func(*AlterSchedule) R
-	DropSchedule      func(*DropSchedule) R
 	CreateRole        func(*CreateRole) R
 	DropRole          func(*DropRole) R
 	GrantRole         func(*GrantRole) R
@@ -107,7 +103,6 @@ type streamQueueVisitor interface {
 	truncateQueue(*TruncateQueue)
 	emit(*Emit)
 	cancel(*Cancel)
-	triggerSchedule(*TriggerSchedule)
 	settle(*Settle)
 	insertDeadLetters(*InsertDeadLetters)
 	redrive(*Redrive)
@@ -115,9 +110,6 @@ type streamQueueVisitor interface {
 	createConsumer(*CreateConsumer)
 	alterConsumer(*AlterConsumer)
 	dropConsumer(*DropConsumer)
-	createSchedule(*CreateSchedule)
-	alterSchedule(*AlterSchedule)
-	dropSchedule(*DropSchedule)
 }
 
 type authControlVisitor interface {
@@ -186,10 +178,7 @@ func (m streamQueueMatcher[R]) createQueue(s *CreateQueue)       { *m.out = m.ca
 func (m streamQueueMatcher[R]) truncateQueue(s *TruncateQueue)   { *m.out = m.cases.TruncateQueue(s) }
 func (m streamQueueMatcher[R]) emit(s *Emit)                     { *m.out = m.cases.Emit(s) }
 func (m streamQueueMatcher[R]) cancel(s *Cancel)                 { *m.out = m.cases.Cancel(s) }
-func (m streamQueueMatcher[R]) triggerSchedule(s *TriggerSchedule) {
-	*m.out = m.cases.TriggerSchedule(s)
-}
-func (m streamQueueMatcher[R]) settle(s *Settle) { *m.out = m.cases.Settle(s) }
+func (m streamQueueMatcher[R]) settle(s *Settle)                 { *m.out = m.cases.Settle(s) }
 func (m streamQueueMatcher[R]) insertDeadLetters(s *InsertDeadLetters) {
 	*m.out = m.cases.InsertDeadLetters(s)
 }
@@ -200,9 +189,6 @@ func (m streamQueueMatcher[R]) deleteDeadLetters(s *DeleteDeadLetters) {
 func (m streamQueueMatcher[R]) createConsumer(s *CreateConsumer) { *m.out = m.cases.CreateConsumer(s) }
 func (m streamQueueMatcher[R]) alterConsumer(s *AlterConsumer)   { *m.out = m.cases.AlterConsumer(s) }
 func (m streamQueueMatcher[R]) dropConsumer(s *DropConsumer)     { *m.out = m.cases.DropConsumer(s) }
-func (m streamQueueMatcher[R]) createSchedule(s *CreateSchedule) { *m.out = m.cases.CreateSchedule(s) }
-func (m streamQueueMatcher[R]) alterSchedule(s *AlterSchedule)   { *m.out = m.cases.AlterSchedule(s) }
-func (m streamQueueMatcher[R]) dropSchedule(s *DropSchedule)     { *m.out = m.cases.DropSchedule(s) }
 
 type authControlMatcher[R any] struct {
 	cases *StatementCases[R]

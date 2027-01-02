@@ -12,7 +12,6 @@ type ControlObject uint8
 const (
 	ControlConsumer ControlObject = iota + 1
 	ControlQueue
-	ControlSchedule
 )
 
 // controlObjects holds the keyword of each kind of the object of PAUSE and
@@ -24,17 +23,16 @@ var controlObjects = []struct {
 }{
 	{"CONSUMER", ControlConsumer, statements.PauseConsumer, statements.ResumeConsumer},
 	{"QUEUE", ControlQueue, statements.PauseQueue, statements.ResumeQueue},
-	{"SCHEDULE", ControlSchedule, statements.PauseSchedule, statements.ResumeSchedule},
 }
 
-// PauseTarget is PAUSE { CONSUMER | QUEUE | SCHEDULE } <name>.
+// PauseTarget is PAUSE { CONSUMER | QUEUE } <name>.
 type PauseTarget struct {
 	At     int
 	Object ControlObject
 	Name   *ObjectName
 }
 
-// ResumeTarget is RESUME { CONSUMER | QUEUE | SCHEDULE } <name>.
+// ResumeTarget is RESUME { CONSUMER | QUEUE } <name>.
 type ResumeTarget struct {
 	At     int
 	Object ControlObject
@@ -47,12 +45,10 @@ func (n *PauseTarget) Pos() int { return n.At }
 // Pos returns the offset of RESUME.
 func (n *ResumeTarget) Pos() int { return n.At }
 
-// Kind returns statements.PauseConsumer, statements.PauseQueue, or
-// statements.PauseSchedule.
+// Kind returns statements.PauseConsumer or statements.PauseQueue.
 func (n *PauseTarget) Kind() statements.Kind { return controlObjects[n.Object-1].pause }
 
-// Kind returns statements.ResumeConsumer, statements.ResumeQueue, or
-// statements.ResumeSchedule.
+// Kind returns statements.ResumeConsumer or statements.ResumeQueue.
 func (n *ResumeTarget) Kind() statements.Kind { return controlObjects[n.Object-1].resume }
 
 // controlObject returns the kind of the object whose keyword the token
@@ -77,20 +73,17 @@ func (p *parser) pauseOrResume(o ControlObject) (at int, name *ObjectName) {
 	case ControlQueue:
 		p.expectKeyword("QUEUE")
 		name = p.objectName("the name of a queue")
-	case ControlSchedule:
-		p.expectKeyword("SCHEDULE")
-		name = p.objectName("the name of a schedule")
 	}
 	return at, name
 }
 
-// pause parses PAUSE { CONSUMER | QUEUE | SCHEDULE } <name>.
+// pause parses PAUSE { CONSUMER | QUEUE } <name>.
 func (p *parser) pause(o ControlObject) *PauseTarget {
 	at, name := p.pauseOrResume(o)
 	return &PauseTarget{At: at, Object: o, Name: name}
 }
 
-// resume parses RESUME { CONSUMER | QUEUE | SCHEDULE } <name>.
+// resume parses RESUME { CONSUMER | QUEUE } <name>.
 func (p *parser) resume(o ControlObject) *ResumeTarget {
 	at, name := p.pauseOrResume(o)
 	return &ResumeTarget{At: at, Object: o, Name: name}

@@ -678,7 +678,7 @@ type isExtendBlockInjection_Target interface {
 }
 
 type ExtendBlockInjection_Delivery struct {
-	Delivery string `protobuf:"bytes,1,opt,name=delivery,proto3,oneof"` // Consumer, Queue, or Schedule name (unqualified defaults to public).
+	Delivery string `protobuf:"bytes,1,opt,name=delivery,proto3,oneof"` // Consumer or Queue name (unqualified defaults to public).
 }
 
 type ExtendBlockInjection_Scheduled struct {

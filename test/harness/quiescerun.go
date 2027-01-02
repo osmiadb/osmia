@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"path/filepath"
-	"strconv"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -168,11 +167,11 @@ func (d *quiesceDrive) closeQuiesceObs(dir string, life, endAt int) error {
 	return writeQuiesceSidecar(dir, *sc)
 }
 
-// QuiesceFaultRun drives Schedules, delayed/expiring Streams, Consumers
+// QuiesceFaultRun drives delayed/expiring Streams, Consumers
 // (ACK/NAK/DEFER/TERM and Extend after ack_wait elapses during pause,
 // immediately after RESUME BACKGROUND, and across life-1 SIGKILL into life 2
 // while still paused), and cross-shard Outbox across PAUSE BACKGROUND,
-// --quiesce restart, SIGKILL, and TRIGGER SCHEDULE. quiescecheck inside
+// --quiesce restart, and SIGKILL. quiescecheck inside
 // CheckRunTransactions is the sole observer of OP-4 and quiescecheck.SceneNames.
 func QuiesceFaultRun(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error) {
 	res, _, _, err := runQuiesceFault(ctx, root, s, defects, 0)
@@ -186,7 +185,7 @@ func runQuiesceFault(ctx context.Context, root string, s Seed, defects []string,
 	layout := sqlmodel.DefaultTenantLayout()
 	src, dst, _, _ := workload.BackupTenantPair(layout)
 	t0 := time.Date(2026, 6, 1, 11, 0, 0, 0, time.UTC).Add(15 * time.Second)
-	// Life 0: client PAUSE BACKGROUND -> settlements/Extend/TRIGGER SCHEDULE/
+	// Life 0: client PAUSE BACKGROUND -> settlements/Extend/
 	// delayed & expiring emits/cross-shard outbox -> RESUME BACKGROUND -> take
 	// 5 fresh INFLIGHT deliveries left unsettled across life-1 SIGKILL.
 	// Life 1: starts with --quiesce (records background_quiesce_flag), verifies
@@ -206,7 +205,6 @@ func runQuiesceFault(ctx context.Context, root string, s Seed, defects []string,
 		sidecars: map[int]*history.BackupSidecar{},
 		hold:     hold,
 	}
-	ackWait := strconv.FormatInt(int64(workload.BackupConsumerAckWait/time.Second), 10) + "s"
 	run := serverRun{
 		seed:       s,
 		defects:    defects,
@@ -217,9 +215,7 @@ func runQuiesceFault(ctx context.Context, root string, s Seed, defects []string,
 			{bootClock: clockAt{at: tLife2}, control: true},
 		},
 		script: func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
-			return append(workload.TTLPlan(p),
-				p.DDLOp([]history.Step{{SQL: "CREATE SCHEDULE IF NOT EXISTS " + workload.BackupSchedule + " SET cron = '* * * * *', ack_wait = " + ackWait + ", max_deliver = 2, retry_delay_min = 1s, retry_delay_max = 2s"}}),
-			)
+			return workload.TTLPlan(p)
 		},
 		drive: func(ctx context.Context, srv scriptServer) error {
 			return d.runLife0(ctx, srv)
@@ -307,7 +303,6 @@ func (d *quiesceDrive) runLife0(ctx context.Context, srv scriptServer) error {
 			},
 			workload.MarkerStepIn(d.src, d.marker()),
 		),
-		workload.BackupTriggerScheduleOp(d.marker()),
 	}
 	if err := d.sendOps(ctx, client, srv.rec, 0, 0, "paused", pausedOps); err != nil {
 		return err
@@ -418,16 +413,11 @@ func (d *quiesceDrive) runRestart(ctx context.Context, srv scriptServer, life in
 	case 1:
 		d.now = d.tLife1
 		// Life 1 booted with --quiesce; verify paused state and persist its
-		// sidecar before triggering a manual tick, advancing the clock, and
-		// killing the process with SIGKILL.
+		// sidecar before advancing the clock and killing the process with SIGKILL.
 		if err := d.checkBackgroundPaused(ctx, client, srv.rec, srv.worker, life, true); err != nil {
 			return err
 		}
 		if err := d.openQuiesceObs(srv.dir, life, srv.rec.position(), true, d.tLife1); err != nil {
-			return err
-		}
-		op := workload.BackupTriggerScheduleOp(d.marker())
-		if err := d.sendOps(ctx, client, srv.rec, 0, life, "quiesce-trigger", []workload.TxOp{op}); err != nil {
 			return err
 		}
 		if err := d.advance(srv.ctl, time.Minute); err != nil {

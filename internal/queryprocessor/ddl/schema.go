@@ -28,9 +28,8 @@ func CreateNamespace(tx Txn, name string, n *catalog.Namespace) error {
 // it conflicts with this one. When the namespace has an object, it fails
 // with DEPENDENTS_EXIST, unless cascade is true: then it drops the objects
 // as DropStream with CASCADE drops a Stream, DropQueue drops a Queue,
-// DropSchedule drops a Schedule, DropConsumer drops a Consumer, and
-// DropTable drops a table, after it reads the definition of each. It drops
-// the Streams, the Queues, and the Schedules first: the
+// DropConsumer drops a Consumer, and DropTable drops a table, after it reads
+// the definition of each. It drops the Streams and the Queues first: the
 // Streams take their Consumers with them, also those in another namespace,
 // and the Consumers that are left are those of the Streams of other
 // namespaces; their links leave the tables that the statement drops after
@@ -120,9 +119,7 @@ func DropNamespace(tx Txn, acct *account.Statement, id catalog.ObjectID, name st
 				return nil, err
 			}
 		case catalog.KindSchedule:
-			if err := DropSchedule(tx, id, name, o.name, o.target.ID); err != nil {
-				return nil, err
-			}
+			return nil, fmt.Errorf("drop the namespace %d: the name %q in it names a %s, and DROP SCHEMA drops only types, tables, events, streams, queues, and consumers", id, o.name, o.target.Kind)
 		case catalog.KindNamespace, catalog.KindTable, catalog.KindConsumer, catalog.KindType:
 		}
 	}
@@ -144,7 +141,7 @@ func DropNamespace(tx Txn, acct *account.Statement, id catalog.ObjectID, name st
 			types = append(types, droppedType{ns: id, name: o.name, full: name + "." + o.name, id: o.target.ID})
 			continue
 		case catalog.KindNamespace:
-			return nil, fmt.Errorf("drop the namespace %d: the name %q in it names a %s, and DROP SCHEMA drops only types, tables, events, streams, queues, consumers, and schedules", id, o.name, o.target.Kind)
+			return nil, fmt.Errorf("drop the namespace %d: the name %q in it names a %s, and DROP SCHEMA drops only types, tables, events, streams, queues, and consumers", id, o.name, o.target.Kind)
 		}
 		d, found, err := catalog.Get(unnamed(tx)).Descriptor(o.target.ID)
 		if err != nil {

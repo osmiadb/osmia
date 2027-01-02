@@ -2568,7 +2568,7 @@ type isExtendRequest_Target interface {
 }
 
 type ExtendRequest_Delivery struct {
-	Delivery string `protobuf:"bytes,3,opt,name=delivery,proto3,oneof"` // The Consumer, the Queue, or the Schedule of the delivery. It extends the deadline of the delivery by its ack_wait.
+	Delivery string `protobuf:"bytes,3,opt,name=delivery,proto3,oneof"` // The Consumer or the Queue of the delivery. It extends the deadline of the delivery by its ack_wait.
 }
 
 type ExtendRequest_Scheduled struct {
@@ -3203,7 +3203,7 @@ func (*ConsumeRequest_Credit) isConsumeRequest_Action() {}
 
 type SubscribeInit struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Target        string                 `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"` // The name of the Consumer, the Queue, or the Schedule, with a namespace or in the default namespace.
+	Target        string                 `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"` // The name of the Consumer or the Queue, with a namespace or in the default namespace.
 	Tenant        *TenantKey             `protobuf:"bytes,2,opt,name=tenant,proto3" json:"tenant,omitempty"` // Optional. It limits the deliveries to the events of this tenant of a target with TENANT KEY.
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -3372,7 +3372,7 @@ type ConsumeResponse_Subscribed struct {
 }
 
 type ConsumeResponse_Message struct {
-	Message *DeliveredMessage `protobuf:"bytes,2,opt,name=message,proto3,oneof"` // Sent for each credit: one event or Schedule tick.
+	Message *DeliveredMessage `protobuf:"bytes,2,opt,name=message,proto3,oneof"` // Sent for each credit: one event.
 }
 
 func (*ConsumeResponse_Subscribed) isConsumeResponse_Result() {}
@@ -3445,11 +3445,9 @@ type DeliveredMessage struct {
 	RedriveCount  uint64                 `protobuf:"varint,10,opt,name=redrive_count,json=redriveCount,proto3" json:"redrive_count,omitempty"` // The number of times the event was redriven.
 	AckWait       *durationpb.Duration   `protobuf:"bytes,11,opt,name=ack_wait,json=ackWait,proto3" json:"ack_wait,omitempty"`                 // The time until the processing deadline of this delivery.
 	Headers       map[string]string      `protobuf:"bytes,12,rep,name=headers,proto3" json:"headers,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	Columns       []*Column              `protobuf:"bytes,13,rep,name=columns,proto3" json:"columns,omitempty"`                                  // The names and types of the columns of the event, in the order of their definition.
-	Values        []*Value               `protobuf:"bytes,14,rep,name=values,proto3" json:"values,omitempty"`                                    // The values of the columns, in the order of columns.
-	CausedBy      []string               `protobuf:"bytes,15,rep,name=caused_by,json=causedBy,proto3" json:"caused_by,omitempty"`                // The event IDs of the deliveries that the transaction of the event settled, in the order of their settlements.
-	ScheduledAt   *timestamppb.Timestamp `protobuf:"bytes,16,opt,name=scheduled_at,json=scheduledAt,proto3,oneof" json:"scheduled_at,omitempty"` // Set only for a tick of a Schedule.
-	Trigger       *string                `protobuf:"bytes,17,opt,name=trigger,proto3,oneof" json:"trigger,omitempty"`                            // Set only for a tick of a Schedule.
+	Columns       []*Column              `protobuf:"bytes,13,rep,name=columns,proto3" json:"columns,omitempty"`                   // The names and types of the columns of the event, in the order of their definition.
+	Values        []*Value               `protobuf:"bytes,14,rep,name=values,proto3" json:"values,omitempty"`                     // The values of the columns, in the order of columns.
+	CausedBy      []string               `protobuf:"bytes,15,rep,name=caused_by,json=causedBy,proto3" json:"caused_by,omitempty"` // The event IDs of the deliveries that the transaction of the event settled, in the order of their settlements.
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3587,20 +3585,6 @@ func (x *DeliveredMessage) GetCausedBy() []string {
 		return x.CausedBy
 	}
 	return nil
-}
-
-func (x *DeliveredMessage) GetScheduledAt() *timestamppb.Timestamp {
-	if x != nil {
-		return x.ScheduledAt
-	}
-	return nil
-}
-
-func (x *DeliveredMessage) GetTrigger() string {
-	if x != nil && x.Trigger != nil {
-		return *x.Trigger
-	}
-	return ""
 }
 
 type CloneRequest struct {
@@ -4462,7 +4446,7 @@ const file_osmia_v1_database_service_proto_rawDesc = "" +
 	"\x0fSubscribeResult\x12\x16\n" +
 	"\x06target\x18\x01 \x01(\tR\x06target\x12\x1f\n" +
 	"\vmax_deliver\x18\x02 \x01(\x04R\n" +
-	"maxDeliver\"\x97\x06\n" +
+	"maxDeliver\"\xba\x05\n" +
 	"\x10DeliveredMessage\x12\x18\n" +
 	"\areceipt\x18\x01 \x01(\tR\areceipt\x12\x19\n" +
 	"\bevent_id\x18\x02 \x01(\tR\aeventId\x12\x10\n" +
@@ -4482,15 +4466,10 @@ const file_osmia_v1_database_service_proto_rawDesc = "" +
 	"\aheaders\x18\f \x03(\v2'.osmia.v1.DeliveredMessage.HeadersEntryR\aheaders\x12*\n" +
 	"\acolumns\x18\r \x03(\v2\x10.osmia.v1.ColumnR\acolumns\x12'\n" +
 	"\x06values\x18\x0e \x03(\v2\x0f.osmia.v1.ValueR\x06values\x12\x1b\n" +
-	"\tcaused_by\x18\x0f \x03(\tR\bcausedBy\x12B\n" +
-	"\fscheduled_at\x18\x10 \x01(\v2\x1a.google.protobuf.TimestampH\x00R\vscheduledAt\x88\x01\x01\x12\x1d\n" +
-	"\atrigger\x18\x11 \x01(\tH\x01R\atrigger\x88\x01\x01\x1a:\n" +
+	"\tcaused_by\x18\x0f \x03(\tR\bcausedBy\x1a:\n" +
 	"\fHeadersEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x0f\n" +
-	"\r_scheduled_atB\n" +
-	"\n" +
-	"\b_trigger\"\x0e\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01J\x04\b\x10\x10\x11J\x04\b\x11\x10\x12R\fscheduled_atR\atrigger\"\x0e\n" +
 	"\fCloneRequest\"\xb0\x02\n" +
 	"\rCloneResponse\x12/\n" +
 	"\x06header\x18\x01 \x01(\v2\x15.osmia.v1.CloneHeaderH\x00R\x06header\x12<\n" +
@@ -4717,50 +4696,49 @@ var file_osmia_v1_database_service_proto_depIdxs = []int32{
 	65, // 63: osmia.v1.DeliveredMessage.headers:type_name -> osmia.v1.DeliveredMessage.HeadersEntry
 	31, // 64: osmia.v1.DeliveredMessage.columns:type_name -> osmia.v1.Column
 	4,  // 65: osmia.v1.DeliveredMessage.values:type_name -> osmia.v1.Value
-	68, // 66: osmia.v1.DeliveredMessage.scheduled_at:type_name -> google.protobuf.Timestamp
-	51, // 67: osmia.v1.CloneResponse.header:type_name -> osmia.v1.CloneHeader
-	52, // 68: osmia.v1.CloneResponse.shard_begin:type_name -> osmia.v1.CloneShardBegin
-	54, // 69: osmia.v1.CloneResponse.file_chunk:type_name -> osmia.v1.CloneFileChunk
-	55, // 70: osmia.v1.CloneResponse.wal_chunk:type_name -> osmia.v1.CloneWalChunk
-	56, // 71: osmia.v1.CloneResponse.complete:type_name -> osmia.v1.CloneComplete
-	53, // 72: osmia.v1.CloneShardBegin.files:type_name -> osmia.v1.CloneFileMeta
-	66, // 73: osmia.v1.CloneComplete.cut_lsns:type_name -> osmia.v1.CloneComplete.CutLsnsEntry
-	4,  // 74: osmia.v1.QueryRequest.ParamsEntry.value:type_name -> osmia.v1.Value
-	4,  // 75: osmia.v1.WatchRequest.ParamsEntry.value:type_name -> osmia.v1.Value
-	4,  // 76: osmia.v1.SqlStep.ParamsEntry.value:type_name -> osmia.v1.Value
-	23, // 77: osmia.v1.SqlStep.StepParamsEntry.value:type_name -> osmia.v1.StepRef
-	4,  // 78: osmia.v1.ControlRequest.ParamsEntry.value:type_name -> osmia.v1.Value
-	4,  // 79: osmia.v1.StartJobRequest.ParamsEntry.value:type_name -> osmia.v1.Value
-	4,  // 80: osmia.v1.ControlJobRequest.ParamsEntry.value:type_name -> osmia.v1.Value
-	10, // 81: osmia.v1.DatabaseService.Query:input_type -> osmia.v1.QueryRequest
-	12, // 82: osmia.v1.DatabaseService.Watch:input_type -> osmia.v1.WatchRequest
-	21, // 83: osmia.v1.DatabaseService.ExecuteTx:input_type -> osmia.v1.ExecuteTxRequest
-	14, // 84: osmia.v1.DatabaseService.Transaction:input_type -> osmia.v1.TransactionRequest
-	43, // 85: osmia.v1.DatabaseService.Consume:input_type -> osmia.v1.ConsumeRequest
-	33, // 86: osmia.v1.DatabaseService.Extend:input_type -> osmia.v1.ExtendRequest
-	35, // 87: osmia.v1.DatabaseService.Control:input_type -> osmia.v1.ControlRequest
-	37, // 88: osmia.v1.DatabaseService.ExecuteCatalogTx:input_type -> osmia.v1.ExecuteCatalogTxRequest
-	39, // 89: osmia.v1.DatabaseService.StartJob:input_type -> osmia.v1.StartJobRequest
-	41, // 90: osmia.v1.DatabaseService.ControlJob:input_type -> osmia.v1.ControlJobRequest
-	2,  // 91: osmia.v1.DatabaseService.GetServerInfo:input_type -> osmia.v1.GetServerInfoRequest
-	49, // 92: osmia.v1.DatabaseService.Clone:input_type -> osmia.v1.CloneRequest
-	11, // 93: osmia.v1.DatabaseService.Query:output_type -> osmia.v1.QueryResponse
-	13, // 94: osmia.v1.DatabaseService.Watch:output_type -> osmia.v1.WatchResponse
-	27, // 95: osmia.v1.DatabaseService.ExecuteTx:output_type -> osmia.v1.ExecuteTxResponse
-	18, // 96: osmia.v1.DatabaseService.Transaction:output_type -> osmia.v1.TransactionResponse
-	46, // 97: osmia.v1.DatabaseService.Consume:output_type -> osmia.v1.ConsumeResponse
-	34, // 98: osmia.v1.DatabaseService.Extend:output_type -> osmia.v1.ExtendResponse
-	36, // 99: osmia.v1.DatabaseService.Control:output_type -> osmia.v1.ControlResponse
-	38, // 100: osmia.v1.DatabaseService.ExecuteCatalogTx:output_type -> osmia.v1.ExecuteCatalogTxResponse
-	40, // 101: osmia.v1.DatabaseService.StartJob:output_type -> osmia.v1.StartJobResponse
-	42, // 102: osmia.v1.DatabaseService.ControlJob:output_type -> osmia.v1.ControlJobResponse
-	3,  // 103: osmia.v1.DatabaseService.GetServerInfo:output_type -> osmia.v1.GetServerInfoResponse
-	50, // 104: osmia.v1.DatabaseService.Clone:output_type -> osmia.v1.CloneResponse
-	93, // [93:105] is the sub-list for method output_type
-	81, // [81:93] is the sub-list for method input_type
-	81, // [81:81] is the sub-list for extension type_name
-	81, // [81:81] is the sub-list for extension extendee
-	0,  // [0:81] is the sub-list for field type_name
+	51, // 66: osmia.v1.CloneResponse.header:type_name -> osmia.v1.CloneHeader
+	52, // 67: osmia.v1.CloneResponse.shard_begin:type_name -> osmia.v1.CloneShardBegin
+	54, // 68: osmia.v1.CloneResponse.file_chunk:type_name -> osmia.v1.CloneFileChunk
+	55, // 69: osmia.v1.CloneResponse.wal_chunk:type_name -> osmia.v1.CloneWalChunk
+	56, // 70: osmia.v1.CloneResponse.complete:type_name -> osmia.v1.CloneComplete
+	53, // 71: osmia.v1.CloneShardBegin.files:type_name -> osmia.v1.CloneFileMeta
+	66, // 72: osmia.v1.CloneComplete.cut_lsns:type_name -> osmia.v1.CloneComplete.CutLsnsEntry
+	4,  // 73: osmia.v1.QueryRequest.ParamsEntry.value:type_name -> osmia.v1.Value
+	4,  // 74: osmia.v1.WatchRequest.ParamsEntry.value:type_name -> osmia.v1.Value
+	4,  // 75: osmia.v1.SqlStep.ParamsEntry.value:type_name -> osmia.v1.Value
+	23, // 76: osmia.v1.SqlStep.StepParamsEntry.value:type_name -> osmia.v1.StepRef
+	4,  // 77: osmia.v1.ControlRequest.ParamsEntry.value:type_name -> osmia.v1.Value
+	4,  // 78: osmia.v1.StartJobRequest.ParamsEntry.value:type_name -> osmia.v1.Value
+	4,  // 79: osmia.v1.ControlJobRequest.ParamsEntry.value:type_name -> osmia.v1.Value
+	10, // 80: osmia.v1.DatabaseService.Query:input_type -> osmia.v1.QueryRequest
+	12, // 81: osmia.v1.DatabaseService.Watch:input_type -> osmia.v1.WatchRequest
+	21, // 82: osmia.v1.DatabaseService.ExecuteTx:input_type -> osmia.v1.ExecuteTxRequest
+	14, // 83: osmia.v1.DatabaseService.Transaction:input_type -> osmia.v1.TransactionRequest
+	43, // 84: osmia.v1.DatabaseService.Consume:input_type -> osmia.v1.ConsumeRequest
+	33, // 85: osmia.v1.DatabaseService.Extend:input_type -> osmia.v1.ExtendRequest
+	35, // 86: osmia.v1.DatabaseService.Control:input_type -> osmia.v1.ControlRequest
+	37, // 87: osmia.v1.DatabaseService.ExecuteCatalogTx:input_type -> osmia.v1.ExecuteCatalogTxRequest
+	39, // 88: osmia.v1.DatabaseService.StartJob:input_type -> osmia.v1.StartJobRequest
+	41, // 89: osmia.v1.DatabaseService.ControlJob:input_type -> osmia.v1.ControlJobRequest
+	2,  // 90: osmia.v1.DatabaseService.GetServerInfo:input_type -> osmia.v1.GetServerInfoRequest
+	49, // 91: osmia.v1.DatabaseService.Clone:input_type -> osmia.v1.CloneRequest
+	11, // 92: osmia.v1.DatabaseService.Query:output_type -> osmia.v1.QueryResponse
+	13, // 93: osmia.v1.DatabaseService.Watch:output_type -> osmia.v1.WatchResponse
+	27, // 94: osmia.v1.DatabaseService.ExecuteTx:output_type -> osmia.v1.ExecuteTxResponse
+	18, // 95: osmia.v1.DatabaseService.Transaction:output_type -> osmia.v1.TransactionResponse
+	46, // 96: osmia.v1.DatabaseService.Consume:output_type -> osmia.v1.ConsumeResponse
+	34, // 97: osmia.v1.DatabaseService.Extend:output_type -> osmia.v1.ExtendResponse
+	36, // 98: osmia.v1.DatabaseService.Control:output_type -> osmia.v1.ControlResponse
+	38, // 99: osmia.v1.DatabaseService.ExecuteCatalogTx:output_type -> osmia.v1.ExecuteCatalogTxResponse
+	40, // 100: osmia.v1.DatabaseService.StartJob:output_type -> osmia.v1.StartJobResponse
+	42, // 101: osmia.v1.DatabaseService.ControlJob:output_type -> osmia.v1.ControlJobResponse
+	3,  // 102: osmia.v1.DatabaseService.GetServerInfo:output_type -> osmia.v1.GetServerInfoResponse
+	50, // 103: osmia.v1.DatabaseService.Clone:output_type -> osmia.v1.CloneResponse
+	92, // [92:104] is the sub-list for method output_type
+	80, // [80:92] is the sub-list for method input_type
+	80, // [80:80] is the sub-list for extension type_name
+	80, // [80:80] is the sub-list for extension extendee
+	0,  // [0:80] is the sub-list for field type_name
 }
 
 func init() { file_osmia_v1_database_service_proto_init() }
@@ -4818,7 +4796,6 @@ func file_osmia_v1_database_service_proto_init() {
 		(*ConsumeResponse_Subscribed)(nil),
 		(*ConsumeResponse_Message)(nil),
 	}
-	file_osmia_v1_database_service_proto_msgTypes[46].OneofWrappers = []any{}
 	file_osmia_v1_database_service_proto_msgTypes[48].OneofWrappers = []any{
 		(*CloneResponse_Header)(nil),
 		(*CloneResponse_ShardBegin)(nil),

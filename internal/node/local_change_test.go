@@ -263,7 +263,7 @@ func committedSum(n *Node) logentry.LSN {
 // restored directory does. Each field changes only when its own kind of work
 // commits.
 type upkeepEffects struct {
-	scheduleTicked  bool
+	dueQueueVisible uint64
 	ttlRowKeys      int
 	maxAgeEvents    uint64
 	outboxQueued    int
@@ -308,7 +308,7 @@ func readUpkeepEffects(t *testing.T, n *Node, p *queryprocessor.Processor) upkee
 	t.Helper()
 	trS := publicObjectID(t, n, "tr_s")
 	e := upkeepEffects{
-		scheduleTicked:  !queryOne(t, p, "SELECT last_scheduled_at FROM system.schedule_stats WHERE schedule_name = 'due_sch'").IsNull(),
+		dueQueueVisible: readStream(t, n.global, publicObjectID(t, n, "due_q")).stats.VisibleCount,
 		ttlRowKeys:      countKeys(t, n.global, tablekey.TableRowGroupSpan(publicObjectID(t, n, "ttl_t"))),
 		maxAgeEvents:    readStream(t, n.global, publicObjectID(t, n, "ma_s")).stats.VisibleCount,
 		outboxQueued:    countKeys(t, n.global, outboxkey.OutboxDestIndexAllSpan()),
@@ -345,7 +345,8 @@ func seedUpkeepWork(t *testing.T, n *Node, p *queryprocessor.Processor) {
 		"INSERT INTO ttl_t (id, exp) VALUES (1, TIMESTAMP '2026-12-28T14:00:05Z')",
 		"CREATE STREAM ma_s (id INT64) SET max_age = 10s",
 		"EMIT INTO ma_s (id) VALUES (1)",
-		"CREATE SCHEDULE due_sch SET cron = '* * * * *'",
+		"CREATE QUEUE due_q (id INT64)",
+		"EMIT INTO due_q (id) VALUES (1) VISIBLE AFTER 1m",
 		"CREATE STREAM ob_dst (id INT64)",
 		"CREATE STREAM tr_s (id INT64)",
 		"EMIT INTO tr_s (id) VALUES (1)",
@@ -504,17 +505,18 @@ func requireUnmarkedTakeover(t *testing.T, store objstore.Store, dir string, clk
 }
 
 // TestLocalChangeUpkeepAndReadsStayUnmarked verifies that starting a restored
-// directory with due schedules, table TTL, stream max_age, outbox records, a
-// pending TRUNCATE STREAM, an unfinished job, and an unsettled delivery,
-// running SELECT and upkeep, writes each kind of upkeep yet leaves
-// FirstLocalChange unset so takeover succeeds without --allow-local-changes.
-// Default-paused restores and starts with --quiesce set no mark either.
+// directory with a due scheduled queue event, table TTL, stream max_age,
+// outbox records, a pending TRUNCATE STREAM, an unfinished job, and an
+// unsettled delivery, running SELECT and upkeep, writes each kind of upkeep
+// yet leaves FirstLocalChange unset so takeover succeeds without
+// --allow-local-changes. Default-paused restores and starts with --quiesce set
+// no mark either.
 func TestLocalChangeUpkeepAndReadsStayUnmarked(t *testing.T) {
 	seeded := func(t *testing.T) (*clock.Virtual, objstore.Store, string) {
 		t.Helper()
 		clk := newVirtualAt(time.Date(2026, 12, 28, 14, 0, 0, 0, time.UTC))
 		store, restoredDir := seedRestoredBackupNode(t, clk, seedUpkeepWork)
-		// Advance past schedule tick, TTL, max_age, and ack_wait.
+		// Advance past scheduled queue visibility, TTL, max_age, and ack_wait.
 		if _, err := clk.Advance(2 * time.Minute); err != nil {
 			t.Fatalf("advance clock: %v", err)
 		}
@@ -555,7 +557,7 @@ func TestLocalChangeUpkeepAndReadsStayUnmarked(t *testing.T) {
 					kind string
 					ran  bool
 				}{
-					{"schedule tick", !before.scheduleTicked && after.scheduleTicked},
+					{"scheduled queue promotion", before.dueQueueVisible == 0 && after.dueQueueVisible == 1},
 					{"TTL row deletion", before.ttlRowKeys > 0 && after.ttlRowKeys == 0},
 					{"max_age trim", before.maxAgeEvents == 1 && after.maxAgeEvents == 0},
 					{"outbox delivery", before.outboxQueued == 1 && after.outboxQueued == 0 && before.outboxDelivered == 0 && after.outboxDelivered == 1},

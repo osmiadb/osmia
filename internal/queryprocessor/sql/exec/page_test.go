@@ -165,16 +165,15 @@ func (m *pageTestTxn) countRanged(k string) {
 		m.ranged[kind]++
 	}
 }
-func (m *pageTestTxn) RecordReadRange(_ catalog.ReadSource, _, _ []byte) error   { return nil }
-func (m *pageTestTxn) RecordReadKey(_ catalog.ReadSource, _ []byte) error        { return nil }
-func (m *pageTestTxn) CatalogBytes() (int64, error)                              { return 0, nil }
-func (m *pageTestTxn) TenantTypes() (int, error)                                 { return 0, nil }
-func (m *pageTestTxn) UseTable(catalog.ObjectID, string, string, dberr.Ident)    {}
-func (m *pageTestTxn) UseType(catalog.ObjectID, string, string, dberr.Ident)     {}
-func (m *pageTestTxn) UseStream(catalog.ObjectID, string, string, dberr.Ident)   {}
-func (m *pageTestTxn) UseQueue(catalog.ObjectID, string, string, dberr.Ident)    {}
-func (m *pageTestTxn) UseSchedule(catalog.ObjectID, string, string, dberr.Ident) {}
-func (m *pageTestTxn) UseEvent(catalog.ObjectID, string, string, dberr.Ident)    {}
+func (m *pageTestTxn) RecordReadRange(_ catalog.ReadSource, _, _ []byte) error { return nil }
+func (m *pageTestTxn) RecordReadKey(_ catalog.ReadSource, _ []byte) error      { return nil }
+func (m *pageTestTxn) CatalogBytes() (int64, error)                            { return 0, nil }
+func (m *pageTestTxn) TenantTypes() (int, error)                               { return 0, nil }
+func (m *pageTestTxn) UseTable(catalog.ObjectID, string, string, dberr.Ident)  {}
+func (m *pageTestTxn) UseType(catalog.ObjectID, string, string, dberr.Ident)   {}
+func (m *pageTestTxn) UseStream(catalog.ObjectID, string, string, dberr.Ident) {}
+func (m *pageTestTxn) UseQueue(catalog.ObjectID, string, string, dberr.Ident)  {}
+func (m *pageTestTxn) UseEvent(catalog.ObjectID, string, string, dberr.Ident)  {}
 func (m *pageTestTxn) LookupFirst(lower, upper []byte) (key, value []byte, found bool, err error) {
 	err = m.LookupRange(lower, upper, func(k, v []byte) error {
 		if found {

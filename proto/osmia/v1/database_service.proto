@@ -339,7 +339,7 @@ message ExtendRequest {
   TenantKey tenant = 1;          // The tenant of the target with TENANT KEY. Omit it for a global target.
   string receipt = 2;
   oneof target {
-    string delivery = 3;         // The Consumer, the Queue, or the Schedule of the delivery. It extends the deadline of the delivery by its ack_wait.
+    string delivery = 3;         // The Consumer or the Queue of the delivery. It extends the deadline of the delivery by its ack_wait.
     string scheduled = 4;        // The Stream or the Queue of the VISIBLE AFTER event. It extends its visible_at.
   }
 }
@@ -407,7 +407,7 @@ message ConsumeRequest {
 }
 
 message SubscribeInit {
-  string target = 1;             // The name of the Consumer, the Queue, or the Schedule, with a namespace or in the default namespace.
+  string target = 1;             // The name of the Consumer or the Queue, with a namespace or in the default namespace.
   TenantKey tenant = 2;          // Optional. It limits the deliveries to the events of this tenant of a target with TENANT KEY.
 }
 
@@ -418,7 +418,7 @@ message PullCredit {
 message ConsumeResponse {
   oneof result {
     SubscribeResult subscribed = 1;  // Sent once, in answer to SubscribeInit.
-    DeliveredMessage message = 2;    // Sent for each credit: one event or Schedule tick.
+    DeliveredMessage message = 2;    // Sent for each credit: one event.
   }
 }
 
@@ -443,8 +443,8 @@ message DeliveredMessage {
   repeated Column columns = 13;  // The names and types of the columns of the event, in the order of their definition.
   repeated Value values = 14;    // The values of the columns, in the order of columns.
   repeated string caused_by = 15;  // The event IDs of the deliveries that the transaction of the event settled, in the order of their settlements.
-  optional google.protobuf.Timestamp scheduled_at = 16;  // Set only for a tick of a Schedule.
-  optional string trigger = 17;  // Set only for a tick of a Schedule.
+  reserved 16, 17;
+  reserved "scheduled_at", "trigger";
 }
 
 message CloneRequest {}

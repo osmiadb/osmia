@@ -857,8 +857,6 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		// The checks of the Consumers compare the moves of the events of the
 		// entry with these statements (consumercheck).
 		return nil, nil
-	case *syntax.CreateSchedule, *syntax.AlterSchedule, *syntax.DropSchedule, *syntax.TriggerSchedule:
-		return nil, b.schedule(s)
 	case *syntax.CreateConsumer:
 		name := s.Name.Name.Name
 		if _, ok := b.ch.ConsumerNames[name]; !ok {
@@ -1013,45 +1011,6 @@ func (b *BatchRun) alterEvents(kind catalog.ObjectKind, s *syntax.AlterEvents) e
 		delete(b.keyDeletes, string(catalog.NameKey(catalog.PublicID, newName)))
 		if tk, ok := catalog.GrantTargetKindOf(kind); ok {
 			b.auth.expectGrantRename(tk, schemaOf(s.Name), oldName, newName)
-		}
-	}
-	return nil
-}
-
-func (b *BatchRun) schedule(s syntax.Statement) error {
-	exists := func(name string) bool {
-		_, ok := b.model.schedules[name]
-		return ok
-	}
-	switch s := s.(type) {
-	case *syntax.CreateSchedule:
-		name := s.Name.Name.Name
-		if exists(name) {
-			if s.IfNotExists {
-				return nil
-			}
-			return fmt.Errorf("a Schedule has the name %s", name)
-		}
-		delete(b.keyDeletes, string(catalog.NameKey(catalog.PublicID, name)))
-	case *syntax.DropSchedule:
-		name := s.Name.Name.Name
-		id, ok := b.model.schedules[name]
-		if !ok {
-			if s.IfExists {
-				return nil
-			}
-			return fmt.Errorf("no Schedule has the name %s", name)
-		}
-		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, name))] = true
-		b.keyDeletes[string(catalog.DescriptorKey(id))] = true
-		b.auth.expectObjectGrantDelete(catalog.GrantTargetSchedule, schemaOf(s.Name), name)
-	case *syntax.AlterSchedule:
-		if !exists(s.Name.Name.Name) {
-			return fmt.Errorf("no Schedule has the name %s", s.Name.Name.Name)
-		}
-	case *syntax.TriggerSchedule:
-		if !exists(s.Name.Name.Name) {
-			return fmt.Errorf("no Schedule has the name %s", s.Name.Name.Name)
 		}
 	}
 	return nil

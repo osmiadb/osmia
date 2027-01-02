@@ -196,14 +196,6 @@ statements {
   result {}
 }
 statements {
-  name: "TRIGGER SCHEDULE"
-  class: "stream_dml"
-  result {
-    changed_count: "Always 1: the tick that it added"
-    rows: "The rows of `RETURNING`"
-  }
-}
-statements {
   name: "PURGE TENANT"
   class: "tenant"
   result {}
@@ -314,21 +306,6 @@ statements {
   result {}
 }
 statements {
-  name: "CREATE SCHEDULE"
-  class: "ddl"
-  result {}
-}
-statements {
-  name: "ALTER SCHEDULE"
-  class: "ddl"
-  result {}
-}
-statements {
-  name: "DROP SCHEDULE"
-  class: "ddl"
-  result {}
-}
-statements {
   name: "CREATE ROLE"
   class: "auth"
   result {}
@@ -419,16 +396,6 @@ statements {
   result {}
 }
 statements {
-  name: "PAUSE SCHEDULE"
-  class: "control"
-  result {}
-}
-statements {
-  name: "RESUME SCHEDULE"
-  class: "control"
-  result {}
-}
-statements {
   name: "PAUSE OUTBOX"
   class: "control"
   result {}
@@ -493,3 +460,9 @@ retired: "REDRIVE CONSUMER"
 retired: "lease_control"
 retired: "EXTEND ON"
 retired: "SEEK CONSUMER"
+retired: "TRIGGER SCHEDULE"
+retired: "CREATE SCHEDULE"
+retired: "ALTER SCHEDULE"
+retired: "DROP SCHEDULE"
+retired: "PAUSE SCHEDULE"
+retired: "RESUME SCHEDULE"

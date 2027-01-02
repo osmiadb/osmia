@@ -70,11 +70,11 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE billing.invoices TO billing_module
 ```
 
 * 宣言は、1 つのファイルか、`.sql` のファイルを置いたディレクトリである。
-* 宣言に書ける文は、`CREATE SCHEMA`、`CREATE TYPE`、`CREATE TENANT TYPE`、`CREATE TABLE`、`CREATE STREAM`、`CREATE QUEUE`、`CREATE CONSUMER`、`CREATE SCHEDULE`、`CREATE ROLE`、`GRANT` である。
+* 宣言に書ける文は、`CREATE SCHEMA`、`CREATE TYPE`、`CREATE TENANT TYPE`、`CREATE TABLE`、`CREATE STREAM`、`CREATE QUEUE`、`CREATE CONSUMER`、`CREATE ROLE`、`GRANT` である。
 * 次のものを書いた場合は、エラーとする。
   * 上記以外の文。`ALTER`、`DROP`、DML、トークンの文、トークン発行元の文を含む
   * `IF NOT EXISTS`、`START JOB`、パラメータ（`$<名前>`）
-* 文の順に、意味はない。道具は、名前空間、ロール、名目型、テーブル、Stream、Queue、Consumer、Schedule、権限の順に読む（テーブルどうしが [`FOREIGN KEY`](tables.ja.md#外部キー制約foreign-key)・[`SET ttl`](tables.ja.md#宣言の規則) の `@<table><key>`・または廃止前の `LINK` で相互・循環参照する場合も、宣言内の `CREATE TABLE` の順によらず解釈する）。ディレクトリの中の、ファイルの分け方と名前にも、意味はない。
+* 文の順に、意味はない。道具は、名前空間、ロール、名目型、テーブル、Stream、Queue、Consumer、権限の順に読む（テーブルどうしが [`FOREIGN KEY`](tables.ja.md#外部キー制約foreign-key)・[`SET ttl`](tables.ja.md#宣言の規則) の `@<table><key>`・または廃止前の `LINK` で相互・循環参照する場合も、宣言内の `CREATE TABLE` の順によらず解釈する）。ディレクトリの中の、ファイルの分け方と名前にも、意味はない。
 * コメントは書ける。コメントは、意味を持たない。
 * トークン（`CREATE TOKEN` / `ALTER TOKEN` / `DROP TOKEN`）とトークン発行元（`CREATE TOKEN ISSUER` / `ALTER TOKEN ISSUER` / `DROP TOKEN ISSUER`）は、宣言にも共有のマイグレーションファイルにも書けない（[マイグレーションのファイル](#マイグレーションのファイル)）。トークンの検証子（`sha256`）と有効期限、およびトークン発行元の URL や `audience`・`subject` は環境（開発・ステージング・本番・複製環境）ごとに異なるためである。ロール・権限・オブジェクト設定の正本は全環境共通の `schema.sql` に一本化し、静的トークン（初期管理者の予約名 `admin` を除く）とトークン発行元は専用マニフェスト `auth.toml` で管理して CI の [`osmia auth check`](cli.ja.md#osmia-auth) で `schema.sql` との整合を検査し、各環境で [`osmia auth sync`](cli.ja.md#osmia-auth) によって同期する。
 * Consumer の初期位置 `START AT` 句は、宣言に書ける。`diff` は、`CREATE CONSUMER` を書くときにだけその句を使う。作成の後は比べない。`START AT` は作成のときにだけ働くためである（[`CREATE CONSUMER`](consumers.ja.md#create-consumer)）。
@@ -157,15 +157,15 @@ osmia migrate diff drop_legacy_code --drop invoices.legacy_code
 
 | 差 | `diff` がすること |
 | --- | --- |
-| 宣言にだけある、名前空間、名目型、テーブル、Stream、Queue、Consumer、Schedule、ロール、権限 | 作る文を書く |
+| 宣言にだけある、名前空間、名目型、テーブル、Stream、Queue、Consumer、ロール、権限 | 作る文を書く |
 | 宣言にだけある列 | `ADD COLUMN` を書く。既存のテーブルでジョブになる種類の列は `START JOB ALTER TABLE ... ADD COLUMN ...` を書き、既存の Stream・Queue に即時追加できない列（`uuidv7()` / `uuidv4()` の既定値や生成列、または非 `Nullable` で定数・`NOW()` の既定値を持たない列）は止まる |
 | 既定値の違い。`NULL` を許すようにする変更。名目型と基底スカラー型の間の変更（`STRING` から `STRING` 基底のテナント型への変更は既存のテーブルでは `START JOB ALTER TABLE ...` を書き、Stream・Queue では止まる）。`DECIMAL` の桁を広げる変更。生成列を普通の列にする変更。テーブルの行の `TTL` の違い | 変える文を書く |
 | `NULL` を許さないようにする変更 | 既存のテーブルでは `START JOB ALTER TABLE ...` を書く。Stream・Queue では変える文がないため止まる |
 | 宣言にだけある、索引、[外部キー制約（`FOREIGN KEY`）](tables.ja.md#外部キー制約foreign-key)、旧リンク（`LINK`、Milestone 58 で廃止）、ユニーク制約、`CHECK` 制約 | 既定の非強制リンク（`ENFORCED` なしの `LINK`）は即座に終わる `ALTER { TABLE \| STREAM \| QUEUE } ... ADD LINK ...` を書く。既存のテーブルへの索引と既存列を参照する `CHECK` 制約、および既存テーブルへの外部キー制約 `FOREIGN KEY`（および廃止前の強制リンク `LINK ... ENFORCED`）・ユニーク制約は `START JOB ALTER TABLE ... ADD ...` を書く（既存のテーブルで同じ `diff` で追加する列だけを参照してその追加時の既定値で満たされる `CHECK` 制約、および既存の Stream・Queue でその条件を満たす `CHECK` 制約は即座に終わる `ALTER ... ADD CHECK` を書き、既存の Stream・Queue で既存列を参照する `CHECK` 制約は止まる。既存のテーブルに構成列の索引と `FOREIGN KEY`（または `LINK ... ENFORCED`）の両方を足す場合は、明示的索引の前提条件を満たすため `START JOB ALTER TABLE ... ADD INDEX (<列>)` のファイルを `START JOB ALTER TABLE ... ADD [CONSTRAINT <名前>] FOREIGN KEY ...` のファイルより先に出す） |
-| Table、Stream、Queue、Consumer、Schedule の `SET` 設定項目の違い | `ALTER ... SET` を書く。`120s` と `2m`、`1.5GiB` と `1536MiB` のように意味的に等価な値は差とみなさない。宣言から外した項目には、`= DEFAULT` ではなく解決済みの既定値リテラルを書く |
+| Table、Stream、Queue、Consumer の `SET` 設定項目の違い | `ALTER ... SET` を書く。`120s` と `2m`、`1.5GiB` と `1536MiB` のように意味的に等価な値は差とみなさない。宣言から外した項目には、`= DEFAULT` ではなく解決済みの既定値リテラルを書く |
 | ディレクトリの側にだけある、索引、リンク（`LINK`）、制約、権限、ロール、名目型、空の名前空間 | 消す文を書く（索引は `ALTER TABLE ... DROP INDEX (<列>)`、リンクは `ALTER { TABLE \| STREAM \| QUEUE } ... DROP LINK <リンク名>`、制約は `ALTER { TABLE \| STREAM \| QUEUE } ... DROP CONSTRAINT <制約名>`。`FOREIGN KEY`（または強制リンク）とその構成列の索引を一緒に消すときに `DEPENDENTS_EXIST` にならないよう、`DROP CONSTRAINT`（旧リンクでは `DROP LINK`）を `DROP INDEX` より先に並べる） |
 | 名目型の基底型またはテナント型かどうか（`CREATE TYPE` と `CREATE TENANT TYPE`）の違い | 古い型を消す文と、新しい定義で作る文を書く（使っている列や権限が残っていれば、検証の段階で止まる） |
-| ディレクトリの側にだけある、テーブル、列、Stream、Queue、Consumer、Schedule | 利用者の指定を求める（[名前の変更と削除](#名前の変更と削除)） |
+| ディレクトリの側にだけある、テーブル、列、Stream、Queue、Consumer | 利用者の指定を求める（[名前の変更と削除](#名前の変更と削除)） |
 | 変える文がない属性の違い | 利用者の指定を求める。`--drop` で指定された場合は、消す文と、作り直す文を書く |
 | 名前が同じで、定義が違うリンク（`LINK`、`ENFORCED` の有無の違いを含む）または制約 | 止まる。宣言で、新しい名前を付ける |
 | `NULL` を許さず、既定値も、生成の式も、`AUTO_INCREMENT` も持たない列の追加 | 止まる。足す文が、ないためである |
@@ -180,15 +180,15 @@ osmia migrate diff drop_legacy_code --drop invoices.legacy_code
 
 ### 名前の変更と削除
 
-テーブル、列、Stream、Queue、Consumer、Schedule は、消すとデータを戻せないか、定期処理が止まる（[削除](schema-changes.ja.md#削除)）。定義の差からは、名前を変えたのか、消して足したのかを、見分けられない。そのため、`diff` は推測しない。利用者が、指定する。
+テーブル、列、Stream、Queue、Consumer は、消すとデータを戻せない（[削除](schema-changes.ja.md#削除)）。定義の差からは、名前を変えたのか、消して足したのかを、見分けられない。そのため、`diff` は推測しない。利用者が、指定する。
 
 | 指定 | 意味 |
 | --- | --- |
 | `--rename <古い名前>=<新しい名前>` | 名前を変えた。`diff` は、名前を変える文を書く。テーブル、Stream、Queue、およびテーブル・Stream・Queue の列に使える |
-| `--drop <名前>` | 消す。`diff` は、消す文を書く。テーブル、Stream、Queue、テーブル・Stream・Queue の列、Consumer、Schedule に使える |
+| `--drop <名前>` | 消す。`diff` は、消す文を書く。テーブル、Stream、Queue、テーブル・Stream・Queue の列、Consumer に使える |
 
 * どちらの指定もない場合、`diff` は止まる。止まるときは、そのまま実行できる形で、足りない指定を表示する。
-* 名前は、テーブル、Stream、Queue、Consumer、Schedule では `[<名前空間>.]<名前>` と書く。列では `[<名前空間>.]<オブジェクト>.<列>` と書く。
+* 名前は、テーブル、Stream、Queue、Consumer では `[<名前空間>.]<名前>` と書く。列では `[<名前空間>.]<オブジェクト>.<列>` と書く。
   * 2 通りに読める場合は、エラーとする。名前空間から書く。
   * `<新しい名前>` には、名前空間も親オブジェクト名も付けない。
 * 宣言にもある名前を `--drop` で指定すると、作り直しになる。`diff` は、古いものを消す文と、宣言のとおりに作る文を書く。変える文がない属性は、この方法で変える。
@@ -242,7 +242,7 @@ osmia migrate diff drop_balance --drop accounts.balance    # リリース 2
 
 | 注意 | 対象の文 |
 | --- | --- |
-| `data_loss`（データが消える） | `DROP TABLE`、`DROP COLUMN`、`DROP STREAM`、`DROP QUEUE`、`DROP CONSUMER`、`DROP SCHEDULE`、`TRUNCATE`、`DELETE`、`PURGE TENANT`、テーブルの行の `TTL` の新規設定または変更、Stream・Queue・Schedule・DLQ の保持期間や容量上限を短くする変更（無期限 `NULL` から上限ありへの変更を含む） |
+| `data_loss`（データが消える） | `DROP TABLE`、`DROP COLUMN`、`DROP STREAM`、`DROP QUEUE`、`DROP CONSUMER`、`TRUNCATE`、`DELETE`、`PURGE TENANT`、テーブルの行の `TTL` の新規設定または変更、Stream・Queue・DLQ の保持期間や容量上限を短くする変更（無期限 `NULL` から上限ありへの変更を含む） |
 | `data_dependent`（既存の行によって失敗する） | [外部キー制約（`FOREIGN KEY`）](tables.ja.md#外部キー制約foreign-key)・強制リンク（`LINK ... ENFORCED`）・ユニーク制約・`CHECK` 制約の追加、`NULL` を許さないようにする変更、`STRING` から `STRING` 基底のテナント型への変更、DML のジョブ |
 | `incompatible`（古い版のアプリの文が失敗する） | `DROP`、`RENAME`、外部キー制約を含む制約と旧リンクの追加、`REVOKE`、`DROP EXPRESSION` |
 
@@ -360,7 +360,7 @@ osmia migrate up
 * 未適用のファイルの版が、記録済みの最も大きい版より大きい。小さい場合は、エラーとする。その場合は、`rebase` で版を付け直す。
   * 順を入れ替えて適用する指定は、持たない。順を変えて適用した結果は、`validate` が確かめた定義と、同じとは限らないためである。
 * 行がある版のファイルが、ディレクトリになくても、エラーにしない。未決着の `'APPLYING'` を先に回復・封鎖したうえで、ファイルがない既記録版は飛ばす（強制終了した DML ジョブのファイルを消してより新しい版へ進む場合は、上のとおりその `'KILLED'` 行を自動退役させる）。古い版のアプリと一緒に動かす場合と、強制終了した版をやめる場合が、あるためである。
-* `system.migrations` が空であり、かつ組み込み以外の名前空間、名目型、テーブル、Stream、Queue、Consumer、Schedule、ロール、`GRANT` のどれかがある DB には、適用しない。エラーとする。その場合は、`--baseline` を使う（[既存の DB に導入する](#既存の-db-に導入する)）。
+* `system.migrations` が空であり、かつ組み込み以外の名前空間、名目型、テーブル、Stream、Queue、Consumer、ロール、`GRANT` のどれかがある DB には、適用しない。エラーとする。その場合は、`--baseline` を使う（[既存の DB に導入する](#既存の-db-に導入する)）。
 
 途中で何か起きたときは、次のとおりである。
 

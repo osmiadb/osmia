@@ -117,7 +117,7 @@ func TestOutboxDropChecksItsStatement(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, asyncTargets...)
-			cl.execDDL(t, sqlStep("CREATE TYPE plain AS STRING"), sqlStep("CREATE TABLE tbl (id INT64, PRIMARY KEY (id))"), sqlStep("CREATE SCHEDULE tick SET cron = '0 * * * *'"))
+			cl.execDDL(t, sqlStep("CREATE TYPE plain AS STRING"), sqlStep("CREATE TABLE tbl (id INT64, PRIMARY KEY (id))"))
 			controlled(t, cl, "PAUSE OUTBOX", true)
 			cl.emitIn(t, "snd", sqlStep("EMIT ASYNC INTO shop_events (ws, n) VALUES ('acme', 1)"), sqlStep("EMIT ASYNC INTO gq (n) VALUES (2)"))
 			for _, f := range []struct {
@@ -134,7 +134,6 @@ func TestOutboxDropChecksItsStatement(t *testing.T) {
 				{"DROP OUTBOX FROM TENANT tk_string $t", map[string]*osmiav1.Value{"t": nullValue()}, "INVALID_VALUE"},
 				{"DROP OUTBOX TO TENANT tk_string 'acme' ON nope", nil, "OBJECT_NOT_FOUND"},
 				{"DROP OUTBOX TO TENANT tk_string 'acme' ON tbl", nil, "OBJECT_NOT_FOUND"},
-				{"DROP OUTBOX FROM GLOBAL ON tick", nil, "OBJECT_NOT_FOUND"},
 				{"DROP OUTBOX TO GLOBAL ON shop_events", nil, "INVALID_REQUEST"},
 				{"DROP OUTBOX TO TENANT tk_string 'acme' ON gq", nil, "INVALID_REQUEST"},
 				{"DROP OUTBOX TO TENANT tk_string 'acme' ON jobs", nil, "INVALID_REQUEST"},

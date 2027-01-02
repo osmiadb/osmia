@@ -15,7 +15,6 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check/ddlcheck"
 	"github.com/osmiadb/osmia/test/harness/check/fencecheck"
 	"github.com/osmiadb/osmia/test/harness/check/probecheck"
-	"github.com/osmiadb/osmia/test/harness/check/schedulecheck"
 	"github.com/osmiadb/osmia/test/harness/check/sharedcheck"
 	"github.com/osmiadb/osmia/test/harness/check/streamcheck"
 	"github.com/osmiadb/osmia/test/harness/check/tablecheck"
@@ -64,7 +63,7 @@ func (e eventSchemaView) ConsumerDef(id ids.ObjectID) (catalog.Consumer, bool) {
 }
 
 func (e eventSchemaView) ScheduleDef(id catalog.ObjectID) (catalog.Schedule, bool) {
-	return e.c.schedules.ScheduleDef(id)
+	return catalog.Schedule{}, false
 }
 
 func (e eventSchemaView) EventDefAt(id catalog.ObjectID, at logentry.LSN) (sqlmodel.EventDef, bool) {
@@ -123,18 +122,6 @@ func (c *TxChecker) consumerEnv() consumercheck.Env {
 		CanSnapshotExpire: func(life, sent, recorded int) bool {
 			return clockcheck.CanSnapshotExpireRecorded(c.lives, c.events, life, sent, recorded)
 		},
-	}
-}
-
-func (c *TxChecker) scheduleEnv() schedulecheck.Env {
-	return schedulecheck.Env{
-		History:     c.historyIndex(),
-		Idem:        c.idem.Index(),
-		EventSchema: eventSchemaView{c: c},
-		Streams:     &c.streams,
-		Consumers:   &c.consumers,
-		Findings:    &c.findings,
-		Consumes:    c.consumes,
 	}
 }
 

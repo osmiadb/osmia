@@ -59,7 +59,7 @@ func IsDDLOp(op TxOp) bool {
 			*syntax.CreateSchema, *syntax.DropSchema, *syntax.CreateStream, *syntax.DropStream,
 			*syntax.CreateEvent, *syntax.DropEvent,
 			*syntax.CreateQueue, *syntax.DropQueue, *syntax.CreateConsumer, *syntax.DropConsumer,
-			*syntax.CreateSchedule, *syntax.DropSchedule, *syntax.DropOutbox:
+			*syntax.DropOutbox:
 			return true
 		}
 	}

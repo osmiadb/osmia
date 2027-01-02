@@ -26,8 +26,8 @@ func TestPrivilegeTargetKindValuesPinned(t *testing.T) {
 		{"PrivTargetStream", PrivTargetStream, 6},
 		{"PrivTargetQueue", PrivTargetQueue, 7},
 		{"PrivTargetConsumer", PrivTargetConsumer, 8},
-		{"PrivTargetSchedule", PrivTargetSchedule, 9},
 		{"PrivTargetSystemView", PrivTargetSystemView, 10},
+		{"PrivTargetEvent", PrivTargetEvent, 11},
 	}
 	for _, tc := range cases {
 		if uint8(tc.kind) != tc.want {
@@ -47,7 +47,6 @@ func TestEncodePrivilegesGoldenBytes(t *testing.T) {
 		ObjectPrivilege(PrivTargetQueue, authz.PrivConsume, 1, 5),
 		ObjectPrivilege(PrivTargetConsumer, authz.PrivRedrive, 1, 6),
 		ObjectPrivilege(PrivTargetConsumer, authz.PrivPause, 1, 6),
-		ObjectPrivilege(PrivTargetSchedule, authz.PrivTrigger, 1, 7),
 		SystemViewPrivilege(systemviews.Tables),
 	}
 	got, err := EncodePrivileges(entries)
@@ -55,7 +54,7 @@ func TestEncodePrivilegesGoldenBytes(t *testing.T) {
 		t.Fatalf("EncodePrivileges: %v", err)
 	}
 	want := []byte{
-		11,   // count
+		10,   // count
 		1, 0, // Admin
 		2, 1, // Instance, PrivCreateSchema(1)
 		3, 2, 1, // Schema, PrivCreate(2), schemaID=1
@@ -65,7 +64,6 @@ func TestEncodePrivilegesGoldenBytes(t *testing.T) {
 		7, 19, 1, 5, // Queue, PrivConsume(19), schemaID=1, objID=5
 		8, 21, 1, 6, // Consumer, PrivRedrive(21), schemaID=1, objID=6
 		8, 22, 1, 6, // Consumer, PrivPause(22), schemaID=1, objID=6
-		9, 23, 1, 7, // Schedule, PrivTrigger(23), schemaID=1, objID=7
 		10, 10, 6, 't', 'a', 'b', 'l', 'e', 's', // SystemView, PrivSelect(10), "tables"
 	}
 	if !bytes.Equal(got, want) {
@@ -88,7 +86,6 @@ func TestDecodeRecordRejectsRetiredPrivilege20(t *testing.T) {
 		{"stream", []byte{1, 6, 20, 1, 4}},
 		{"queue", []byte{1, 7, 20, 1, 5}},
 		{"consumer", []byte{1, 8, 20, 1, 6}},
-		{"schedule", []byte{1, 9, 20, 1, 7}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -96,6 +93,36 @@ func TestDecodeRecordRejectsRetiredPrivilege20(t *testing.T) {
 			raw := m.FillCommitPos(now, pos, opt.None[[]byte]())
 			if r, err := DecodeRecord(raw); err == nil {
 				t.Fatalf("DecodeRecord accepted retired privilege byte 20 for %s: %+v", tc.name, r)
+			}
+		})
+	}
+}
+
+func TestDecodeRecordRejectsRetiredPrivilege23AndTargetKind9(t *testing.T) {
+	now := time.Unix(1000, 0).UTC()
+	var sum [sha256.Size]byte
+	pos := commitrequest.CommitPos{LSN: 1, CatalogVersion: 1, ShardMapEpoch: 1}
+	cases := []struct {
+		name string
+		priv []byte
+	}{
+		{"priv23_instance", []byte{1, 2, 23}},
+		{"priv23_schema", []byte{1, 3, 23, 1}},
+		{"priv23_tenant_type", []byte{1, 4, 23, 2}},
+		{"priv23_table", []byte{1, 5, 23, 1, 3}},
+		{"priv23_stream", []byte{1, 6, 23, 1, 4}},
+		{"priv23_queue", []byte{1, 7, 23, 1, 5}},
+		{"priv23_consumer", []byte{1, 8, 23, 1, 6}},
+		{"priv23_event", []byte{1, 11, 23, 1, 8}},
+		{"target9_priv10", []byte{1, 9, 10, 1, 7}},
+		{"target9_priv23", []byte{1, 9, 23, 1, 7}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := recordMarkWithSum([]byte("k"), RecordOfExecuteTx, false, sum, sum, time.Hour, tc.priv, []byte("ok"))
+			raw := m.FillCommitPos(now, pos, opt.None[[]byte]())
+			if r, err := DecodeRecord(raw); err == nil {
+				t.Fatalf("DecodeRecord accepted retired entry for %s: %+v", tc.name, r)
 			}
 		})
 	}

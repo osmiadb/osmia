@@ -773,11 +773,11 @@ functions {
   kind: FUNCTION_KIND_TABLE
   dependence: DEPENDENCE_DATA
   forms {
-    params { name: "<consumer|queue|schedule>" }
+    params { name: "<consumer|queue>" }
     signatures {
-      args { rule: ARG_RULE_CONSUMER_OR_QUEUE_OR_SCHEDULE }
+      args { rule: ARG_RULE_CONSUMER_OR_QUEUE }
     }
-    description: "Reads the DLQ of a Consumer, a Queue, or a Schedule"
+    description: "Reads the DLQ of a Consumer or a Queue"
   }
 }
 functions {
@@ -797,11 +797,11 @@ functions {
   kind: FUNCTION_KIND_TABLE
   dependence: DEPENDENCE_DATA
   forms {
-    params { name: "<consumer|queue|schedule>" }
+    params { name: "<consumer|queue>" }
     signatures {
-      args { rule: ARG_RULE_CONSUMER_OR_QUEUE_OR_SCHEDULE }
+      args { rule: ARG_RULE_CONSUMER_OR_QUEUE }
     }
-    description: "Reads the unsettled events of a Consumer, a Queue, or a Schedule with the state of their delivery"
+    description: "Reads the unsettled events of a Consumer or a Queue with the state of their delivery"
   }
 }
 retired: "last_insert_value"

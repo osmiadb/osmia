@@ -718,7 +718,7 @@ const (
 	// 20 is unused; persisted records reserve it.
 	PrivRedrive Privilege = 21
 	PrivPause   Privilege = 22
-	PrivTrigger Privilege = 23
+	// 23 is unused; persisted records reserve it.
 )
 
 // Valid reports whether p is a defined privilege constant.
@@ -730,7 +730,7 @@ func (p Privilege) Valid() bool {
 		PrivAnyTenant, PrivCrossTenantSelect, PrivFence, PrivPurge,
 		PrivSelect, PrivInsert, PrivUpdate, PrivDelete, PrivTruncate,
 		PrivJob, PrivEmit, PrivEmitAsync, PrivSubscribe, PrivConsume,
-		PrivRedrive, PrivPause, PrivTrigger:
+		PrivRedrive, PrivPause:
 		return true
 	default:
 		return false
@@ -790,8 +790,6 @@ func (p Privilege) Msg() dberr.Msg {
 		return dberr.Const("REDRIVE")
 	case PrivPause:
 		return dberr.Const("PAUSE")
-	case PrivTrigger:
-		return dberr.Const("TRIGGER")
 	case PrivUnspecified:
 	}
 	return dberr.Const("UNKNOWN")

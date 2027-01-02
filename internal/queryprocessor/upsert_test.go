@@ -443,7 +443,6 @@ func TestTwoAxisCountsAcrossStatementKindsAndZeroRowEarlyReturns(t *testing.T) {
 		step("CREATE TABLE items (id INT64, v INT64, PRIMARY KEY (id))"),
 		step("CREATE STREAM events (id INT64)"),
 		step("CREATE CONSUMER cg ON events"),
-		step("CREATE SCHEDULE job SET cron = '0 * * * *'"),
 	)
 	tx := begin(t, l)
 	for i, c := range []struct {
@@ -460,7 +459,6 @@ func TestTwoAxisCountsAcrossStatementKindsAndZeroRowEarlyReturns(t *testing.T) {
 		{"DELETE", "DELETE FROM items WHERE id = 2", opt.Some[uint64](1), opt.Some[uint64](1)},
 		{"EMIT", "EMIT INTO events (id) VALUES (1)", opt.None[uint64](), opt.Some[uint64](1)},
 		{"INSERT dead_letters", "INSERT INTO dead_letters(cg) (id) VALUES (2)", opt.None[uint64](), opt.Some[uint64](1)},
-		{"TRIGGER SCHEDULE", "TRIGGER SCHEDULE job", opt.None[uint64](), opt.Some[uint64](1)},
 		{"CANCEL NAMED zero-row", "CANCEL ON events NAMED 'missing'", opt.Some[uint64](0), opt.Some[uint64](0)},
 		{"REDRIVE zero-row", "REDRIVE FROM dead_letters(cg) LIMIT 0", opt.Some[uint64](0), opt.Some[uint64](0)},
 		{"DELETE dead_letters zero-row", "DELETE FROM dead_letters(cg) LIMIT 0", opt.Some[uint64](0), opt.Some[uint64](0)},

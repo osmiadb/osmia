@@ -60,16 +60,7 @@ type streamHooks struct {
 //
 //exhaustruct:enforce
 type scheduleHooks struct {
-	blockingTick func(sched ids.ObjectID, id [16]byte, seq ids.StreamSeq) kvstage.Step[struct{}]
-	tickLeft     func(id ids.ObjectID, seq ids.StreamSeq) kvstage.Step[struct{}]
-}
-
-// streamScheduleHooks holds the unidirectional callbacks from streamDecider to
-// scheduleDecider operations.
-//
-//exhaustruct:enforce
-type streamScheduleHooks struct {
-	blockingTick func(sched ids.ObjectID, id [16]byte, seq ids.StreamSeq) kvstage.Step[struct{}]
+	tickLeft func(id ids.ObjectID, seq ids.StreamSeq) kvstage.Step[struct{}]
 }
 
 // scheduleStreamHooks holds the unidirectional callbacks from scheduleDecider
@@ -401,8 +392,7 @@ func (c *streamCache) newRun(loads *streamLoads, et entryTime, deletable ids.Epo
 			streamTenant:    str.streamTenant,
 		},
 		sch: scheduleHooks{
-			blockingTick: sch.blockingTick,
-			tickLeft:     sch.tickLeft,
+			tickLeft: sch.tickLeft,
 		},
 		leave:        r.leave,
 		leaveSizeDue: r.leaveSizeDue,
@@ -432,9 +422,6 @@ func (c *streamCache) newRun(loads *streamLoads, et entryTime, deletable ids.Epo
 		lowestQueuedPos:    route.lowestQueuedPos,
 		purgeConsumers:     route.purgeConsumers,
 		truncateConsumers:  route.truncateConsumers,
-	}
-	str.sch = streamScheduleHooks{
-		blockingTick: sch.blockingTick,
 	}
 	r.str = str
 	r.con = &consumerUnits{

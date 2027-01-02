@@ -103,8 +103,8 @@ enum ArgRule {
   // every type but a `Map` whose keys are not `STRING`
   // A type that JSON can hold.
   ARG_RULE_JSON_VALUE = 7;
-  reserved 8;
-  reserved "ARG_RULE_COLUMN";
+  reserved 8, 15;
+  reserved "ARG_RULE_COLUMN", "ARG_RULE_CONSUMER_OR_QUEUE_OR_SCHEDULE";
   // the name of a Consumer or a Queue
   // The name of a Consumer or a Queue, and not an expression.
   ARG_RULE_CONSUMER_OR_QUEUE = 9;
@@ -125,9 +125,6 @@ enum ArgRule {
   // `Nullable(T)`
   // A type that allows NULL.
   ARG_RULE_NULLABLE = 14;
-  // the name of a Consumer, a Queue, or a Schedule
-  // The name of a Consumer, a Queue, or a Schedule, and not an expression.
-  ARG_RULE_CONSUMER_OR_QUEUE_OR_SCHEDULE = 15;
 }
 
 // ResultRule is the type of a result that a rule gives from the arguments.

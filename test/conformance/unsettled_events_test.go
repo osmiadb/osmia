@@ -660,25 +660,21 @@ func TestUnsettledEventsReadsTheColumnsAfterAlter(t *testing.T) {
 }
 
 // DatabaseService.Extend leaves _delivered_at unchanged while advancing
-// _due_at on unsettled_events(<queue>) and unsettled_events(<schedule>).
-func TestUnsettledEventsExtendPreservesDeliveredAtForQueueAndSchedule(t *testing.T) {
+// _due_at on unsettled_events(<queue>).
+func TestUnsettledEventsExtendPreservesDeliveredAtForQueue(t *testing.T) {
 	parallel(t)
 	runScenario(t, unsettledScenario(BatchOnly("the test reads with Query and read-only batches"), func(t *testing.T, c combination) {
 		cl, g, advance := dlqServer(t, c)
 		cl.execDDL(t,
 			sqlStep("CREATE QUEUE tasks (type Nullable(STRING), payload Nullable(BYTES)) SET ack_wait = 1m"),
-			sqlStep("CREATE SCHEDULE billing SET cron = '0 9 * * *', max_delivering = 2, max_deliver = 2, ack_wait = 1m"),
 		)
-		cl.emitIn(t, "", sqlStep("EMIT INTO tasks (type, payload) VALUES ('q1', X'01')"), sqlStep("TRIGGER SCHEDULE billing"))
+		cl.emitIn(t, "", sqlStep("EMIT INTO tasks (type, payload) VALUES ('q1', X'01')"))
 		qcs := g.consume(t, "tasks")
 		qcs.credit(t, 1)
 		qMsg := qcs.next(t)
-		scs := g.consume(t, "billing")
-		scs.credit(t, 1)
-		sMsg := scs.next(t)
 
 		advance(2 * time.Second)
-		g.settleOK(t, extendAction(qMsg.GetReceipt()), extendAction(sMsg.GetReceipt()))
+		g.settleOK(t, extendAction(qMsg.GetReceipt()))
 
 		cols := []*osmiav1.Column{
 			unsettledColumns[8],
@@ -690,6 +686,5 @@ func TestUnsettledEventsExtendPreservesDeliveredAtForQueueAndSchedule(t *testing
 			values(stringValue("INFLIGHT"), intervalValue(0, 0), intervalValue(62, 0), uint64Value(1)),
 		}
 		cl.checkUnsettledIn(t, "", "SELECT _state, _delivered_at - _emitted_at AS delivered, _due_at - _emitted_at AS due, _deliver_count FROM unsettled_events(tasks)", cols, want)
-		cl.checkUnsettledIn(t, "", "SELECT _state, _delivered_at - _emitted_at AS delivered, _due_at - _emitted_at AS due, _deliver_count FROM unsettled_events(billing)", cols, want)
 	}))
 }

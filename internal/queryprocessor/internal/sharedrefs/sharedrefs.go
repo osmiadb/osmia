@@ -679,7 +679,7 @@ func (r *refs) visit(n syntax.Node) (syntax.WalkAction, error) {
 	case syntax.Statement:
 		switch s := n.(type) {
 		case *syntax.Query, *syntax.Cancel, *syntax.Settle, *syntax.SetAutoIncrement,
-			*syntax.FenceTenant, *syntax.TriggerSchedule, *syntax.DropOutbox:
+			*syntax.FenceTenant, *syntax.DropOutbox:
 		case *syntax.Insert:
 			if err := r.written(s.Table); err != nil {
 				return syntax.WalkStop, err
@@ -716,7 +716,6 @@ func (r *refs) visit(n syntax.Node) (syntax.WalkAction, error) {
 			*syntax.CreateStream, *syntax.AlterStream, *syntax.DropStream,
 			*syntax.CreateQueue, *syntax.AlterQueue, *syntax.DropQueue,
 			*syntax.CreateConsumer, *syntax.AlterConsumer, *syntax.DropConsumer,
-			*syntax.CreateSchedule, *syntax.AlterSchedule, *syntax.DropSchedule,
 			*syntax.CreateRole, *syntax.DropRole, *syntax.Grant, *syntax.Revoke,
 			*syntax.CreateToken, *syntax.AlterToken, *syntax.DropToken,
 			*syntax.CreateTokenIssuer, *syntax.AlterTokenIssuer, *syntax.DropTokenIssuer:

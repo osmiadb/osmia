@@ -207,7 +207,6 @@ func completionOutcomeProblems(size harness.Size, rep *harness.FaultReport) []st
 		{check.UnsettledSceneNames, "the probes of the unsettled events"},
 		{check.TenantTypeSceneNames, "the tenant types"},
 		{check.SkipSceneNames, "ON ROW ERROR SKIP"},
-		{slices.Concat(check.ScheduleSceneNames, harness.ScheduleRefusalSceneNames), "the Schedules"},
 		{harness.FenceFaultSceneNames, "the fences of the tenants"},
 		{slices.Concat(check.OutboxSceneNames, harness.OutboxRefusalSceneNames), "the outboxes"},
 		{diskfullcheck.SceneNames, "disk-full enforcement and recovery"},

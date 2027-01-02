@@ -248,10 +248,9 @@ runs:
         # The tests that run the faults or a script with a defect switch skip
         # themselves with the race detector, and run once in the part
         # harness-defects. Their names start with TestRunFaults,
-        # TestColumnarRunReports, TestColumnarStateCheckReportsADefect, or
-        # TestScheduleDefect. The other tests whose names start with
-        # TestRunFaults run there too.
-        HARNESS_DEFECTS='^(TestRunFaults|TestColumnarRunReports|TestColumnarStateCheckReportsADefect|TestScheduleDefect)'
+        # TestColumnarRunReports, or TestColumnarStateCheckReportsADefect.
+        # The other tests whose names start with TestRunFaults run there too.
+        HARNESS_DEFECTS='^(TestRunFaults|TestColumnarRunReports|TestColumnarStateCheckReportsADefect)'
         # Each conformance shard runs TestOutputCheckOfEveryTest, which
         # reports the output check of the other tests of its own process.
         # The one conformance test that connects before the line of

@@ -298,7 +298,7 @@ type DrainEmitAsync struct {
 	Src keyspace.Tenant
 }
 
-// DrainEmit projects an EMIT or TRIGGER SCHEDULE operation with whether the
+// DrainEmit projects an EMIT operation with whether the
 // event may still be scheduled at commit pre-evaluated against the transaction
 // time.
 type DrainEmit struct {
@@ -563,23 +563,6 @@ func (t *Tx) Emit(id catalog.ObjectID, kind catalog.ObjectKind, name string, nam
 	return Emitted{Index: t.events.emits - 1, Receipt: receipt}, nil
 }
 
-// Trigger adds the tick e to the Schedule id, whose name with its namespace
-// is name, at the commit of t, as Emit adds an event that becomes visible
-// at the commit. atCommit says that the scheduled time of the tick is the
-// commit time, which the Adjudicator sets. size is the size of the tick
-// that the writes of t count, as for Emit. The tick reads nothing, so it
-// conflicts with nothing: the Adjudicator checks max_bytes at the commit.
-func (t *Tx) Trigger(id catalog.ObjectID, name string, nameIdent dberr.Ident, e logentry.StreamEvent, atCommit bool, size int) (Emitted, error) {
-	if !e.HasTick {
-		return Emitted{}, fmt.Errorf("a TRIGGER SCHEDULE of the schedule %d adds an event that is no tick", id)
-	}
-	if err := t.events.chargeEmit(t.acct, size); err != nil {
-		return Emitted{}, err
-	}
-	t.events.ops = append(t.events.ops, &opEmit{stream: id, name: name, nameIdent: nameIdent, objectKind: catalog.KindSchedule, event: e, tickAtCommit: atCommit})
-	return Emitted{Index: t.events.emits - 1}, nil
-}
-
 // mayBeScheduled reports whether an event with the schedule sch can still be
 // scheduled at the commit of t: whether its visible_at can be after the
 // commit time. The commit time is not before the transaction time.
@@ -838,13 +821,6 @@ func (t *Tx) UseStream(id catalog.ObjectID, schema, object string, nameIdent dbe
 // id, as UseStream does for a Stream. The conflict names the Queue.
 func (t *Tx) UseQueue(id catalog.ObjectID, schema, object string, nameIdent dberr.Ident) {
 	useObject(t, id, catalog.ReadName{ObjectType: catalog.ObjectQueue, Schema: schema, Object: object, FullIdent: nameIdent})
-}
-
-// UseSchedule records that a statement of t used the definition of the
-// Schedule id, as UseStream does for a Stream. The conflict names the
-// Schedule.
-func (t *Tx) UseSchedule(id catalog.ObjectID, schema, object string, nameIdent dberr.Ident) {
-	useObject(t, id, catalog.ReadName{ObjectType: catalog.ObjectSchedule, Schema: schema, Object: object, FullIdent: nameIdent})
 }
 
 // StreamEvent returns the bytes of the event at the position pos of the

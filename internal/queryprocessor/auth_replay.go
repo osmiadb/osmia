@@ -139,9 +139,8 @@ func resolvePrivilegeEntries(cat catalog.Reader, tn tenant.Key, isCatalog bool, 
 				e, err := resolveObj(idempotency.PrivTargetConsumer, catalog.KindConsumer, req.Privilege, s, n)
 				return res{entry: e, err: err}
 			},
-			Schedule: func(s, n types.ValidName) res {
-				e, err := resolveObj(idempotency.PrivTargetSchedule, catalog.KindSchedule, req.Privilege, s, n)
-				return res{entry: e, err: err}
+			Schedule: func(types.ValidName, types.ValidName) res {
+				return res{err: dberr.Internal(errors.New("bound privilege references unsupported schedule target"))}
 			},
 			Event: func(s, n types.ValidName) res {
 				e, err := resolveObj(idempotency.PrivTargetEvent, catalog.KindEvent, req.Privilege, s, n)
@@ -290,8 +289,6 @@ func checkPrivilegeEntries(lp auth.LivePrincipal, scan catalog.Scan, tn tenant.K
 					catKind, makeTarget = catalog.KindQueue, authz.QueueTarget
 				case idempotency.PrivTargetConsumer:
 					catKind, makeTarget = catalog.KindConsumer, authz.ConsumerTarget
-				case idempotency.PrivTargetSchedule:
-					catKind, makeTarget = catalog.KindSchedule, authz.ScheduleTarget
 				case idempotency.PrivTargetEvent:
 					catKind, makeTarget = catalog.KindEvent, authz.EventTarget
 				case idempotency.PrivTargetAdmin, idempotency.PrivTargetInstance,
@@ -537,12 +534,6 @@ func referencesCreatedSchema(st syntax.Statement, created map[string]bool) bool 
 	case *syntax.AlterConsumer:
 		name = s.Name
 	case *syntax.DropConsumer:
-		name = s.Name
-	case *syntax.CreateSchedule:
-		name = s.Name
-	case *syntax.AlterSchedule:
-		name = s.Name
-	case *syntax.DropSchedule:
 		name = s.Name
 	}
 	return name != nil && name.Schema != nil && created[name.Schema.Name]

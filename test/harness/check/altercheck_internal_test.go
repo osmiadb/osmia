@@ -14,7 +14,6 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check/fencecheck"
 	"github.com/osmiadb/osmia/test/harness/check/idempotency"
 	"github.com/osmiadb/osmia/test/harness/check/probecheck"
-	"github.com/osmiadb/osmia/test/harness/check/schedulecheck"
 	"github.com/osmiadb/osmia/test/harness/check/streamcheck"
 	"github.com/osmiadb/osmia/test/harness/check/tablecheck"
 	"github.com/osmiadb/osmia/test/harness/check/txmodel"
@@ -169,7 +168,6 @@ func TestRenamedStepsAndCheckEntryAsWithStepParamsAndDynamicSQL(t *testing.T) {
 		streams:   streamcheck.NewChecker(),
 		consumers: consumercheck.NewChecker(),
 		fences:    fencecheck.NewChecker(sqlmodel.DefaultTenantLayout()),
-		schedules: schedulecheck.NewChecker(),
 	}
 	if err := c.probes.ReadRequests(c.ops, c.idem.Index(), &c.findings, staticRefusalAll(c.probes.Statements)); err != nil {
 		t.Fatalf("ReadRequests: %v", err)
@@ -890,7 +888,7 @@ func TestEventLimitsHoldAtTheAppends(t *testing.T) {
 		{name: "over max_bytes_per_tenant", all: 1, ofTenant: 1<<20 + 1, want: "max_bytes_per_tenant"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := &TxChecker{model: txmodel.NewModel(sqlmodel.DefaultTenantLayout()), ddl: ddlcheck.NewChecker(), streams: streamcheck.NewChecker(), consumers: consumercheck.NewChecker(), fences: fencecheck.NewChecker(sqlmodel.DefaultTenantLayout()), schedules: schedulecheck.NewChecker()}
+			c := &TxChecker{model: txmodel.NewModel(sqlmodel.DefaultTenantLayout()), ddl: ddlcheck.NewChecker(), streams: streamcheck.NewChecker(), consumers: consumercheck.NewChecker(), fences: fencecheck.NewChecker(sqlmodel.DefaultTenantLayout())}
 			c.ddl.History().Seed("alt_ev_cap", 1, d)
 			c.ddl.CheckEventLimits(heldBytesView{StreamView: &c.streams, all: tc.all, tenant: tc.ofTenant}, &c.findings, 3, slices.Values([]checkcore.StreamEventView{ce}))
 			switch {
@@ -935,7 +933,6 @@ func TestDefaultNowUsesCommitStampNotEntryDate(t *testing.T) {
 			streams:   streamcheck.NewChecker(),
 			consumers: consumercheck.NewChecker(),
 			fences:    fencecheck.NewChecker(sqlmodel.DefaultTenantLayout()),
-			schedules: schedulecheck.NewChecker(),
 		}
 		if err := c.probes.ReadRequests(c.ops, c.idem.Index(), &c.findings, staticRefusalAll(c.probes.Statements)); err != nil {
 			t.Fatalf("ReadRequests: %v", err)
@@ -1135,7 +1132,7 @@ func TestAnEmitThatNamesAMissingNameDoesNotRunOnTheState(t *testing.T) {
 	for id, name := range map[catalog.ObjectID]string{21: "alt_ev_a", 22: "alt_ev_b"} {
 		ddl.History().Seed(name, 1, sqlmodel.NewStreamEventDef(&catalog.Stream{ID: id, Schema: schema}))
 	}
-	c := &TxChecker{model: m, ddl: ddl, idem: idempotency.NewTracker(0), probes: probecheck.NewChecker(0), streams: streamcheck.NewChecker(), consumers: consumercheck.NewChecker(), fences: fencecheck.NewChecker(sqlmodel.DefaultTenantLayout()), schedules: schedulecheck.NewChecker()}
+	c := &TxChecker{model: m, ddl: ddl, idem: idempotency.NewTracker(0), probes: probecheck.NewChecker(0), streams: streamcheck.NewChecker(), consumers: consumercheck.NewChecker(), fences: fencecheck.NewChecker(sqlmodel.DefaultTenantLayout())}
 	if err := c.streams.Apply(c.streamEnv(), 0, -1, streamcheck.ApplyChanges{
 		StreamNames: map[string]catalog.ObjectID{"ev_a": 20},
 		Streams:     map[catalog.ObjectID]*catalog.Stream{20: {ID: 20, Schema: schema}},

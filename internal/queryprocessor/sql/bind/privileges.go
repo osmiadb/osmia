@@ -27,7 +27,6 @@ const (
 	eventStream eventKind = iota + 1
 	eventQueue
 	eventConsumer
-	eventSchedule
 	eventEvent
 )
 
@@ -39,11 +38,9 @@ func eventKindOf(k catalog.ObjectKind) (eventKind, error) {
 		return eventQueue, nil
 	case catalog.KindConsumer:
 		return eventConsumer, nil
-	case catalog.KindSchedule:
-		return eventSchedule, nil
 	case catalog.KindEvent:
 		return eventEvent, nil
-	case catalog.KindNamespace, catalog.KindTable, catalog.KindType:
+	case catalog.KindNamespace, catalog.KindTable, catalog.KindType, catalog.KindSchedule:
 	}
 	return 0, dberr.Internal(fmt.Errorf("object kind %d is not an event privilege target", k))
 }
@@ -166,10 +163,6 @@ func (o *stmtOutput) recordEventPriv(priv authz.Privilege, kind eventKind, schem
 		sn, on, perr := parseValidPair(schema, "consumer", name)
 		err = perr
 		target = authz.ConsumerTarget(sn, on)
-	case eventSchedule:
-		sn, on, perr := parseValidPair(schema, "schedule", name)
-		err = perr
-		target = authz.ScheduleTarget(sn, on)
 	case eventEvent:
 		sn, on, perr := parseValidPair(schema, "event", name)
 		err = perr
@@ -251,15 +244,11 @@ func SelectPrivilege(kind catalog.ObjectKind, schema, name string, linkPath opt.
 		if on, err := types.ParseName("consumer", name); err == nil {
 			target = authz.ConsumerTarget(sn, on)
 		}
-	case catalog.KindSchedule:
-		if on, err := types.ParseName("schedule", name); err == nil {
-			target = authz.ScheduleTarget(sn, on)
-		}
 	case catalog.KindEvent:
 		if on, err := types.ParseName("event", name); err == nil {
 			target = authz.EventTarget(sn, on)
 		}
-	case catalog.KindNamespace, catalog.KindType:
+	case catalog.KindNamespace, catalog.KindType, catalog.KindSchedule:
 		return authz.RequiredPrivilege{}, false
 	}
 	if !target.Valid() {

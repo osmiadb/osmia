@@ -206,7 +206,6 @@ func TestCreateIfNotExistsWithParamsInSkippedBodyBindsToNothing(t *testing.T) {
 	var n int
 	tc := oneTable{t: items(t), reads: &n}
 	sc := newStreamsCatalog()
-	sch := newSchedulesCatalog()
 	cases := []struct {
 		sql string
 		cat catalog.Reader
@@ -215,7 +214,6 @@ func TestCreateIfNotExistsWithParamsInSkippedBodyBindsToNothing(t *testing.T) {
 		{"CREATE STREAM IF NOT EXISTS jobs (x INT64 DEFAULT $p) SET retention = $r", sc},
 		{"CREATE QUEUE IF NOT EXISTS jobs (x INT64 DEFAULT $p) SET max_bytes = $s", sc},
 		{"CREATE CONSUMER IF NOT EXISTS mail ON nope START AT TIMESTAMP $t SET max_delivering = $m", sc},
-		{"CREATE SCHEDULE IF NOT EXISTS nightly SET cron = $c", sch},
 	}
 	for _, c := range cases {
 		got, err := bindInBound(t, c.sql, c.cat, c.cat)

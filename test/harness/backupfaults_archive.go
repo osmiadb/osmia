@@ -1072,9 +1072,6 @@ func backupClockSkewRefLSNPITRFaultRun(ctx context.Context, dir string, s Seed, 
 			},
 		},
 	}
-	if sc, ok := plan.ScheduleStep.Get(); ok {
-		postCutSteps = append(postCutSteps, sc)
-	}
 	for _, step := range postCutSteps {
 		if err := sendBackupStep(ctx, cl, 0, step, effectiveAt, rec, sw); err != nil {
 			_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)

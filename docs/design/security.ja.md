@@ -179,7 +179,6 @@ GRANT CONSUME ON CONSUMER shipping.billing_listener TO shipping_worker;
 GRANT SELECT, REDRIVE ON CONSUMER shipping.billing_listener TO shipping_oncall;
 GRANT EMIT, CONSUME ON QUEUE billing.payment_retries TO billing_module;
 GRANT EMIT ASYNC ON QUEUE audit.security_events TO billing_module;
-GRANT CONSUME ON SCHEDULE billing.daily_report TO billing_worker;
 
 GRANT CREATE SCHEMA TO billing_admin;
 GRANT ANY TENANT ON TENANT TYPE billing.workspace_id TO app_server;
@@ -209,7 +208,6 @@ REVOKE CONSUME ON CONSUMER shipping.billing_listener FROM shipping_worker;
 | Stream | `EMIT`（同一パーティションへの同期 `EMIT INTO`、およびまだ見えていないイベントの `CANCEL` と `EXTEND`）、`EMIT ASYNC`（パーティションをまたぐ非同期 `EMIT ASYNC INTO`。宛先 Stream が `TENANT KEY` 付きであっても宛先テナント型の `ANY TENANT` は要らない）、`SUBSCRIBE`（その Stream に `CREATE CONSUMER` で Consumer を作れる。Consumer を置く名前空間の `CREATE` も必要）、`SELECT`（`FROM <stream>` および `scheduled_events(<stream>)` で読む）、`TRUNCATE` |
 | Queue | `EMIT`（同一パーティションへの同期 `EMIT INTO`、およびまだ見えていないイベントの `CANCEL` と `EXTEND`）、`EMIT ASYNC`（非同期 `EMIT ASYNC INTO`。規則は Stream と同じ）、`CONSUME`（`Consume` で購読し、配信されたイベントの `ACK` / `NAK` / `DEFER` / `TERM` / `EXTEND` を行う。トランザクション内の決着もこの権限で判断する）、`SELECT`（`unsettled_events(<queue>)`、`scheduled_events(<queue>)`、`dead_letters(<queue>)` で読む）、`INSERT`（`INSERT INTO dead_letters(<queue>)` で DLQ へイベントを直接格納する）、`REDRIVE`（`REDRIVE FROM dead_letters(<queue>)` で再投入する。`WHERE` と `RETURNING` の DLQ 読み取りもこの権限で判断する）、`DELETE`（`DELETE FROM dead_letters(<queue>)` で DLQ イベントを消す）、`TRUNCATE`（`TRUNCATE QUEUE`）、`PAUSE`（`PAUSE QUEUE` と `RESUME QUEUE`） |
 | Consumer | `CONSUME`（`Consume` で購読し、配信されたイベントの `ACK` / `NAK` / `DEFER` / `TERM` / `EXTEND` を行う。トランザクション内の決着もこの権限で判断する）、`SELECT`（`unsettled_events(<consumer>)`、`dead_letters(<consumer>)` で未決着イベント・DLQ を読む）、`INSERT`（`INSERT INTO dead_letters(<consumer>)` で DLQ へイベントを直接格納する）、`REDRIVE`（`REDRIVE FROM dead_letters(<consumer>)` で再投入する。`WHERE` と `RETURNING` の DLQ 読み取りもこの権限で判断する）、`DELETE`（`DELETE FROM dead_letters(<consumer>)` で DLQ のイベントを消す）、`PAUSE`（`PAUSE CONSUMER` と `RESUME CONSUMER` で、配信を止め、再開する） |
-| Schedule | `CONSUME`（`Consume` で購読し、配信されたティックの `ACK` / `NAK` / `DEFER` / `TERM` / `EXTEND` を行う。トランザクション内の決着もこの権限で判断する）、`SELECT`（`unsettled_events(<schedule>)`、`dead_letters(<schedule>)` で読む）、`REDRIVE`（`REDRIVE FROM dead_letters(<schedule>)` で再投入する。`WHERE` と `RETURNING` の DLQ 読み取りもこの権限で判断する）、`DELETE`（`DELETE FROM dead_letters(<schedule>)` で DLQ のティックを消す）、`TRIGGER`（`TRIGGER SCHEDULE` で手動発火する）、`PAUSE`（`PAUSE SCHEDULE` と `RESUME SCHEDULE` で自動発火を止め、再開する） |
 | [`EVENT`](events.ja.md#変更削除権限観測) | `EMIT`（`EMIT INTO <event>`。`<クエリ>` 付きでは読む元の `SELECT` も要る）、`SELECT`（`FROM <event>` の `Query`・トランザクション内読み取り・`Watch`）、`TRUNCATE`（`TRUNCATE EVENT`）、`SUBSCRIBE`（その `EVENT` を `ON EVENT` に指定する `CREATE TASK` に、作成先名前空間の `CREATE` とあわせて要る）。付与は `GRANT <権限>, ... ON EVENT <event> TO <ロール>` で行う |
 | [`TASK`](tasks.ja.md#利用者の文) | `SELECT`（`FROM <task>` の読み取り・`Watch`）、`INSERT`（`INSERT INTO <task>`。`ON CONFLICT DO UPDATE` では `UPDATE` も要る）、`UPDATE`（定義列の `UPDATE <task>`）、`DELETE`（終結済み行の `DELETE FROM <task>`）、`CANCEL`（`CANCEL TASK`）、`REDRIVE`（`REDRIVE TASK`）、`DISMISS`（`DISMISS TASK`）、`CONSUME`（`Pull`・`Consume`・`Renew`・`guards`・および `TASK` の決着 `ACK` / `NAK` / `DEFER` / `TERM`）、`TRUNCATE`（`TRUNCATE TASK [FORCE]`）、`PAUSE`（`PAUSE TASK` と `RESUME TASK`）、`JOB`（`TASK` を対象とするバックグラウンド DML ジョブ `START JOB` に各文の権限とあわせて要る）。なお `CREATE TASK` に要る権限（作成先名前空間の `CREATE`、`ON EVENT` での上流 `EVENT` の `SUBSCRIBE`、`ON TABLE <table> SCHEDULE` での親テーブルの `SELECT`、[`CANCEL IF ABSENT`](tasks.ja.md#親がないときcancel-if-absent) を指定する場合の参照先親テーブルすべての `SELECT`）は[利用者の文](tasks.ja.md#利用者の文)にある。付与は `GRANT <権限>, ... ON TASK <task> TO <ロール>` で行う |
 
@@ -250,7 +248,7 @@ REVOKE CONSUME ON CONSUMER shipping.billing_listener FROM shipping_worker;
 | 変更・失効 | 効くタイミング |
 | --- | --- |
 | `REVOKE` | 次の文から効く（[冪等キー](transactions.ja.md#冪等キーidempotency_key)による記録済み応答の再送でも、元の操作が要した権限が失われていれば `PERMISSION_DENIED` で断る）。実行中のトランザクションは、コミットのときにもう一度確かめ、権限がなくなっていればアボートする（`PERMISSION_DENIED`） |
-| Consumer、Queue、Schedule、または（実装する Milestone 以降の）[`TASK`](tasks.ja.md) の `CONSUME`（および `TENANT KEY` 付き対象の `ANY TENANT`）の `REVOKE` | 該当する認証情報で購読している `Consume` ストリームを `PERMISSION_DENIED` で切る |
+| Consumer、Queue、または（実装する Milestone 以降の）[`TASK`](tasks.ja.md) の `CONSUME`（および `TENANT KEY` 付き対象の `ANY TENANT`）の `REVOKE` | 該当する認証情報で購読している `Consume` ストリームを `PERMISSION_DENIED` で切る |
 | `Watch` が参照するオブジェクトの `SELECT`（およびテナント非束縛認証情報での対象テナント型の `ANY TENANT`）の `REVOKE` | 該当する認証情報で待機している `Watch` ストリームを `PERMISSION_DENIED` で切る |
 | `DROP TOKEN` / `ALTER TOKEN` / `DROP TOKEN ISSUER` / `ALTER TOKEN ISSUER` | 該当するトークンまたは発行元名で張られている接続（待機中の `Watch` ストリームを含む）を、すぐに切る |
 | トークンの有効期限切れ（`expires_at` / JWT の `exp`） | 期限を迎えた時点で既存のストリーム（`Transaction`・`Consume`・`Watch`）を `UNAUTHENTICATED` で切断し、次の操作も拒否する |
@@ -262,7 +260,7 @@ REVOKE CONSUME ON CONSUMER shipping.billing_listener FROM shipping_worker;
 | ロール | 持つ権限 |
 | --- | --- |
 | `admin` | すべての権限 |
-| `read_all` | 全ユーザーテーブル・全 Stream・全 Queue・全 Consumer・全 Schedule（ならびに実装する各 Milestone 以降の全 [`EVENT`](events.ja.md)・全 [`TASK`](tasks.ja.md)）の `SELECT`、全テナント型に対する `CROSS TENANT SELECT`、およびスキーマカタログ定義ビュー（[システムビューの閲覧範囲](#システムビューの閲覧範囲)）の `SELECT` |
+| `read_all` | 全ユーザーテーブル・全 Stream・全 Queue・全 Consumer（ならびに実装する各 Milestone 以降の全 [`EVENT`](events.ja.md)・全 [`TASK`](tasks.ja.md)）の `SELECT`、全テナント型に対する `CROSS TENANT SELECT`、およびスキーマカタログ定義ビュー（[システムビューの閲覧範囲](#システムビューの閲覧範囲)）の `SELECT` |
 | `monitor` | 全 `system.*` システムビューの `SELECT`、`system.*` に対する `CROSS TENANT` 横断読み取り、および `/metrics` の取得（ユーザーオブジェクトの読み書き権限や `ANY TENANT` は持たない） |
 
 * 組み込みのロールは、削除も、権限の変更もできない。
@@ -274,9 +272,9 @@ REVOKE CONSUME ON CONSUMER shipping.billing_listener FROM shipping_worker;
 
 | ビュー区分 | 含まれる `system.*` ビュー | 有効な実行モードと必要な権限 |
 | --- | --- | --- |
-| **1A. スキーマカタログ定義ビュー（12 ビュー）** | `schemas`、`migrations`、`types`、`tables`、`columns`、`indexes`、`links`、`constraints`、`streams`、`queues`、`consumers`、`schedules` | モード ②（`tenant` 省略・通常 `Query`）のみ有効。テナント非束縛の認証情報であり、かつ対象ビューの `SELECT` 権限（明示 `GRANT SELECT ON TABLE system.<ビュー名>`、`read_all`、`monitor`、または `admin`）を持つこと |
+| **1A. スキーマカタログ定義ビュー（11 ビュー）** | `schemas`、`migrations`、`types`、`tables`、`columns`、`indexes`、`links`、`constraints`、`streams`、`queues`、`consumers` | モード ②（`tenant` 省略・通常 `Query`）のみ有効。テナント非束縛の認証情報であり、かつ対象ビューの `SELECT` 権限（明示 `GRANT SELECT ON TABLE system.<ビュー名>`、`read_all`、`monitor`、または `admin`）を持つこと |
 | **1B. 認証カタログ定義ビュー（4 ビュー）** | `roles`、`grants`、`tokens`、`token_issuers` | モード ②（`tenant` 省略・通常 `Query`）のみ有効。テナント非束縛の認証情報であり、かつ対象ビューの `SELECT` 権限（明示 `GRANT`、`monitor`、または `admin`。`read_all` には含めない）を持つこと |
-| **2. クラスタ・全体稼働ビュー（14 ビュー）** | `server`、`settings`、`cluster`、`shards`、`node_metrics`、`statement_stats`、`table_stats`、`stream_stats`、`queue_stats`、`consumer_stats`、`schedule_stats`、`token_issuer_stats`、`queries`、`watches` | モード ②（`tenant` 省略・通常 `Query`）のみ有効。テナント非束縛の認証情報であり、かつ対象ビューの `SELECT` 権限（明示 `GRANT`、`monitor`、または `admin`）を持つこと |
+| **2. クラスタ・全体稼働ビュー（13 ビュー）** | `server`、`settings`、`cluster`、`shards`、`node_metrics`、`statement_stats`、`table_stats`、`stream_stats`、`queue_stats`、`consumer_stats`、`token_issuer_stats`、`queries`、`watches` | モード ②（`tenant` 省略・通常 `Query`）のみ有効。テナント非束縛の認証情報であり、かつ対象ビューの `SELECT` 権限（明示 `GRANT`、`monitor`、または `admin`）を持つこと |
 | **3A. テナント別パーティションビュー（4 ビュー）** | `table_tenants`、`stream_tenants`、`queue_tenants`、`consumer_tenants` | **モード ①（`tenant = (T, id)` 指定・通常 `Query`）：** 入口のテナント検査（非束縛の `T` に対する `ANY TENANT`、または `(T, id)` に縛られた JWT）を通過し、かつ対象ビューの `SELECT` 権限（明示 `GRANT`、`monitor`、または `admin`）を持つこと。<br>**モード ③（`tenant` 省略・`CROSS TENANT` `Query`）：** テナント非束縛であり、かつ `monitor` または `admin` ロールを持つこと（モード ② は `INVALID_REQUEST`） |
 | **3B. テナント横断専用運用ビュー（3 ビュー）** | `tenant_fences`、`tenant_stats`、`outbox` | モード ③（`tenant` 省略・`CROSS TENANT` `Query`）のみ有効（モード ①・② は `INVALID_REQUEST`）。テナント非束縛であり、かつ `monitor` または `admin` ロールを持つこと |
 | **4. デュアルパーティション状態ビュー（2 ビュー）** | `auto_increments`、`jobs` | **モード ①（`tenant = (T, id)` 指定）：** 入口のテナント検査（非束縛の `T` に対する `ANY TENANT`、または `(T, id)` に縛られた JWT）を通過し、かつ対象ビューの `SELECT` 権限（明示 `GRANT`、`monitor`、または `admin`）を持つこと（そのテナントの単一シャード行のみを返す）。<br>**モード ②（`tenant` 省略・通常 SQL）：** テナント非束縛であり、対象ビューの `SELECT` 権限を持つこと（非テナント領域の `tenant IS NULL` の行のみを返し、テーブル別の暗黙絞り込みや Tenant Shard 走査は行わない）。<br>**モード ③（`tenant` 省略・`CROSS TENANT` `Query`）：** テナント非束縛であり、`monitor` または `admin` ロールを持つこと（非テナント領域と全 Tenant Shard を合わせた全行を返す） |

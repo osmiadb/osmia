@@ -1217,8 +1217,8 @@ func TestDropConsumerAndDropStreamCascadeEndActiveConsumeStreams(t *testing.T) {
 }
 
 // Consume sends one SubscribeResult { target, max_deliver } handshake frame
-// with 0 credits and no x-osmia-catalog-version header across Consumer, Queue,
-// and Schedule, succeeds while SubscribeInit.tenant is fenced (holding
+// with 0 credits and no x-osmia-catalog-version header across Consumer and
+// Queue, succeeds while SubscribeInit.tenant is fenced (holding
 // deliveries until UNFENCE TENANT), and supports pipelined SubscribeInit +
 // PullCredit + CloseSend.
 func TestConsumeSubscribeResultHandshakeAndNoCatalogVersionHeader(t *testing.T) {
@@ -1232,7 +1232,6 @@ func TestConsumeSubscribeResultHandshakeAndNoCatalogVersionHeader(t *testing.T) 
 			sqlStep("CREATE STREAM s.jobs (type Nullable(STRING), payload Nullable(BYTES))"),
 			sqlStep("CREATE CONSUMER s.work ON s.jobs SET max_deliver = 7"),
 			sqlStep("CREATE QUEUE q (type Nullable(STRING), payload Nullable(BYTES)) SET max_deliver = 1000"),
-			sqlStep("CREATE SCHEDULE tick SET cron = '* * * * *', max_deliver = 5"),
 			sqlStep("CREATE STREAM tjobs "+tenantEvents),
 			sqlStep("CREATE CONSUMER tw ON tjobs SET max_deliver = 12"),
 		)
@@ -1244,7 +1243,6 @@ func TestConsumeSubscribeResultHandshakeAndNoCatalogVersionHeader(t *testing.T) 
 			{"work", "public.work", 1},
 			{"s.work", "s.work", 7},
 			{"q", "public.q", 1000},
-			{"tick", "public.tick", 5},
 		} {
 			ctx, info := connect.NewClientContext(t.Context())
 			cs := cl.openConsumeIn(t, ctx)
@@ -1313,7 +1311,7 @@ func TestConsumeSubscribeResultHandshakeAndNoCatalogVersionHeader(t *testing.T) 
 	}))
 }
 
-// DeliveredMessage.max_deliver reflects online ALTER {CONSUMER|QUEUE|SCHEDULE}
+// DeliveredMessage.max_deliver reflects online ALTER {CONSUMER|QUEUE}
 // SET max_deliver = ... across initial delivery, NAK, ack_wait timeout,
 // DEFER, and reconnect.
 func TestConsumePropagatesPerDeliveryMaxDeliverAcrossAlter(t *testing.T) {
@@ -1323,7 +1321,6 @@ func TestConsumePropagatesPerDeliveryMaxDeliverAcrossAlter(t *testing.T) {
 			sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"),
 			sqlStep("CREATE CONSUMER w ON jobs SET ack_wait = 10s, retry_delay_min = 1s, max_deliver = 1000"),
 			sqlStep("CREATE QUEUE q (type Nullable(STRING), payload Nullable(BYTES)) SET ack_wait = 10s, retry_delay_min = 1s, max_deliver = 10"),
-			sqlStep("CREATE SCHEDULE tick SET cron = '* * * * *', ack_wait = 10s, retry_delay_min = 1s, max_deliver = 20"),
 		)
 
 		// Consumer: 1000 -> NAK -> 5 -> timeout -> DEFER -> 1 (reconnect).
@@ -1386,28 +1383,11 @@ func TestConsumePropagatesPerDeliveryMaxDeliverAcrossAlter(t *testing.T) {
 		if qm2 := qs.next(t); qm2.GetMaxDeliver() != 3 || qm2.GetDeliverCount() != 2 {
 			t.Fatalf("queue m2 = max_deliver:%d deliver_count:%d, want 3/2", qm2.GetMaxDeliver(), qm2.GetDeliverCount())
 		}
-
-		// Schedule: 20 -> ALTER 2.
-		cl.batch(t, sqlStep("TRIGGER SCHEDULE tick"))
-		ss := cl.consume(t, "tick")
-		if sub := ss.awaitSubscribed(t); sub.GetMaxDeliver() != 20 {
-			t.Fatalf("schedule initial SubscribeResult.max_deliver = %d, want 20", sub.GetMaxDeliver())
-		}
-		ss.credit(t, 2)
-		sm1 := ss.next(t)
-		if sm1.GetMaxDeliver() != 20 {
-			t.Fatalf("schedule m1 max_deliver = %d, want 20", sm1.GetMaxDeliver())
-		}
-		cl.execDDL(t, sqlStep("ALTER SCHEDULE tick SET max_deliver = 2"))
-		cl.settleOK(t, nakAction(sm1.GetReceipt(), durationpb.New(0), "retry"))
-		if sm2 := ss.next(t); sm2.GetMaxDeliver() != 2 || sm2.GetDeliverCount() != 2 {
-			t.Fatalf("schedule m2 = max_deliver:%d deliver_count:%d, want 2/2", sm2.GetMaxDeliver(), sm2.GetDeliverCount())
-		}
 	}))
 }
 
 // Active Consume streams detach with exact OBJECT_NOT_FOUND objectType across
-// DROP CONSUMER, DROP QUEUE, DROP SCHEDULE, ALTER QUEUE ... RENAME TO,
+// DROP CONSUMER, DROP QUEUE, ALTER QUEUE ... RENAME TO,
 // RENAME + CREATE in one ExecuteCatalogTx, and two-commit rename-back, while
 // same-tx rename-and-back keeps the stream attached.
 func TestConsumeDetachesWithExactObjectTypeOnDropAndQueueRename(t *testing.T) {
@@ -1424,20 +1404,16 @@ func TestConsumeDetachesWithExactObjectTypeOnDropAndQueueRename(t *testing.T) {
 				sqlStep("CREATE QUEUE q (type Nullable(STRING), payload Nullable(BYTES))"),
 				sqlStep("CREATE QUEUE qd (type Nullable(STRING), payload Nullable(BYTES))"),
 				sqlStep("CREATE QUEUE r (type Nullable(STRING), payload Nullable(BYTES))"),
-				sqlStep("CREATE SCHEDULE tick SET cron = '* * * * *'"),
 			)
 
-			// Exact objectType on DROP across Consumer, Queue, and Schedule.
+			// Exact objectType on DROP across Consumer and Queue.
 			cw := cl.consume(t, "w")
 			cw.awaitSubscribed(t)
 			cqd := cl.consume(t, "qd")
 			cqd.awaitSubscribed(t)
-			ct := cl.consume(t, "tick")
-			ct.awaitSubscribed(t)
-			cl.execDDL(t, sqlStep("DROP CONSUMER w"), sqlStep("DROP QUEUE qd"), sqlStep("DROP SCHEDULE tick"))
+			cl.execDDL(t, sqlStep("DROP CONSUMER w"), sqlStep("DROP QUEUE qd"))
 			wantError(t, "DROP CONSUMER", outcomeOf(t, "DROP CONSUMER", nil, cw.end(t)), connect.CodeNotFound, "OBJECT_NOT_FOUND", map[string]string{"objectType": "CONSUMER", "objectName": "public.w"})
 			wantError(t, "DROP QUEUE", outcomeOf(t, "DROP QUEUE", nil, cqd.end(t)), connect.CodeNotFound, "OBJECT_NOT_FOUND", map[string]string{"objectType": "QUEUE", "objectName": "public.qd"})
-			wantError(t, "DROP SCHEDULE", outcomeOf(t, "DROP SCHEDULE", nil, ct.end(t)), connect.CodeNotFound, "OBJECT_NOT_FOUND", map[string]string{"objectType": "SCHEDULE", "objectName": "public.tick"})
 
 			// ALTER QUEUE q RENAME TO q2 detaches q, while q2 delivers cleanly.
 			cq := cl.consume(t, "q")

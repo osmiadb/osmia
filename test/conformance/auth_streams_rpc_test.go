@@ -83,13 +83,11 @@ func TestAuthStreamsRPCMetricsControlConsumeExtend(t *testing.T) {
 			sqlStep("CREATE STREAM s (kind STRING, payload BYTES)"),
 			sqlStep("CREATE CONSUMER c ON s SET ack_wait = 10s, max_deliver = 3"),
 			sqlStep("CREATE QUEUE q (kind STRING, payload BYTES) SET ack_wait = 10s, max_deliver = 3"),
-			sqlStep("CREATE SCHEDULE sc SET cron = '0 * * * *', ack_wait = 10s, max_deliver = 3"),
 			sqlStep("CREATE STREAM ts (tn tk_string, kind STRING, payload BYTES) TENANT KEY (tn)"),
 			sqlStep("CREATE CONSUMER tc ON ts SET ack_wait = 10s, max_deliver = 3"),
 			sqlStep("CREATE ROLE r_pause"),
 			sqlStep("GRANT PAUSE ON CONSUMER public.c TO r_pause"),
 			sqlStep("GRANT PAUSE ON QUEUE public.q TO r_pause"),
-			sqlStep("GRANT PAUSE ON SCHEDULE public.sc TO r_pause"),
 			sqlStep("CREATE ROLE r_any"),
 			sqlStep("GRANT ANY TENANT ON TENANT TYPE tk_string TO r_any"),
 			sqlStep("CREATE ROLE r_purge"),
@@ -99,7 +97,6 @@ func TestAuthStreamsRPCMetricsControlConsumeExtend(t *testing.T) {
 			sqlStep("CREATE ROLE r_consume"),
 			sqlStep("GRANT CONSUME ON CONSUMER public.c TO r_consume"),
 			sqlStep("GRANT CONSUME ON QUEUE public.q TO r_consume"),
-			sqlStep("GRANT CONSUME ON SCHEDULE public.sc TO r_consume"),
 			sqlStep("GRANT CONSUME ON CONSUMER public.tc TO r_consume"),
 			sqlStep("CREATE ROLE r_emit"),
 			sqlStep("GRANT EMIT ON STREAM public.s TO r_emit"),
@@ -143,11 +140,10 @@ func TestAuthStreamsRPCMetricsControlConsumeExtend(t *testing.T) {
 	emitter := newBearerClient(t, s, emitTok)
 	allConsumer := newBearerClient(t, s, allConsTok)
 
-	// Control: PAUSE/RESUME on Consumer, Queue, Schedule.
+	// Control: PAUSE/RESUME on Consumer and Queue.
 	for _, stmt := range []string{
 		"PAUSE CONSUMER c", "RESUME CONSUMER c",
 		"PAUSE QUEUE q", "RESUME QUEUE q",
-		"PAUSE SCHEDULE sc", "RESUME SCHEDULE sc",
 	} {
 		if _, err := consumer.db.Control(t.Context(), &osmiav1.ControlRequest{Sql: stmt}); connect.CodeOf(err) != connect.CodePermissionDenied {
 			t.Errorf("unauthorized Control(%q) = %v, want PermissionDenied", stmt, err)
@@ -180,13 +176,12 @@ func TestAuthStreamsRPCMetricsControlConsumeExtend(t *testing.T) {
 		}
 	}
 
-	// Seed deliveries and scheduled events for Consumer, Queue, Schedule, and Stream.
+	// Seed deliveries and scheduled events for Consumer, Queue, and Stream.
 	res := admin.batch(t,
 		sqlStep("EMIT INTO s (kind, payload) VALUES ('now', X'01')"),
 		sqlStep("EMIT INTO s (kind, payload) VALUES ('later', X'02') VISIBLE AFTER 1h RETURNING _receipt"),
 		sqlStep("EMIT INTO q (kind, payload) VALUES ('qnow', X'03')"),
 		sqlStep("EMIT INTO q (kind, payload) VALUES ('qlater', X'04') VISIBLE AFTER 1h RETURNING _receipt"),
-		sqlStep("TRIGGER SCHEDULE sc"),
 	)
 	sSchedRec := receiptOf(t, res[1]).GetStringValue()
 	qSchedRec := receiptOf(t, res[3]).GetStringValue()
@@ -197,9 +192,6 @@ func TestAuthStreamsRPCMetricsControlConsumeExtend(t *testing.T) {
 	csQ := consumer.consume(t, "q")
 	csQ.credit(t, 1)
 	qRec := csQ.next(t).GetReceipt()
-	csSC := consumer.consume(t, "sc")
-	csSC.credit(t, 1)
-	scRec := csSC.next(t).GetReceipt()
 
 	// Unscoped Consume on tenanted Consumer requires ANY TENANT in addition to CONSUME.
 	if err := consumer.consume(t, "tc").end(t); connect.CodeOf(err) != connect.CodePermissionDenied {
@@ -219,7 +211,6 @@ func TestAuthStreamsRPCMetricsControlConsumeExtend(t *testing.T) {
 	}{
 		{"consumer delivery", &osmiav1.ExtendRequest{Receipt: cRec, Target: &osmiav1.ExtendRequest_Delivery{Delivery: "c"}}, consumer, emitter},
 		{"queue delivery", &osmiav1.ExtendRequest{Receipt: qRec, Target: &osmiav1.ExtendRequest_Delivery{Delivery: "q"}}, consumer, emitter},
-		{"schedule delivery", &osmiav1.ExtendRequest{Receipt: scRec, Target: &osmiav1.ExtendRequest_Delivery{Delivery: "sc"}}, consumer, emitter},
 		{"stream scheduled", &osmiav1.ExtendRequest{Receipt: sSchedRec, Target: &osmiav1.ExtendRequest_Scheduled{Scheduled: "s"}}, emitter, consumer},
 		{"queue scheduled", &osmiav1.ExtendRequest{Receipt: qSchedRec, Target: &osmiav1.ExtendRequest_Scheduled{Scheduled: "q"}}, emitter, consumer},
 	} {

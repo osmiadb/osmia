@@ -22,7 +22,7 @@ type ExtensionKind uint8
 // The kinds of extensions of Extend.
 const (
 	// DeliveryExtension is the deadline of a delivery in progress of a
-	// Consumer, a Queue, or a Schedule.
+	// Consumer or a Queue.
 	DeliveryExtension ExtensionKind = iota + 1
 	// ScheduledExtension is the visible_at of a VISIBLE AFTER event of a Stream
 	// or a Queue.
@@ -32,9 +32,9 @@ const (
 // Extension is one deadline extension that Extend performs.
 type Extension struct {
 	Kind ExtensionKind
-	// Target is the name of the Consumer, the Queue, or the Schedule of the
-	// delivery, or of the Stream or the Queue of the scheduled event: a name
-	// with its namespace, or a name in the namespace public.
+	// Target is the name of the Consumer or the Queue of the delivery, or of
+	// the Stream or the Queue of the scheduled event: a name with its
+	// namespace, or a name in the namespace public.
 	Target string
 	// Tenant is the partition of the request: a tenant of a target with
 	// TENANT KEY, or the zero Key for a global target.
@@ -71,7 +71,7 @@ func (s *Service) Extend(ctx context.Context, l Extension, minCatalog LSN, cap a
 	if err := s.shards.CatchUpCatalog(ctx, minCatalog); err != nil {
 		return err
 	}
-	notFound, kinds, receiptKind := catalog.KindConsumer, []catalog.ObjectKind{catalog.KindConsumer, catalog.KindQueue, catalog.KindSchedule}, streamkey.ReceiptDelivery
+	notFound, kinds, receiptKind := catalog.KindConsumer, []catalog.ObjectKind{catalog.KindConsumer, catalog.KindQueue}, streamkey.ReceiptDelivery
 	if l.Kind == ScheduledExtension {
 		notFound, kinds, receiptKind = catalog.KindStream, []catalog.ObjectKind{catalog.KindStream, catalog.KindQueue}, streamkey.ReceiptScheduled
 	}

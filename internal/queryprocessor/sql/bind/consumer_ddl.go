@@ -193,8 +193,7 @@ func setConsumer(def *catalog.Consumer, values map[string]ddlsettings.Value) err
 }
 
 // setDelivery sets the setting name to v in p, and reports whether name is
-// a setting of the deliveries that a Consumer, a Queue, and a Schedule
-// share.
+// a setting of the deliveries that a Consumer and a Queue share.
 func setDelivery(p *catalog.DeliveryPolicy, name string, v ddlsettings.Value) bool {
 	switch name {
 	case "max_delivering":

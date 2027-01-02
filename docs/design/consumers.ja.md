@@ -1,6 +1,6 @@
 # Consumer
 
-Stream・Consumer・Queue の関係およびイベントの流れは[オブジェクトと名前空間](objects.ja.md#streamconsumerqueueschedule)に、1 オブジェクト完結の競合ワークキューは[Queue](queues.ja.md)にある。[Schedule](schedules.ja.md) のティックの配信、`receipt`、決着、および DLQ の読み取り・再投入・削除も、Queue と同じくこのページの規則に従う。Queue との違いは [Schedule の受け取りと決着](schedules.ja.md#受け取りと決着)にある。DDL の設定項目の書き方は[スキーマの変更](schema-changes.ja.md#ddl-の設定項目の書き方)に、配信用の gRPC ストリームは[API](api.ja.md)にある。
+Stream・Consumer・Queue の関係およびイベントの流れは[オブジェクトと名前空間](objects.ja.md#streamconsumerqueue)に、1 オブジェクト完結の競合ワークキューは[Queue](queues.ja.md)にある。DDL の設定項目の書き方は[スキーマの変更](schema-changes.ja.md#ddl-の設定項目の書き方)に、配信用の gRPC ストリームは[API](api.ja.md)にある。
 
 ## `CREATE CONSUMER`
 
@@ -107,10 +107,10 @@ Consumer（および [Queue](queues.ja.md)）は、受け取る対象のイベ�
   * 対象の Consumer または Queue が削除された。
 * 無効な `receipt` を使った決着と期限延長（`Extend` RPC）は、`RECEIPT_INVALID` で失敗する。配信の `receipt` を [`CANCEL`](streams.ja.md#cancel) や `ExtendRequest.scheduled` に渡した場合と、未可視イベントの `receipt`（[未可視イベントの `receipt` と `EXTEND`](streams.ja.md#未可視イベントの-receipt-と-extend)）を `ACK`、`NAK`、`DEFER`、`TERM`、または `ExtendRequest.delivery` に渡した場合も、`RECEIPT_INVALID` とする。
 * `receipt` を検査するのは、決着の文（`ACK`・`NAK`・`DEFER`・`TERM`）、`receipt` を指定した [`CANCEL`](streams.ja.md#cancel)、および期限延長（`ExtendRequest.delivery`・`ExtendRequest.scheduled`）である。決着も `receipt` を指定した `CANCEL` も含まないトランザクションの書き込みは、`receipt` が無効になったあとでも `receipt` では拒否されず、コミットしうる（[長時間処理の途中書き込みを守る](#長時間処理の途中書き込みを守る)）。
-* 配信の `EXTEND` は単一期限の `Extend` RPC（`ExtendRequest.delivery` に対象の `<consumer|queue|schedule>`、`TENANT KEY` 付き対象では `tenant` を指定）で送り、期限を受け付けた時点から `ack_wait` 後に延ばす。`receipt` の照合より先にカタログ上で対象の存在（Consumer、Queue、Schedule のどれでもない場合を含め `OBJECT_NOT_FOUND`）、パーティション軸の一致（`INVALID_REQUEST`）、および必要な権限（対象の `CONSUME` 権限と、`TENANT KEY` 付き対象ではそのテナント型の `ANY TENANT` または同じテナントに縛られた JWT。不足時は `PERMISSION_DENIED`）を静的に確かめ、Fence 中のテナントでは `TENANT_FENCED`、別パーティションの `receipt` では `TENANT_MISMATCH`、別対象または無効な `receipt` では `RECEIPT_INVALID` を返す（空の `receipt` や `target` 未設定はそれぞれ `INVALID_VALUE`・`INVALID_REQUEST`）。延長の回数に上限はなく、`receipt` と、[未決着イベントを読む](#未決着イベントを読む)（`unsettled_events(<consumer|queue>)`）の `_delivered_at` は変わらず、`_due_at` だけが新しい期限に更新される。
+* 配信の `EXTEND` は単一期限の `Extend` RPC（`ExtendRequest.delivery` に対象の `<consumer|queue>`、`TENANT KEY` 付き対象では `tenant` を指定）で送り、期限を受け付けた時点から `ack_wait` 後に延ばす。`receipt` の照合より先にカタログ上で対象の存在（Consumer と Queue のどれでもない場合を含め `OBJECT_NOT_FOUND`）、パーティション軸の一致（`INVALID_REQUEST`）、および必要な権限（対象の `CONSUME` 権限と、`TENANT KEY` 付き対象ではそのテナント型の `ANY TENANT` または同じテナントに縛られた JWT。不足時は `PERMISSION_DENIED`）を静的に確かめ、Fence 中のテナントでは `TENANT_FENCED`、別パーティションの `receipt` では `TENANT_MISMATCH`、別対象または無効な `receipt` では `RECEIPT_INVALID` を返す（空の `receipt` や `target` 未設定はそれぞれ `INVALID_VALUE`・`INVALID_REQUEST`）。延長の回数に上限はなく、`receipt` と、[未決着イベントを読む](#未決着イベントを読む)（`unsettled_events(<consumer|queue>)`）の `_delivered_at` は変わらず、`_due_at` だけが新しい期限に更新される。
 * 1 回の配信の `ack_wait` は、配信した時点の設定値で決まり、経過時間で数える（[時刻](transactions.ja.md#時刻)の 3）。配信のメッセージは、この値を運ぶ（[API](api.ja.md#grpc-サービス定義)）。`EXTEND` で延ばす長さも、この値である。
 * `ALTER CONSUMER` または `ALTER QUEUE` で `ack_wait` を変えても、すでに配信したイベントの期限は変わらない。変えた値は、変更の後の配信から使う。
-* 配信のメッセージは、その配信を決定した時点の設定値 `max_deliver` も運ぶ（[API](api.ja.md#grpc-サービス定義)）。`ALTER CONSUMER`、`ALTER QUEUE`、または `ALTER SCHEDULE` で `max_deliver` を変えると、変更の後に決定する配信から新しい値が載る。`NAK` や期限切れで DLQ へ移すかの判定には、その判定時の対象の設定値を使う。
+* 配信のメッセージは、その配信を決定した時点の設定値 `max_deliver` も運ぶ（[API](api.ja.md#grpc-サービス定義)）。`ALTER CONSUMER` または `ALTER QUEUE` で `max_deliver` を変えると、変更の後に決定する配信から新しい値が載る。`NAK` や期限切れで DLQ へ移すかの判定には、その判定時の対象の設定値を使う。
 
 ### 長時間処理の途中書き込みを守る
 
@@ -198,10 +198,10 @@ ACK ON job_queue $receipt;
 ## `ACK` / `NAK` / `DEFER` / `TERM`
 
 ```sql
-ACK ON <consumer|queue|schedule> <receipt>;
-NAK ON <consumer|queue|schedule> <receipt> [DELAY <式>] [REASON <式>];
-DEFER ON <consumer|queue|schedule> <receipt> DELAY <式> [REASON <式>];
-TERM ON <consumer|queue|schedule> <receipt> [REASON <式>];
+ACK ON <consumer|queue> <receipt>;
+NAK ON <consumer|queue> <receipt> [DELAY <式>] [REASON <式>];
+DEFER ON <consumer|queue> <receipt> DELAY <式> [REASON <式>];
+TERM ON <consumer|queue> <receipt> [REASON <式>];
 ```
 
 ```sql
@@ -213,7 +213,7 @@ TERM ON billing_worker $receipt REASON 'unexpected downstream payload';
 ```
 
 * 受け取ったイベントの決着は、テーブル更新や `EMIT` を伴う場合も単独で決着する場合も、常に単一パーティションのトランザクション（`ExecuteTx` または `Transaction`）の `SqlStep` として確定する（[API](api.ja.md#設計方針)、[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。すべての入り口で対象 Consumer または Queue 名とパーティションを明示することで、[`osmia lint`](cli.ja.md#osmia-lint)・[`osmia query check`](cli.ja.md#osmia-query-check)・[文の統計](system-views.ja.md#文の統計)およびサーバーの認可層が `receipt` の中身に依存せず対象の存在・パーティション軸・`CONSUME` 権限を静的に検証・集計できる。
-* 対象が存在しない（または Consumer、Queue、Schedule のどれでもない）場合は `OBJECT_NOT_FOUND`、対象のパーティション軸（`TENANT KEY` 付きでは同じテナント型の `tenant`、グローバルでは Global Shard）とトランザクションの指定が合わない場合は `INVALID_REQUEST` とする。
+* 対象が存在しない（または Consumer と Queue のどれでもない）場合は `OBJECT_NOT_FOUND`、対象のパーティション軸（`TENANT KEY` 付きでは同じテナント型の `tenant`、グローバルでは Global Shard）とトランザクションの指定が合わない場合は `INVALID_REQUEST` とする。
 * **失敗・先送り・異常の使い分け：**
   * **一時的な障害・待機：** 外部 API の一時失敗は `NAK`、レート制限やメンテナンス待機は `DEFER`、下流全体の長期停止は [`PAUSE CONSUMER`](#一時停止) または [`PAUSE QUEUE`](queues.ja.md#一時停止) で扱う。
   * **`DEFER` と `EMIT INTO ... VISIBLE AFTER` ＋ `ACK` の使い分け：** `DEFER` は対象のイベントを「処理中（先送り待ち）」のまま保つため、待機中も `max_delivering_per_tenant` / `max_delivering` の 1 枠を占有し、同じ `_ordering_key` の後続イベントを直列にブロックし続ける（同じ順序キーの後続に追い越させたくない短時間の `Retry-After` 待機に適する）。一方、後続イベントを止めずに数十分〜数日後の再試行や段階的ポーリングを予約したい場合は、同じトランザクション内で `EMIT INTO <target> ... VISIBLE AFTER ...` と現在の配信の **`ACK`** を原子的に確定して処理中枠と順序キーを解放する。
@@ -343,7 +343,7 @@ FROM unnest($dlq_events) AS u(
 ### 再投入
 
 ```sql
-REDRIVE FROM dead_letters(<consumer|queue|schedule>) [AS <別名>]
+REDRIVE FROM dead_letters(<consumer|queue>) [AS <別名>]
   [WHERE <条件>]
   [LIMIT <n>]
   [RETURNING <列>, ...];
@@ -385,7 +385,7 @@ COMMIT;
 ### 削除
 
 ```sql
-DELETE FROM dead_letters(<consumer|queue|schedule>) [AS <別名>]
+DELETE FROM dead_letters(<consumer|queue>) [AS <別名>]
   [WHERE <条件>]
   [LIMIT <n>]
   [RETURNING <列>, ...];
@@ -412,7 +412,7 @@ DELETE FROM dead_letters(email.welcome_jobs)
 
 複数段の非同期パイプラインで「どの下流イベントがどの配信の決着から派生したか」を SQL でそのまま追跡できるよう、**トランザクション内の自動因果リンク `_caused_by`** を提供する（`EV-12`）。
 
-* 1 つのトランザクション（`ExecuteTx` または `Transaction`）の中で 1 件以上の Consumer、Queue、または Schedule の配信を決着（`ACK`・`NAK`・`DEFER`・`TERM`。未可視予約を取り消す `CANCEL` や `REDRIVE` は含めない）し、同じトランザクションの中で Stream・Queue・Schedule・DLQ へイベントを発行または直接投入（Stream・Queue への同期 `EMIT INTO` および非同期 `EMIT ASYNC INTO`、`TRIGGER SCHEDULE`、または `INSERT INTO dead_letters()`）すると、ステップの実行順にかかわらずコミット時に、発行・投入されたすべての Stream・Queue・Schedule・DLQ イベントのシステム列 `_caused_by`（`Array(UUID)`）へそのトランザクション内で決着した配信の重複のない `_event_id` が決着の実行順（初出順）で自動的に記録される（決着を含まないトランザクションが出したイベントでは空配列 `[]` となる。並存中の [`EVENT`](events.ja.md) へ出したイベントの `_caused_by` には記録せず、空配列 `[]` のままにする。記録するのはそのトランザクションで決着した直接の起因イベントだけであり、起因イベント自身が持つ `_caused_by` は畳み込まない）。
+* 1 つのトランザクション（`ExecuteTx` または `Transaction`）の中で 1 件以上の Consumer または Queue の配信を決着（`ACK`・`NAK`・`DEFER`・`TERM`。未可視予約を取り消す `CANCEL` や `REDRIVE` は含めない）し、同じトランザクションの中で Stream・Queue・DLQ へイベントを発行または直接投入（Stream・Queue への同期 `EMIT INTO` および非同期 `EMIT ASYNC INTO`、または `INSERT INTO dead_letters()`）すると、ステップの実行順にかかわらずコミット時に、発行・投入されたすべての Stream・Queue・DLQ イベントのシステム列 `_caused_by`（`Array(UUID)`）へそのトランザクション内で決着した配信の重複のない `_event_id` が決着の実行順（初出順）で自動的に記録される（決着を含まないトランザクションが出したイベントでは空配列 `[]` となる。並存中の [`EVENT`](events.ja.md) へ出したイベントの `_caused_by` には記録せず、空配列 `[]` のままにする。記録するのはそのトランザクションで決着した直接の起因イベントだけであり、起因イベント自身が持つ `_caused_by` は畳み込まない）。
 * これにより、`DML → EMIT → ACK` の順で書くトランザクションや、コールバック終了時に `CommitTx` の直前に応答を待たずに送る通常の `TransactionRequest.execute`（または一括末尾の `ExecuteTxRequest.steps`）として `ACK ON <target> $receipt` を添付する公式 SDK の `AckTransaction` / `AckBatch`（[Consumer ランタイム](sdk.ja.md#consumer-ランタイム)）でもそのまま因果リンクが記録され、1 つのトランザクションで複数件の配信をまとめて決着して集約イベントを出すファンイン処理では、集約元のすべての `_event_id` が記録される（独立した 1 対 1 の配信処理は、配信ごとに別トランザクションとして実行する）。
 * `_caused_by` はコミットのときに決まる項目である（[`EMIT`](streams.ja.md#emit)、[直接投入](#直接投入)、[対話型トランザクションの結果](transactions.ja.md#対話型トランザクションの結果)）。`EMIT ASYNC INTO` の Outbox 転送でもそのまま宛先 Stream または Queue へ引き継がれるため（`EV-11`）、テナント軸やグローバル領域をまたぐ非同期イベント連鎖でも `WHERE has(_caused_by, $upstream_event_id)` で下流イベントを正確にたどれる。
 

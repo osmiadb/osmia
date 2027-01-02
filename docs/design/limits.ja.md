@@ -89,7 +89,7 @@
 * 実装は、このまとまりを木の 1 つの節として持つ。1 MiB の文で `a + a + ...` のような連なりを書いても深い木ができず、木をたどる処理のスタックが入れ子の上限で決まるようにするためである。
 * 1 つの Consumer または Queue の現在配信中（`'INFLIGHT'`）のイベントが、1 シャードで上限（`10,000`）に達した場合は、そのシャードの新たな配信（待機のイベント、および待ち時間が明けた再配信待ち・先送り待ちの再配信）を、配信中のイベントが決着するか `ack_wait` を過ぎるまで待つ（通常の配信ではエラーは返さない）。上限への近さは、[`system.consumer_stats`](system-views.ja.md#systemconsumer_stats) / [`system.queue_stats`](system-views.ja.md#systemqueue_stats)（テナント別は [`system.consumer_tenants`](system-views.ja.md#systemconsumer_tenants) / [`system.queue_tenants`](system-views.ja.md#systemqueue_tenants)）の `delivering_count` と、`osmia_delivery_inflight_events{state="INFLIGHT"}` で分かる（[イベントの状態](consumers.ja.md#イベントの状態)）。
 * DLQ の容量の上限は、`dead_letter_max_bytes` が 1 シャードの Consumer または Queue ごとの上限であり、`dead_letter_max_bytes_per_tenant` が 1 シャードのテナントごとの上限である。どちらも、DLQ のイベントと、Consumer で `REDRIVE` により戻されてまだ決着していないイベントの容量を数える（[DLQ](consumers.ja.md#dlq)）。上限に達してもエラーは返さず、古い DLQ イベントから削除する。上限への近さは、[`system.consumer_stats`](system-views.ja.md#systemconsumer_stats) / [`system.queue_stats`](system-views.ja.md#systemqueue_stats)（テナント別は [`system.consumer_tenants`](system-views.ja.md#systemconsumer_tenants) / [`system.queue_tenants`](system-views.ja.md#systemqueue_tenants)）の `dead_letter_held_bytes` で分かる。
-* イベント 1 件（1 MiB）とヘッダ（合計 16 KiB、64 個まで）の上限は、`EMIT`・`TRIGGER SCHEDULE`・Schedule 自動発火・`INSERT INTO dead_letters()` が生成するイベントの定義列の符号化値（`DEFAULT` 適用と生成列計算後）と `_headers`（キーと値の UTF-8 バイト長）の合計に対する上限である（ティックの `_scheduled_at`・`_trigger` や `_caused_by` は型付きシステム列として管理し、`_headers` に DB 予約キーを注入しないため、1 MiB を超える例外は生じない）。Stream・Queue・Schedule の `max_bytes`、Stream と Queue の `max_bytes_per_tenant`、DLQ の `dead_letter_max_bytes` と `dead_letter_max_bytes_per_tenant`、システムビュー・監視指標の `size_bytes`、およびキーの順に読めるページングの走査量が数える保持イベント 1 件の大きさは、発行時点における定義列の符号化値と `_headers` の合計バイト数と 64 バイトのうち大きい方とし（定義列を持たないティックのような小さなイベントも、キーとシステム列の分の容量を占めるためである）、後の `ALTER STREAM` や `ALTER QUEUE`（既定値付きの列追加や列削除など）で過去に保持されたイベントの `size_bytes` を遡及して変えない。
+* イベント 1 件（1 MiB）とヘッダ（合計 16 KiB、64 個まで）の上限は、`EMIT`・`INSERT INTO dead_letters()` が生成するイベントの定義列の符号化値（`DEFAULT` 適用と生成列計算後）と `_headers`（キーと値の UTF-8 バイト長）の合計に対する上限である（`_caused_by` は型付きシステム列として管理し、`_headers` に DB 予約キーを注入しないため、1 MiB を超える例外は生じない）。Stream・Queue の `max_bytes` と `max_bytes_per_tenant`、DLQ の `dead_letter_max_bytes` と `dead_letter_max_bytes_per_tenant`、システムビュー・監視指標の `size_bytes`、およびキーの順に読めるページングの走査量が数える保持イベント 1 件の大きさは、発行時点における定義列の符号化値と `_headers` の合計バイト数と 64 バイトのうち大きい方とし（定義列を持たないイベントのような小さなイベントも、キーとシステム列の分の容量を占めるためである）、後の `ALTER STREAM` や `ALTER QUEUE`（既定値付きの列追加や列削除など）で過去に保持されたイベントの `size_bytes` を遡及して変えない。
 * 理由が上限を超えた場合は、エラー（`INVALID_VALUE`）とする。公式 SDK は、送る前に理由を上限まで切り詰める。理由は、失敗を処理する途中で付けることが多く、そこでトランザクションがアボートすると、決着がつかないまま再配信が続くためである。
 * 文の作業メモリは、並べ替え、`GROUP BY`、`DISTINCT`、単一列ビットマップ索引の結合で保持するビットマップ、外側のクエリの列を参照しない `IN` のサブクエリが返す値の集合、セミジョインが引き戻す内側のキーの集合（[索引の選び方](sql.ja.md#索引の選び方)）、`ARRAY(<query>)` が配列を作る間に持つ行のように、行やビットマップを集めて持つ場所で、持つバイト数を数えて測る。Go のヒープの使用量では測らない。ヒープはガベージコレクタで変わり、同じ文でも実行ごとに結果が変わるためである。数えたバイト数は、文とそれが読むデータだけで決まり、他の文の影響を受けない。
 * 複数の Tenant Shard で実行する文（[`CROSS TENANT` クエリ](high-availability.ja.md#読み取りの一貫性)）の作業メモリは、文がすべての行を 1 か所で実行したものとして数える。上限を超えるかどうかは、シャードの数と、シャードの移動や分割で変わらない。シャードの配置は運用者が稼働中に変えるので、それで結果が変わると、利用者は文とデータから、文が上限を超えるかどうかを知ることができないためである。
@@ -224,14 +224,14 @@
 
 ## 設定値の範囲
 
-Stream、Queue、Consumer、Schedule の `SET` 設定項目と、時間を指定する句が取れる値の範囲は、次のとおりとする。範囲の外の値は、エラー（`INVALID_VALUE`）とする。
+Stream、Queue、Consumer の `SET` 設定項目と、時間を指定する句が取れる値の範囲は、次のとおりとする。範囲の外の値は、エラー（`INVALID_VALUE`）とする。
 
 | 対象 | 範囲 | 導き方 |
 | --- | --- | --- |
 | Stream の `max_age`、`dead_letter_max_age` | 1 秒以上、または `NULL` | 上限が守るものがないので、上限は設けない |
 | `max_bytes`、`max_bytes_per_tenant`、`dead_letter_max_bytes`、`dead_letter_max_bytes_per_tenant` | 1 MiB 以上、または `NULL` | 上限いっぱいの大きさのイベント 1 件が入ること |
 | `max_delivering_per_tenant` | 1 以上、1,000 以下 | 1 シャードあたりの配信中（`'INFLIGHT'`）イベント上限（`10,000`）に対して単一テナントが占有しうる上限を 10 分の 1 に抑え、共有シャードでの同居テナントや専用シャードでの高並列ワーカーの双方を収められる範囲とする |
-| `max_delivering` | 1 以上、10,000 以下 | グローバル Stream の Consumer、グローバル Queue、および Schedule は Global Shard の 1 シャードで動くため、1 シャードあたりの処理中イベント上限（`10,000`）と同じ上限にする |
+| `max_delivering` | 1 以上、10,000 以下 | グローバル Stream の Consumer およびグローバル Queue は Global Shard の 1 シャードで動くため、1 シャードあたりの処理中イベント上限（`10,000`）と同じ上限にする |
 | `ack_wait` | 1 秒以上、1 時間以下 | 下限は、期限の延長（`EXTEND`）が、通信の往復に対して間に合うこと。上限は、ワーカーが止まったときに、再配信まで待つ最長の時間である。長い処理は、`EXTEND` で期限を延ばす |
 | `max_deliver` | 1 以上、1000 以下 | 既定の待ち時間の上限（5 分）で 1000 回配信すると、約 3.5 日になる。週末をまたぐ障害の間も、DLQ に移さずに回復を待てる |
 | `max_defer` | 1 以上、1000 以下 | 0 を許すと初回の `DEFER` が暗黙の `TERM` になるため下限は 1 とする。上限は `max_deliver` と同じ数にし、不具合による無限先送りで処理中枠と順序キーが永久に塞がるのを防ぐ。上限への近さは [`unsettled_events(<consumer|queue>)`](consumers.ja.md#未決着イベントを読む) の `_defer_count`、[`system.consumer_stats`](system-views.ja.md#systemconsumer_stats)・[`system.queue_stats`](system-views.ja.md#systemqueue_stats) の `deferred_count`、および `DeliveredMessage` の `defer_count` で分かる |
@@ -243,8 +243,7 @@ Stream、Queue、Consumer、Schedule の `SET` 設定項目と、時間を指定
 | `time_zone` | IANA Time Zone Database の名前 | バイナリに含めたタイムゾーンの規則（[組み込みのデータ](operations.ja.md#組み込みのデータ)）に含まれる名前を受け付ける |
 
 * `retry_delay_min` と `retry_delay_max` の大小は、`CREATE` または `ALTER` を適用した後の値で確かめる。
-* Schedule の `max_bytes`、`max_delivering`、`ack_wait`、`max_deliver`、`max_defer`、`retry_delay_min`、`retry_delay_max`、`dead_letter_max_age`、`dead_letter_max_bytes` は、Queue の同じ名前の項目と同じ範囲を取る。`NULL` を書ける項目は、[`CREATE SCHEDULE`](schedules.ja.md#create-schedule) にある。
-* 設定項目の意味は、[`CREATE STREAM`](streams.ja.md#create-stream)、[`CREATE QUEUE`](queues.ja.md#create-queue)、[`CREATE CONSUMER`](consumers.ja.md#create-consumer)、[`CREATE SCHEDULE`](schedules.ja.md#create-schedule)にある。
+* 設定項目の意味は、[`CREATE STREAM`](streams.ja.md#create-stream)、[`CREATE QUEUE`](queues.ja.md#create-queue)、[`CREATE CONSUMER`](consumers.ja.md#create-consumer)にある。
 * **[`EVENT`](events.ja.md)・[`TASK`](tasks.ja.md)・[`SCHEDULE`](types.ja.md#schedule) 値型の上限と設定範囲（詳細は各設計書を参照）：**
   * **行・イベント・キーの大きさ：** `EVENT` の 1 件および `TASK` の 1 行（利用者定義列と `_headers` の符号化値の合計）の上限はいずれも **`1 MiB`**（`SIZE_LIMIT_EXCEEDED`、定期発火で超えた場合はスキップ理由 `'TOO_LARGE'`）、`TASK` の主キー・`ORDERING KEY`・`DELIVERING KEY` は各 **`4 KiB`**（`INVALID_VALUE`。`ON EVENT` の写しと定期発火で超えた場合は `'TOO_LARGE'` として飛ばす）とする。
   * **貸出・証明・RPC の上限：** 1 つの `TASK` が 1 シャードで同時に貸出中にできる行数は本処理（`WORK`）と補償（`COMPENSATE`）のそれぞれで **`10,000` 件**、1 トランザクションの `guards` は **`100` 件**（超過は `SIZE_LIMIT_EXCEEDED`）、`Pull` の `max_tasks` は **`1`〜`100`**・`max_wait` は **`0s`〜`30s`**（1 回の貸出コミットの書き込みと応答はいずれも **`64 MiB`** 以内、`Consume` の 1 回の貸出コミット書き込みも **`64 MiB`** 以内）、`Renew` の 1 リクエスト件数は **`1`〜`1,000` 件**とする（待機中の `Pull` のノード同時待機上限は `TASK` の基礎 Milestone の着手前に `SERVER_BUSY` の枠として確定する）。
@@ -268,7 +267,7 @@ Stream、Queue、Consumer、Schedule の `SET` 設定項目と、時間を指定
 
 | 対象 | 使える文字 | 長さ |
 | --- | --- | --- |
-| オブジェクトの名前（名前空間、名目型、テーブル、Stream、Queue、Consumer、Schedule、列、リンク、索引、制約、ロール、トークン、トークン発行元） | 小文字の英字、数字、`_`。先頭は英字か `_` | 63バイト以内 |
+| オブジェクトの名前（名前空間、名目型、テーブル、Stream、Queue、Consumer、列、リンク、索引、制約、ロール、トークン、トークン発行元） | 小文字の英字、数字、`_`。先頭は英字か `_` | 63バイト以内 |
 | `tag` | 小文字の英字、数字、`_`、`-` を `.` で区切る。空の階層は不可 | 255バイト以内、16階層まで |
 | ヘッダのキー | 小文字の英字、数字、`-`、`_` | 64バイト以内 |
 | テナント ID | 英数字と `.`、`_`、`:`、`-`。空文字は不可 | 1〜128バイト |

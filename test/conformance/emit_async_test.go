@@ -71,8 +71,8 @@ func TestEmitAsyncGoesFromAnyPartitionToAnyPartition(t *testing.T) {
 // value that is no tenant ID with INVALID_VALUE. VISIBLE AT, VISIBLE AFTER,
 // NAMED, ON CONFLICT, and RETURNING of _seq, _visible_at, _receipt, or *
 // fail with INVALID_REQUEST. A target that is no Stream or Queue fails with
-// OBJECT_NOT_FOUND, a Schedule with INVALID_REQUEST, and the values of an
-// event follow NOT NULL and CHECK as in an EMIT.
+// OBJECT_NOT_FOUND, and the values of an event follow NOT NULL and CHECK as in
+// an EMIT.
 func TestEmitAsyncChecksItsTargetAndItsClauses(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -82,7 +82,7 @@ func TestEmitAsyncChecksItsTargetAndItsClauses(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, append(slices.Clone(asyncTargets), sqlStep("CREATE TABLE tab (id INT64, PRIMARY KEY (id))"), sqlStep("CREATE SCHEDULE sch SET cron = '0 * * * *'"))...)
+			cl.execDDL(t, append(slices.Clone(asyncTargets), sqlStep("CREATE TABLE tab (id INT64, PRIMARY KEY (id))"))...)
 			invalid := map[string]string{}
 			withStream := func(kv ...string) map[string]string {
 				m := map[string]string{"objectType": "STREAM", "objectName": "public.shop_events"}
@@ -113,7 +113,6 @@ func TestEmitAsyncChecksItsTargetAndItsClauses(t *testing.T) {
 				{"acme", "EMIT ASYNC INTO global_events (n) VALUES (1) RETURNING *", connect.CodeInvalidArgument, "INVALID_REQUEST", invalid},
 				{"acme", "EMIT ASYNC INTO tab (id) VALUES (1)", connect.CodeNotFound, "OBJECT_NOT_FOUND", map[string]string{"objectType": "STREAM", "objectName": "public.tab"}},
 				{"acme", "EMIT ASYNC INTO nothing (id) VALUES (1)", connect.CodeNotFound, "OBJECT_NOT_FOUND", map[string]string{"objectType": "STREAM", "objectName": "public.nothing"}},
-				{"acme", "EMIT ASYNC INTO sch", connect.CodeInvalidArgument, "INVALID_REQUEST", invalid},
 			} {
 				cl.failsWithin(t, f.tenant, sqlStep(f.sql), f.code, f.reason, f.meta)
 			}

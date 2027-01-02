@@ -268,17 +268,6 @@ func TestSevenKindDropCleansUpGrants(t *testing.T) {
 	if err := CreateQueue(m, ns, "jobs", "billing.jobs", q); err != nil {
 		t.Fatal(err)
 	}
-	sch := &catalog.Schedule{
-		ID:             15,
-		Cron:           "0 9 * * *",
-		TimeZone:       "UTC",
-		MaxSizeBytes:   64 << 20,
-		Anchor:         catalog.CommitTimeAt(ids.EpochMicros(1)),
-		DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](1), AckWait: 300_000_000, MaxDeliver: 5, MaxDefer: 100, RetryDelayMin: 5_000_000, RetryDelayMax: 300_000_000},
-	}
-	if err := CreateSchedule(m, ns, "daily", "billing.daily", sch); err != nil {
-		t.Fatal(err)
-	}
 
 	bVN := mustVN(t, "billing")
 	allGrants := []catalog.GrantRecord{
@@ -288,7 +277,6 @@ func TestSevenKindDropCleansUpGrants(t *testing.T) {
 		{Role: role, Privilege: authz.PrivEmit, Target: catalog.StreamGrantTarget(bVN, mustVN(t, "events"))},
 		{Role: role, Privilege: authz.PrivConsume, Target: catalog.ConsumerGrantTarget(bVN, mustVN(t, "worker"))},
 		{Role: role, Privilege: authz.PrivPause, Target: catalog.QueueGrantTarget(bVN, mustVN(t, "jobs"))},
-		{Role: role, Privilege: authz.PrivTrigger, Target: catalog.ScheduleGrantTarget(bVN, mustVN(t, "daily"))},
 	}
 	for _, g := range allGrants {
 		if err := GrantPrivilege(m, g); err != nil {
@@ -318,10 +306,6 @@ func TestSevenKindDropCleansUpGrants(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkGone(5, "queue")
-	if err := DropSchedule(m, ns, "billing", "daily", 15); err != nil {
-		t.Fatal(err)
-	}
-	checkGone(6, "schedule")
 	if _, err := DropTable(m, ns, "invoices", "billing.invoices", 11, false); err != nil {
 		t.Fatal(err)
 	}

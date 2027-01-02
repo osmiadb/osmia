@@ -81,17 +81,6 @@ func TestBackupSidecarRoundTripAndRejectsInvalid(t *testing.T) {
 				SentAt: t0.Add(3 * time.Second),
 				Marker: opt.Some(int64(1002)),
 			},
-			{
-				Index:      4,
-				Life:       2,
-				Op:         4,
-				EventIndex: 4,
-				Action: BackupPreSendAction{Kind: BackupScheduleTrigger{
-					Schedule: "bk_sched",
-				}},
-				SentAt: t0.Add(4 * time.Second),
-				Marker: opt.Some(int64(1003)),
-			},
 		},
 		Observations: []BackupObservation{
 			{Kind: ArchiveObservation{

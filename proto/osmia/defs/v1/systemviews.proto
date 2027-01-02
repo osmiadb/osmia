@@ -51,7 +51,7 @@ enum SettingGroup {
   SETTING_GROUP_RATE = 1;
   // Retention and authentication-binding settings.
   SETTING_GROUP_RETENTION = 2;
-  // Schedule firing settings.
+  // Periodic firing settings.
   SETTING_GROUP_FIRING = 3;
   // Buffer capacity and age-eviction settings.
   SETTING_GROUP_CAPACITY = 4;

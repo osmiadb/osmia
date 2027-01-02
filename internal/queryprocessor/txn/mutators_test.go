@@ -101,10 +101,6 @@ func TestEveryTxMutatorReturnsTxTooLargeImmediately(t *testing.T) {
 			_, err := tx.Emit(3, catalog.KindStream, "public.s", qualifiedIdent("public.s"), logentry.StreamEvent{}, commitrequest.Schedule{}, 1)
 			return err
 		}},
-		{"Trigger", func(_ *testing.T, tx *Tx) error {
-			_, err := tx.Trigger(3, "public.sch", qualifiedIdent("public.sch"), logentry.StreamEvent{HasTick: true}, false, 1)
-			return err
-		}},
 		{"EmitAsync", func(_ *testing.T, tx *Tx) error {
 			_, err := tx.EmitAsync(3, catalog.KindStream, "public.s", qualifiedIdent("public.s"), nameIdent("schema", "public"), nameIdent("object", "s"), kt, logentry.StreamEvent{Payload: logentry.NewEventBytes([]byte("p"))})
 			return err

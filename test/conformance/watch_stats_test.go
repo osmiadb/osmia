@@ -98,7 +98,6 @@ func TestWatchStatsTagInFlightAndKillQuery(t *testing.T) {
 				"CREATE STREAM ws.ev (kind STRING)",
 				"CREATE CONSUMER ws.ev_c ON ws.ev SET max_deliver = 3, ack_wait = 1s",
 				"CREATE QUEUE ws.q (kind STRING) SET max_deliver = 3, ack_wait = 1s",
-				"CREATE SCHEDULE ws.sc SET cron = '0 0 1 1 *', time_zone = 'UTC', max_deliver = 2",
 			))
 
 			tkWatch := &osmiav1.TenantKey{Type: "ws.org_id", Id: "org-watch"}

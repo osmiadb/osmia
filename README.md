@@ -19,9 +19,9 @@
 
 *Pronounced /ˈɑːzmiə ˌdiːˈbiː/.*
 
-**Your database, job queue, and scheduler — built for multi-tenant apps.**
+**Your database and job queue — built for multi-tenant apps.**
 
-Save data, publish events, and schedule future work in one atomic transaction. Declare tables, indexes, streams, queues, consumers, schedules, and permissions in one SQL schema. Start with a single zero-config binary with built-in backups; migrations, official SDKs, and scale-out are listed in [Status](#status).
+Save data, publish events, and schedule future work in one atomic transaction. Declare tables, indexes, streams, queues, consumers, and permissions in one SQL schema. Start with a single zero-config binary with built-in backups; migrations, official SDKs, and scale-out are listed in [Status](#status).
 
 > [!WARNING]
 > OsmiaDB is under active development and has no stable release. Until the first stable release, the design, SQL, and APIs can change. See [Status](#status) for features described on this page that are not implemented, and the [roadmap](docs/roadmap.ja.md) for the plan.
@@ -39,7 +39,7 @@ OsmiaDB replaces both sprawling external middleware and queues or history bolted
 | Plumbing you usually maintain | Built into OsmiaDB |
 | --- | --- |
 | Outbox table, CDC / Debezium, separate broker, and DLQ admin tools | `EMIT` and `ACK` in one transaction, cross-tenant `EMIT ASYNC INTO`, retries, ordering keys, and SQL-queryable DLQ |
-| Separate cron service, delayed job queue, and cleanup scripts | `SCHEDULE` (with manual `TRIGGER`), `VISIBLE AFTER`, and row `TTL` |
+| Delayed job queue and cleanup scripts | `VISIBLE AFTER` and row `TTL` |
 | `WHERE tenant_id = $tenant_id`, fair event scheduling, and manual sharding | `TENANT KEY` isolation, fair delivery and Stream/Queue limits per tenant, and automatic sharding (not implemented) |
 | Separate analytics DB for in-app dashboards and audit logs | Plain tables with an automatic internal columnar projection for fast range aggregates |
 | Slow `OFFSET` queries and hand-rolled cursor pagination | Native forward and backward cursor pagination on every query |
@@ -48,7 +48,7 @@ OsmiaDB replaces both sprawling external middleware and queues or history bolted
 
 ## Core building blocks
 
-OsmiaDB organizes everything into five first-class objects inside SQL namespaces (`SCHEMA`), while isolation runs across all of them by tenant.
+OsmiaDB organizes everything into four first-class objects inside SQL namespaces (`SCHEMA`), while isolation runs across all of them by tenant.
 
 | Object | Role | What you use it for |
 | --- | --- | --- |
@@ -56,7 +56,6 @@ OsmiaDB organizes everything into five first-class objects inside SQL namespaces
 | **Stream** (`CREATE STREAM`) | Domain event log | Durable 1-to-many event logs for domain facts and replayable projections (`EMIT`, `VISIBLE AFTER` / `AT`) |
 | **Queue** (`CREATE QUEUE`) | Competing work queue | Single-object 1-to-1 job queues with built-in retries, `ORDERING KEY`, per-tenant fairness, DLQ, and immediate cleanup on `ACK` |
 | **Consumer** (`CREATE CONSUMER`) | Stream subscriber group | Subscribes independently to a Stream (`START AT`) with retries, fairness, and its own DLQ |
-| **Schedule** (`CREATE SCHEDULE`) | Recurring job | Fires cron-based ticks that workers consume directly, with retries, DLQ, no overlapping runs, `PAUSE` / `RESUME`, and manual `TRIGGER SCHEDULE` |
 
 A `SCHEMA` groups objects by domain (such as `app`), while a **tenant** is any boundary you want to isolate — a user account, a game player, a workspace, a shop, a project, an AI agent, or an organization (one app can also define multiple tenant axes with `CREATE TENANT TYPE`, such as shops and customers, and connect them with `EMIT ASYNC INTO`). `TENANT KEY` isolates every table, stream, and queue in that tenant, and millions of idle tenants cost nothing.
 
@@ -64,7 +63,7 @@ A `SCHEMA` groups objects by domain (such as `app`), while a **tenant** is any b
 
 ### 1. Define your whole backend in `schema.sql`
 
-Domain ID types, tables, relationships, indexes, event streams, queues, consumers, schedules, and permissions are all declared as SQL DDL. You do not maintain separate queue YAML, cron configs, or external migration tools.
+Domain ID types, tables, relationships, indexes, event streams, queues, consumers, and permissions are all declared as SQL DDL. You do not maintain separate queue YAML or external migration tools.
 
 ```sql
 CREATE TENANT TYPE workspace_id AS STRING;
@@ -132,11 +131,6 @@ CREATE STREAM notifications (
 ) TENANT KEY (tenant_id);
 
 CREATE CONSUMER notification_worker ON notifications;
-
--- Recurring job: workers consume a tick from the schedule itself every day at 9:00
-CREATE SCHEDULE daily_digest SET
-  cron      = '0 9 * * *',
-  time_zone = 'Asia/Tokyo';
 ```
 
 ### 2. Save data, emit events, and process jobs in one transaction
@@ -182,22 +176,14 @@ ORDER BY t.number DESC;
 
 Pass `page_size` and `page_token` to the same query to get native forward and backward cursor pagination (`next_page_token` and `prev_page_token`). You never write `OFFSET` or manual keyset `WHERE` clauses.
 
-### 4. Three clear ways to handle time
+### 4. Two clear ways to handle time
 
-OsmiaDB separates time-based work into three dedicated features so you always have the right tool:
+OsmiaDB separates time-based work into two dedicated features so you always have the right tool:
 
 | What you want to do | Feature | Why it fits |
 | --- | --- | --- |
 | Delete expired rows or age out historical records | Row `TTL` | Expiry runs in the database with no worker code (for example, expire sessions or keep history as long as the tenant's plan allows). For rows with external files, run `DELETE` and `EMIT` in one transaction |
 | Schedule a per-user or per-record deadline or reminder | `EMIT ... VISIBLE AFTER` / `VISIBLE AT` | Commits atomically with your tenant data and can be canceled with `CANCEL` |
-| Run a system-wide recurring job (daily digest, API polling) | `CREATE SCHEDULE` | Workers consume its ticks directly, without external cron or distributed locks. A run that is still going skips the next one instead of piling up, and `PAUSE` / `RESUME` work during maintenance |
-
-Need to test a scheduled job during development, verify a deploy, or backfill a past date? Fire any schedule on demand:
-
-```sql
-TRIGGER SCHEDULE daily_digest;
-TRIGGER SCHEDULE daily_digest AT TIMESTAMP '2026-03-31 09:00:00Z';
-```
 
 Retention can follow links, so updating one row of a pricing plan changes how long every tenant on that plan keeps its rows (use row `TTL` for rows that own no external file):
 
@@ -236,14 +222,14 @@ For rows that own an external file (such as S3 objects), do not store the bucket
 * **Everything in `osmia`.** The server, interactive SQL shell, backup restore, instance clone, and DLQ tools live in one binary. Migration, data export and import, and cluster admin commands are not implemented.
 * **Safe defaults out of the box.** Start with no config file. OsmiaDB sizes its memory limit to 75% of the container limit on Linux, reloads TLS certificates automatically, and serves gRPC, HTTP/JSON, `/metrics`, `/healthz`, and `/readyz` on one port.
 * **Built-in backups and safe upgrades.** Stream continuous backups to S3-compatible storage and restore with `osmia restore`. Rollback-safe upgrades and `osmia finalize` are not implemented.
-* **Built-in observability.** Inspect tables, streams, queues, consumer lag, schedules, and running queries through `system.*` views and Prometheus metrics. The `system.cluster` and `system.shards` views are not implemented.
+* **Built-in observability.** Inspect tables, streams, queues, consumer lag, and running queries through `system.*` views and Prometheus metrics. The `system.cluster` and `system.shards` views are not implemented.
 
 ### Official migrations (not implemented), official SDK (not publicly available), and fast tests
 
 * **Declarative schema migrations (not implemented).** Edit `schema.sql`, generate a migration with `osmia migrate diff`, verify it in CI with `osmia migrate validate`, and apply it with `osmia migrate up`. Diff and validation are designed to run the real engine in memory without starting a server.
 * **Static query verification and typed SDK codegen (`osmia query check`, not implemented).** Write one declarative query with named `$param` parameters, `OPTIONAL` filters or `SET OPTIONAL` partial updates, and closed `ORDER BY SWITCH` branches; `osmia query check` is designed to statically prove types, OCC conflict bounds, key-ordered pagination, Stream subscriptions, and `ROLE` / `TENANT` privileges against `schema.sql` in memory and generate type-safe SDK wrappers.
 * **Official SDKs (`osmiadb/osmia-go`, `osmiadb` packages, not publicly available).** Per-language official SDKs are designed to include automatic idempotency keys, jittered retries, consumer flow control, automatic deadline extension for long-running jobs, and graceful shutdown out of the box.
-* **Instant tests for time-based workflows.** Start `osmia --in-memory` in integration tests and advance its virtual clock (`AdvanceClock`) to test 30-day reminders, schedules, TTLs, and retry timeouts in milliseconds.
+* **Instant tests for time-based workflows.** Start `osmia --in-memory` in integration tests and advance its virtual clock (`AdvanceClock`) to test 30-day reminders, TTLs, and retry timeouts in milliseconds.
 
 ### Simple, predictable queries and indexes
 
@@ -283,10 +269,10 @@ until ./osmia ready --addr 127.0.0.1:17600 >/dev/null 2>&1; do sleep 0.1; done
 kill "$OSMIA_PID"
 ```
 
-* **Spin up throwaway in-memory servers.** Spinning up a git worktree on another port is easy for frontends, whereas duplicating Docker containers for a database, Redis, job queues, and cron on separate ports is usually a chore. With OsmiaDB, `osmia --in-memory` starts a fresh single-binary server with tables, Streams, Queues, Consumers, and Schedules on its own port, and all data disappears when the process stops.
-* **Test time-based workflows in milliseconds with `AdvanceClock`.** On an `--in-memory` server, `TestService.AdvanceClock` advances the virtual clock so integration tests can verify 30-day reminders, schedules, TTLs, and retry timeouts without `sleep`.
+* **Spin up throwaway in-memory servers.** Spinning up a git worktree on another port is easy for frontends, whereas duplicating Docker containers for a database, Redis, and job queues on separate ports is usually a chore. With OsmiaDB, `osmia --in-memory` starts a fresh single-binary server with tables, Streams, Queues, and Consumers on its own port, and all data disappears when the process stops.
+* **Test time-based workflows in milliseconds with `AdvanceClock`.** On an `--in-memory` server, `TestService.AdvanceClock` advances the virtual clock so integration tests can verify 30-day reminders, TTLs, and retry timeouts without `sleep`.
 * **Even if an agent forgets `WHERE tenant_id = $tenant_id`, tenants never leak.** The scariest AI-generated bugs pass unit tests and leak or corrupt data in production. `TENANT KEY` enforces isolation at the transaction boundary, while `Serializable` transactions and atomic `EMIT` / `ACK` eliminate missing locks and dual-write bugs.
-* **One `schema.sql` fits your whole backend in context.** Tables, Streams, Queues, Consumers, Schedules, and permissions live in one declarative file instead of scattered ORM, queue, and cron configs. An official Agent Skill is not implemented.
+* **One `schema.sql` fits your whole backend in context.** Tables, Streams, Queues, Consumers, and permissions live in one declarative file instead of scattered ORM and queue configs. An official Agent Skill is not implemented.
 * **Zero composite-index puzzles or production-only plan regressions.** Agents declare single-column `INDEX (<column>)` definitions without guessing column order, and a query that is fast on small local data never switches to a different plan and stalls on a large tenant or skewed filter in production.
 * **Non-interactive CLI with structured JSON output and secret-free errors.** Commands that print results and take `--format`, such as `osmia sql`, default to JSON output in non-TTY shells, so scripts and agents do not need to scrape table formatting. Errors and logs never expose row values or secrets.
 
@@ -317,7 +303,7 @@ Read the full contract in [Guarantees](docs/guarantees.ja.md).
 | `JOIN` and statistics-based optimizer | Data growth and value skew make query plans flip and slow down sharply on specific tenants or filters in production | Declared `LINK` relationships (`t.project.(id, name)`) and nested `(SELECT ...)` / `ARRAY(SELECT ...)` |
 | `OFFSET` pagination | Deep offsets scan and discard growing numbers of rows | Native forward/backward cursor pagination (`page_size`, `page_token`) |
 | Weak isolation levels and row locks | Multiple isolation levels hide subtle concurrency bugs | Serializable transactions everywhere, and Queues and Streams for job distribution |
-| Triggers and stored procedures | Splitting logic between app and DB makes testing and debugging harder | Application workers driven by Streams, Queues, and Schedules |
+| Triggers and stored procedures | Splitting logic between app and DB makes testing and debugging harder | Application workers driven by Streams and Queues |
 | Petabyte-scale company-wide BI | Massive OLAP queries compete with OLTP predictability | Automatic columnar projection of large tables for tenant dashboards; project via Streams for company-wide BI |
 
 Read the full rationale in [Design principles](docs/principles.ja.md) and [Non-goals](docs/non-goals.ja.md).

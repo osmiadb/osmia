@@ -136,10 +136,6 @@ func newPrivCatalog(t *testing.T) (*privCatalog, tenant.Key) {
 	_, _ = q.Schema.AddColumn("payload", types.Of(types.String))
 	pc.add(catalog.PublicID, "q", q)
 
-	// public.sched Schedule.
-	sched := &catalog.Schedule{ID: 50, Cron: "* * * * *"}
-	pc.add(catalog.PublicID, "sched", sched)
-
 	// public.tk_ev Stream with TENANT KEY.
 	tkEv := catalog.NewStream(32)
 	tkEvCol, _ := tkEv.Schema.AddColumn("tn", tkType)
@@ -454,7 +450,6 @@ func TestLinkTraversalUnprunedCTEsAndStartJob(t *testing.T) {
 		{"SET AUTO_INCREMENT ON public.tk (auto_id) = 10", authz.PrivInsert, authz.PrivUpdate, tkTarget, Request{Scope: ScopeOf(tn)}},
 		{"FENCE TENANT", authz.PrivFence, authz.PrivAnyTenant, authz.TenantTypeTarget(typestest.TenantTypeID), Request{Scope: ScopeOf(tn)}},
 		{"PURGE TENANT", authz.PrivPurge, authz.PrivAnyTenant, authz.TenantTypeTarget(typestest.TenantTypeID), Request{Scope: ScopeOf(tn)}},
-		{"TRIGGER SCHEDULE public.sched", authz.PrivTrigger, authz.PrivConsume, authz.ScheduleTarget(pub, vn(t, "schedule", "sched")), Request{}},
 	} {
 		b, err := bindPriv(t, pc, tc.sql, tc.req)
 		if err != nil {
@@ -479,9 +474,9 @@ func TestAllSystemViewCategories(t *testing.T) {
 		counts[cat]++
 	}
 	want := map[authz.SystemViewCategory]int{
-		authz.Category1A: 12,
+		authz.Category1A: 11,
 		authz.Category1B: 4,
-		authz.Category2:  14,
+		authz.Category2:  13,
 		authz.Category3A: 5,
 		authz.Category3B: 3,
 		authz.Category4:  2,
@@ -491,8 +486,8 @@ func TestAllSystemViewCategories(t *testing.T) {
 			t.Errorf("category %d has %d views, want %d", cat, counts[cat], n)
 		}
 	}
-	if len(systemviews.All()) != 40 {
-		t.Fatalf("total system views = %d, want 40", len(systemviews.All()))
+	if len(systemviews.All()) != 38 {
+		t.Fatalf("total system views = %d, want 38", len(systemviews.All()))
 	}
 	// Verify built and unbuilt system views return Sysviews requirements with their categories.
 	pc, _ := newPrivCatalog(t)

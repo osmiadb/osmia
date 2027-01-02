@@ -1,6 +1,6 @@
 // Package delivery manages worker subscriptions, pull-credit dispatching,
-// event column decoding, and deadline extension (Extend) for Consumers, Queues,
-// and Schedules across a node's Data Shards.
+// event column decoding, and deadline extension (Extend) for Consumers and
+// Queues across a node's Data Shards.
 //
 // The package isolates consumer delivery behind narrow interfaces
 // (ShardAccess, MetaView, and ShardView) and imports only format/ids,
@@ -12,7 +12,7 @@
 //
 // # Subscriptions and dispatching
 //
-// A worker attaches to a Consumer, a Queue, or a Schedule with Subscribe,
+// A worker attaches to a Consumer or a Queue with Subscribe,
 // passing an auth.ConsumeCap bound to the request tenant and a sealed
 // StreamBinding (LoopbackBinding with a non-nil evict callback for
 // unauthenticated loopback paths, or RegisteredBinding with non-nil register
@@ -23,9 +23,9 @@
 // Data Shard catch-up, or worker attachment. A worker requests events by
 // adding credits with Worker.AddCredits. A worker that attaches for one tenant
 // gets a subscription of its own that polls only the shard owning that tenant.
-// A worker with the zero tenant.Key polls only the Global Shard for a Schedule
-// or a target without TENANT KEY, and every tenant Data Shard (excluding the
-// Global Shard) for a target with TENANT KEY.
+// A worker with the zero tenant.Key polls only the Global Shard for a target
+// without TENANT KEY, and every tenant Data Shard (excluding the Global Shard)
+// for a target with TENANT KEY.
 //
 // Each shard that can hold a subscription's events owns one dispatcher task
 // on the node's executor (background.Autonomous, "dispatcher of the consumer

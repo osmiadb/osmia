@@ -35,8 +35,8 @@
 //     decoding and Validate reject missing tags, empty required fields, and
 //     cross-variant fields.
 //   - BackupPreSendRecord.Action is a sealed union (BackupTableWrite,
-//     BackupStreamEmit, BackupSharedReadWrite, BackupOutboxEmit,
-//     BackupScheduleTrigger), and optional fields (such as Marker and
+//     BackupStreamEmit, BackupSharedReadWrite, BackupOutboxEmit), and
+//     optional fields (such as Marker and
 //     BackupTableWrite.Tenant) use opt.Val[T] so zero values remain distinct
 //     from absence.
 //   - BackupSidecar enforces contiguous PreSend indices matching Life,

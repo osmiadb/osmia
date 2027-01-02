@@ -13,7 +13,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/kvstage"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // The automatic firing of a Schedule runs on the Global Shard, in the
@@ -227,7 +226,7 @@ func (d *scheduleDecider) fire(op commitrequest.ScheduleFire) kvstage.Step[struc
 		return kvstage.Ready(struct{}{})
 	}
 	fd := def.Firing
-	if fd.Paused && !defectOn(defectFiresWhilePaused) {
+	if fd.Paused {
 		return kvstage.Ready(struct{}{})
 	}
 	d.str.ensureStream(def.Stream)
@@ -244,11 +243,6 @@ func (d *scheduleDecider) fire(op commitrequest.ScheduleFire) kvstage.Step[struc
 		clearedReset = f.state.ReconcileReset(fd.AnchorMicros, resume, base)
 	}
 	count, latest := cronAdvance(fd.Cron, base, d.now)
-	if count == 0 && defectOn(defectFiresBeforeScheduledAt) {
-		if next, ok := cronNext(fd.Cron, base); ok {
-			count, latest = 1, next
-		}
-	}
 	if count == 0 {
 		if reset || clearedReset {
 			d.putFiring(f)
@@ -259,14 +253,9 @@ func (d *scheduleDecider) fire(op commitrequest.ScheduleFire) kvstage.Step[struc
 		return kvstage.Ready(struct{}{})
 	}
 	if d.diskFull != nil && d.diskFull() {
-		if defectOn(defectScheduleSkipsWhenDiskFull) {
-			d.skipWhenFull(op.Schedule, f, fd, latest, count)
-			return kvstage.Ready(struct{}{})
-		}
 		if f.state.BlockedReason != streamkey.BlockedDiskFull {
 			f.state.BlockedReason = streamkey.BlockedDiskFull
 			d.putFiring(f)
-			testport.Scene(testport.ScheduleBlockedDiskFull)
 		}
 		return kvstage.Ready(struct{}{})
 	}
@@ -274,7 +263,7 @@ func (d *scheduleDecider) fire(op commitrequest.ScheduleFire) kvstage.Step[struc
 	if !ok {
 		return ab.Into[struct{}]()
 	}
-	if running && !defectOn(defectFiresWhileStillRunning) {
+	if running {
 		d.skip(op.Schedule, f, latest, count-1, 1)
 		f.state.ReconcileReset(fd.AnchorMicros, resume, latest)
 		f.state.BlockedReason = streamkey.BlockedNone
@@ -289,37 +278,19 @@ func (d *scheduleDecider) fire(op commitrequest.ScheduleFire) kvstage.Step[struc
 	tick := logentry.StreamEvent{HasTick: true, Trigger: logentry.TickCron}
 	most, _ := def.Limits.MaxSize.Get()
 	if !fits(used, tick.Size(), most) {
-		if defectOn(defectSkipsWhenBufferFull) {
-			d.skipWhenFull(op.Schedule, f, fd, latest, count)
-			return kvstage.Ready(struct{}{})
-		}
 		if f.state.BlockedReason != streamkey.BlockedBufferFull {
 			f.state.BlockedReason = streamkey.BlockedBufferFull
 			d.putFiring(f)
 		}
 		return kvstage.Ready(struct{}{})
 	}
-	times := []ids.EpochMicros{latest}
-	if defectOn(defectFiresOverdueBacklog) && count > 1 {
-		times = overdueTicks(fd, base, latest)
-		count = uint64(len(times))
-	}
-	for _, at := range times {
-		tick.EventID, tick.ScheduledAt = [16]byte(d.newID()), int64(at)
-		if _, ab, ok := d.str.emit(commitrequest.StreamEmit{Stream: def.Stream, Name: def.Name, Limits: def.Limits, Event: tick}).Unwrap(); !ok {
-			return ab.Into[struct{}]()
-		}
+	tick.EventID, tick.ScheduledAt = [16]byte(d.newID()), int64(latest)
+	if _, ab, ok := d.str.emit(commitrequest.StreamEmit{Stream: def.Stream, Name: def.Name, Limits: def.Limits, Event: tick}).Unwrap(); !ok {
+		return ab.Into[struct{}]()
 	}
 	emitted := d.str.lastEmit()
-	prevState := f.state
-	d.skip(op.Schedule, f, latest, count-uint64(len(times)), 0)
+	d.skip(op.Schedule, f, latest, count-1, 0)
 	f.state.ReconcileReset(fd.AnchorMicros, resume, latest)
-	if defectOn(defectReplaysLastScheduled) {
-		f.state.HasLastScheduled, f.state.LastScheduledMicros = prevState.HasLastScheduled, prevState.LastScheduledMicros
-		f.state.HasResetBase, f.state.ResetBaseMicros = prevState.HasResetBase, prevState.ResetBaseMicros
-		f.state.ReplacedAnchorMicros = prevState.ReplacedAnchorMicros
-		f.state.HasReplacedResume, f.state.ReplacedResumeMicros = prevState.HasReplacedResume, prevState.ReplacedResumeMicros
-	}
 	f.state.BlockedReason = streamkey.BlockedNone
 	f.state.HasLastAutoTick, f.state.LastAutoTickID, f.state.LastAutoTickSeq = true, emitted.EventID, emitted.Seq
 	d.putFiring(f)

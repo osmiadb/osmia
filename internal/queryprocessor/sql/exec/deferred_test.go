@@ -20,25 +20,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
-type deferredTestCatalog struct {
-	eventsCatalog
-	schedule *catalog.Schedule
-}
-
-func (c deferredTestCatalog) Name(ns catalog.ObjectID, name string) (catalog.NameTarget, bool, error) {
-	if ns == catalog.PublicID && name == "sc" && c.schedule != nil {
-		return c.schedule.Object(), true, nil
-	}
-	return c.eventsCatalog.Name(ns, name)
-}
-
-func (c deferredTestCatalog) Descriptor(id catalog.ObjectID) (catalog.Descriptor, bool, error) {
-	if c.schedule != nil && id == c.schedule.ID {
-		return c.schedule, true, nil
-	}
-	return c.eventsCatalog.Descriptor(id)
-}
-
 type deferredTestTxn struct {
 	*stagedEvents
 	emits []logentry.StreamEvent
@@ -49,21 +30,13 @@ func (d *deferredTestTxn) EmitAsync(_ catalog.ObjectID, _ catalog.ObjectKind, _ 
 	return txn.Emitted{Index: len(d.emits) - 1}, nil
 }
 
-func (d *deferredTestTxn) Trigger(_ catalog.ObjectID, _ string, _ dberr.Ident, e logentry.StreamEvent, _ bool, _ int) (txn.Emitted, error) {
-	d.emits = append(d.emits, e)
-	return txn.Emitted{Index: len(d.emits) - 1}, nil
-}
-
 func (d *deferredTestTxn) Emits() int {
 	return len(d.events) + len(d.emits)
 }
 
 func newDeferredTestTxn(t *testing.T) *deferredTestTxn {
 	t.Helper()
-	cat := deferredTestCatalog{
-		eventsCatalog: newEventsCatalog(t, catalog.KindStream),
-		schedule:      &catalog.Schedule{ID: 12},
-	}
+	cat := newEventsCatalog(t, catalog.KindStream)
 	base := &stagedEvents{pageTestTxn: newPageTestTxn(cat), taken: map[string]bool{}}
 	return &deferredTestTxn{stagedEvents: base}
 }
@@ -118,7 +91,7 @@ func TestResultDeferredFlags(t *testing.T) {
 	emptyArr := types.ArrayValue(nil)
 	badRow := types.ArrayValue([]types.Value{types.StructValue([]types.Value{types.Int64Value(1), types.Int64Value(0)})})
 
-	// All 4 commit-deferred DML paths, including expressions over deferred columns
+	// All 3 commit-deferred DML paths, including expressions over deferred columns
 	// and zero-row outcomes.
 	for _, tc := range []struct {
 		name   string
@@ -180,18 +153,6 @@ func TestResultDeferredFlags(t *testing.T) {
 			rows:   0,
 		},
 		{
-			name: "TRIGGER SCHEDULE with AT",
-			sql:  "TRIGGER SCHEDULE sc AT '2026-01-01T00:00:00Z' RETURNING _event_id, _scheduled_at, _seq, _emitted_at, _visible_at, _caused_by, _seq + CAST(1 AS UINT64) AS next_seq",
-			want: []bool{false, false, true, true, true, true, true},
-			rows: 1,
-		},
-		{
-			name: "TRIGGER SCHEDULE without AT",
-			sql:  "TRIGGER SCHEDULE sc RETURNING _event_id, _scheduled_at, _seq, _emitted_at, _visible_at, _caused_by, _scheduled_at + 1s AS next_at",
-			want: []bool{false, true, true, true, true, true, true},
-			rows: 1,
-		},
-		{
 			name: "EMIT INTO non-deferred RETURNING",
 			sql:  "EMIT INTO ev (k) VALUES (1) RETURNING _event_id, k",
 			want: []bool{false, false},
@@ -234,15 +195,6 @@ func TestResultDeferredFlags(t *testing.T) {
 				}
 			}
 		})
-	}
-
-	// Verify RETURNING * count stays consistent with tick returning columns.
-	tx := newDeferredTestTxn(t)
-	resWithAt := runDeferredSQL(t, tx, "TRIGGER SCHEDULE sc AT '2026-01-01T00:00:00Z' RETURNING *")
-	resNoAt := runDeferredSQL(t, tx, "TRIGGER SCHEDULE sc RETURNING *")
-	schedIdx := slices.IndexFunc(resWithAt.Columns, func(c Column) bool { return c.Name == "_scheduled_at" })
-	if schedIdx < 0 || resWithAt.IsDeferred(schedIdx) || !resNoAt.IsDeferred(schedIdx) {
-		t.Errorf("_scheduled_at (idx %d): withAT=%t, withoutAT=%t; want false, true", schedIdx, resWithAt.IsDeferred(schedIdx), resNoAt.IsDeferred(schedIdx))
 	}
 }
 

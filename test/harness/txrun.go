@@ -349,8 +349,8 @@ func checkServerRunWithProbes(ctx context.Context, dir, dataDir string, res *Res
 	res.Scenes.Add(check.CountTxScenes(ops, len(res.History)))
 	res.Scenes.Add(tc.CountRuleScenes(len(res.History)))
 	// l.lifeScenes is the sole authoritative owner of diskfullcheck.SceneNames
-	// in server-process runs; strip them here while leaving diskfullcheck and
-	// schedulecheck outputs untouched for unit tests and non-process paths.
+	// in server-process runs; strip them here while leaving diskfullcheck
+	// outputs untouched for unit tests and non-process paths.
 	txScenes := maps.Clone(tc.Scenes())
 	for _, name := range diskfullcheck.SceneNames {
 		delete(txScenes, name)
@@ -360,7 +360,6 @@ func checkServerRunWithProbes(ctx context.Context, dir, dataDir string, res *Res
 	res.Scenes.Add(check.CountAlterScenes(ops, tc, ends.Killed))
 	res.Scenes.Add(check.CountLifeScheduledScenes(tc, ends))
 	res.Scenes.Add(check.CountLifeConsumerScenes(tc, ends))
-	res.Scenes.Add(check.CountLifeScheduleScenes(tc, ends))
 	res.Scenes.Add(check.CountOutboxKillScenes(tc, ends))
 	return nil
 }

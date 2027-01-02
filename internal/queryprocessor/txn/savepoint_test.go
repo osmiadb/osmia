@@ -870,9 +870,6 @@ func TestSavepointDifferentialReplayMatchesDirectRun(t *testing.T) {
 			if _, err := tx.Emit(3, catalog.KindStream, "public.s", dberr.Ident{}, logentry.StreamEvent{EventID: [16]byte{3}, HasName: true, Name: logentry.NewEventText("new-name")}, commitrequest.Schedule{Kind: commitrequest.ScheduleAfter, AfterMicros: 100}, 9); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := tx.Trigger(4, "public.sch", qualifiedIdent("public.sch"), logentry.StreamEvent{EventID: [16]byte{4}, HasTick: true}, false, 3); err != nil {
-				t.Fatal(err)
-			}
 			if _, err := tx.EmitAsync(3, catalog.KindStream, "public.s", dberr.Ident{}, nameIdent("schema", "public"), nameIdent("object", "s"), kt, logentry.StreamEvent{EventID: [16]byte{5}, Payload: logentry.NewEventBytes([]byte("p2"))}); err != nil {
 				t.Fatal(err)
 			}

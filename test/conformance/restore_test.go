@@ -698,14 +698,17 @@ func TestRestoreScheduleAndConsumerRecovery(t *testing.T) {
 	cl.execDDL(t,
 		sqlStep("CREATE STREAM ev_s (body STRING)"),
 		sqlStep("CREATE CONSUMER c_paused ON ev_s"),
-		sqlStep("CREATE SCHEDULE sc_active SET cron = '* * * * *'"),
+		sqlStep("CREATE CONSUMER c_active ON ev_s"),
+		sqlStep("CREATE SCHEDULE sc_active SET cron = '* * * * *', ack_wait = 1h"),
 		sqlStep("CREATE SCHEDULE sc_paused SET cron = '* * * * *'"),
 	)
 	controlled(t, cl, "PAUSE CONSUMER c_paused", true)
 	controlled(t, cl, "PAUSE SCHEDULE sc_paused", true)
+	cl.batch(t, sqlStep("EMIT INTO ev_s (body) VALUES ('before-cut')"))
 	waitBackupReady(t, cl)
 	clk.step(time.Minute + time.Second)
-	waitRestorablePast(t, cl, t0)
+	cl.waitSchedule(t, "sc_active", []string{"pending_count"}, func(v []*osmiav1.Value) bool { return v[0].GetUint64Value() == 1 })
+	waitRestorablePast(t, cl, t0.Add(time.Minute))
 	if code := s.stop(t); code != 0 {
 		t.Fatalf("source server exit = %d, want 0", code)
 	}
@@ -732,25 +735,61 @@ func TestRestoreScheduleAndConsumerRecovery(t *testing.T) {
 	checkPaused(rcl)
 	waitServerBackgroundPaused(t, rs, rcl, true)
 
-	// While background_paused = TRUE, sc_active does not fire or skip any tick.
-	basePending := rcl.scheduleStat(t, "sc_active", "pending_count")[0].GetUint64Value()
-	baseSkipped := rcl.scheduleStat(t, "sc_active", "skipped_count")[0].GetUint64Value()
-	rclk.step(90 * time.Second)
-	procrunner.AssertQuietFor(t, time.Second, "sc_active transitioned while restore is paused", func() bool {
-		return rcl.scheduleStat(t, "sc_active", "pending_count")[0].GetUint64Value() == basePending &&
-			rcl.scheduleStat(t, "sc_active", "skipped_count")[0].GetUint64Value() == baseSkipped
-	})
+	// The restored database holds an event that c_active has not received and
+	// a tick of sc_active that no worker has received.
+	events := rcl.consume(t, "c_active")
+	events.awaitSubscribed(t)
+	events.credit(t, 1)
+	ticks := rcl.consume(t, "sc_active")
+	ticks.awaitSubscribed(t)
+	ticks.credit(t, 1)
+	scheduleUnchanged := func() bool {
+		v := rcl.scheduleStat(t, "sc_active", "pending_count", "skipped_count")
+		return v[0].GetUint64Value() == 1 && v[1].GetUint64Value() == 0
+	}
 
-	// Resume background work; advance past the next minute: sc_active runs
-	// (firing a new tick or recording a skip when a pre-cut tick is still
-	// pending), while sc_paused does not.
+	// While background_paused = TRUE, the clock passes the 00:02 tick, and
+	// nothing is delivered, fired, or skipped.
+	rclk.step(150 * time.Second)
+	events.quiet(t)
+	ticks.quiet(t)
+	procrunner.AssertQuietFor(t, time.Second, "sc_active transitioned while restore is paused", scheduleUnchanged)
+
 	controlled(t, rcl, "RESUME BACKGROUND", true)
 	waitServerBackgroundPaused(t, rs, rcl, false)
-	rclk.step(90 * time.Second)
-	eventually(t, "active schedule advances after RESUME BACKGROUND", func() bool {
-		return rcl.scheduleStat(t, "sc_active", "pending_count")[0].GetUint64Value() > basePending ||
-			rcl.scheduleStat(t, "sc_active", "skipped_count")[0].GetUint64Value() > baseSkipped
+	event := events.next(t)
+	if got := event.GetValues()[0].GetStringValue(); got != "before-cut" {
+		t.Fatalf("c_active received %q after RESUME BACKGROUND, want before-cut", got)
+	}
+	tick := ticks.next(t)
+	if got := tick.GetScheduledAt().AsTime(); !got.Equal(t0.Add(time.Minute)) {
+		t.Fatalf("sc_active delivered the tick of %s after RESUME BACKGROUND, want the tick before the cut", got)
+	}
+	rcl.settleOK(t, ackAction(event.GetReceipt()))
+	procrunner.AssertQuietFor(t, time.Second, "sc_active counted a tick that passed during the pause", func() bool {
+		return rcl.scheduleStat(t, "sc_active", "skipped_count")[0].GetUint64Value() == 0
 	})
+
+	// The 00:03 tick is the first one after RESUME BACKGROUND. The tick before
+	// the cut is unsettled, so overlap = SKIP skips it, and it is the only skip.
+	rclk.step(time.Minute)
+	v := rcl.waitSchedule(t, "sc_active", []string{"last_scheduled_at", "skipped_count", "last_skip_reason"}, func(v []*osmiav1.Value) bool {
+		return atOf(v[0]).Equal(t0.Add(3 * time.Minute))
+	})
+	if v[1].GetUint64Value() != 1 || v[2].GetStringValue() != "STILL_RUNNING" {
+		t.Fatalf("sc_active skipped_count, last_skip_reason = %d, %q at 00:03, want 1, STILL_RUNNING", v[1].GetUint64Value(), v[2].GetStringValue())
+	}
+
+	// With that tick settled, the 00:04 tick fires.
+	rcl.settleOK(t, ackAction(tick.GetReceipt()))
+	ticks.credit(t, 1)
+	rclk.step(time.Minute)
+	if got := ticks.next(t).GetScheduledAt().AsTime(); !got.Equal(t0.Add(4 * time.Minute)) {
+		t.Fatalf("sc_active delivered the tick of %s, want 00:04", got)
+	}
+	if got := rcl.scheduleStat(t, "sc_active", "skipped_count")[0].GetUint64Value(); got != 1 {
+		t.Fatalf("sc_active skipped_count = %d after the 00:04 tick, want 1", got)
+	}
 	if got := rcl.scheduleStat(t, "sc_paused", "pending_count")[0].GetUint64Value(); got != 0 {
 		t.Fatalf("sc_paused pending_count = %d after restore, want 0", got)
 	}

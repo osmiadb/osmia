@@ -1501,8 +1501,44 @@ func TestApplyPreStartFixupRestoreMetaWorkScaling(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if _, err := ApplyPreStartFixup(mem, "/stage", shards, newHistory, FixupRestore{PausedAt: pausedAt}, fixed); err != nil {
+		var metaEntries [][]byte
+		if _, err := applyPreStartFixup(mem, "/stage", shards, newHistory, FixupRestore{PausedAt: pausedAt}, fixed, func(sid ids.ShardID, encoded []byte) {
+			if sid == shardmap.MetaID {
+				metaEntries = append(metaEntries, bytes.Clone(encoded))
+			}
+		}); err != nil {
 			t.Fatalf("ApplyPreStartFixup(warm=%t, n=%d): %v", warm, n, err)
+		}
+
+		// mutations counts the Meta mutations of each of 0x23, 0x24, and 0x2d.
+		mutations := map[string]uint64{
+			string(keyspace.ControlStateKey()):    0,
+			string(keyspace.DatabaseIdKey()):      0,
+			string(keyspace.StampSigningKeyKey()): 0,
+		}
+		for _, encoded := range metaEntries {
+			e, err := logentry.DecodeEntry(beforeLSN+1, encoded)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, m := range e.Mutations {
+				var key []byte
+				switch m := m.(type) {
+				case logentry.TablePut:
+					key = m.Key
+				case logentry.TableDelete:
+					key = m.Key
+				}
+				if _, ok := mutations[string(key)]; ok {
+					mutations[string(key)]++
+				}
+			}
+		}
+		for key, count := range mutations {
+			if count == 0 {
+				t.Fatalf("warm=%t n=%d: the Meta fixup entry has no mutation of key %x", warm, n, key)
+			}
+			metaPuts += count
 		}
 
 		cl, err := commitlog.Open(mem, "/stage/wal", commitlog.Options{Clock: fixed, Gate: gate.New(gate.Config{})})
@@ -1540,22 +1576,22 @@ func TestApplyPreStartFixupRestoreMetaWorkScaling(t *testing.T) {
 			wantPausedAt = ids.EpochMicrosOf(tBase)
 		}
 		ctrl, cerr := catalog.Get(v.Get).ControlState()
-		if cerr == nil && ctrl.BackgroundPaused && ctrl.BackgroundPausedAtMicros == opt.Some(wantPausedAt) {
-			metaPuts++
-		}
 		rawDB, foundDB, dbErr := v.Get(keyspace.DatabaseIdKey())
-		if dbErr == nil && foundDB && bytes.Equal(rawDB, wantNewID[:]) {
-			metaPuts++
-		}
 		rawSig, foundSig, sigErr := v.Get(keyspace.StampSigningKeyKey())
-		if sigErr == nil && foundSig && !bytes.Equal(rawSig, rawOldKey[:]) {
-			metaPuts++
+		if err := errors.Join(cerr, dbErr, sigErr); err != nil {
+			t.Fatal(errors.Join(err, errorsJoinClose(v, mmAfter)))
 		}
-		if err := errors.Join(cerr, dbErr, sigErr, errorsJoinClose(v, mmAfter)); err != nil {
+		if !ctrl.BackgroundPaused || ctrl.BackgroundPausedAtMicros != opt.Some(wantPausedAt) {
+			t.Fatalf("warm=%t n=%d: control_state = %+v, want paused at %d", warm, n, ctrl, wantPausedAt)
+		}
+		if !foundDB || !bytes.Equal(rawDB, wantNewID[:]) {
+			t.Fatalf("warm=%t n=%d: database ID = %x (found %t), want %x", warm, n, rawDB, foundDB, wantNewID)
+		}
+		if !foundSig || bytes.Equal(rawSig, rawOldKey[:]) {
+			t.Fatalf("warm=%t n=%d: signing key (found %t) was not replaced", warm, n, foundSig)
+		}
+		if err := errorsJoinClose(v, mmAfter); err != nil {
 			t.Fatal(err)
-		}
-		if metaPuts != 3 {
-			t.Fatalf("warm=%t n=%d: verified Meta 0x23/0x24/0x2d puts = %d, want 3 (ctrl=%+v)", warm, n, metaPuts, ctrl)
 		}
 		return entries, metaPuts
 	}

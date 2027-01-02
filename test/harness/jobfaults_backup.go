@@ -509,13 +509,12 @@ func jobBackupDestinationFaultRun(ctx context.Context, dir string, s Seed, defec
 	cases := []struct {
 		name     string
 		dataDir  string
-		quiesced bool
 		authSeed opt.Val[uint64]
 		auth     authIdentity
 		cloned   bool
 	}{
-		{name: "restore", dataDir: restoreDir, quiesced: true, auth: srcAuth},
-		{name: "clone", dataDir: cloneDir, quiesced: true, authSeed: opt.Some(cloneSeed), auth: cloneAuth, cloned: true},
+		{name: "restore", dataDir: restoreDir, auth: srcAuth},
+		{name: "clone", dataDir: cloneDir, authSeed: opt.Some(cloneSeed), auth: cloneAuth, cloned: true},
 	}
 	for i, tc := range cases {
 		keepWAL := filepath.Join(dir, tc.name+"-wal")
@@ -554,8 +553,8 @@ func jobBackupDestinationFaultRun(ctx context.Context, dir string, s Seed, defec
 			if err != nil {
 				return fmt.Errorf("%s read background_paused: %w", tc.name, err)
 			}
-			if paused != tc.quiesced {
-				return fmt.Errorf("%s background_paused = %t, want %t", tc.name, paused, tc.quiesced)
+			if !paused {
+				return fmt.Errorf("%s background_paused = false, want true", tc.name)
 			}
 			st, pr, err := renv.jobStateAndProgress(ctx, jobID)
 			if err != nil {
@@ -564,21 +563,19 @@ func jobBackupDestinationFaultRun(ctx context.Context, dir string, s Seed, defec
 			if st != "PAUSED" || pr == 0 || pr >= 1030 {
 				return fmt.Errorf("%s recovered job %s = (state=%q processed=%d), want PAUSED with 0 < processed < 1030", tc.name, jobID, st, pr)
 			}
-			if tc.quiesced {
-				if err := renv.controlBackground(ctx, "RESUME"); err != nil {
-					return fmt.Errorf("%s RESUME BACKGROUND: %w", tc.name, err)
+			if err := renv.controlBackground(ctx, "RESUME"); err != nil {
+				return fmt.Errorf("%s RESUME BACKGROUND: %w", tc.name, err)
+			}
+			deadline := clock.Monotonic().Add(300 * time.Millisecond)
+			for clock.Monotonic().Before(deadline) {
+				st, err = renv.jobState(ctx, jobID)
+				if err != nil {
+					return fmt.Errorf("%s poll paused job: %w", tc.name, err)
 				}
-				deadline := clock.Monotonic().Add(300 * time.Millisecond)
-				for clock.Monotonic().Before(deadline) {
-					st, err = renv.jobState(ctx, jobID)
-					if err != nil {
-						return fmt.Errorf("%s poll paused job: %w", tc.name, err)
-					}
-					if st != "PAUSED" {
-						return fmt.Errorf("%s job %s became %q after RESUME BACKGROUND before RESUME JOB", tc.name, jobID, st)
-					}
-					<-clock.NewTimer(clock.Real{}, 20*time.Millisecond).C()
+				if st != "PAUSED" {
+					return fmt.Errorf("%s job %s became %q after RESUME BACKGROUND before RESUME JOB", tc.name, jobID, st)
 				}
+				<-clock.NewTimer(clock.Real{}, 20*time.Millisecond).C()
 			}
 			if _, err := renv.controlJob(ctx, history.JobControlResume, jobID); err != nil {
 				return fmt.Errorf("%s RESUME JOB: %w", tc.name, err)

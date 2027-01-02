@@ -140,6 +140,21 @@ func ApplyPreStartFixup(
 	mode FixupMode,
 	clk clock.Clock,
 ) (seedLSNs []commitlog.SeedShard, retErr error) {
+	return applyPreStartFixup(fsys, stagingDir, shardIDs, newHistory, mode, clk, func(ids.ShardID, []byte) {})
+}
+
+// applyPreStartFixup is ApplyPreStartFixup that also passes each encoded entry
+// to applied before the shard applies it, so that a test can count the
+// mutations of the entry.
+func applyPreStartFixup(
+	fsys vfs.FS,
+	stagingDir string,
+	shardIDs []ids.ShardID,
+	newHistory ids.DatabaseHistory,
+	mode FixupMode,
+	clk clock.Clock,
+	applied func(ids.ShardID, []byte),
+) (seedLSNs []commitlog.SeedShard, retErr error) {
 	if fsys == nil {
 		return nil, errors.New("apply pre-start fixup: filesystem is nil")
 	}
@@ -216,7 +231,7 @@ func ApplyPreStartFixup(
 			return nil, errors.Join(err, m.Close())
 		}
 		muts = append(muts, dmlMuts...)
-		if err := applyAndCheckpointFixup(m, sid, m.CatalogVersion(), now, muts); err != nil {
+		if err := applyAndCheckpointFixup(m, sid, m.CatalogVersion(), now, muts, applied); err != nil {
 			return nil, errors.Join(err, m.Close())
 		}
 		seedLSNs[1+i] = commitlog.SeedShard{
@@ -271,7 +286,7 @@ func ApplyPreStartFixup(
 		return nil, errors.Join(err, mm.Close())
 	}
 	metaMuts = append(metaMuts, jobMuts...)
-	if err := applyAndCheckpointFixup(mm, shardmap.MetaID, 0, now, metaMuts); err != nil {
+	if err := applyAndCheckpointFixup(mm, shardmap.MetaID, 0, now, metaMuts, applied); err != nil {
 		return nil, errors.Join(err, mm.Close())
 	}
 	// Seed with post-fixup AppliedLSNs so boot's checkWALEnd matches.
@@ -290,7 +305,7 @@ func ApplyPreStartFixup(
 	return seedLSNs, nil
 }
 
-func applyAndCheckpointFixup(m *statemachine.Machine, sid ids.ShardID, catVer logentry.LSN, date ids.EpochMicros, muts []logentry.Mutation) error {
+func applyAndCheckpointFixup(m *statemachine.Machine, sid ids.ShardID, catVer logentry.LSN, date ids.EpochMicros, muts []logentry.Mutation, applied func(ids.ShardID, []byte)) error {
 	if len(muts) == 0 {
 		return nil
 	}
@@ -314,6 +329,7 @@ func applyAndCheckpointFixup(m *statemachine.Machine, sid ids.ShardID, catVer lo
 	if err != nil {
 		return fmt.Errorf("apply pre-start fixup: encode entry for shard %q at LSN %d: %w", sid, nextLSN, err)
 	}
+	applied(sid, encoded)
 	if err := m.Apply(nextLSN, encoded); err != nil {
 		return fmt.Errorf("apply pre-start fixup: apply entry for shard %q at LSN %d: %w", sid, nextLSN, err)
 	}

@@ -38,6 +38,8 @@
 
 ### リンクをたどる
 
+> **移行注記：** `LINK` をたどるパス参照は Milestone 57 の間のみ新構文と並存し、Milestone 58 で廃止して次節の[候補キー参照関数（`@<table><key>`）](#候補キー参照関数tablekey)および[`Func` 型とパイプラインとラムダ](#func-型とパイプラインとラムダ)に一本化する（`Struct` / `Nullable(Struct)` に対する `.col` および複数項目射影 `x.(...)` はそのまま共通規則として残る）。
+
 ```sql
 SELECT t.id,
        t.project.name,
@@ -72,6 +74,108 @@ LIMIT 50;
 * DML のジョブの規則では、行を読むパスは対象のテーブルの読み取りとして数える（[書ける文](jobs.ja.md#書ける文)、[文の形](jobs.ja.md#文の形)）。
 * **原則の例外（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）：** `t.project.name` や `t.project.(id, name)` は別のテーブルを読むが、`Struct` のフィールド参照と同じ記法を使う。スキーマの `LINK` が対象を宣言し、`EXPLAIN` が読み取りを示し、権限の検査がパスを示すので読み取りは隠れない。`Struct` でも `LINK` でも名前付きの部分を取り出す記法を 1 つに揃えるためである（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。
 
+### 候補キー参照関数（`@<table><key>`）
+
+Milestone 57 で導入し、対象テーブルの `PRIMARY KEY` または `UNIQUE` 制約の列組から対象行 `Nullable(Struct(...))` を引く静的な式専用関数として定義する（書き込み・削除時の参照整合性を強制する `FOREIGN KEY`［[制約](tables.ja.md#制約)］とは完全に直交する）。
+
+```text
+-- 直接呼び出し（単一キー・複合キー）
+@customers<id>(o.customer_id)
+@products<catalog_id, sku>(o.catalog_id, o.sku)
+@billing.orders<order_id>(order_id)
+
+-- パイプライン呼び出し
+o.customer_id |> @customers<id>
+(o.catalog_id, o.sku) |> @products<catalog_id, sku>
+
+-- 射影との組み合わせ
+@customers<id>(o.customer_id).name
+@customers<id>(o.customer_id).(id, name, status)
+o.customer_id |> @customers<id>.company_id |> @companies<id>.name
+```
+
+* **構文と参照対象オブジェクト：**
+  * 形式は `@[<schema>.]<table><<k1>, ..., <km>>` とする（`m >= 1`、各識別子は引用符囲み可。`<schema>` 省略時は既定の名前空間 `public` を指す）。
+  * 参照対象に指定できるのは通常の **`TABLE` のみ**とする。[`TASK`](tasks.ja.md)・[`EVENT`](events.ja.md)・Stream・Queue を `@` の対象に指定した場合はバインド時に `INVALID_REQUEST` とする。
+  * `@<table><k1, ..., km>` 自体は `Func((T1, ..., Tm) -> Nullable(Struct(...)))` 型の式であり、`(<e1>, ..., <em>)` による直接呼び出し、`|>` によるパイプライン適用、`FROM ... LET`（[実行規則](sql.ja.md#実行規則)）による束縛、および `.col` / `.(...)` による後置射影合成の対象になる。
+* **静的キー解決と `TENANT KEY` 列の規則：**
+  * バインド時に、列集合 `{k1, ..., km}` が対象テーブルの `PRIMARY KEY` またはいずれか 1 つの `UNIQUE` 制約の**宣言列集合**と完全一致することを検証する（`<...>` 内の列の記述順は問わない。呼び出しの第 `i` 引数は `k_i` に対応する）。
+    * 対象テーブルに存在しない列名を書いた場合：`OBJECT_NOT_FOUND`。
+    * 同じ列名を重複指定した場合、引数の個数が `m` と一致しない場合、または `{k1, ..., km}` が対象テーブルの主キーでも `UNIQUE` 制約でもない場合：`INVALID_REQUEST`。
+  * **`TENANT KEY` 列の扱い（[`ON CONFLICT`](sql.ja.md#upsert) と同一）：** `<...>` には対象テーブルの `PRIMARY KEY` または `UNIQUE` 制約で**宣言した列**だけを書く。宣言に含まれない `TENANT KEY` 列は加えない（例：`TENANT KEY (workspace_id)` と `PRIMARY KEY (id)` を持つ `orders` は `@orders<id>(...)`、`TENANT KEY (workspace_id)` と `PRIMARY KEY (workspace_id)` を持つ 1 テナント 1 行の `workspaces` は `@workspaces<workspace_id>(...)` と書く）。
+* **テナント・スコープ隔離と権限：**
+  * テナント指定（`tenant = (T, id)`）の文および `CROSS TENANT` クエリの `TENANT(T)` 行から `@target<...>` を呼ぶ場合：
+    * `target` が同じテナント型 `T` の `TENANT(T)` テーブルであれば、そのテナント区画内のみを物理隔離して読む。別テナントにのみ存在するキー値を渡した場合も `TENANT_MISMATCH` にはせず、通常の `SELECT` と同じく不在（`NULL`）を返す。
+    * `target` が `SHARED` テーブルであれば、自ノードのローカル参照ミラー `RefKV` を 1 点引きする。
+  * 非テナント文（Global Shard）からは `GLOBAL` テーブルおよび `SHARED` テーブルを参照でき、`SHARED` テーブルの [`SET ttl`](tables.ja.md#宣言の規則) からは `SHARED` テーブルのみを参照できる。異なるテナント型のテーブルへの参照、テナント指定文からの非公開 `GLOBAL` テーブルへの参照、非テナント文、`GLOBAL` / `SHARED` テーブルの `SET ttl`、および `CROSS TENANT` クエリの `TENANT(T)` 以外の行からの `TENANT` テーブルへの参照、および `SHARED` テーブルの `SET ttl` から非 `SHARED` の `GLOBAL` テーブルへの参照は、すべてバインド時に `INVALID_REQUEST` とする（[リンクとテナント](tenants.ja.md#リンクとテナント)）。
+  * 文が参照するすべての対象テーブルについて `SELECT` 権限を要する（`SET ttl` では宣言・変更するユーザーにのみ要求し、その後の行書き込みユーザーには要求しない）。
+* **返り値型・`NULL` 短絡・存在読み取り計上：**
+  * **返り値型：** `FOREIGN KEY` の有無にかかわらず、常に **`Nullable(Struct(...))`** とする。フィールドは対象テーブルの `SELECT *` と同じ宣言順の全有効列（`STORED` 生成列を含み、`_` 始まりのシステム列を除く）とする。
+  * **`NULL` と不在の扱い：**
+    * 引数 `e1, ..., em` のうち **1 つでも `NULL`** に評価された場合、対象テーブルの KV 読み取りも OCC 読取範囲および [`Watch`](api.ja.md#watch-とウォーターマーク) の記録も一切行わず、ただちに `NULL` を返す。
+    * 引数がすべて非 `NULL` であっても、対象キーの行が存在しない場合（および `UNIQUE` 制約を指す参照で対象行側のキー列に `NULL` を含む場合）は `NULL` を返す（このとき不在の主キー点または `UNIQUE` 値組範囲は OCC 読取範囲と `Watch` に記録される）。
+    * 親行の存在確認は `@customers<id>(o.customer_id) IS [NOT] NULL` と書く。`@<table><key>(...)` は `.id` のようなキー列のみの参照を含め、`FOREIGN KEY` の有無によらず常に文の入れ子を **1 段**消費し、[`EXPLAIN`](sql.ja.md#explain) に **1 行**出力する（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
+* **1,000 列のテーブル上限と実体化 `Struct`（256 フィールド／16 段）の検査境界：**
+  * `@<table><key>(...)` が作る行値は、下の 5 つの境界で値として実体化される場合を除き、テーブル自身の上限（最大 `1,000` 列、各列の型深さ最大 `16` 段）に従う。`.col`・`.(...)`・`IS [NOT] NULL`・`non_null`・`CASE`・`COALESCE`・`FROM ... LET`・ラムダ仮引数などを含む、下の実体化境界に当たらないすべての式では、中間の行値を実体化しない。
+  * 次の 5 つの境界で**値として実体化される `Struct`** に対してのみ、`256` フィールドおよび型深さ `16` 段の上限（[型の上限](limits.ja.md#型の上限)）を検査し、超過時はバインド時に `INVALID_VALUE` とする。
+    1. `SELECT` または `RETURNING` の出力列。
+    2. `ARRAY(...)` または 2 列以上のスカラーサブクエリの要素。
+    3. `STRUCT(...)` または複数項目射影 `x.(...)` の構築結果。
+    4. 比較演算（`=`・`IS [NOT] DISTINCT FROM`・`[NOT] IN`）、`GROUP BY`、または `DISTINCT` の被演算子。
+    5. `JSON` への変換の入力。
+  * 無射影の `SELECT @customers<id>(o.customer_id)`（フィールド数が 256 以下かつ型深さが 16 段以下のテーブル）は `SELECT *` と同じく許容し、意図せぬ全列露出の注意喚起は [`osmia lint`](cli.ja.md#osmia-lint) の警告として扱う。
+* **記述禁止場所と後続の高階関数エフェクト境界：**
+  * `CHECK` 制約、`STORED` 生成列、および `DEFAULT` 式の中で `@<table><key>` を書いた場合は `INVALID_REQUEST` とする（`@<table><key>` を含まない純粋なラムダ・`|>` のみ許可）。
+  * `INSERT`・`UPDATE`・`DELETE`・`EMIT`・および [`TASK`](tasks.ja.md#利用者の文) の文（`CANCEL TASK`・`REDRIVE TASK`・`DISMISS TASK` を含む）の `RETURNING` 句において、コミット確定まで値が定まらない列（`_seq`、`_emitted_at`、`_visible_at`、`_caused_by`、`_dead_lettered_at`、およびコミット時確定の `TASK` 節目列）またはそれに依存する式を `@<table><key>(...)` のキー引数に渡すことは、競合検査完了後に別行を読むことになるため `INVALID_REQUEST` とする。
+  * 将来の配列高階関数（`array_map`・`array_filter`・`array_all`・`array_any`・`array_filter_map`）を導入する際のエフェクト境界は次の 3 点に固定する。(1) `CHECK`・`STORED` 生成列・`DEFAULT` では `Func` 展開後に `@<table><key>` が 1 つも残らない純粋式のみ許可（残れば `INVALID_REQUEST`）、(2) `SET ttl` では配列高階関数のコールバック内の `@<table><key>` を `INVALID_REQUEST` で禁止、(3) 通常のクエリ・DML ではコールバック内の `@<table><key>` も `ARRAY(SELECT ...)` 内と同じく文の入れ子を 1 段消費し `EXPLAIN` に読み取り行を出力する。
+
+### `Func` 型とパイプラインとラムダ
+
+Milestone 57 で、コンパイル時インライン展開専用の式型 `Func`、`Func` 専用のパイプライン演算子 `|>`、`Func` 上の後置射影合成 `.col` / `.(...)`、およびインライン関数（ラムダ）`{(<param>, ...) -> <expr>}` を導入する。
+
+* **内部式専用型 `Func((T1, ..., Tm) -> R)`（`m >= 1`）：**
+  * SQL の `<型>` 構文には `Func` を表すキーワードを持たない。列の型、パラメータの型、`CAST(... AS ...)`、または高階のユーザーラムダ仮引数型に関数型を書いた場合は `SQL_SYNTAX` とする。
+  * `SELECT` / `RETURNING` の出力列、`ARRAY[...]`・`MAP[...]`・`STRUCT(...)` の要素やフィールド、比較演算、`GROUP BY`、または `ORDER BY` の対象として未適用の `Func` 値をそのまま置くことはできない（`TYPE_MISMATCH`）。
+  * 自己再帰および相互再帰は持たない。第 1 段階（Milestone 57）で `Func` を消費できる位置は、`@<table><key>(...)` の直接呼び出しと `|>` の右辺の 2 か所に限定する。
+* **呼び出し構文の 3 名前空間完全分離：**
+
+| 種別 | 呼び出し構文 | 規則 |
+| --- | --- | --- |
+| 組み込みスカラー関数 | `ident(<args>)` のみ | `\|>` の右辺には置けない。組み込み関数名は予約語にせず大文字・小文字非区別を維持するため、将来の組み込み関数追加で既存の列名や `LET` 変数名が壊れない |
+| テーブル候補キー参照 | `@<table><k>(<args>)` または `lhs \|> @<table><k>` | 先頭の `@` により組み込み関数・識別子と構文上完全に分離する |
+| ユーザー定義 `Func`（無名ラムダ・`LET` 束縛） | `lhs \|> func` のみ | 無名ラムダの即時関数呼び出し `{(...) -> ...}(...)` および `LET` 変数の関数呼び出し形 `f(...)` は持たない（どちらも `SQL_SYNTAX`。`f(...)` は組み込み関数の呼び出しとして解決し、`LET` の変数名を参照しない）。無名ラムダを `LET` へ括り出しても適用側の構文が変わらない |
+
+* **パイプライン演算子 `lhs |> func_expr`：**
+  * **結合性と優先順位：** 左結合とし、文字列連結 `||` および算術演算子（`*`・`/`・`%`・`+`・`-`）より低く、比較演算子（`=`・`!=`・`<`・`<=`・`>`・`>=`）・`[NOT] IN`・`[NOT] BETWEEN`・`[NOT] LIKE`・`IS [NOT] NULL`・`IS [NOT] DISTINCT FROM` より高い。
+  * **右辺と組左辺の規則：** `func_expr` は `Func` 型の式でなければならない（非 `Func` 値は `TYPE_MISMATCH`；`$x |> trim()` のような通常関数へのパイプ適用は持たない）。右辺が **2 引数以上の `Func`** である `|>` の直接の左辺には組 `(<e1>, <e2>, ...)`（要素数上限 `256` 個、超過は `INVALID_VALUE`）を書ける。1 引数 `Func` の左辺に組を書いた場合、または組の要素数と仮引数個数が一致しない場合は `TYPE_MISMATCH` とする。
+* **後置射影合成 `.col` / `.(<項目>, ...)`：**
+  * `.col` および `.(<項目>, ...)` は、`Struct` / `Nullable(Struct)` 値だけでなく、**返り値が `Struct(...)` または `Nullable(Struct(...))` である任意の `Func` 型の式**（`@<table><k>`、`LET` 束縛済み `Func`、ラムダ）に対する後置合成演算子として働く。
+  * 優先順位は `|>` より高い（`o.customer_id |> find_customer.name` は `o.customer_id |> (find_customer.name)` と解析される）。
+  * 合成後の型は値への射影と同じく、`Func(Args -> Struct(...))` の射影結果（フィールドまたは部分 `Struct` の型 `T`）は `Func(Args -> T)`（非 `Nullable` を保持）、`Func(Args -> Nullable(Struct(...)))` の射影結果（型 `T`）は `Func(Args -> Nullable(T))`（`T` がすでに `Nullable` なら 1 重のまま平坦化）となる。これにより `@customers<id>.name`、`find_customer.name`、`f.addr.city`、`f.(id, name)`、`LET customer_name = @customers<id>.name` が括弧なしで成立する。
+* **ラムダ `{(<param>, ...) -> <expr>}`：**
+
+```text
+-- 型注釈省略（|> の左辺から型推論、NULL 短絡）
+o.customer_id |> @customers<id> |> {(c) -> c.name}
+
+-- 型注釈付き（引数ごとの NULL 短絡／非短絡の切り替え）
+(o.price, o.discount) |> {(price DECIMAL(12, 2), discount Nullable(DECIMAL(12, 2))) ->
+  price - COALESCE(discount, 0)
+}
+```
+
+  * **構文と仮引数型：** 引数は **1 個以上必須**とし、0 引数 `{() -> ...}` は `SQL_SYNTAX` とする。各 `<param>` は `<ident>`（型注釈省略）または `<ident> <型>`（型注釈付き）とし、1 つのラムダ内で型注釈の有無を混在させた場合は `SQL_SYNTAX` とする（`{ ... -> ... }` 内に閉じるため JSON 演算子 `->` / `->>` と衝突しない）。仮引数の `<型>` は [`CAST`](types.ja.md#明示的な型変換cast) と同じ**式許容型**とし、`Nullable(Array(T))` および `Nullable(Map(K, V))` を許可し、`Nullable(Nullable(T))`・`Array(Nullable(T))`・`Map(K, Nullable(V))` は `SQL_SYNTAX` とする。
+  * **`NULL` 短絡と返り値 `Nullable` 化の統一規則（4 原則）：**
+    1. **型注釈省略引数（`{(x) -> ...}`）：** 実引数の型が `T` でも `Nullable(T)` でも、本体内の `x` の型は常に非 `Nullable` の `T` とし、実行時に実引数が `NULL` なら本体を評価せず `NULL` を返す。
+    2. **非 `Nullable` 型注釈引数（`{(x T) -> ...}`）：** 実引数として `T` または `Nullable(T)` を受け入れ、実行時に実引数が `NULL` なら本体を評価せず `NULL` を返す。
+    3. **`Nullable` 型注釈引数（`{(x Nullable(T)) -> ...}`）：** その引数位置では短絡せず、`NULL` をそのまま本体へ渡す。
+    4. **返り値型：** 短絡対象となる非 `Nullable` 仮引数位置に 1 つでも `Nullable` な実引数が渡された場合、または本体 `<expr>` 自身の型が `Nullable` の場合にのみ返り値を `Nullable` で包む（すでに `Nullable` なら 1 重のまま平坦化する）。それ以外は本体の非 `Nullable` 型をそのまま保つ。
+  * **値呼び（Call-by-Value）・レキシカル捕捉・集計禁止・スコープ衝突規則：**
+    * 実引数式は 1 回の適用につき高々 1 回だけ評価して仮引数へ束縛し、本体内の複数箇所の参照は常に同一の値を共有する（例：`uuidv7() |> {(id) -> STRUCT(id AS primary_id, id AS trace_id)}` の 2 フィールドは同一の UUID になる）。
+    * ラムダ本体は、記述位置で可視な `FROM` テーブル／別名・列・先行する `FROM ... LET` 束縛・外側ラムダ仮引数・`$<名前>` パラメータをレキシカルに捕捉できる（再帰不可）。
+    * ラムダ本体の中に集計関数（`SUM`・`COUNT` を含む [`defs/functions.txtpb`](../../defs/functions.txtpb) の全 `aggregate` 関数）は書けない（`INVALID_REQUEST`。[評価の順](#評価の順)の「集計関数は短絡より先に全行で評価する」原則との衝突を防ぐためである）。集計結果を外からパイプで流す `SUM(o.amount) |> {(total) -> total * 1.1}` は書ける。
+    * **仮引数名の衝突・シャドーイング規則：** ラムダ仮引数名が、同一ラムダ内の他の仮引数名、外側のラムダ仮引数名、可視な `LET` 変数名、または可視な `FROM` 範囲名（別名があれば別名、なければテーブル名）のいずれかと一致する場合は `INVALID_REQUEST` とする。一方、可視な `FROM` テーブルの列名との一致は**許容**し、本体内の無修飾 `<param>` はラムダ仮引数を指し、`FROM` テーブル側の同名列は `<範囲名>.<列名>`（例：`o.price`、別名なしなら `orders.price`）で参照する（将来の `ALTER TABLE ... ADD COLUMN` で既存のラムダが壊れないようにするためである。`FROM` と同一句スコープに置かれる `FROM ... LET` 変数側の列衝突禁止は[実行規則](sql.ja.md#実行規則)を参照）。
+
 ### `Map` の参照
 
 * `m[k]` で、`Map(K, V)`（または `Nullable(Map(K, V))`）のキー `k` の値を取り出す。`k` の型は `K`（または `Nullable(K)`）である。例：`attrs['color']`。
@@ -103,7 +207,7 @@ SELECT * FROM shipments AS s
 WHERE (s.warehouse, s.sku) IN (SELECT r.warehouse, r.sku FROM recalls AS r);
 ```
 
-* `(<式>, <式>, ...)` は、2 個以上の式の組である。組は、`[NOT] IN` の左辺と、左辺が組の `[NOT] IN (<式>, ...)` の一覧の要素にだけ書ける。それ以外の場所に書いた組は、エラー（`INVALID_REQUEST`）とする。
+* `(<式>, <式>, ...)` は、2 個以上の式の組である。組は、`[NOT] IN` の左辺、左辺が組の `[NOT] IN (<式>, ...)` の一覧の要素、および Milestone 57 以降の **2 引数以上の `Func` を右辺に持つパイプライン演算子 `|>` の直接の左辺**（[`Func` 型とパイプラインとラムダ](#func-型とパイプラインとラムダ)。1 引数 `Func` の左辺や引数個数不一致は `TYPE_MISMATCH`）にだけ書ける。それ以外の場所に書いた組は、エラー（`INVALID_REQUEST`）とする。
 * 組の式は 256 個までとする。257 個以上の組は、エラー（`INVALID_VALUE`）とする（[型の上限](limits.ja.md#型の上限)）。
 * 一覧の要素は、どれも左辺と同じ数の式の組である。組でない要素、式の数が左辺と違う組、および列の数が左辺の式の数と違う `<query>` は、エラー（`INVALID_REQUEST`）とする。
 * 同じ位置の式（`<query>` では同じ位置の列）は、`=` のオペランドと同じ規則で型をそろえる。比べられない型の組み合わせは、エラー（`TYPE_MISMATCH`）とする。
@@ -378,7 +482,7 @@ CREATE TABLE orders (
 | 上にない場所（`WHERE`、集計関数の引数など） | その式を評価する行ごとに 1 回。評価するかどうかは、[評価の順](#評価の順)に従う |
 
 * サブクエリの中の呼び出しは、サブクエリを外側の行ごとに評価したものとして数える。外側のクエリの列を参照しないサブクエリでも、同じである。
-* 1 つの文に書いた複数の呼び出しは、同じ行でも、それぞれ別の値を返す。
+* 1 つの文に書いた複数の呼び出しは、同じ行でも、それぞれ別の値を返す。ただし、Milestone 57 の[値呼びラムダ `e |> {(x) -> ...}`](#func-型とパイプラインとラムダ) または行ローカル束縛 `FROM ... LET x = e`（[実行規則](sql.ja.md#実行規則)）で 1 つの束縛変数 `x` に評価結果を束縛し、同じ行の中で `x` を複数回参照した場合は、`e` の評価は到達時に 1 回だけ行われて同じ UUID 値を共有する（一方、`@<table><key>(uuidv7())` のようにインライン引数に `uuidv7()` / `uuidv4()` を直接書いた複数の呼び出しは共通部分式集約を行わず、それぞれ別に評価する）。
 * 呼び出しを、計画の段階で一度だけ評価して定数に置き換えることはしない。置き換えると、多くの行に同じ値が入り、主キーでは違反になり、一意でない列では誤りが黙って残るためである。
 
 ## 集計関数
@@ -416,6 +520,12 @@ CREATE TABLE orders (
 * **曖昧な `$<名前>` と要素型未確定の空配列クラッシュ防止：**
   * 静的文脈からも明示的な型指定からも型（`DECIMAL(p, s)` の桁数や、配列・マップ・`STRUCT(...)` の要素型を含む）が 1 つに定まらない `$<名前>` は、**実行時に非空の配列や値が渡された場合であっても、常にバインド時にエラー（`TYPE_MISMATCH`）とする**。
   * 理由：実行時の要素値から型を補うと、開発時に非空配列 `[1, 2]` で通っていた文が、本番で空配列 `[]` を受け取った瞬間にだけ型不明で失敗する時限爆弾になるためである（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
+* **`Func`・パイプライン `|>`・ラムダにおける双方向型推論と 2 パス `$<名前>` 単一化（Milestone 57）：**
+  * **型注釈省略の可否：** 外側の適用箇所（`|>` の右辺、および将来の配列高階関数引数）から仮引数の期待型が与えられる位置ではラムダの全仮引数の型注釈を省略できる。期待型が与えられない未適用位置（`FROM ... LET f = {(...) -> ...}`）では全仮引数に型注釈を必須とし、省略時は `TYPE_MISMATCH` とする。
+  * **右→左の期待型伝播：** `lhs |> func`（`lhs` が組の場合は各要素位置 `i` ごと）において、右辺 `func` の第 `i` 仮引数型が静的に定まっている場合（[`@<table><k>`](#候補キー参照関数tablekey)、型注釈付きラムダ、`LET` 束縛済み `Func`）、その仮引数型を左辺第 `i` 式の期待型とする。これにより `$<名前>` の型推論、[定数リテラルの期待型解決](types.ja.md#定数リテラルの型)（`UUID` 位置の文字列リテラルや `DECIMAL(12, 2)` 位置の整数リテラルを含む）、および `NULL` リテラルの型解決が通常の関数引数と同様に機能する。推論された `$<名前>` は SQL 実行上は上と同じく `null_value` を許容し（非 `Nullable` 仮引数位置に `NULL` が渡れば短絡して `NULL` になる）、[`osmia query check`](cli.ja.md#osmia-query-check) が生成する型では非 `Nullable` 仮引数位置の `$<名前>` を非 `Nullable` に絞り、`Nullable(T)` 仮引数位置の `$<名前>` のみ `Nullable` を開く。
+  * **左→右の推論と 2 パス単一化：** 右辺が型注釈省略ラムダである `lhs |> {(x, ...) -> ...}` では、単一パスの局所判定で即座に失敗させず、次の 2 パスで解決する。
+    1. **パス 1：** 文内の他の型確定位置（比較・列代入・`CAST`・型確定 `Func` 適用を含む）から、同名の `$<名前>` の基底型を文中の出現順を問わず先に単一化する。
+    2. **パス 2：** 左辺第 `i` 式の確定した基底型からラムダの第 `i` 仮引数型を推論する。この時点でなお型未確定の `$<名前>` または生の `NULL` リテラルである場合は `TYPE_MISMATCH` とする（型注釈省略ラムダの本体の内側から逆向きに左辺 `$<名前>` の型を推論することは行わない）。
 
 ## テーブル値関数
 
@@ -449,7 +559,7 @@ FROM unnest($rows) AS u(code STRING, qty INT64);
 ```
 
 * `unnest` は、次の 2 つの形で `FROM` 句に書ける。`FROM` に 2 つの項目を書けるのは 2 つ目の形だけであり、それ以外の複数項目の `FROM` や `JOIN` は持たない（[SQL のスコープ](sql.ja.md#sql-のスコープ)）。
-* いずれの形でも、`<式>` の型は `Nullable` でない `Array(T)` でなければならない。`Nullable(Array(T))`（非強制 `LINK` や `Nullable(Struct)` をたどった配列、1 列スカラーサブクエリの結果など）をそのまま渡した場合は、不在を黙って 0 行に潰さないようエラー（`TYPE_MISMATCH`）とする（不在を 0 行として展開する場合は `unnest(COALESCE(<式>, ARRAY[]))` と明示し、不在を許さない場合は `unnest(non_null(<式>))` と書く。また単独の `FROM unnest($<名前>) ...` では `$<名前>` の静的な型自体が非 `Nullable` の `Array(...)` に固定され、実行時の `null_value` は `TYPE_MISMATCH` となる）。
+* いずれの形でも、`<式>` の型は `Nullable` でない `Array(T)` でなければならない。`Nullable(Array(T))`（[`@<table><key>`](#候補キー参照関数tablekey)・非強制 `LINK`・`Nullable(Struct)` をたどった配列、1 列スカラーサブクエリの結果など）をそのまま渡した場合は、不在を黙って 0 行に潰さないようエラー（`TYPE_MISMATCH`）とする（不在を 0 行として展開する場合は `unnest(COALESCE(<式>, ARRAY[]))` と明示し、不在を許さない場合は `unnest(non_null(<式>))` と書く。また単独の `FROM unnest($<名前>) ...` では `$<名前>` の静的な型自体が非 `Nullable` の `Array(...)` に固定され、実行時の `null_value` は `TYPE_MISMATCH` となる）。
   1. **単独の `FROM unnest(<式>) [AS <別名>[(<列> [<型>], ...)]]`（1 項目の `FROM`）：**
      * パラメータ `$<名前>`、配列リテラル、または相関サブクエリ内での外側のクエリの配列式を行集合へ展開する。複数行の一括 `INSERT ... SELECT`・一括 `EMIT ... FROM` やパラメータ配列との照合に使う。列リスト `(<列> [<型>], ...)` を付けた形の後ろに 2 項目目の `, unnest(...)` は続けられない（`SQL_SYNTAX`）。
      * `AS <別名>(<列1> [<型1>], <列2> [<型2>], ...)` で **2 列以上**を宣言した場合、`<式>` の型は `Array(Struct(<列1> <型1>, <列2> <型2>, ...))` となり、各要素のフィールドが `<別名>.<列i>` として展開される。

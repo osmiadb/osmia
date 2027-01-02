@@ -51,6 +51,9 @@ const (
 	// 0x02, 0x18, and 0x19 spans), so the trailing .data file starts in
 	// pj_pad_nbr's 0x19 values and spans only 0x19..0x2b (<= DataFileSlicesMax
 	// = 8), keeping 0x28, 0x2a, and 0x2b on disk until RewriteStartAge (12h).
+	// The level 6 .data file that spans from pj_pad_nbr's 0x01 rows into 0x19
+	// also holds purged canaries. It exceeds DataFileSlicesMax after purge, so
+	// RowFileSlices rewrites it before RewriteStartAge.
 	purgeJobSplitPadRows    = 5000
 	purgeJobSplitPadPKBytes = 3600
 	purgeJobKeepBatchRows   = 24
@@ -252,9 +255,12 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 	// and online DDL jobs. pj_pad_nbr (a TENANT KEY table created last, with
 	// INDEX (note)) populates both table_row (0x01) and row_id_map (0x19) with
 	// 3,600-byte neighbor primary keys past DataFileSizeTarget (16 MiB),
-	// splitting level 6 so the files holding purged canaries and job keys stay
-	// at or below DataFileSlicesMax (8) after purge, isolating the RangeDeleted
-	// rewrite at RewriteStartAge (12h).
+	// splitting level 6 so the first and trailing .data files, which together
+	// hold all baseMarkers and the 0x28, 0x2a, and 0x2b job keys, stay at or
+	// below DataFileSlicesMax (8) slices after purge and keep them for the
+	// RangeDeleted rewrite at RewriteStartAge (12h). The level 6 file that
+	// spans from pj_pad_nbr's 0x01 rows into 0x19 also holds purged canaries,
+	// exceeds DataFileSlicesMax, and is rewritten early by RowFileSlices.
 	s0 := startScaleServerAt(t, dir, false, scaleCapNone{}, base)
 	s0.cl.execDDL(t,
 		sqlStep(createTKString),
@@ -519,7 +525,8 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 	// both table_row (0x01) and row_id_map (0x19) past DataFileSizeTarget (16
 	// MiB), keeping the first and trailing level 6 .data files (holding
 	// baseMarkers and 0x28/0x2a/0x2b) at <= DataFileSlicesMax (8) slices after
-	// purge.
+	// purge. The level 6 file between them that spans 0x01 into 0x19 also holds
+	// purged canaries, exceeds that limit, and RowFileSlices rewrites it early.
 	seedInlineDataSplitRows(t, s1.cl, neighbor, nbrSentinel)
 
 	// Periodic checkpoint flushes memtables and WAL before restart.

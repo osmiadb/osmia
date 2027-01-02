@@ -565,130 +565,160 @@ func (r *countingSignRouter) SignStamp(st ids.Stamp) (string, error) {
 
 func TestResponseStampAndReplayWorkScaling(t *testing.T) {
 	sizes := workmeter.Sizes{Small: 10, Large: 500}
+	type warmCase struct {
+		l    *Processor
+		cr   *countingSignRouter
+		bKey *Idempotency
+		seq  int
+	}
+	setup := func(t *testing.T, op string, n int) *warmCase {
+		t.Helper()
+		e := newEnv(t, true)
+		l := e.start(t, &fixedClock{t0})
+		batch(t, l, step("CREATE TABLE items (id INT64, v STRING, PRIMARY KEY (id))"))
+		for i := range n {
+			batch(t, l, step(fmt.Sprintf("INSERT INTO items (id, v) VALUES (%d, 'row-%d')", i, i)))
+		}
+		cr := &countingSignRouter{ShardRouter: l.router}
+		l.router = cr
+		bKey := &Idempotency{
+			Key:      "scale-batch",
+			TTL:      time.Hour,
+			Hash:     [sha256.Size]byte{0x22},
+			Response: func() ([]byte, error) { return []byte("ok"), nil },
+			Replay:   func([]byte) error { return nil },
+		}
+		ik, _ := interactiveKey("scale-tx", "tx")
+
+		switch op {
+		case "batch_replay":
+			if _, _, err := l.ExecuteBatch(t.Context(), Batch{
+				Steps: []Step{step("SELECT id, v FROM items ORDER BY id"), step("INSERT INTO items (id, v) VALUES (99999, 'seed')")},
+				Key:   bKey,
+				Auth:  DataBatch(internalcap.MintLoopbackDataTx()),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		case "interactive_replay":
+			if err := l.Transaction(t.Context(), Begin{Key: ik, Cap: internalcap.MintLoopbackDataTx()}, func(tx *Interactive) (End, error) {
+				_, serr := tx.Execute(step("INSERT INTO items (id, v) VALUES (99999, 'seed')"))
+				return Commit, serr
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cr.signs.Store(0)
+		return &warmCase{l: l, cr: cr, bKey: bKey}
+	}
+	runOp := func(t *testing.T, op string, n int, wc *warmCase) uint64 {
+		t.Helper()
+		wc.seq++
+		wc.cr.signs.Store(0)
+		switch op {
+		case "query":
+			var rows queryRows
+			var got string
+			ctx := WithStampReport(t.Context(), func(s string) { got = s })
+			if _, err := wc.l.FencedQueryPage(ctx, tenant.Key{}, fencetoken.Digest{}, "SELECT id, v FROM items ORDER BY id", nil, 0, "", &rows, internalcap.MintLoopbackQuery()); err != nil {
+				t.Fatal(err)
+			}
+			if len(rows.Rows) != n || got == "" {
+				t.Fatalf("query rows=%d want %d, stamp=%q", len(rows.Rows), n, got)
+			}
+		case "batch_write":
+			var got exec.Result
+			_, meta, err := wc.l.ExecuteBatch(t.Context(), Batch{
+				Steps: []Step{step("SELECT id, v FROM items ORDER BY id"), step(fmt.Sprintf("UPDATE items SET v = 'w-%d' WHERE id = 0", wc.seq))},
+				Fit:   func(rs []exec.Result) error { got = rs[0]; return nil },
+				Auth:  DataBatch(internalcap.MintLoopbackDataTx()),
+			})
+			if err != nil || len(got.Rows) != n || meta.Stamp == "" {
+				t.Fatalf("batch_write rows=%d stamp=%q err=%v", len(got.Rows), meta.Stamp, err)
+			}
+		case "batch_read_only":
+			rs, meta, err := wc.l.ExecuteBatch(t.Context(), Batch{
+				Steps:    []Step{step("SELECT id, v FROM items ORDER BY id")},
+				ReadOnly: true,
+				Auth:     DataBatch(internalcap.MintLoopbackDataTx()),
+			})
+			if err != nil || len(rs[0].Rows) != n || meta.Stamp == "" {
+				t.Fatalf("batch_read_only rows=%d stamp=%q err=%v", len(rs[0].Rows), meta.Stamp, err)
+			}
+		case "batch_dry_run":
+			rs, meta, err := wc.l.ExecuteBatch(t.Context(), Batch{
+				Steps:  []Step{step("SELECT id, v FROM items ORDER BY id"), step("INSERT INTO items (id, v) VALUES (99999, 'd')")},
+				DryRun: true,
+				Auth:   DataBatch(internalcap.MintLoopbackDataTx()),
+			})
+			if err != nil || len(rs[0].Rows) != n || meta.Stamp == "" {
+				t.Fatalf("batch_dry_run rows=%d stamp=%q err=%v", len(rs[0].Rows), meta.Stamp, err)
+			}
+		case "batch_replay":
+			_, meta, err := wc.l.ExecuteBatch(t.Context(), Batch{
+				Steps: []Step{step("SELECT id, v FROM items ORDER BY id"), step("INSERT INTO items (id, v) VALUES (99999, 'seed')")},
+				Key:   wc.bKey,
+				Auth:  DataBatch(internalcap.MintLoopbackDataTx()),
+			})
+			if err != nil || meta.Stamp == "" {
+				t.Fatalf("batch_replay stamp=%q err=%v", meta.Stamp, err)
+			}
+		case "interactive_write":
+			var got string
+			err := wc.l.Transaction(t.Context(), Begin{
+				SetStamp: func(s string) { got = s },
+				Cap:      internalcap.MintLoopbackDataTx(),
+			}, func(tx *Interactive) (End, error) {
+				if _, serr := tx.Execute(step("SELECT id, v FROM items ORDER BY id")); serr != nil {
+					return Rollback, serr
+				}
+				_, serr := tx.Execute(step(fmt.Sprintf("UPDATE items SET v = 'i-%d' WHERE id = 0", wc.seq)))
+				return Commit, serr
+			})
+			if err != nil || got == "" {
+				t.Fatalf("interactive_write stamp=%q err=%v", got, err)
+			}
+		case "interactive_replay":
+			var got string
+			ikAgain, seen := interactiveKey("scale-tx", "ignored")
+			ikAgain.Hash = [sha256.Size]byte{1}
+			err := wc.l.Transaction(t.Context(), Begin{
+				Key:      ikAgain,
+				SetStamp: func(s string) { got = s },
+				Cap:      internalcap.MintLoopbackDataTx(),
+			}, func(*Interactive) (End, error) {
+				t.Fatal("replayed BeginTx ran body")
+				return Rollback, nil
+			})
+			if err != nil || !seen.got || got == "" {
+				t.Fatalf("interactive_replay got=%v stamp=%q err=%v", seen.got, got, err)
+			}
+		}
+		calls := wc.cr.signs.Load()
+		if calls != 1 {
+			t.Fatalf("%s(n=%d): SignStamp calls = %d, want 1", op, n, calls)
+		}
+		return calls
+	}
+
 	for _, op := range []string{"query", "batch_write", "batch_read_only", "batch_dry_run", "batch_replay", "interactive_write", "interactive_replay"} {
 		t.Run(op, func(t *testing.T) {
-			workmeter.Check(t, op+" SignStamp calls", sizes, workmeter.Flat{Slack: 0}, func(n int) uint64 {
-				e := newEnv(t, true)
-				l := e.start(t, &fixedClock{t0})
-				batch(t, l, step("CREATE TABLE items (id INT64, v STRING, PRIMARY KEY (id))"))
-				for i := range n {
-					batch(t, l, step(fmt.Sprintf("INSERT INTO items (id, v) VALUES (%d, 'row-%d')", i, i)))
+			t.Run("cold", func(t *testing.T) {
+				workmeter.Check(t, op+" cold SignStamp calls", sizes, workmeter.Flat{Slack: 0}, func(n int) uint64 {
+					wc := setup(t, op, n)
+					return runOp(t, op, n, wc)
+				})
+			})
+			t.Run("warm", func(t *testing.T) {
+				warm := map[int]*warmCase{
+					sizes.Small: setup(t, op, sizes.Small),
+					sizes.Large: setup(t, op, sizes.Large),
 				}
-				cr := &countingSignRouter{ShardRouter: l.router}
-				l.router = cr
-				bKey := &Idempotency{
-					Key:      "scale-batch",
-					TTL:      time.Hour,
-					Hash:     [sha256.Size]byte{0x22},
-					Response: func() ([]byte, error) { return []byte("ok"), nil },
-					Replay:   func([]byte) error { return nil },
+				for _, n := range []int{sizes.Small, sizes.Large} {
+					runOp(t, op, n, warm[n])
 				}
-				ik, _ := interactiveKey("scale-tx", "tx")
-
-				switch op {
-				case "batch_replay":
-					if _, _, err := l.ExecuteBatch(t.Context(), Batch{
-						Steps: []Step{step("SELECT id, v FROM items ORDER BY id"), step("INSERT INTO items (id, v) VALUES (99999, 'seed')")},
-						Key:   bKey,
-						Auth:  DataBatch(internalcap.MintLoopbackDataTx()),
-					}); err != nil {
-						t.Fatal(err)
-					}
-					cr.signs.Store(0)
-				case "interactive_replay":
-					if err := l.Transaction(t.Context(), Begin{Key: ik, Cap: internalcap.MintLoopbackDataTx()}, func(tx *Interactive) (End, error) {
-						_, serr := tx.Execute(step("INSERT INTO items (id, v) VALUES (99999, 'seed')"))
-						return Commit, serr
-					}); err != nil {
-						t.Fatal(err)
-					}
-					cr.signs.Store(0)
-				}
-
-				switch op {
-				case "query":
-					var rows queryRows
-					var got string
-					ctx := WithStampReport(t.Context(), func(s string) { got = s })
-					if _, err := l.FencedQueryPage(ctx, tenant.Key{}, fencetoken.Digest{}, "SELECT id, v FROM items ORDER BY id", nil, 0, "", &rows, internalcap.MintLoopbackQuery()); err != nil {
-						t.Fatal(err)
-					}
-					if len(rows.Rows) != n || got == "" {
-						t.Fatalf("query rows=%d want %d, stamp=%q", len(rows.Rows), n, got)
-					}
-				case "batch_write":
-					var got exec.Result
-					_, meta, err := l.ExecuteBatch(t.Context(), Batch{
-						Steps: []Step{step("SELECT id, v FROM items ORDER BY id"), step("INSERT INTO items (id, v) VALUES (99999, 'w')")},
-						Fit:   func(rs []exec.Result) error { got = rs[0]; return nil },
-						Auth:  DataBatch(internalcap.MintLoopbackDataTx()),
-					})
-					if err != nil || len(got.Rows) != n || meta.Stamp == "" {
-						t.Fatalf("batch_write rows=%d stamp=%q err=%v", len(got.Rows), meta.Stamp, err)
-					}
-				case "batch_read_only":
-					rs, meta, err := l.ExecuteBatch(t.Context(), Batch{
-						Steps:    []Step{step("SELECT id, v FROM items ORDER BY id")},
-						ReadOnly: true,
-						Auth:     DataBatch(internalcap.MintLoopbackDataTx()),
-					})
-					if err != nil || len(rs[0].Rows) != n || meta.Stamp == "" {
-						t.Fatalf("batch_read_only rows=%d stamp=%q err=%v", len(rs[0].Rows), meta.Stamp, err)
-					}
-				case "batch_dry_run":
-					rs, meta, err := l.ExecuteBatch(t.Context(), Batch{
-						Steps:  []Step{step("SELECT id, v FROM items ORDER BY id"), step("INSERT INTO items (id, v) VALUES (99999, 'd')")},
-						DryRun: true,
-						Auth:   DataBatch(internalcap.MintLoopbackDataTx()),
-					})
-					if err != nil || len(rs[0].Rows) != n || meta.Stamp == "" {
-						t.Fatalf("batch_dry_run rows=%d stamp=%q err=%v", len(rs[0].Rows), meta.Stamp, err)
-					}
-				case "batch_replay":
-					_, meta, err := l.ExecuteBatch(t.Context(), Batch{
-						Steps: []Step{step("SELECT id, v FROM items ORDER BY id"), step("INSERT INTO items (id, v) VALUES (99999, 'seed')")},
-						Key:   bKey,
-						Auth:  DataBatch(internalcap.MintLoopbackDataTx()),
-					})
-					if err != nil || meta.Stamp == "" {
-						t.Fatalf("batch_replay stamp=%q err=%v", meta.Stamp, err)
-					}
-				case "interactive_write":
-					var got string
-					err := l.Transaction(t.Context(), Begin{
-						SetStamp: func(s string) { got = s },
-						Cap:      internalcap.MintLoopbackDataTx(),
-					}, func(tx *Interactive) (End, error) {
-						if _, serr := tx.Execute(step("SELECT id, v FROM items ORDER BY id")); serr != nil {
-							return Rollback, serr
-						}
-						_, serr := tx.Execute(step("INSERT INTO items (id, v) VALUES (99999, 'i')"))
-						return Commit, serr
-					})
-					if err != nil || got == "" {
-						t.Fatalf("interactive_write stamp=%q err=%v", got, err)
-					}
-				case "interactive_replay":
-					var got string
-					ikAgain, seen := interactiveKey("scale-tx", "ignored")
-					ikAgain.Hash = [sha256.Size]byte{1}
-					err := l.Transaction(t.Context(), Begin{
-						Key:      ikAgain,
-						SetStamp: func(s string) { got = s },
-						Cap:      internalcap.MintLoopbackDataTx(),
-					}, func(*Interactive) (End, error) {
-						t.Fatal("replayed BeginTx ran body")
-						return Rollback, nil
-					})
-					if err != nil || !seen.got || got == "" {
-						t.Fatalf("interactive_replay got=%v stamp=%q err=%v", seen.got, got, err)
-					}
-				}
-				calls := cr.signs.Load()
-				if calls != 1 {
-					t.Fatalf("%s(n=%d): SignStamp calls = %d, want 1", op, n, calls)
-				}
-				return calls
+				workmeter.Check(t, op+" warm SignStamp calls", sizes, workmeter.Flat{Slack: 0}, func(n int) uint64 {
+					return runOp(t, op, n, warm[n])
+				})
 			})
 		})
 	}

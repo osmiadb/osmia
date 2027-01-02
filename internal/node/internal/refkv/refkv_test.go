@@ -454,3 +454,69 @@ func TestStoreViewCopiesLeaderTimeUnderLockAndUpdatesMonotonically(t *testing.T)
 		}
 	})
 }
+
+func TestStoreApplyFailureLeavesLeaderTimeUnchanged(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := stampedGlobal{fakeGlobal: fakeGlobal{lsn: 5, catalog: 2}, lt: opt.Some(ids.Stamp(100))}
+		store, err := Open(vfs.NewMem(), Dir, kv.Options{Clock: clock.Real{}}, g)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() {
+			if cerr := store.Close(); cerr != nil {
+				t.Error(cerr)
+			}
+		})
+
+		// Negative elapsed duration causes s.store.Write to fail without closing store.
+		badChange := change{
+			mutations: []logentry.Mutation{
+				logentry.TableDeleteRange{Lower: []byte("a"), Upper: []byte("b"), Elapsed: -time.Second},
+			},
+		}
+		if _, err := store.apply(6, logentry.Entry{LeaderTime: 900}, badChange); err == nil {
+			t.Fatal("apply with negative delete-range elapsed succeeded, want error")
+		}
+		if got := store.PublishedLSN(); got != 5 {
+			t.Fatalf("PublishedLSN after failed apply = %d, want 5", got)
+		}
+		if got := store.LeaderTime(); got != opt.Some(ids.Stamp(100)) {
+			t.Fatalf("LeaderTime after failed apply = %v, want Some(100)", got)
+		}
+		v, err := store.View()
+		if err != nil {
+			t.Fatalf("View after failed apply: %v", err)
+		}
+		if got := v.LSN(); got != 5 {
+			_ = v.Close()
+			t.Fatalf("View().LSN() after failed apply = %d, want 5", got)
+		}
+		if got := v.LeaderTime(); got != opt.Some(ids.Stamp(100)) {
+			_ = v.Close()
+			t.Fatalf("View().LeaderTime() after failed apply = %v, want Some(100)", got)
+		}
+		if err := v.Close(); err != nil {
+			t.Fatalf("v.Close: %v", err)
+		}
+
+		// Subsequent valid apply advances both PublishedLSN and LeaderTime.
+		if _, err := store.apply(6, logentry.Entry{LeaderTime: 300}, change{}); err != nil {
+			t.Fatalf("valid apply(6): %v", err)
+		}
+		v2, err := store.View()
+		if err != nil {
+			t.Fatalf("View after valid apply: %v", err)
+		}
+		defer func() {
+			if cerr := v2.Close(); cerr != nil {
+				t.Error(cerr)
+			}
+		}()
+		if got := store.LeaderTime(); got != opt.Some(ids.Stamp(300)) {
+			t.Fatalf("LeaderTime after valid apply = %v, want Some(300)", got)
+		}
+		if got := v2.LeaderTime(); got != opt.Some(ids.Stamp(300)) {
+			t.Fatalf("View().LeaderTime() after valid apply = %v, want Some(300)", got)
+		}
+	})
+}

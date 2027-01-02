@@ -113,28 +113,34 @@ func TestStampOrderingAcrossRPCsAndModes(t *testing.T) {
 			}
 
 			// Multi-frame streaming and paginated Query (including CROSS TENANT and system.*)
-			// carry stamp only on the final frame.
-			bigVal := strings.Repeat("x", 400<<10)
+			// carry stamp only on the final frame. Each row exceeds half of the 1 MiB
+			// queryPartBytes threshold so even a 2-row page spans multiple frames.
+			bigVal := strings.Repeat("x", 600<<10)
 			cl.batch(t,
 				&osmiav1.SqlStep{Sql: "INSERT INTO items (id, v) VALUES (10, $p1), (11, $p2), (12, $p3)", Params: paramsOf(stringValue(bigVal), stringValue(bigVal), stringValue(bigVal))},
 			)
-			tSeedOut, _ := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{
+			tSeedOut, tSeedRes := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{
 				Tenant: tenantKey("acme"),
 				Steps:  sqlSteps("INSERT INTO t_items (id, v) VALUES (1, 'a')"),
 			})
 			if tSeedOut.code != 0 {
 				t.Fatalf("tenant seed insert failed: %v", tSeedOut)
 			}
+			tSeedStamp := tSeedRes.GetStamp()
+			checkStampFormat(t, "tenant seed insert", tSeedStamp)
 			for _, tc := range []struct {
-				name     string
-				req      *osmiav1.QueryRequest
-				wantRows int
+				name          string
+				req           *osmiav1.QueryRequest
+				wantRows      int
+				minFrames     int
+				wantNextToken bool
+				wantMinStamp  string
 			}{
-				{"multi_frame_stream", &osmiav1.QueryRequest{Sql: "SELECT id, v FROM items WHERE id >= 10 ORDER BY id"}, 3},
-				{"paginated_page1", &osmiav1.QueryRequest{Sql: "SELECT id, v FROM items WHERE id >= 10 ORDER BY id", PageSize: 2}, 2},
-				{"cross_tenant", &osmiav1.QueryRequest{Sql: "CROSS TENANT SELECT id FROM t_items"}, 1},
-				{"system_tables", &osmiav1.QueryRequest{Sql: "SELECT table_name FROM system.tables"}, -1},
-				{"system_jobs", &osmiav1.QueryRequest{Sql: "SELECT id FROM system.jobs"}, -1},
+				{"multi_frame_stream", &osmiav1.QueryRequest{Sql: "SELECT id, v FROM items WHERE id >= 10 ORDER BY id"}, 3, 2, false, ""},
+				{"paginated_page1", &osmiav1.QueryRequest{Sql: "SELECT id, v FROM items WHERE id >= 10 ORDER BY id", PageSize: 2}, 2, 2, true, ""},
+				{"cross_tenant", &osmiav1.QueryRequest{Sql: "CROSS TENANT SELECT id FROM t_items"}, 1, 1, false, tSeedStamp},
+				{"system_tables", &osmiav1.QueryRequest{Sql: "SELECT table_name FROM system.tables"}, -1, 1, false, ""},
+				{"system_jobs", &osmiav1.QueryRequest{Sql: "SELECT id FROM system.jobs"}, -1, 1, false, ""},
 			} {
 				stream, serr := cl.db.Query(t.Context(), tc.req)
 				if serr != nil {
@@ -156,8 +162,8 @@ func TestStampOrderingAcrossRPCsAndModes(t *testing.T) {
 				if cerr := stream.Close(); cerr != nil {
 					t.Fatalf("Query %s Close: %v", tc.name, cerr)
 				}
-				if len(parts) == 0 {
-					t.Fatalf("Query %s returned 0 frames", tc.name)
+				if len(parts) < tc.minFrames {
+					t.Fatalf("Query %s returned %d frame(s), want >= %d", tc.name, len(parts), tc.minFrames)
 				}
 				if tc.wantRows >= 0 && totalRows != tc.wantRows {
 					t.Fatalf("Query %s rows = %d, want %d", tc.name, totalRows, tc.wantRows)
@@ -167,7 +173,18 @@ func TestStampOrderingAcrossRPCsAndModes(t *testing.T) {
 						t.Fatalf("Query %s intermediate frame %d emitted stamp %q", tc.name, i, p.GetStamp())
 					}
 				}
-				checkStampPrefix(t, "Query "+tc.name, s2, parts[len(parts)-1].GetStamp())
+				last := parts[len(parts)-1]
+				if tc.wantNextToken && last.GetNextPageToken() == "" {
+					t.Fatalf("Query %s final frame missing next_page_token", tc.name)
+				}
+				base := s2
+				if tc.wantMinStamp != "" {
+					base = tc.wantMinStamp
+				}
+				checkStampPrefix(t, "Query "+tc.name, base, last.GetStamp())
+				if tc.wantMinStamp != "" && last.GetStamp() < tc.wantMinStamp {
+					t.Fatalf("Query %s stamp %q < tenant write stamp %q", tc.name, last.GetStamp(), tc.wantMinStamp)
+				}
 			}
 
 			// Seed one row for tenant "idle" before advancing Global so the 0-row

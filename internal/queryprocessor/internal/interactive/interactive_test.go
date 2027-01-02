@@ -464,12 +464,13 @@ type mapView struct {
 	snapshots.View
 	lsn    logentry.LSN
 	catVer logentry.LSN
+	lt     opt.Val[ids.Stamp]
 	kv     map[string][]byte
 }
 
 func (v *mapView) LSN() logentry.LSN              { return v.lsn }
 func (v *mapView) CatalogVersion() logentry.LSN   { return v.catVer }
-func (v *mapView) LeaderTime() opt.Val[ids.Stamp] { return opt.None[ids.Stamp]() }
+func (v *mapView) LeaderTime() opt.Val[ids.Stamp] { return v.lt }
 func (v *mapView) Close() error                   { return nil }
 func (v *mapView) Get(key []byte) ([]byte, bool, error) {
 	val, ok := v.kv[string(key)]
@@ -922,4 +923,39 @@ func TestRequiredWatermarkCallbacksReturnInternalWhenNil(t *testing.T) {
 			t.Fatalf("nil OnReplayWatermark = %v, want INTERNAL", err)
 		}
 	})
+}
+
+func TestNeedReopenRefreshesLocalLeaderTime(t *testing.T) {
+	snap1 := &mapView{lsn: 1, catVer: 1, lt: opt.Some(ids.Stamp(100)), kv: map[string][]byte{}}
+	snap2 := &mapView{lsn: 5, catVer: 2, lt: opt.Some(ids.Stamp(250)), kv: map[string][]byte{}}
+	var called bool
+	var gotLocalLT opt.Val[ids.Stamp]
+	deps := testInteractiveDeps(t, []*mapView{snap1, snap2},
+		func() error { return nil },
+		func(_ opt.Val[commitrequest.CommitPos], _, _ logentry.LSN, _ opt.Val[logentry.LSN], _ logentry.LSN, localLT, _ opt.Val[ids.Stamp]) error {
+			called = true
+			gotLocalLT = localLT
+			return nil
+		},
+		func(opt.Val[commitrequest.CommitPos]) error { return nil },
+	)
+	err := Run(t.Context(), deps, Begin{
+		Tenant:       tenant.Key{},
+		Key:          nil,
+		ReadOnly:     false,
+		Fence:        fencetoken.Digest{},
+		MinWatermark: "wm",
+		Tag:          opt.None[ids.Tag](),
+		TraceID:      "",
+		TargetShard:  "",
+		Cap:          testDataTxCap(t, tenant.Key{}),
+	}, func(*Session[struct{}]) (End, error) {
+		return Commit, nil
+	})
+	if err != nil {
+		t.Fatalf("Run = %v, want nil", err)
+	}
+	if !called || gotLocalLT != opt.Some(ids.Stamp(250)) {
+		t.Fatalf("OnCommitWatermark = (called=%t localLT=%v), want (true, Some(250))", called, gotLocalLT)
+	}
 }

@@ -317,11 +317,7 @@ func (p *Processor) commitWithOutcome(ctx context.Context, tx *txn.Tx, send send
 	emitted, settled, purged := streamOpStats(req.StreamOps)
 	req.Tenant = sharedrefs.RefTenant(tx.Tenant())
 	req.DiskFullPolicy = diskFullPolicy
-	if mt, ok := effects.minCommitTime.Get(); ok {
-		if cur, has := req.MinCommitTime.Get(); !has || mt > cur {
-			req.MinCommitTime = opt.Some(mt)
-		}
-	}
+	req.MinCommitTime = effects.minCommitTime
 	if p.holdsShared() {
 		if err = ComputeSharedDataDelta(&req, tx.PostStepSnapshot().Get, tx.SnapshotCatalog()); err != nil {
 			return commitResult{}, commitrequest.OutcomeAborted{}, abort(tx, err)

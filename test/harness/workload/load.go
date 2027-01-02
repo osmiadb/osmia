@@ -650,6 +650,7 @@ var RefusalSceneNames = []string{
 	RefusalDropStreamType, RefusalDropQueueType, RefusalEmitNotNull, RefusalEmitCheck, RefusalEmitTenant, RefusalEmitVisible,
 	RefusalDLQNotNull, RefusalDLQCheck, RefusalDLQTenant, RefusalDLQReason,
 	RefusalExtendStale, RefusalExtendTenant, RefusalExtendTarget,
+	RefusalPurgePending, RefusalPurgeDLQ, RefusalPurgeScheduled,
 }
 
 // RefusalInvariant is the invariant that a request of the probes checks
@@ -918,6 +919,9 @@ const (
 	RefusalExtendStale            = "refused_extend_of_acked_delivery"
 	RefusalExtendTenant           = "refused_extend_of_another_tenant"
 	RefusalExtendTarget           = "refused_extend_of_scheduled_as_delivery"
+	RefusalPurgePending           = "refused_purge_pending"
+	RefusalPurgeDLQ               = "refused_purge_dlq"
+	RefusalPurgeScheduled         = "refused_purge_scheduled"
 )
 
 // TypeProbeObjects are the Stream and the Queue of the probes of DROP
@@ -1366,15 +1370,12 @@ func CreatedTable(sql string) string {
 // The refusals of the requests of the outboxes, each a scene when the
 // server answered with its reason: an EMIT ASYNC INTO with VISIBLE AFTER,
 // with _receipt in its RETURNING, and without the column of TENANT KEY of
-// its target, and a PURGE TENANT of a tenant with events of each category
+// its target, and a PURGE TENANT of a tenant with events in the outbox
 // that it has not finished.
 const (
 	RefusalEmitAsyncVisible   = "refused_emit_async_visible"
 	RefusalEmitAsyncReceipt   = "refused_emit_async_returning_receipt"
 	RefusalEmitAsyncTenantKey = "refused_emit_async_without_tenant_key"
-	RefusalPurgePending       = "refused_purge_pending"
-	RefusalPurgeDLQ           = "refused_purge_dlq"
-	RefusalPurgeScheduled     = "refused_purge_scheduled"
 	RefusalPurgeOutbox        = "refused_purge_outbox"
 )
 

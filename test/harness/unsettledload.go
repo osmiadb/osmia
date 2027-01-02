@@ -50,7 +50,9 @@ import (
 // request that is not in the history: requests that the server refuses, and
 // Extends that fail. It records each read (WalkRecord) and each answer
 // (ProbeRecord) in the record of the Consumers. Two Extends need a scheduled
-// event of ev_keep, which a batch of the history emits.
+// event of ev_keep, which a batch of the history emits. Three PURGE TENANT
+// refusals commit setup state on ev_qo in dedicated h_org probe tenants,
+// probe PURGE TENANT, and commit PURGE TENANT FORCE.
 //
 // After the workers of the load and of the Consumers end, the harness reads
 // the counts of the unsettled events of each Consumer and Queue of
@@ -582,6 +584,12 @@ func (cw *consumerWorker) refusalSteps() []refusalStep {
 		}
 	}
 	var sched scheduledProbe
+	orgTenant := func(id string) string { return "h_org" + sqlmodel.TenantRefSep + id }
+	purge := func(step, tn, category string, setup func() history.Step) refusalStep {
+		return func(ctx context.Context) (bool, error) {
+			return cw.refusePurgeProbe(ctx, step, tn, category, setup)
+		}
+	}
 	return []refusalStep{
 		batch(workload.RefusalUnsettledInBatch, invalid, "", "", func() history.Step {
 			return history.Step{SQL: "SELECT count(*) FROM unsettled_events(" + workload.QueueName + ")"}
@@ -635,6 +643,17 @@ func (cw *consumerWorker) refusalSteps() []refusalStep {
 		func(ctx context.Context) (bool, error) {
 			return cw.refuseExtend(ctx, workload.RefusalExtendTarget, &sched, history.Settlement{Action: history.SettleExtend, Target: workload.QueueName, Tenant: tn}, reasons.ReceiptInvalid.Reason(), "QUEUE", publicName(workload.QueueName))
 		},
+		purge(workload.RefusalPurgePending, orgTenant("org-purge-pending"), "pending", func() history.Step {
+			return history.Step{SQL: "EMIT INTO " + workload.OrgQueueName + " (type, payload) VALUES ($p1, $p2)", Params: []history.Value{history.StringValue(workload.CwJobType), pad()}}
+		}),
+		purge(workload.RefusalPurgeDLQ, orgTenant("org-purge-dlq"), "dlq", func() history.Step {
+			return history.Step{SQL: "INSERT INTO dead_letters(" + workload.OrgQueueName + ") (type, payload) VALUES ($p1, $p2)", Params: []history.Value{history.StringValue(workload.CwJobType), pad()}}
+		}),
+		purge(workload.RefusalPurgeScheduled, orgTenant("org-purge-scheduled"), "scheduled", func() history.Step {
+			// The event stays scheduled across each forward wall jump of the
+			// clock faults.
+			return history.Step{SQL: "EMIT INTO " + workload.OrgQueueName + " (type, payload) VALUES ($p1, $p2) VISIBLE AFTER $p3", Params: []history.Value{history.StringValue(workload.CwJobType), pad(), workload.PeriodValue(workload.ClockPatternMargin)}}
+		}),
 	}
 }
 
@@ -688,6 +707,49 @@ func (cw *consumerWorker) refuseBatch(ctx context.Context, step, tn string, st h
 	invoked := cw.rec.position()
 	_, err := cw.client.db.ExecuteTx(ctx, &osmiav1.ExecuteTxRequest{Tenant: check.RequestTenant(tn), Steps: steps})
 	return cw.recordRefusal(step, invoked, want, typ, name, err, true)
+}
+
+// refusePurge sends PURGE TENANT in a batch of the tenant tn, which has
+// events of the category category that it has not finished first, and
+// records its answer as the step step. The batch is not in the history.
+func (cw *consumerWorker) refusePurge(ctx context.Context, step, tn, category string) (bool, error) {
+	cw.markers++
+	var steps []*osmiav1.SqlStep
+	for _, s := range []history.Step{{SQL: "PURGE TENANT"}, workload.MarkerStepIn(tn, cw.markers)} {
+		p, err := protoStep(s)
+		if err != nil {
+			return false, err
+		}
+		steps = append(steps, p)
+	}
+	invoked := cw.rec.position()
+	_, err := cw.client.db.ExecuteTx(ctx, &osmiav1.ExecuteTxRequest{Tenant: check.RequestTenant(tn), Steps: steps})
+	return cw.recordAnswer(&history.ProbeRecord{Step: step, Want: reasons.TenantNotDrained.Reason(), WantCategory: category}, invoked, err, true)
+}
+
+// refusePurgeProbe commits the setup statement in a recorded batch of the
+// tenant ref tn, probes PURGE TENANT in an unrecorded batch expecting
+// TENANT_NOT_DRAINED with pendingCategory category, and commits PURGE
+// TENANT FORCE in a recorded batch so post-load reconciliation sees clean
+// drained counts. If the setup batch does not commit, it skips cleanly.
+func (cw *consumerWorker) refusePurgeProbe(ctx context.Context, step, tn, category string, setup func() history.Step) (bool, error) {
+	st := setup()
+	cw.markers++
+	op := workload.ExecuteTxOp(tn, st, workload.MarkerStepIn(tn, cw.markers))
+	o, _, _, err := cw.client.sendOp(ctx, cw.life, cw.w, op, "", cw.rec)
+	if err != nil || o != history.OK {
+		return true, err
+	}
+	done, err := cw.refusePurge(ctx, step, tn, category)
+	if err != nil {
+		return done, err
+	}
+	cw.markers++
+	cleanup := workload.ExecuteTxOp(tn, history.Step{SQL: "PURGE TENANT FORCE"}, workload.MarkerStepIn(tn, cw.markers))
+	if _, _, _, cerr := cw.client.sendOp(ctx, cw.life, cw.w, cleanup, "", cw.rec); cerr != nil {
+		return done, cerr
+	}
+	return done, nil
 }
 
 // refuseQuery sends the Query sql of the tenant ref tn, which fails with

@@ -115,3 +115,49 @@ func TestOutboxPauseChangesTheStateOfTheOutbox(t *testing.T) {
 		},
 	})
 }
+
+// PURGE TENANT without FORCE fails with TENANT_NOT_DRAINED and
+// pendingCategory "outbox" while the tenant has events of EMIT ASYNC INTO
+// that PAUSE OUTBOX keeps in the outbox, checked after pending, dlq, and
+// scheduled events are drained, including an EMIT ASYNC INTO before it in
+// the same transaction and on a tenant of a tenant type with no Stream and
+// no Queue. An EMIT ASYNC INTO after PURGE TENANT FORCE in the same
+// transaction stays.
+func TestOutboxPurgeTenantChecksPendingOutboxEvents(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t, append(slices.Clone(drainTargets), sqlStep("CREATE STREAM inbox (n INT64)"))...)
+			controlled(t, cl, "PAUSE OUTBOX", true)
+			purge := func(tenant string, steps ...*osmiav1.SqlStep) outcome {
+				t.Helper()
+				return cl.executeTx(t, inTenant(tenant, append(steps, sqlStep("PURGE TENANT"))...))
+			}
+
+			cl.emitIn(t, "acme",
+				sqlStep("EMIT INTO jobs (type) VALUES ('p1'), ('p2')"),
+				sqlStep("INSERT INTO dead_letters(w) (type) VALUES ('d1')"),
+				sqlStep("EMIT INTO events (type) VALUES ('s1') VISIBLE AFTER 1h"),
+				sqlStep("EMIT ASYNC INTO inbox (n) VALUES (1), (2), (3)"),
+			)
+			truncateJobs, truncateEvents := sqlStep("TRUNCATE QUEUE jobs"), sqlStep("TRUNCATE STREAM events")
+			notDrained(t, "PURGE TENANT after TRUNCATE QUEUE and TRUNCATE STREAM", purge("acme", truncateJobs, truncateEvents), "outbox", 3)
+			notDrained(t, "PURGE TENANT after an EMIT ASYNC INTO of the same transaction", purge("acme", sqlStep("PURGE TENANT FORCE"), sqlStep("EMIT ASYNC INTO inbox (n) VALUES (4)")), "outbox", 1)
+
+			cl.emitIn(t, "acme", sqlStep("PURGE TENANT FORCE"), sqlStep("EMIT ASYNC INTO inbox (n) VALUES (5)"))
+			notDrained(t, "PURGE TENANT after PURGE TENANT FORCE and EMIT ASYNC INTO", purge("acme"), "outbox", 1)
+			cl.emitIn(t, "acme", sqlStep("PURGE TENANT FORCE"), sqlStep("PURGE TENANT"))
+
+			seven := ofType("tk_int64", "7")
+			cl.emitIn(t, seven, sqlStep("EMIT ASYNC INTO inbox (n) VALUES (6), (7)"))
+			notDrained(t, "PURGE TENANT of a tenant type with no Stream and no Queue", purge(seven), "outbox", 2)
+			cl.emitIn(t, seven, sqlStep("PURGE TENANT FORCE"))
+			cl.emitIn(t, seven, sqlStep("PURGE TENANT"))
+		},
+	})
+}

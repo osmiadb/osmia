@@ -215,6 +215,7 @@ func faultVariants(fault string) []faultVariant {
 				faultVariant{"a kill of a server right after the firing of a Schedule", check.ScheduleKillScenes, ignoreOcc(scheduleFaultRun(scheduleKill))},
 				faultVariant{"a kill of a server between the store of an event of EMIT ASYNC INTO and its removal from the outbox", []string{check.SceneOutboxRedeliveredAfterKill}, ignoreOcc(outboxFaultRun(outboxKillSteps))},
 				faultVariant{"a kill of a server with active RUNNING and PAUSED online DDL jobs across pause barrier, abort, and BuildAgain", jobKillScenes(), ignoreOcc(jobKillFaultRun)},
+				faultVariant{"a kill of a server with a scheduled VISIBLE AFTER event promoted after restart", []string{check.SceneVisibleAfterKill}, ignoreOcc(visibleAfterKillFaultRun)},
 			)
 		}
 	case FaultWrite:

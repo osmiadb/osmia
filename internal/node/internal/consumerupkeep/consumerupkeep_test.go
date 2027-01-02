@@ -3,7 +3,6 @@ package consumerupkeep
 import (
 	"context"
 	"errors"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -92,7 +91,6 @@ func TestCommitOfAbortedReturnsLeaderUnavailableWithoutRetry(t *testing.T) {
 		r := New(Config{
 			DataShards: []Shard{{
 				ID:                 ids.ShardID("global"),
-				IsGlobal:           true,
 				Machine:            m,
 				CommittedLSN:       func() logentry.LSN { return 0 },
 				CatalogVersion:     func() logentry.LSN { return 0 },
@@ -100,10 +98,9 @@ func TestCommitOfAbortedReturnsLeaderUnavailableWithoutRetry(t *testing.T) {
 				ConsumerState:      nil,
 				WaitCatalogApplied: func(context.Context) error { return nil },
 			}},
-			CatchUpCatalog:  func(context.Context, ids.ShardID) error { return nil },
-			ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
-			DiskFull:        nil,
-			OnScheduleFired: nil,
+			CatchUpCatalog: func(context.Context, ids.ShardID) error { return nil },
+			ConsumersReady: func(ids.ShardID, []ids.ObjectID) {},
+			DiskFull:       nil,
 		})
 		_, err := r.CommitOf(t.Context(), ids.ShardID("global"), commitrequest.ConsumerDeliver{Stream: 1, Consumer: 2, Max: 1}, keyspace.NoTenant(), commitrequest.DiskFullRejectClient)
 		de, ok := errors.AsType[*dberr.Error](err)
@@ -134,7 +131,6 @@ func TestCommitOfBuildAgainWaitsForCatalogAndRetries(t *testing.T) {
 		r := New(Config{
 			DataShards: []Shard{{
 				ID:                 ids.ShardID("global"),
-				IsGlobal:           true,
 				Machine:            m,
 				CommittedLSN:       func() logentry.LSN { return 0 },
 				CatalogVersion:     func() logentry.LSN { return 0 },
@@ -142,10 +138,9 @@ func TestCommitOfBuildAgainWaitsForCatalogAndRetries(t *testing.T) {
 				ConsumerState:      nil,
 				WaitCatalogApplied: func(context.Context) error { waited++; return nil },
 			}},
-			CatchUpCatalog:  func(context.Context, ids.ShardID) error { return nil },
-			ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
-			DiskFull:        nil,
-			OnScheduleFired: nil,
+			CatchUpCatalog: func(context.Context, ids.ShardID) error { return nil },
+			ConsumersReady: func(ids.ShardID, []ids.ObjectID) {},
+			DiskFull:       nil,
 		})
 		ans, err := r.CommitOf(t.Context(), ids.ShardID("global"), commitrequest.ConsumerDeliver{Stream: 1, Consumer: 2, Max: 1}, keyspace.NoTenant(), commitrequest.DiskFullRejectClient)
 		if err != nil || ans.LSN != 3 {
@@ -177,11 +172,10 @@ func TestUnknownShardReturnsErrorInsteadOfPanicking(t *testing.T) {
 			}
 		}()
 		r := New(Config{
-			DataShards:      nil,
-			CatchUpCatalog:  func(context.Context, ids.ShardID) error { return nil },
-			ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
-			DiskFull:        nil,
-			OnScheduleFired: nil,
+			DataShards:     nil,
+			CatchUpCatalog: func(context.Context, ids.ShardID) error { return nil },
+			ConsumersReady: func(ids.ShardID, []ids.ObjectID) {},
+			DiskFull:       nil,
 		})
 		unknown := ids.ShardID("meta")
 		if _, err := r.Source(unknown)(t.Context(), 0); err == nil {
@@ -195,7 +189,6 @@ func TestUnknownShardReturnsErrorInsteadOfPanicking(t *testing.T) {
 		}
 		sh := streamupkeep.Shard{
 			ID:           unknown,
-			IsGlobal:     true,
 			Machine:      m,
 			CommittedLSN: func() logentry.LSN { return 0 },
 			Leading:      func() (shardcommit.Leader, error) { return &stubLeader{}, nil },
@@ -205,9 +198,6 @@ func TestUnknownShardReturnsErrorInsteadOfPanicking(t *testing.T) {
 		}
 		if _, err := r.RunConsumers(t.Context(), sh, v, 0, 0, &streamupkeep.Pass{}); err == nil {
 			t.Error("RunConsumers(meta) returned nil error, want error for unknown shard")
-		}
-		if _, err := r.RunSchedules(t.Context(), sh, v, 0, &streamupkeep.Pass{}); err == nil {
-			t.Error("RunSchedules(meta) returned nil error, want error for unknown shard")
 		}
 	})
 }
@@ -284,7 +274,6 @@ func TestConsumerBackfillDiskFullFinishesWorkAndExpirePropagatesDiskFull(t *test
 		r := New(Config{
 			DataShards: []Shard{{
 				ID:                 ids.ShardID("global"),
-				IsGlobal:           true,
 				Machine:            m,
 				CommittedLSN:       func() logentry.LSN { return 1 },
 				CatalogVersion:     func() logentry.LSN { return 1 },
@@ -292,14 +281,12 @@ func TestConsumerBackfillDiskFullFinishesWorkAndExpirePropagatesDiskFull(t *test
 				ConsumerState:      nil,
 				WaitCatalogApplied: func(context.Context) error { return nil },
 			}},
-			CatchUpCatalog:  func(context.Context, ids.ShardID) error { return nil },
-			ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
-			DiskFull:        func() bool { return false },
-			OnScheduleFired: nil,
+			CatchUpCatalog: func(context.Context, ids.ShardID) error { return nil },
+			ConsumersReady: func(ids.ShardID, []ids.ObjectID) {},
+			DiskFull:       func() bool { return false },
 		})
 		sh := streamupkeep.Shard{
 			ID:           ids.ShardID("global"),
-			IsGlobal:     true,
 			Machine:      m,
 			CommittedLSN: nil,
 			Leading:      nil,
@@ -327,7 +314,6 @@ func TestConsumerBackfillDiskFullFinishesWorkAndExpirePropagatesDiskFull(t *test
 		rExp := New(Config{
 			DataShards: []Shard{{
 				ID:                 ids.ShardID("global"),
-				IsGlobal:           true,
 				Machine:            m,
 				CommittedLSN:       func() logentry.LSN { return 1 },
 				CatalogVersion:     func() logentry.LSN { return 1 },
@@ -335,10 +321,9 @@ func TestConsumerBackfillDiskFullFinishesWorkAndExpirePropagatesDiskFull(t *test
 				ConsumerState:      nil,
 				WaitCatalogApplied: func(context.Context) error { return nil },
 			}},
-			CatchUpCatalog:  func(context.Context, ids.ShardID) error { return nil },
-			ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
-			DiskFull:        func() bool { return false },
-			OnScheduleFired: nil,
+			CatchUpCatalog: func(context.Context, ids.ShardID) error { return nil },
+			ConsumersReady: func(ids.ShardID, []ids.ObjectID) {},
+			DiskFull:       func() bool { return false },
 		})
 		var passExp streamupkeep.Pass
 		err = rExp.consumerOp(t.Context(), ids.ShardID("global"), commitrequest.ConsumerExpire{Stream: streamID, Consumer: consumerID}, streamupkeep.Work{Kind: streamupkeep.ConsumerExpireWork, ID: consumerID}, &passExp, commitrequest.DiskFullAllowInternal)
@@ -347,59 +332,6 @@ func TestConsumerBackfillDiskFullFinishesWorkAndExpirePropagatesDiskFull(t *test
 		}
 		if len(leaderExp.policies) != 1 || leaderExp.policies[0] != commitrequest.DiskFullAllowInternal {
 			t.Fatalf("ConsumerExpire policies = %v, want [allow_internal]", leaderExp.policies)
-		}
-	})
-}
-
-func TestFireScheduleReportsStatsCallback(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		clk := clock.NewVirtual(clock.Real{})
-		ex := background.New(background.Options{Clock: clk, Stepped: true})
-		t.Cleanup(func() {
-			if err := ex.Close(); err != nil {
-				t.Error(err)
-			}
-		})
-		m := openTestMachine(t, clk, ex)
-		commitTime := clk.WallNow().Time().Round(time.Microsecond)
-		leader := &stubLeader{answers: []commitrequest.Answer{{
-			Kind:       commitrequest.Committed,
-			LSN:        7,
-			CommitTime: commitTime,
-			Emits:      []commitrequest.AssignedEmit{{}, {}},
-		}}}
-		type firedCall struct {
-			shardID    ids.ShardID
-			origin     logentry.LSN
-			commitTime time.Time
-			count      uint64
-		}
-		var calls []firedCall
-		r := New(Config{
-			DataShards: []Shard{{
-				ID:                 ids.ShardID("global"),
-				IsGlobal:           true,
-				Machine:            m,
-				CommittedLSN:       func() logentry.LSN { return 0 },
-				CatalogVersion:     func() logentry.LSN { return 0 },
-				Leading:            func() (shardcommit.Leader, error) { return leader, nil },
-				ConsumerState:      nil,
-				WaitCatalogApplied: func(context.Context) error { return nil },
-			}},
-			CatchUpCatalog: func(context.Context, ids.ShardID) error { return nil },
-			ConsumersReady: func(ids.ShardID, []ids.ObjectID) {},
-			DiskFull:       nil,
-			OnScheduleFired: func(shardID ids.ShardID, origin logentry.LSN, ct time.Time, count uint64) {
-				calls = append(calls, firedCall{shardID: shardID, origin: origin, commitTime: ct, count: count})
-			},
-		})
-		var pass streamupkeep.Pass
-		pass.Begin()
-		if err := r.fireSchedule(t.Context(), ids.ShardID("global"), ids.ObjectID(42), streamupkeep.Work{Kind: streamupkeep.ScheduleFireWork, ID: 42}, &pass); err != nil {
-			t.Fatal(err)
-		}
-		if len(calls) != 1 || calls[0].shardID != ids.ShardID("global") || calls[0].origin != 7 || !calls[0].commitTime.Equal(commitTime) || calls[0].count != 2 {
-			t.Fatalf("OnScheduleFired calls = %+v, want single (global, 7, %v, 2)", calls, commitTime)
 		}
 	})
 }
@@ -427,8 +359,6 @@ func TestBuildConsumerSetSinglePassEquivalenceAndSharedCache(t *testing.T) {
 			streamID        ids.ObjectID = 10
 			consumerID      ids.ObjectID = 11
 			queueID         ids.ObjectID = 12
-			schedHighID     ids.ObjectID = 14
-			schedLowID      ids.ObjectID = 13
 			tenantTypeID    ids.ObjectID = 20
 			nonTenantTypeID ids.ObjectID = 21
 		)
@@ -452,9 +382,6 @@ func TestBuildConsumerSetSinglePassEquivalenceAndSharedCache(t *testing.T) {
 		st.Consumers = []catalog.AttachedConsumer{{ID: consumerID, Namespace: catalog.PublicID, Schema: catalog.PublicName, Name: "c"}}
 		cons := &catalog.Consumer{ID: consumerID, Stream: streamID, StreamSchema: catalog.PublicName, StreamName: "s", Start: catalog.StartLatest{}, DeliveryPolicy: policy, TenantDeliveryLimits: tenLimits}
 		q := &catalog.Queue{ID: queueID, MaxSize: opt.Some[uint64](catalog.StreamMaxSizeMinBytes), DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](4), AckWait: 30_000_000, MaxDeliver: 5, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000}}
-		schedPolicy := catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](1), AckWait: 30_000_000, MaxDeliver: 5, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000}
-		schA := &catalog.Schedule{ID: schedHighID, Cron: "* * * * *", TimeZone: "UTC", MaxSizeBytes: 1 << 20, Anchor: catalog.CommitTimeAt(1), DeliveryPolicy: schedPolicy}
-		schZ := &catalog.Schedule{ID: schedLowID, Cron: "* * * * *", TimeZone: "UTC", MaxSizeBytes: 1 << 20, Anchor: catalog.CommitTimeAt(1), DeliveryPolicy: schedPolicy}
 		encodeTypeDesc := func(isTenant bool) []byte {
 			var inner []byte
 			if isTenant {
@@ -481,11 +408,6 @@ func TestBuildConsumerSetSinglePassEquivalenceAndSharedCache(t *testing.T) {
 				putDesc(consumerID, cons),
 				putName(catalog.PublicID, "q", queueID, catalog.KindQueue),
 				putDesc(queueID, q),
-				// Name order ("a_sc" < "z_sc") opposes ID order (14 > 13).
-				putName(catalog.PublicID, "a_sc", schedHighID, catalog.KindSchedule),
-				putDesc(schedHighID, schA),
-				putName(catalog.PublicID, "z_sc", schedLowID, catalog.KindSchedule),
-				putDesc(schedLowID, schZ),
 				logentry.TablePut{Key: keyspace.ControlStateKey(), Value: ctrlRaw},
 			},
 		})
@@ -503,14 +425,13 @@ func TestBuildConsumerSetSinglePassEquivalenceAndSharedCache(t *testing.T) {
 		var sh2Waits atomic.Int32
 		r := New(Config{
 			DataShards: []Shard{
-				{ID: "global", IsGlobal: true, Machine: mg, CommittedLSN: func() logentry.LSN { return 1 }, CatalogVersion: func() logentry.LSN { return 1 }, Leading: nil, ConsumerState: nil, WaitCatalogApplied: func(context.Context) error { return nil }},
-				{ID: "shard_1", IsGlobal: false, Machine: m1, CommittedLSN: func() logentry.LSN { return 1 }, CatalogVersion: func() logentry.LSN { return 1 }, Leading: nil, ConsumerState: nil, WaitCatalogApplied: func(context.Context) error { return nil }},
-				{ID: "shard_2", IsGlobal: false, Machine: m2, CommittedLSN: func() logentry.LSN { return 1 }, CatalogVersion: func() logentry.LSN { return 1 }, Leading: nil, ConsumerState: nil, WaitCatalogApplied: func(context.Context) error { sh2Waits.Add(1); return nil }},
+				{ID: "global", Machine: mg, CommittedLSN: func() logentry.LSN { return 1 }, CatalogVersion: func() logentry.LSN { return 1 }, Leading: nil, ConsumerState: nil, WaitCatalogApplied: func(context.Context) error { return nil }},
+				{ID: "shard_1", Machine: m1, CommittedLSN: func() logentry.LSN { return 1 }, CatalogVersion: func() logentry.LSN { return 1 }, Leading: nil, ConsumerState: nil, WaitCatalogApplied: func(context.Context) error { return nil }},
+				{ID: "shard_2", Machine: m2, CommittedLSN: func() logentry.LSN { return 1 }, CatalogVersion: func() logentry.LSN { return 1 }, Leading: nil, ConsumerState: nil, WaitCatalogApplied: func(context.Context) error { sh2Waits.Add(1); return nil }},
 			},
-			CatchUpCatalog:  func(context.Context, ids.ShardID) error { return nil },
-			ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
-			DiskFull:        nil,
-			OnScheduleFired: nil,
+			CatchUpCatalog: func(context.Context, ids.ShardID) error { return nil },
+			ConsumersReady: func(ids.ShardID, []ids.ObjectID) {},
+			DiskFull:       nil,
 		})
 		v1, err := m1.Views().View()
 		if err != nil {
@@ -554,19 +475,12 @@ func TestBuildConsumerSetSinglePassEquivalenceAndSharedCache(t *testing.T) {
 		if name, ok := set1.TenantTypeName(ids.TenantTypeID(nonTenantTypeID)); ok || name != "" {
 			t.Fatalf("non-tenant TenantTypeName(%d) = (%q, %v), want (\"\", false)", nonTenantTypeID, name, ok)
 		}
-		if _, ok := set1.Consumer(schedLowID); ok {
-			t.Fatal("schedule unexpectedly included in non-global ConsumerSet")
-		}
-		if _, ok := set1.Consumer(schedHighID); ok {
-			t.Fatal("schedule unexpectedly included in non-global ConsumerSet")
-		}
 		setG, err := r.SetAt("global", vg)
 		if err != nil {
 			t.Fatal(err)
 		}
-		wantScheds := []ids.ObjectID{schedLowID, schedHighID}
-		if _, ok := setG.Consumer(schedLowID); !ok || !slices.Equal(setG.schedules, wantScheds) {
-			t.Fatalf("global ConsumerSet schedules = %v, want %v", setG.schedules, wantScheds)
+		if setG != set1 {
+			t.Fatal("global shard did not share immutable ConsumerSet at catalog version 1")
 		}
 		// versionCache.get reports (set, true) on hit and (nil, false) on miss or version 0.
 		cache := r.catalogs["shard_1"]
@@ -642,7 +556,7 @@ func TestBuildConsumerSetRejectsInvalidTenantTypeName(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = v.Close() }()
-		_, err = buildConsumerSet(v, false)
+		_, err = buildConsumerSet(v)
 		if err == nil || !strings.Contains(err.Error(), "type") {
 			t.Fatalf("buildConsumerSet err = %v, want error identifying kind type", err)
 		}
@@ -680,13 +594,12 @@ func TestVersionCacheBoundsToFourAndEvictsOldest(t *testing.T) {
 		var sh2Waits atomic.Int32
 		r := New(Config{
 			DataShards: []Shard{
-				{ID: "shard_1", IsGlobal: false, Machine: m1, CommittedLSN: func() logentry.LSN { return 5 }, CatalogVersion: func() logentry.LSN { return 5 }, Leading: nil, ConsumerState: nil, WaitCatalogApplied: func(context.Context) error { return nil }},
-				{ID: "shard_2", IsGlobal: false, Machine: m2, CommittedLSN: func() logentry.LSN { return 1 }, CatalogVersion: func() logentry.LSN { return 1 }, Leading: nil, ConsumerState: nil, WaitCatalogApplied: func(context.Context) error { sh2Waits.Add(1); return nil }},
+				{ID: "shard_1", Machine: m1, CommittedLSN: func() logentry.LSN { return 5 }, CatalogVersion: func() logentry.LSN { return 5 }, Leading: nil, ConsumerState: nil, WaitCatalogApplied: func(context.Context) error { return nil }},
+				{ID: "shard_2", Machine: m2, CommittedLSN: func() logentry.LSN { return 1 }, CatalogVersion: func() logentry.LSN { return 1 }, Leading: nil, ConsumerState: nil, WaitCatalogApplied: func(context.Context) error { sh2Waits.Add(1); return nil }},
 			},
-			CatchUpCatalog:  nil,
-			ConsumersReady:  nil,
-			DiskFull:        nil,
-			OnScheduleFired: nil,
+			CatchUpCatalog: nil,
+			ConsumersReady: nil,
+			DiskFull:       nil,
 		})
 		cached := make(map[logentry.LSN]*ConsumerSet, 5)
 		for ver := logentry.LSN(1); ver <= 4; ver++ {

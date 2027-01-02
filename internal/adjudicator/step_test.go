@@ -108,7 +108,7 @@ func stepConsumer(id ids.ObjectID, stream logentry.StreamID) Consumer {
 }
 
 func newStepCache(set ConsumerSet) *streamCache {
-	c := newStreamCache(1, 1<<20, nil, nil)
+	c := newStreamCache(1, 1<<20)
 	c.cons.scheds = map[ids.ObjectID]*consumerSched{}
 	c.cons.adopt(set)
 	c.cons.maxBytes = maxSchedBytes

@@ -471,7 +471,6 @@ var catalogKeyBuilders = keys.NewTable(keys.Cases[func(uint64) []byte]{
 	ColumnarMark:      nil,
 	StreamEvent:       nil,
 	StreamMeta:        nil,
-	ScheduleState:     nil,
 	TenantFence:       nil,
 	OutboxMeta:        nil,
 	OutboxPayload:     nil,

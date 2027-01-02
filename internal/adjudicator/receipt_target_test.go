@@ -9,7 +9,6 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
-	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
 
@@ -69,22 +68,6 @@ func TestReceiptInvalidMetadataAcrossObjectKinds(t *testing.T) {
 		}
 		err = e.settle(t, q, d, commitrequest.SettleAck, 0, false)
 		assertReceiptInvalidTarget(t, "stale queue ACK", err, "QUEUE", "public.q20")
-	})
-
-	t.Run("schedule", func(t *testing.T) {
-		s := testSchedule(t, 30, "*/5 * * * *", 1024)
-		e := newConsumerEnv(newTestSet().add(s))
-		e.mustCommit(t, commitrequest.StreamEmit{
-			Stream: s.Stream, Name: dberr.Qualified(testTargetIdent("public"), testTargetIdent("sch30")),
-			Limits: s.Limits,
-			Event:  logentry.StreamEvent{EventID: [16]byte{30}, HasTick: true, ScheduledAt: t0.UnixMicro(), Trigger: logentry.TickManual},
-		})
-		d := e.deliver(t, s, 1)[0]
-		if err := e.settle(t, s, d, commitrequest.SettleAck, 0, false); err != nil {
-			t.Fatalf("first schedule ACK: %v", err)
-		}
-		err := e.settle(t, s, d, commitrequest.SettleAck, 0, false)
-		assertReceiptInvalidTarget(t, "stale schedule ACK", err, "SCHEDULE", fmt.Sprintf("public.sch%d", s.ID))
 	})
 
 	t.Run("stream", func(t *testing.T) {

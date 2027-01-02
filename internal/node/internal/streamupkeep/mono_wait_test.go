@@ -47,7 +47,6 @@ func newFreeTransitionRunner(t *testing.T, clk clock.Clock, ex *background.Execu
 	leader := &stubLeader{}
 	sh := Shard{
 		ID:           ids.ShardID("global"),
-		IsGlobal:     true,
 		Machine:      m,
 		CommittedLSN: func() logentry.LSN { return 0 },
 		Leading:      func() (shardcommit.Leader, error) { return leader, nil },
@@ -68,14 +67,10 @@ func newFreeTransitionRunner(t *testing.T, clk clock.Clock, ex *background.Execu
 		WakeRoom:         func(outbox.Room) {},
 		WakeUpkeep:       func() {},
 		WakeEmit:         func(ids.ShardID) {},
-		SyncSchedules:    func(context.Context) error { return nil },
 		SyncControlState: func(context.Context, ids.ShardID) error { return nil },
 		SyncDrops:        func(context.Context, ids.ShardID) error { return nil },
 		Checkpoint:       func() error { return nil },
 		RunConsumers:     runConsumers,
-		RunSchedules: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
-			return false, nil
-		},
 	})
 	return r, sh
 }

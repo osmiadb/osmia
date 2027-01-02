@@ -224,9 +224,6 @@ type committedEvent struct {
 // tag returns the tag of the event, which begins its payload, for the
 // messages.
 func (e *committedEvent) tag() string {
-	if e.event.HasTick {
-		return checkcore.TickTag(checkcore.EventIDText(e.event.EventID))
-	}
 	return checkcore.PayloadTag([]byte(e.payload()))
 }
 
@@ -378,10 +375,6 @@ type wantVis = checkcore.WantVis
 // form of a wantEvent, without its step: with the values of its columns as
 // the definition of the Stream decodes them.
 func (sc *Checker) eventContent(name string, e logentry.StreamEvent) wantEvent {
-	if e.HasTick {
-		// A tick has no column, no header, and no payload.
-		return wantEvent{Stream: name, Tick: checkcore.TickTrigger(e.Trigger)}
-	}
 	typ, payload := checkcore.EventText(e)
 	w := wantEvent{Stream: name, Typ: typ, HasKey: e.HasOrderingKey, OrderingKey: e.OrderingKey.Raw(), HasName: e.HasName, Name: e.Name.Raw(), Payload: payload}
 	t := sc.tables[name]
@@ -823,15 +816,6 @@ func (sc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 			sc.queues[logentry.StreamID(id)] = true
 		}
 	}
-	for _, name := range slices.Sorted(maps.Keys(ch.ScheduleNames)) {
-		id := ch.ScheduleNames[name]
-		// A Schedule keeps its ticks as a Queue without columns keeps its
-		// events.
-		sc.names[logentry.StreamID(id)] = name
-		sc.ids[name] = logentry.StreamID(id)
-		sc.tables[name] = sqlmodel.EventTable(id, catalog.EventSchema{})
-		sc.queues[logentry.StreamID(id)] = true
-	}
 	for _, id := range ch.DroppedObjects {
 		if name, ok := sc.names[logentry.StreamID(id)]; ok && sc.ids[name] == logentry.StreamID(id) {
 			delete(sc.ids, name)
@@ -953,7 +937,7 @@ func (sc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 			})
 		}
 		appended = slices.DeleteFunc(slices.Clone(appended), func(ce *committedEvent) bool {
-			return checkcore.IsCronTick(streamEventView(ce).Tick) || ce.delivered
+			return ce.delivered
 		})
 		if len(appended) > 0 {
 			env.Findings.AddViolation("TX-2", "the committed entry at LSN %d has no batch, and appends %d events, such as %s, which only a batch emits", lsn, len(appended), appended[0].tag())

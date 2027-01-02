@@ -27,8 +27,6 @@ const (
 	// DeadlineDLQAge is the time at which the oldest event of a DLQ passes
 	// its dead_letter_max_age.
 	DeadlineDLQAge
-	// DeadlineScheduleFire is the next scheduled time of a Schedule.
-	DeadlineScheduleFire
 
 	deadlineKinds
 )
@@ -54,8 +52,6 @@ func (k DeadlineKind) String() string {
 		return "redelivery"
 	case DeadlineDLQAge:
 		return "dead_letter_max_age"
-	case DeadlineScheduleFire:
-		return "schedule_fire"
 	case deadlineKinds:
 	}
 	return "unknown"

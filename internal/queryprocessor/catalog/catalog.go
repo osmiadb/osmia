@@ -24,11 +24,10 @@
 // A Descriptor is one of a closed set of types, and MatchDescriptor takes a
 // case for each. A table and the events of a Stream or a Queue embed one
 // ColumnSchema: their columns, CHECK constraints, LINKs, and TENANT KEY. A
-// Consumer, a Queue, and a Schedule embed one DeliveryPolicy, and only a
-// Consumer and a Queue embed TenantDeliveryLimits, so a Schedule has no
-// limit for one tenant. A setting that a definition does not have holds no
-// value; its message holds the zero value, and a message that holds a value
-// of a setting that it marks as missing does not decode. A pending CommitTime
+// Consumer and a Queue embed one DeliveryPolicy and TenantDeliveryLimits. A
+// setting that a definition does not have holds no value; its message holds
+// the zero value, and a message that holds a value of a setting that it marks
+// as missing does not decode. A pending CommitTime
 // is only in a definition that a transaction writes: the commit writes the
 // definition with its commit time, and no committed definition has one.
 //
@@ -52,9 +51,7 @@
 // the definitions alone, so that the entries of the changes and a Data
 // Shard that catches up by the difference of two catalogs delete the same
 // keys. DroppedSpans keeps the row ID counter of a SHARED table until DROP
-// TABLE so row IDs are never reused if an index is added again.
-// ScheduleLiquidations gives the counts of the scheduled times of the
-// rules of Schedules that a change ends, in the same way for both. The
+// TABLE so row IDs are never reused if an index is added again. The
 // package gives these as values, and the caller builds the commit request.
 //
 // # Online DDL staging

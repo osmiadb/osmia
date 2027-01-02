@@ -62,10 +62,6 @@ func (e eventSchemaView) ConsumerDef(id ids.ObjectID) (catalog.Consumer, bool) {
 	return e.c.consumers.ConsumerDef(id)
 }
 
-func (e eventSchemaView) ScheduleDef(id catalog.ObjectID) (catalog.Schedule, bool) {
-	return catalog.Schedule{}, false
-}
-
 func (e eventSchemaView) EventDefAt(id catalog.ObjectID, at logentry.LSN) (sqlmodel.EventDef, bool) {
 	return e.c.ddl.EventDefAt(id, at)
 }

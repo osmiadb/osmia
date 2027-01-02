@@ -530,27 +530,6 @@ func TestQueueMultiTenantDLQDecidesInConstantRounds(t *testing.T) {
 			e.checkConsumer(t, c)
 		})
 	}
-	t.Run("schedule-tick", func(t *testing.T) {
-		s := testSchedule(t, 20, "* * * * *", 1<<20)
-		s.MaxDeliver = 1
-		s.AckWaitMicros = ids.DurationMicros((10 * time.Second).Microseconds())
-		e, _ := scheduleEnv(t, s)
-		e.clk.add(time.Minute)
-		e.mustCommit(t, commitrequest.ScheduleFire{Schedule: s.ID})
-		deliverAll(e, t, s, 1)
-		e.clk.add(20 * time.Second)
-		e.dropStreamCache()
-		ans, decisions := countDecisions(e, t, commitrequest.ConsumerExpire{Stream: s.Stream, Consumer: s.ID})
-		st := e.readConsumer(t, s)
-		t.Logf("schedule-tick decisions=%d more=%v dlq=%d", decisions, ans.More, st.meta.ShardDLQCount)
-		if decisions > 3 {
-			t.Errorf("schedule-tick took %d decisions, want <= 3", decisions)
-		}
-		if st.meta.ShardDLQCount != 1 {
-			t.Errorf("dlq count = %d, want 1", st.meta.ShardDLQCount)
-		}
-		e.checkConsumer(t, s)
-	})
 }
 
 // TestOutOfStreamMultiTenantDLQEvictDecidesInConstantRounds checks that

@@ -137,7 +137,7 @@ type ExecuteTxRequest struct {
 	// batch, after the EMIT statements of Emits.
 	Settlements []Settlement
 	// CausalSettlements records ordered pre-send settlement event IDs for
-	// _caused_by verification across Stream, Queue, Schedule, Outbox, and DLQ
+	// _caused_by verification across Stream, Queue, Outbox, and DLQ
 	// even when a crash truncates the history before EndRequestEvent.
 	CausalSettlements []CausalSettlement
 	// CausalEmits records pre-send emit targets (Stream, Queue, Outbox, or DLQ)

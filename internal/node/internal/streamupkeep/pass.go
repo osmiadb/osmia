@@ -25,11 +25,10 @@ const (
 	BackfillWork
 	ConsumerExpireWork
 	RetireWork
-	ScheduleFireWork
 )
 
-// Work identifies one stream, consumer, or schedule operation within a Pass
-// step on a shard.
+// Work identifies one stream or consumer operation within a Pass step on a
+// shard.
 type Work struct {
 	Kind WorkKind
 	ID   ids.ObjectID

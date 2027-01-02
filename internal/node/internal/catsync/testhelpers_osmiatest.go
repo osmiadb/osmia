@@ -38,8 +38,7 @@ func (s *Syncer) LastDeltaMutations() []logentry.Mutation {
 	return slices.Clone(s.deltas[len(s.deltas)-1].mutations)
 }
 
-// DropDeltas discards retained deltas and raises baseVersion without changing
-// the recorded schedule version.
+// DropDeltas discards retained deltas and raises baseVersion.
 func (s *Syncer) DropDeltas(baseVersion logentry.LSN) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -31,10 +31,10 @@
 //     StreamSchedByID, (2) StreamBySeq, and (3) ConsumerHeldPos
 //     (HeldByDLQ and HeldByOutOfStream scanned in lockstep per consumer
 //     and tenant, walking immutable consumer ID and tenant order).
-//   - Queues and Schedules: (1) StreamShardMinPos,
-//     StreamShardStats.NextSeq, and StreamSchedByID, and (2) HeldByDLQ
-//     and ConsumerUnsettled(BandInStream) scanned in lockstep per tenant
-//     within the same View (Queues never hold HeldByOutOfStream).
+//   - Queues: (1) StreamShardMinPos, StreamShardStats.NextSeq, and
+//     StreamSchedByID, and (2) HeldByDLQ and ConsumerUnsettled(BandInStream)
+//     scanned in lockstep per tenant within the same View (Queues never hold
+//     HeldByOutOfStream).
 //     Because place and AllocSeq allocate seq and pos strictly monotonically
 //     together, that order prevents concurrent promotion (1 -> 2), max_age
 //     expiry while in-flight (2 -> 3), dead-lettering (2 -> 3), bidirectional
@@ -65,7 +65,7 @@
 //     BuildAgain.
 //   - shardRetire calls SyncControlState before scanning each shard, and calls
 //     SyncDrops unless the clock fault drop_sync_hold is on, so ControlState
-//     changes and dropped Streams, Queues, Consumers, and Schedules propagate
+//     changes and dropped Streams, Queues, and Consumers propagate
 //     with retry even without subsequent writes.
 //   - The erase task ("stream rewrite") receives notifications through
 //     Task.Wake (via both ScheduleErase and WakeErase) so stamps arriving
@@ -144,7 +144,6 @@ var errEnough = errors.New("the scan read enough keys")
 //exhaustruct:enforce
 type Shard struct {
 	ID           ids.ShardID
-	IsGlobal     bool
 	Machine      *statemachine.Machine
 	CommittedLSN func() logentry.LSN
 	Leading      func() (shardcommit.Leader, error)
@@ -167,12 +166,10 @@ type Config struct {
 	WakeRoom         func(outbox.Room)
 	WakeUpkeep       func()
 	WakeEmit         func(ids.ShardID)
-	SyncSchedules    func(ctx context.Context) error
 	SyncControlState func(ctx context.Context, shardID ids.ShardID) error
 	SyncDrops        func(ctx context.Context, shardID ids.ShardID) error
 	Checkpoint       func() error
 	RunConsumers     func(ctx context.Context, sh Shard, v *statemachine.View, now, deletable ids.EpochMicros, p *Pass) (bool, error)
-	RunSchedules     func(ctx context.Context, sh Shard, v *statemachine.View, now ids.EpochMicros, p *Pass) (bool, error)
 }
 
 type shardState struct {
@@ -259,12 +256,10 @@ type Runner struct {
 	wakeRoom         func(outbox.Room)
 	wakeUpkeep       func()
 	wakeEmit         func(ids.ShardID)
-	syncSchedules    func(ctx context.Context) error
 	syncControlState func(ctx context.Context, shardID ids.ShardID) error
 	syncDrops        func(ctx context.Context, shardID ids.ShardID) error
 	checkpoint       func() error
 	runConsumers     func(ctx context.Context, sh Shard, v *statemachine.View, now, deletable ids.EpochMicros, p *Pass) (bool, error)
-	runSchedules     func(ctx context.Context, sh Shard, v *statemachine.View, now ids.EpochMicros, p *Pass) (bool, error)
 
 	shards      []*shardState
 	byID        map[ids.ShardID]*shardState
@@ -303,12 +298,10 @@ func New(cfg Config) *Runner {
 		wakeRoom:         cfg.WakeRoom,
 		wakeUpkeep:       cfg.WakeUpkeep,
 		wakeEmit:         cfg.WakeEmit,
-		syncSchedules:    cfg.SyncSchedules,
 		syncControlState: cfg.SyncControlState,
 		syncDrops:        cfg.SyncDrops,
 		checkpoint:       cfg.Checkpoint,
 		runConsumers:     cfg.RunConsumers,
-		runSchedules:     cfg.RunSchedules,
 		shards:           shards,
 		byID:             byID,
 		transitions:      Pass{name: "stream transitions"},
@@ -400,7 +393,7 @@ func (r *Runner) WakeForCommit(shardID ids.ShardID, req commitrequest.Request, a
 	if err != nil || ans.Kind != commitrequest.Committed {
 		return
 	}
-	if ans.TickLeft || ans.More {
+	if ans.More {
 		r.transitions.wake()
 	}
 	if req.CatalogChange.IsSome() || writesDiffPending(req.Mutations) {
@@ -459,42 +452,27 @@ type eventObject struct {
 }
 
 type streamCatalog struct {
-	mu         sync.Mutex
-	version    logentry.LSN
-	read       bool
-	defs       []eventObject
-	retireDefs []eventObject
+	mu      sync.Mutex
+	version logentry.LSN
+	read    bool
+	defs    []eventObject
 }
 
 func (c *streamCatalog) of(v *statemachine.View) ([]eventObject, error) {
-	defs, _, err := c.load(v)
-	return defs, err
-}
-
-func (c *streamCatalog) retireObjects(v *statemachine.View) ([]eventObject, error) {
-	_, rdefs, err := c.load(v)
-	return rdefs, err
-}
-
-func (c *streamCatalog) load(v *statemachine.View) (defs, retireDefs []eventObject, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.read && c.version == v.CatalogVersion() {
-		return c.defs, c.retireDefs, nil
+		return c.defs, nil
 	}
 	streams, err := catalog.ListObjects[*catalog.Stream](v.Scan, v.Get)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	queues, err := catalog.ListObjects[*catalog.Queue](v.Scan, v.Get)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	schedules, err := catalog.ListObjects[*catalog.Schedule](v.Scan, v.Get)
-	if err != nil {
-		return nil, nil, err
-	}
-	defs = make([]eventObject, 0, len(streams)+len(queues))
+	defs := make([]eventObject, 0, len(streams)+len(queues))
 	for _, d := range streams {
 		cids := make([]ids.ObjectID, len(d.Def.Consumers))
 		for i, c := range d.Def.Consumers {
@@ -505,19 +483,14 @@ func (c *streamCatalog) load(v *statemachine.View) (defs, retireDefs []eventObje
 	for _, q := range queues {
 		defs = append(defs, eventObject{id: q.Def.ID, isQueue: true, consumers: []ids.ObjectID{q.Def.ID}})
 	}
-	retireDefs = make([]eventObject, len(defs), len(defs)+len(schedules))
-	copy(retireDefs, defs)
-	for _, s := range schedules {
-		retireDefs = append(retireDefs, eventObject{id: s.Def.ID, isQueue: true, consumers: []ids.ObjectID{s.Def.ID}})
-	}
-	c.version, c.read, c.defs, c.retireDefs = v.CatalogVersion(), true, defs, retireDefs
-	return defs, retireDefs, nil
+	c.version, c.read, c.defs = v.CatalogVersion(), true, defs
+	return defs, nil
 }
 
 func (c *streamCatalog) reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.read, c.defs, c.retireDefs = false, nil, nil
+	c.read, c.defs = false, nil
 }
 
 func writesDiffPending(mutations []logentry.Mutation) bool {
@@ -701,11 +674,6 @@ func (r *Runner) shardTransition(ctx context.Context, st *shardState) (bool, err
 		st.setNextMono(opt.None[clock.Mono]())
 		return false, nil
 	}
-	if sh.IsGlobal {
-		if err := r.syncSchedules(ctx); err != nil {
-			return false, err
-		}
-	}
 	if err := sh.WaitApplied(ctx); err != nil {
 		return false, err
 	}
@@ -737,9 +705,6 @@ func (r *Runner) shardTransition(ctx context.Context, st *shardState) (bool, err
 	}
 	if err == nil && !ran {
 		ran, err = r.runConsumers(ctx, sh, v, now, deletable, &r.transitions)
-	}
-	if err == nil && !ran {
-		ran, err = r.runSchedules(ctx, sh, v, now, &r.transitions)
 	}
 	if err == nil && !ran {
 		err = setNextTransition(st, v, defs, now, deletable, nowM, r.transitions.pending, r.transitions.pendingDelete, r.transitions.pendingMono, r.transitions.retryMono)
@@ -863,7 +828,7 @@ func (r *Runner) shardRetire(ctx context.Context, st *shardState) (bool, error) 
 
 func (r *Runner) retireFirst(ctx context.Context, st *shardState, v *statemachine.View) (bool, error) {
 	sh := st.shard
-	defs, err := r.streamDefs.retireObjects(v)
+	defs, err := r.streamDefs.of(v)
 	if err != nil {
 		return false, err
 	}

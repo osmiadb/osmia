@@ -94,7 +94,7 @@ func newEventsCatalog(t *testing.T, kind catalog.ObjectKind) eventsCatalog {
 		evObj.Columns = ev.Columns
 		evObj.MaxColumnID = ev.MaxColumnID
 		return eventsCatalog{p: p, events: evObj}
-	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindConsumer, catalog.KindType, catalog.KindSchedule:
+	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindConsumer, catalog.KindType:
 	}
 	s := catalog.NewStream(7)
 	s.Schema = events

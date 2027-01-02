@@ -52,7 +52,6 @@ var keyPackages = map[string]string{
 	"columnar_mark":      tableKeys,
 	"stream_event":       streamKeys,
 	"stream_meta":        streamKeys,
-	"schedule_state":     streamKeys,
 	"tenant_fence":       sharedKeys,
 	"outbox_meta":        outboxKeys,
 	"outbox_payload":     outboxKeys,

@@ -20,7 +20,6 @@ func (m *historyMetrics) TxHistorySize(bytes int64)                    { m.size 
 func (m *historyMetrics) WriteStalled(time.Duration)                   {}
 func (m *historyMetrics) ConsumerCounted(ids.ObjectID, ConsumerCounts) {}
 func (m *historyMetrics) StreamEmitted(ids.ObjectID, uint64)           {}
-func (m *historyMetrics) ScheduleSkipped(ids.ObjectID, ScheduleSkips)  {}
 func (m *historyMetrics) OutboxDelivered(uint64)                       {}
 func (m *historyMetrics) OutboxDiscarded(string, uint64)               {}
 

@@ -131,30 +131,3 @@ func StreamMetaGroupSpan(streamID ids.ObjectID) keyspace.Span {
 	key = keyenc.AppendID(key, streamID)
 	return keyenc.PrefixSpan(key)
 }
-
-// ScheduleStateKey returns the key of the kind schedule_state
-// with the schedule ID.
-func ScheduleStateKey(scheduleID ids.ObjectID) []byte {
-	key := keys.ScheduleState.Tag()
-	key = keyenc.AppendID(key, scheduleID)
-	return key
-}
-
-// DecodeScheduleStateKey reads the parts of a key of the kind
-// schedule_state. It fails when the
-// key has bytes after them.
-func DecodeScheduleStateKey(key []byte) (scheduleID ids.ObjectID, err error) {
-	var rest []byte
-	rest, err = keyenc.CutTag(key, keys.ScheduleState)
-	if err != nil {
-		return 0, err
-	}
-	scheduleID, rest, err = keyenc.DecodeObjectID(rest)
-	if err != nil {
-		return 0, fmt.Errorf("decode a schedule_state key: %w", err)
-	}
-	if len(rest) != 0 {
-		return 0, fmt.Errorf("decode a schedule_state key: the key has %d bytes after the schedule ID", len(rest))
-	}
-	return scheduleID, nil
-}

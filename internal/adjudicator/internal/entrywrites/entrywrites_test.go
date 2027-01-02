@@ -42,7 +42,6 @@ func TestDeriveTracksAlwaysTrackedAndSkipsUntrackedKinds(t *testing.T) {
 		ColumnarMark:      false,
 		StreamEvent:       true,
 		StreamMeta:        false,
-		ScheduleState:     false,
 		TenantFence:       false,
 		OutboxMeta:        false,
 		OutboxPayload:     false,

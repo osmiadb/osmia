@@ -73,7 +73,7 @@ func decodeStreamEnd(v opt.Val[[]byte]) (uint64, error) {
 
 // streamKinds are the kinds of the keys of the state of the Streams that the
 // Adjudicator keeps.
-var streamKinds = []keys.Kind{keys.StreamEvent, keys.StreamMeta, keys.StreamEnd, keys.ConsumerState, keys.ScheduleState,
+var streamKinds = []keys.Kind{keys.StreamEvent, keys.StreamMeta, keys.StreamEnd, keys.ConsumerState,
 	keys.OutboxMeta, keys.OutboxPayload, keys.InboxDedup, keys.RetiredDedup, keys.EventEntry, keys.EventMeta}
 
 func logentryPutKey(key []byte) logentry.Mutation { return logentry.TablePut{Key: key} }
@@ -127,12 +127,8 @@ func checkStreamOps(req commitrequest.Request, read commitrequest.ReadState) ([]
 	if len(req.StreamOps) == 0 {
 		return streams, nil
 	}
-	liquidations := !slices.ContainsFunc(req.StreamOps, func(op commitrequest.StreamOp) bool {
-		_, ok := op.(commitrequest.ScheduleLiquidate)
-		return !ok
-	})
 	for i, m := range req.Mutations {
-		if touchesStreams(m) && (!liquidations || !req.CatalogChange.IsSome()) {
+		if touchesStreams(m) {
 			return nil, fmt.Errorf("commit request has %d stream operations, and its mutation %d writes the state of the streams too", len(req.StreamOps), i)
 		}
 	}
@@ -295,17 +291,6 @@ func (c *opCheck) VisitConsumerInsertDLQ(op commitrequest.ConsumerInsertDLQ) err
 	return c.onStream(op, tenantOf(op.Event.HasTenant, uint64(op.Event.TenantTypeID), op.Event.Tenant))
 }
 
-func (c *opCheck) VisitScheduleFire(op commitrequest.ScheduleFire) error {
-	return c.onStream(op, keyspace.NoTenant())
-}
-
-func (c *opCheck) VisitScheduleLiquidate(op commitrequest.ScheduleLiquidate) error {
-	if !c.req.CatalogChange.IsSome() {
-		return fmt.Errorf("stream operation %d of %d counts the skipped times of a schedule in a request that does not change the catalog", c.i, c.n)
-	}
-	return c.onStream(op, keyspace.NoTenant())
-}
-
 func (c *opCheck) VisitOutboxEmit(op commitrequest.OutboxEmit) error {
 	return c.outbox(op, outboxstage.CheckEmit(op))
 }
@@ -369,14 +354,6 @@ func checkEmit(e commitrequest.StreamEmit) error {
 		return errors.New("which has a limit that is not more than 0")
 	case l.IsQueue && (l.MaxAge.IsSome() || l.DropOldest):
 		return errors.New("which is a queue with max_age or DROP_OLDEST")
-	case l.IsSchedule && !l.IsQueue:
-		return errors.New("which is a schedule and not a queue")
-	case l.IsSchedule != e.Event.HasTick:
-		return fmt.Errorf("an event that is a tick: %v, to a stream that is a schedule: %v", e.Event.HasTick, l.IsSchedule)
-	case e.TickAtCommit && !e.Event.HasTick:
-		return errors.New("an event that takes the commit time as its scheduled time, and is no tick")
-	case l.IsSchedule && (e.Event.HasTenant || e.Event.HasOrderingKey || e.Event.HasName || len(e.Event.Headers) > 0 || !e.Event.Payload.IsEmpty() || s.Kind != commitrequest.ScheduleNone):
-		return errors.New("a tick with a tenant, an ordering key, a name, headers, columns, or a schedule")
 	case e.Event.Size() > math.MaxUint32:
 		return fmt.Errorf("an event of %d bytes, more than %d", e.Event.Size(), uint64(math.MaxUint32))
 	case s.Kind > commitrequest.ScheduleAfter:
@@ -536,17 +513,6 @@ func (w opWants) VisitConsumerInsertDLQ(op commitrequest.ConsumerInsertDLQ) erro
 	return nil
 }
 
-func (w opWants) VisitScheduleFire(op commitrequest.ScheduleFire) error {
-	w.l.WantPoint(streamkey.ScheduleStateKey(op.Schedule))
-	w.l.WantPoint(streamkey.StreamShardStatsKey(op.Schedule))
-	return nil
-}
-
-func (w opWants) VisitScheduleLiquidate(op commitrequest.ScheduleLiquidate) error {
-	w.l.WantPoint(streamkey.ScheduleStateKey(op.Schedule))
-	return nil
-}
-
 func (w opWants) VisitOutboxEmit(commitrequest.OutboxEmit) error { return nil }
 
 func (w opWants) VisitOutboxDeliver(op commitrequest.OutboxDeliver) error {
@@ -688,7 +654,7 @@ func (d *streamDecider) CheckCapacity(id logentry.StreamID, queue bool, tn keysp
 	if _, ab, ok := initG.Done().Unwrap(); !ok {
 		return ab.Into[outboxstage.TargetRoom]()
 	}
-	if c, isQueue := queueOf(d.set, s.id); isQueue != queue || c.Limits.IsSchedule {
+	if _, isQueue := queueOf(d.set, s.id); isQueue != queue {
 		return kvstage.Fault[outboxstage.TargetRoom](fmt.Errorf("an OutboxDeliver to the stream %d says that it is a queue: %v, and the catalog of the request says %v", s.id, queue, isQueue))
 	}
 	if len(check.Sizes) == 0 {
@@ -974,23 +940,8 @@ func (d *streamDecider) FreePos(cid ids.ObjectID, sid logentry.StreamID, queue b
 	return kvstage.Ready(struct{}{})
 }
 
-func (d *streamDecider) ensureStream(id logentry.StreamID) { _ = d.stream(id) }
-
-func (d *streamDecider) shardEvents(id logentry.StreamID) kvstage.Step[uint64] {
-	s := d.stream(id)
-	if _, ab, ok := d.shardStats(s).Unwrap(); !ok {
-		return ab.Into[uint64]()
-	}
-	_, used := s.shard.Events()
-	return kvstage.Ready(used)
-}
-
 func (d *streamDecider) streamTenant(id logentry.StreamID, tenant keyspace.Tenant) kvstage.Step[*runTenant] {
 	return d.tenant(d.stream(id), tenant)
-}
-
-func (d *streamDecider) lastEmit() commitrequest.AssignedEmit {
-	return d.emits[len(d.emits)-1]
 }
 
 // mutations returns the stream-layer mutations and dirty shard stats puts.

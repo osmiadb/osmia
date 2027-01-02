@@ -96,7 +96,7 @@ type emitCompletionHook struct {
 	response func() ([]byte, error)
 }
 
-// eventTxBuffer holds the uncommitted Stream, Queue, Schedule, Consumer, DLQ,
+// eventTxBuffer holds the uncommitted Stream, Queue, Consumer, DLQ,
 // EVENT log, and outbox operations of a transaction, along with their
 // accounted size, scheduled-event name state, named receipts, and optional
 // commit completion hook. causedEmits counts only legacy emit operations that
@@ -117,7 +117,7 @@ type eventTxBuffer struct {
 }
 
 // eventOp is a sealed sum interface of uncommitted operations on Streams,
-// Queues, Schedules, Consumers, DLQs, and the outbox.
+// Queues, Consumers, DLQs, and the outbox.
 type eventOp interface {
 	acceptEvent(v eventOpVisitor)
 }
@@ -1086,8 +1086,7 @@ type eventDef struct {
 	same   map[catalog.Descriptor]bool
 }
 
-// eventLimits returns the definition of the Stream, the Queue, or the
-// Schedule id, of the kind kind, whose name with its namespace is name, in
+// eventLimits returns the definition of the Stream or the Queue id, of the kind kind, whose name with its namespace is name, in
 // the catalog c, with the limits of its events as the Adjudicator takes them.
 // An object that a statement of the transaction used and that c does not
 // have was dropped after the snapshot: the drop wrote the definition, which
@@ -1114,7 +1113,6 @@ func eventLimits(c catalog.Reader, id catalog.ObjectID, kind catalog.ObjectKind,
 		Stream:      func(s *catalog.Stream) limited { return limited{&s.Schema, adjudicatorLimits(s.Limits())} },
 		Queue:       func(q *catalog.Queue) limited { return limited{&q.Schema, adjudicatorLimits(q.Limits())} },
 		Consumer:    func(*catalog.Consumer) limited { return none() },
-		Schedule:    func(s *catalog.Schedule) limited { return limited{s.Events(), adjudicatorLimits(s.Limits())} },
 		Event:       func(*catalog.Event) limited { return none() },
 	})
 	if l.events == nil {
@@ -1160,12 +1158,6 @@ func (t *Tx) eventAgain(stream catalog.ObjectID, name string, nameIdent dberr.Id
 	if *def == nil {
 		return fmt.Errorf("build the event of the %s %s again: the request of the transaction gave no definition that built it", objectKind, name)
 	}
-	if _, ok := d.def.(*catalog.Schedule); ok {
-		// A tick has no column, so a change of the Schedule builds it the
-		// same.
-		*def = d.def
-		return nil
-	}
 	same, known := d.same[*def]
 	if !known {
 		var err error
@@ -1202,8 +1194,8 @@ func (t *Tx) eventAgain(stream catalog.ObjectID, name string, nameIdent dberr.Id
 }
 
 // objectExists checks that the catalog c has the object id of the kind
-// kind, whose name with its namespace is name: a Stream, a Queue, a
-// Schedule, or a Consumer that an operation of the transaction writes. It
+// kind, whose name with its namespace is name: a Stream, a Queue, or a
+// Consumer that an operation of the transaction writes. It
 // fails with OBJECT_NOT_FOUND when c has no such object.
 func objectExists(c catalog.Reader, id catalog.ObjectID, kind catalog.ObjectKind, nameIdent dberr.Ident) error {
 	d, found, err := c.Descriptor(id)
@@ -1221,7 +1213,7 @@ func objectExists(c catalog.Reader, id catalog.ObjectID, kind catalog.ObjectKind
 func adjudicatorLimits(l catalog.Limits) commitrequest.StreamLimits {
 	return commitrequest.StreamLimits{
 		MaxAge: l.MaxAge, MaxSize: l.MaxSize, MaxSizePerTenant: l.MaxSizePerTenant,
-		DropOldest: l.DropOldest, IsQueue: l.IsQueue, IsSchedule: l.IsSchedule,
+		DropOldest: l.DropOldest, IsQueue: l.IsQueue,
 	}
 }
 
@@ -1283,7 +1275,7 @@ func objects(view State, c catalog.Reader) (catalogObjects, error) {
 			o.consumers = append(o.consumers, d)
 		case *catalog.Event:
 			o.events = append(o.events, d)
-		case *catalog.Namespace, *catalog.NominalType, *catalog.Schedule:
+		case *catalog.Namespace, *catalog.NominalType:
 		}
 	}
 	return o, nil

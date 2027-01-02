@@ -30,8 +30,8 @@ func checkNoForbiddenJobEffects(ch *EntryChanges, allowRecords bool, add func(in
 	if len(ch.Consumers) > 0 || len(ch.ConsumerNames) > 0 || len(ch.CState) > 0 || len(ch.Fences) > 0 {
 		add("TX-2", "job commit unexpectedly mutates consumer or fence state")
 	}
-	if len(ch.Schedules) > 0 || len(ch.ScheduleNames) > 0 || len(ch.SchedState) > 0 || len(ch.Outbox) > 0 {
-		add("TX-2", "job commit unexpectedly mutates schedule or outbox state")
+	if len(ch.Outbox) > 0 {
+		add("TX-2", "job commit unexpectedly mutates outbox state")
 	}
 	if len(ch.Stats) > 0 || len(ch.Auth) > 0 || len(ch.TenantJobs) > 0 || len(ch.ActiveDMLJobs) > 0 {
 		add("TX-2", "job commit unexpectedly mutates stats, auth, tenant_job, or active_dml_job keys")
@@ -125,7 +125,7 @@ func splitPeerDescriptors(primary *catalog.Table, peers []catalog.Descriptor) (
 			streams[d.ID] = d
 		case *catalog.Queue:
 			queues[d.ID] = d
-		case *catalog.Namespace, *catalog.NominalType, *catalog.Consumer, *catalog.Schedule, *catalog.Event:
+		case *catalog.Namespace, *catalog.NominalType, *catalog.Consumer, *catalog.Event:
 			return nil, nil, nil, fmt.Errorf("unexpected online DDL peer descriptor %T", p)
 		default:
 			return nil, nil, nil, fmt.Errorf("unexpected online DDL peer descriptor %T", p)

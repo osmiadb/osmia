@@ -814,9 +814,6 @@ func grantTargetFromCatalog(t catalog.GrantTarget) authGrantTarget {
 		Consumer: func(s, o types.ValidName) authGrantTarget {
 			return authGrantTarget{kind: catalog.GrantTargetConsumer, schema: s.String(), object: o.String()}
 		},
-		Schedule: func(s, o types.ValidName) authGrantTarget {
-			return authGrantTarget{kind: catalog.GrantTargetSchedule, schema: s.String(), object: o.String()}
-		},
 		Event: func(s, o types.ValidName) authGrantTarget {
 			return authGrantTarget{kind: catalog.GrantTargetEvent, schema: s.String(), object: o.String()}
 		},

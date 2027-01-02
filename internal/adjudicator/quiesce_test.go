@@ -29,25 +29,24 @@ func countStreamKeys(e *consumerEnv, stream logentry.StreamID) (sched, visible i
 	return sched, visible
 }
 
-func TestBackgroundPausedBlocksAllAutonomousGatesAndResumesFromResumeMicros(t *testing.T) {
+func TestBackgroundPausedBlocksAllAutonomousGatesAndResumesCleanly(t *testing.T) {
 	c := testConsumer(10, 1)
 	c.TenantType = ids.NoTenantType
 	c.MaxDeliver = 2
-	sched := testSchedule(t, 93, "* * * * *", 64<<10)
-	set := newTestSet().add(c).add(sched)
+	set := newTestSet().add(c)
 	set.backgroundPaused = false
 	e := newConsumerEnv(set)
-	e.setNow(scheduleStart)
+	base := e.clk.WallNow().Time()
 
 	lim := commitrequest.StreamLimits{MaxAge: opt.Some(ids.DurationMicros(10 * time.Second.Microseconds()))}
 	// Emit one visible event and one scheduled event due in 5s, deliver the visible one.
 	e.mustCommit(t,
 		e.emit(1, "", 10, lim),
-		at(e.emit(1, "", 10, lim), scheduleStart.Add(5*time.Second).UnixMicro(), 1),
+		at(e.emit(1, "", 10, lim), base.Add(5*time.Second).UnixMicro(), 1),
 	)
 	d := e.deliver(t, c, 1)[0]
 
-	// Pause background work and jump past expiry, promotion, max_age, and 3 schedule minutes.
+	// Pause background work and jump past expiry, promotion, and max_age.
 	e.set.backgroundPaused = true
 	e.clk.add(3 * time.Minute)
 
@@ -71,18 +70,13 @@ func TestBackgroundPausedBlocksAllAutonomousGatesAndResumesFromResumeMicros(t *t
 	if err := e.settle(t, c, d, commitrequest.SettleAck, 0, false); err != nil {
 		t.Fatalf("INFLIGHT ACK while background_paused failed: %v", err)
 	}
-	// ScheduleFire is a no-op while paused.
-	e.run(t, commitrequest.ScheduleFire{Schedule: sched.ID})
-	if st := e.firingOf(t, sched); st.HasLastScheduled {
-		t.Fatalf("ScheduleFire mutated state while paused: %+v", st)
-	}
 	// OutboxDeliver is held while paused.
 	obOp := commitrequest.OutboxDeliver{
 		Group: outboxkey.OutboxGroup{Src: keyspace.NoTenant(), Dst: keyspace.NoTenant(), Target: 1},
 		Name:  opt.Some(testQualifiedIdent("public", "s")),
 		Events: []commitrequest.OutboxDeliverEvent{{
 			OriginShardID: "shard_1",
-			Event:         logentry.StreamEvent{EventID: [16]byte{7, 1}, EmittedAt: ids.EpochMicros(scheduleStart.UnixMicro() - 1)},
+			Event:         logentry.StreamEvent{EventID: [16]byte{7, 1}, EmittedAt: ids.EpochMicros(base.UnixMicro() - 1)},
 		}},
 	}
 	last := e.j.last
@@ -91,26 +85,9 @@ func TestBackgroundPausedBlocksAllAutonomousGatesAndResumesFromResumeMicros(t *t
 		t.Fatalf("OutboxDeliver while background_paused = (%+v, last=%d->%d), want deferred with no entry", obAns.OutboxDeliver, last, e.j.last)
 	}
 
-	// Resume at scheduleStart+3m: Schedule baseline advances to ScheduleResumeMicros so
-	// paused minutes do not fire or skip; a minute later fires exactly 1 tick.
-	// Both ScheduleFiring.Next and ScheduleFire read the same single source.
-	resumeAt := ids.EpochMicros(e.clk.WallNow().Time().UnixMicro())
+	// Resume: StreamPromote and StreamExpire resume.
 	e.set.backgroundPaused = false
-	e.set.scheduleResumeMicros = opt.Some(resumeAt)
-	wantNext := ids.EpochMicros(e.clk.WallNow().Time().Add(time.Minute).UnixMicro())
-	if next, ok := sched.Firing.Next(e.firingOf(t, sched), e.set.ScheduleResumeMicros(), ids.EpochMicrosOf(e.clk.WallNow().Time())); !ok || next != wantNext {
-		t.Fatalf("ScheduleFiring.Next after resume = (%v, %t), want (%v, true)", next, ok, wantNext)
-	}
-	e.run(t, commitrequest.ScheduleFire{Schedule: sched.ID})
-	if st := e.firingOf(t, sched); st.HasLastScheduled || st.SkippedMissedCount != 0 {
-		t.Fatalf("ScheduleFire immediately at resume = %+v, want no firing or skips", st)
-	}
 	e.clk.add(time.Minute)
-	e.run(t, commitrequest.ScheduleFire{Schedule: sched.ID})
-	if st := e.firingOf(t, sched); !st.HasLastScheduled || st.LastScheduledMicros != wantNext || st.SkippedMissedCount != 0 {
-		t.Fatalf("ScheduleFire one minute after resume = %+v, want LastScheduledMicros=%v and 0 skips", st, wantNext)
-	}
-	// StreamPromote and StreamExpire resume too.
 	e.run(t, commitrequest.StreamPromote{Stream: 1})
 	if sc, _ := countStreamKeys(e, 1); sc != 0 {
 		t.Fatalf("after resume StreamPromote left %d scheduled events, want 0", sc)
@@ -131,16 +108,15 @@ func TestBackgroundPausedIgnoredDefectBypassesAdjudicatorGates(t *testing.T) {
 	c := testConsumer(10, 1)
 	c.TenantType = ids.NoTenantType
 	c.MaxDeliver = 1
-	sched := testSchedule(t, 94, "* * * * *", 64<<10)
-	set := newTestSet().add(c).add(sched)
+	set := newTestSet().add(c)
 	set.backgroundPaused = true
 	e := newConsumerEnv(set)
-	e.setNow(scheduleStart)
+	base := e.clk.WallNow().Time()
 
 	lim := commitrequest.StreamLimits{MaxAge: opt.Some(ids.DurationMicros(10 * time.Second.Microseconds()))}
 	e.mustCommit(t,
 		e.emit(1, "", 10, lim),
-		at(e.emit(1, "", 10, lim), scheduleStart.Add(5*time.Second).UnixMicro(), 1),
+		at(e.emit(1, "", 10, lim), base.Add(5*time.Second).UnixMicro(), 1),
 	)
 	ds := e.deliver(t, c, 1)
 	if len(ds) != 1 {
@@ -150,19 +126,15 @@ func TestBackgroundPausedIgnoredDefectBypassesAdjudicatorGates(t *testing.T) {
 	e.run(t, commitrequest.ConsumerExpire{Stream: 1, Consumer: c.ID})
 	e.run(t, commitrequest.StreamPromote{Stream: 1})
 	e.run(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: ids.DurationMicros(10 * time.Second.Microseconds())})
-	e.run(t, commitrequest.ScheduleFire{Schedule: sched.ID})
 	if sc, vis := countStreamKeys(e, 1); sc != 0 || vis != 0 {
 		t.Fatalf("with defect, expected promote/expire to run: sched=%d vis=%d", sc, vis)
-	}
-	if st := e.firingOf(t, sched); !st.HasLastScheduled {
-		t.Fatalf("with defect, expected ScheduleFire to run: %+v", st)
 	}
 	obOp := commitrequest.OutboxDeliver{
 		Group: outboxkey.OutboxGroup{Src: keyspace.NoTenant(), Dst: keyspace.NoTenant(), Target: 1},
 		Name:  opt.Some(testQualifiedIdent("public", "s")),
 		Events: []commitrequest.OutboxDeliverEvent{{
 			OriginShardID: "shard_1",
-			Event:         logentry.StreamEvent{EventID: [16]byte{7, 2}, EmittedAt: ids.EpochMicros(scheduleStart.UnixMicro() - 1)},
+			Event:         logentry.StreamEvent{EventID: [16]byte{7, 2}, EmittedAt: ids.EpochMicros(base.UnixMicro() - 1)},
 		}},
 	}
 	obAns := e.mustCommit(t, obOp)

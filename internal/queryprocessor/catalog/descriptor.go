@@ -11,7 +11,7 @@ import (
 )
 
 // Descriptor is the definition of one object: a *Namespace, a *NominalType, a
-// *Table, a *Stream, a *Queue, a *Consumer, or a *Schedule. The set is
+// *Table, a *Stream, a *Queue, a *Consumer, or an *Event. The set is
 // closed: only these types implement it, and MatchDescriptor takes a case for
 // each of them.
 //
@@ -36,7 +36,6 @@ type DescriptorCases[R any] struct {
 	Stream      func(*Stream) R
 	Queue       func(*Queue) R
 	Consumer    func(*Consumer) R
-	Schedule    func(*Schedule) R
 	Event       func(*Event) R
 }
 
@@ -56,7 +55,6 @@ type descriptorVisitor interface {
 	stream(*Stream)
 	queue(*Queue)
 	consumer(*Consumer)
-	schedule(*Schedule)
 	event(*Event)
 }
 
@@ -73,7 +71,6 @@ func (m *matcher[R]) table(d *Table)             { m.out = m.cases.Table(d) }
 func (m *matcher[R]) stream(d *Stream)           { m.out = m.cases.Stream(d) }
 func (m *matcher[R]) queue(d *Queue)             { m.out = m.cases.Queue(d) }
 func (m *matcher[R]) consumer(d *Consumer)       { m.out = m.cases.Consumer(d) }
-func (m *matcher[R]) schedule(d *Schedule)       { m.out = m.cases.Schedule(d) }
 func (m *matcher[R]) event(d *Event)             { m.out = m.cases.Event(d) }
 
 func (n *Namespace) accept(v descriptorVisitor)   { v.namespace(n) }
@@ -82,7 +79,6 @@ func (t *Table) accept(v descriptorVisitor)       { v.table(t) }
 func (s *Stream) accept(v descriptorVisitor)      { v.stream(s) }
 func (q *Queue) accept(v descriptorVisitor)       { v.queue(q) }
 func (c *Consumer) accept(v descriptorVisitor)    { v.consumer(c) }
-func (s *Schedule) accept(v descriptorVisitor)    { v.schedule(s) }
 func (e *Event) accept(v descriptorVisitor)       { v.event(e) }
 
 // EventsOf returns the definition of the events of d, a Stream or a Queue.
@@ -95,7 +91,6 @@ func EventsOf(d Descriptor) (*EventSchema, bool) {
 		Stream:      func(s *Stream) *EventSchema { return &s.Schema },
 		Queue:       func(q *Queue) *EventSchema { return &q.Schema },
 		Consumer:    func(*Consumer) *EventSchema { return nil },
-		Schedule:    func(*Schedule) *EventSchema { return nil },
 		Event:       func(*Event) *EventSchema { return nil },
 	})
 	return e, e != nil
@@ -112,7 +107,6 @@ func ColumnSchemaOf(d Descriptor) (*ColumnSchema, bool) {
 		Stream:      func(s *Stream) *ColumnSchema { return &s.Schema.ColumnSchema },
 		Queue:       func(q *Queue) *ColumnSchema { return &q.Schema.ColumnSchema },
 		Consumer:    func(*Consumer) *ColumnSchema { return nil },
-		Schedule:    func(*Schedule) *ColumnSchema { return nil },
 		Event:       func(*Event) *ColumnSchema { return nil },
 	})
 	return s, s != nil
@@ -509,9 +503,6 @@ func EncodeDescriptor(d Descriptor) ([]byte, error) {
 		Consumer: func(c *Consumer) *internalv1.Descriptor {
 			return &internalv1.Descriptor{Kind: &internalv1.Descriptor_Consumer{Consumer: consumerMessage(c)}}
 		},
-		Schedule: func(s *Schedule) *internalv1.Descriptor {
-			return &internalv1.Descriptor{Kind: &internalv1.Descriptor_Schedule{Schedule: scheduleMessage(s)}}
-		},
 		Event: func(e *Event) *internalv1.Descriptor {
 			m, err := eventMessage(e)
 			if err != nil {
@@ -902,12 +893,6 @@ func DecodeDescriptor(id ObjectID, value []byte) (Descriptor, error) {
 			return nil, fmt.Errorf("decode the descriptor of the object %d: %w", id, err)
 		}
 		d = c
-	case *internalv1.Descriptor_Schedule:
-		s, err := schedule(id, kind.Schedule)
-		if err != nil {
-			return nil, fmt.Errorf("decode the descriptor of the object %d: %w", id, err)
-		}
-		d = s
 	case *internalv1.Descriptor_Event:
 		e, err := eventFromProto(id, kind.Event)
 		if err != nil {

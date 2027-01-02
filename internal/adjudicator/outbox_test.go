@@ -194,7 +194,6 @@ var outboxCheckKinds = keys.NewTable(keys.Cases[outboxCheckKind]{
 	ColumnarMark:      outboxCheckIgnore,
 	StreamEvent:       outboxCheckIgnore,
 	StreamMeta:        outboxCheckIgnore,
-	ScheduleState:     outboxCheckIgnore,
 	TenantFence:       outboxCheckIgnore,
 	InboxDedup:        outboxCheckIgnore,
 	RetiredDedup:      outboxCheckIgnore,

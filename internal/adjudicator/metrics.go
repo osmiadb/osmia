@@ -23,9 +23,6 @@ type Metrics interface {
 	// dead_letters() puts in a DLQ is not emitted, though it takes a
 	// position of the stream.
 	StreamEmitted(streamID ids.ObjectID, n uint64)
-	// ScheduleSkipped records that an appended entry skipped the scheduled
-	// times n of the automatic firing of the Schedule scheduleID.
-	ScheduleSkipped(scheduleID ids.ObjectID, n ScheduleSkips)
 	// OutboxDelivered records that an appended entry removed from the
 	// outbox of the shard n events of EMIT ASYNC INTO that their receivers
 	// stored.
@@ -43,6 +40,5 @@ func (noMetrics) TxHistorySize(int64)                          {}
 func (noMetrics) WriteStalled(time.Duration)                   {}
 func (noMetrics) ConsumerCounted(ids.ObjectID, ConsumerCounts) {}
 func (noMetrics) StreamEmitted(ids.ObjectID, uint64)           {}
-func (noMetrics) ScheduleSkipped(ids.ObjectID, ScheduleSkips)  {}
 func (noMetrics) OutboxDelivered(uint64)                       {}
 func (noMetrics) OutboxDiscarded(string, uint64)               {}

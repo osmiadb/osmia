@@ -27,7 +27,6 @@ func TestPeekDescriptorFieldNumbersMatchProto(t *testing.T) {
 		"consumer":     KindConsumer,
 		"nominal_type": KindType,
 		"queue":        KindQueue,
-		"schedule":     KindSchedule,
 		"event":        KindEvent,
 	}
 	fields := oneof.Fields()
@@ -90,7 +89,6 @@ func allKindsDescriptors(t testing.TB) []Descriptor {
 		NewStream(40),
 		newQueue(41),
 		newConsumer(42),
-		newSchedule(43),
 		NewEvent(44),
 	)
 }
@@ -269,8 +267,6 @@ func protoDescriptorKind(msg *internalv1.Descriptor) (ObjectKind, bool) {
 		return KindType, true
 	case *internalv1.Descriptor_Queue:
 		return KindQueue, true
-	case *internalv1.Descriptor_Schedule:
-		return KindSchedule, true
 	case *internalv1.Descriptor_Event:
 		return KindEvent, true
 	default:
@@ -328,7 +324,7 @@ func TestPeekDescriptorRejectsCorruptAndMalformedWireBytes(t *testing.T) {
 			return b
 		}(),
 	}
-	for num := descriptorFieldNamespace; num <= descriptorFieldSchedule; num++ {
+	for num := descriptorFieldNamespace; num <= descriptorFieldQueue; num++ {
 		for _, typ := range []protowire.Type{protowire.VarintType, protowire.Fixed32Type, protowire.Fixed64Type, protowire.StartGroupType} {
 			name := fmt.Sprintf("field %d wrong wire type %d", num, typ)
 			var b []byte
@@ -424,10 +420,6 @@ func TestPeekDescriptorZeroAllocs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	schedRaw, err := EncodeDescriptor(newSchedule(102))
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	for _, c := range []struct {
 		name string
@@ -459,13 +451,6 @@ func TestPeekDescriptorZeroAllocs(t *testing.T) {
 			tn, err := IsTenantTypeDescriptor(b)
 			if err != nil || !tn {
 				t.Fatalf("got (%v, %v)", tn, err)
-			}
-			return nil
-		}},
-		{"PeekDescriptorKind(schedule)", schedRaw, func(b []byte) error {
-			k, err := PeekDescriptorKind(b)
-			if err != nil || k != KindSchedule {
-				t.Fatalf("got (%v, %v)", k, err)
 			}
 			return nil
 		}},
@@ -515,7 +500,7 @@ func hasWrongKnownWireType(raw []byte) bool {
 			if hasWrongBoolWireType(payload, typeDescriptorFieldIsTenant) {
 				return true
 			}
-		case KindNamespace, KindStream, KindConsumer, KindQueue, KindSchedule, KindEvent:
+		case KindNamespace, KindStream, KindConsumer, KindQueue, KindEvent:
 		}
 		b = b[valLen:]
 	}

@@ -48,7 +48,7 @@ import (
 )
 
 // ObjectID is the ID of a namespace, nominal type, table, Stream, Queue,
-// Consumer, Schedule, or token. The instance gives the IDs from 1 up, and
+// Consumer, or token. The instance gives the IDs from 1 up, and
 // never gives an ID twice, also after the object is dropped. 0 is no object.
 type ObjectID uint64
 

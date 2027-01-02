@@ -57,7 +57,6 @@ func TestScheduleEraseMidStepSurvivesAndArmsDeadline(t *testing.T) {
 
 		sh := Shard{
 			ID:           ids.ShardID("global"),
-			IsGlobal:     true,
 			Machine:      m,
 			CommittedLSN: func() logentry.LSN { return lsn },
 			Leading:      func() (shardcommit.Leader, error) { return &stubLeader{}, nil },
@@ -77,14 +76,10 @@ func TestScheduleEraseMidStepSurvivesAndArmsDeadline(t *testing.T) {
 			WakeRoom:         func(outbox.Room) {},
 			WakeUpkeep:       func() {},
 			WakeEmit:         func(ids.ShardID) {},
-			SyncSchedules:    func(context.Context) error { return nil },
 			SyncControlState: func(context.Context, ids.ShardID) error { return nil },
 			SyncDrops:        func(context.Context, ids.ShardID) error { return nil },
 			Checkpoint:       func() error { return nil },
 			RunConsumers: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, ids.EpochMicros, *Pass) (bool, error) {
-				return false, nil
-			},
-			RunSchedules: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
 				return false, nil
 			},
 			DiskFull: nil,
@@ -146,7 +141,6 @@ func TestRetireStepSyncsControlStateEvenWithDropSyncHoldAndRetries(t *testing.T)
 		var ctrlCalls, dropCalls atomic.Int32
 		sh := Shard{
 			ID:           "shard_1",
-			IsGlobal:     false,
 			Machine:      m,
 			CommittedLSN: func() logentry.LSN { return 0 },
 			Leading:      func() (shardcommit.Leader, error) { return &stubLeader{}, nil },
@@ -166,7 +160,6 @@ func TestRetireStepSyncsControlStateEvenWithDropSyncHoldAndRetries(t *testing.T)
 			WakeRoom:      func(outbox.Room) {},
 			WakeUpkeep:    func() {},
 			WakeEmit:      func(ids.ShardID) {},
-			SyncSchedules: func(context.Context) error { return nil },
 			SyncControlState: func(_ context.Context, shardID ids.ShardID) error {
 				if shardID != sh.ID {
 					t.Errorf("SyncControlState shardID = %q, want %q", shardID, sh.ID)
@@ -182,9 +175,6 @@ func TestRetireStepSyncsControlStateEvenWithDropSyncHoldAndRetries(t *testing.T)
 			},
 			Checkpoint: func() error { return nil },
 			RunConsumers: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, ids.EpochMicros, *Pass) (bool, error) {
-				return false, nil
-			},
-			RunSchedules: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
 				return false, nil
 			},
 			DiskFull: nil,

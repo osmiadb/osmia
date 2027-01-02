@@ -159,7 +159,7 @@ func TestCheckShardPlacementReportsMisplacedBitmapKeys(t *testing.T) {
 	}
 }
 
-func TestCheckShardPlacementReportsMisplacedStreamAndScheduleState(t *testing.T) {
+func TestCheckShardPlacementReportsMisplacedStream(t *testing.T) {
 	ddlOp := workload.ExecuteTxOp("",
 		history.Step{SQL: workload.CreateMarkerTable},
 		history.Step{SQL: "CREATE TYPE " + workload.NomCodeType + " AS STRING"},
@@ -205,7 +205,6 @@ func TestCheckShardPlacementReportsMisplacedStreamAndScheduleState(t *testing.T)
 	}
 	streamEndKey := streamkey.StreamEndKey(keepID)
 	streamMetaKey := streamkey.StreamShardStatsKey(keepID)
-	scheduleStateKey := streamkey.ScheduleStateKey(77)
 
 	sharedEvBytes, err := logentry.EncodeStreamEvent(logentry.StreamEvent{Seq: 1, Payload: logentry.NewEventBytes([]byte("a"))})
 	if err != nil {
@@ -244,7 +243,6 @@ func TestCheckShardPlacementReportsMisplacedStreamAndScheduleState(t *testing.T)
 	honest[rightTenantShard].Tables[string(consWaitKey)] = ""
 	honest[ids.ShardID(string(shardmap.GlobalID))].Tables[string(streamEndKey)] = "x"
 	honest[ids.ShardID(string(shardmap.GlobalID))].Tables[string(streamMetaKey)] = "x"
-	honest[ids.ShardID(string(shardmap.GlobalID))].Tables[string(scheduleStateKey)] = "x"
 	honest[ids.ShardID(string(shardmap.GlobalID))].Streams[keepID] = []history.StreamEvent{{Pos: 0, Data: string(sharedEvBytes)}}
 	honest[rightTenantShard].Streams[keepID] = []history.StreamEvent{{Pos: 0, Data: string(tenantEvBytes)}}
 	if vs := check.CheckShardPlacement(honest, nil); len(vs) > 0 {
@@ -295,14 +293,6 @@ func TestCheckShardPlacementReportsMisplacedStreamAndScheduleState(t *testing.T)
 		l2 := baseLayers()
 		l2[ids.ShardID(string(shardmap.MetaID))].Tables[string(streamMetaKey)] = "x"
 		assertSH1(t, check.CheckShardPlacement(l2, nil), "stream metadata key")
-	})
-
-	t.Run("schedule_state off the Global Shard", func(t *testing.T) {
-		for _, shard := range []string{string(shardmap.MetaID), "shard_1"} {
-			l := baseLayers()
-			l[ids.ShardID(shard)].Tables[string(scheduleStateKey)] = "x"
-			assertSH1(t, check.CheckShardPlacement(l, nil), "schedule_state")
-		}
 	})
 
 	t.Run("misplaced stream events", func(t *testing.T) {

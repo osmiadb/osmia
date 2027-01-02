@@ -36,7 +36,6 @@ func TestCheckControl(t *testing.T) {
 	pub := mustValid(t, "schema", "public")
 	cons := authz.ConsumerTarget(pub, mustValid(t, "consumer", "c"))
 	queue := authz.QueueTarget(pub, mustValid(t, "queue", "q"))
-	sched := authz.ScheduleTarget(pub, mustValid(t, "schedule", "sc"))
 	const ttID = ids.TenantTypeID(2)
 	const otherTT = ids.TenantTypeID(3)
 	tnA, err := tenant.Parse(ttID, "a", "tenant")
@@ -70,7 +69,6 @@ func TestCheckControl(t *testing.T) {
 		{"scoped admin rejected on control", scopedAdmin, PauseTargetOp{Target: cons}, nil, false},
 		{"pauser allowed on consumer", pauser, PauseTargetOp{Target: cons}, pauseGrants, true},
 		{"pauser allowed on queue", pauser, PauseTargetOp{Target: queue}, pauseGrants, true},
-		{"pauser denied on schedule", pauser, PauseTargetOp{Target: sched}, pauseGrants, false},
 		{"admin pause outbox", admin, PauseOutboxOp{}, nil, true},
 		{"pauser denied pause outbox", pauser, PauseOutboxOp{}, pauseGrants, false},
 		{"admin resume outbox", admin, ResumeOutboxOp{}, nil, true},
@@ -103,7 +101,6 @@ func TestCheckConsumeAndExtend(t *testing.T) {
 	cons := authz.ConsumerTarget(pub, mustValid(t, "consumer", "c"))
 	stream := authz.StreamTarget(pub, mustValid(t, "stream", "s"))
 	queue := authz.QueueTarget(pub, mustValid(t, "queue", "q"))
-	sched := authz.ScheduleTarget(pub, mustValid(t, "schedule", "sc"))
 	const ttID = ids.TenantTypeID(2)
 	tnA, _ := tenant.Parse(ttID, "a", "tenant")
 	tnB, _ := tenant.Parse(ttID, "b", "tenant")
@@ -120,7 +117,6 @@ func TestCheckConsumeAndExtend(t *testing.T) {
 	emitOnly := grantSet(authz.RequiredPrivilege{Privilege: authz.PrivEmit, Target: stream})
 	queueConsume := grantSet(authz.RequiredPrivilege{Privilege: authz.PrivConsume, Target: queue})
 	queueEmit := grantSet(authz.RequiredPrivilege{Privilege: authz.PrivEmit, Target: queue})
-	schedConsume := grantSet(authz.RequiredPrivilege{Privilege: authz.PrivConsume, Target: sched})
 
 	// Consume checks.
 	for _, tc := range []struct {
@@ -156,7 +152,6 @@ func TestCheckConsumeAndExtend(t *testing.T) {
 		{"delivery consumer without CONSUME", unbound, ExtendOp{Kind: ExtendDelivery, Target: cons}, emitOnly, false},
 		{"delivery queue with CONSUME", unbound, ExtendOp{Kind: ExtendDelivery, Target: queue}, queueConsume, true},
 		{"delivery queue with EMIT only", unbound, ExtendOp{Kind: ExtendDelivery, Target: queue}, queueEmit, false},
-		{"delivery schedule with CONSUME", unbound, ExtendOp{Kind: ExtendDelivery, Target: sched}, schedConsume, true},
 		{"scheduled stream with EMIT", unbound, ExtendOp{Kind: ExtendScheduled, Target: stream}, emitOnly, true},
 		{"scheduled stream with CONSUME only", unbound, ExtendOp{Kind: ExtendScheduled, Target: stream}, consumeOnly, false},
 		{"scheduled queue with EMIT", unbound, ExtendOp{Kind: ExtendScheduled, Target: queue}, queueEmit, true},

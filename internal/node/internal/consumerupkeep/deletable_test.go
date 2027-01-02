@@ -115,7 +115,6 @@ func TestConsumerUpkeepAgeUsesDeletableWhileSizeEvictsImmediately(t *testing.T) 
 		r := New(Config{
 			DataShards: []Shard{{
 				ID:             ids.ShardID("global"),
-				IsGlobal:       true,
 				Machine:        m,
 				CommittedLSN:   func() logentry.LSN { return 1 },
 				CatalogVersion: func() logentry.LSN { return 1 },
@@ -125,14 +124,12 @@ func TestConsumerUpkeepAgeUsesDeletableWhileSizeEvictsImmediately(t *testing.T) 
 				},
 				WaitCatalogApplied: func(context.Context) error { return nil },
 			}},
-			CatchUpCatalog:  func(context.Context, ids.ShardID) error { return nil },
-			ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
-			DiskFull:        func() bool { return false },
-			OnScheduleFired: nil,
+			CatchUpCatalog: func(context.Context, ids.ShardID) error { return nil },
+			ConsumersReady: func(ids.ShardID, []ids.ObjectID) {},
+			DiskFull:       func() bool { return false },
 		})
 		sh := streamupkeep.Shard{
 			ID:           ids.ShardID("global"),
-			IsGlobal:     true,
 			Machine:      m,
 			CommittedLSN: nil,
 			Leading:      nil,

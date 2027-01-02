@@ -173,9 +173,6 @@ func RuleViolationsWithProgress(m history.Model, layout sqlmodel.TenantLayout, p
 			case *catalog.Queue:
 				// A Queue keeps its events as a Stream does.
 				streams[id] = &catalog.Stream{ID: d.ID, Schema: d.Schema}
-			case *catalog.Schedule:
-				// A Schedule keeps its ticks as a Queue keeps its events.
-				streams[id] = &catalog.Stream{ID: d.ID}
 			case *catalog.Event:
 				// An EVENT keeps its records in the Stream layer and its
 				// nominal type references in its column schema.
@@ -932,7 +929,7 @@ func decodeStateWithProgress(m history.Model, layout sqlmodel.TenantLayout, prog
 				continue
 			}
 			switch d.(type) {
-			case *catalog.Stream, *catalog.Queue, *catalog.Schedule, *catalog.Event:
+			case *catalog.Stream, *catalog.Queue, *catalog.Event:
 				streams[id] = value
 				continue
 			case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Consumer:
@@ -956,18 +953,16 @@ func decodeStateWithProgress(m history.Model, layout sqlmodel.TenantLayout, prog
 				typeNames[target.ID] = name
 				continue
 			}
-			if ns == catalog.PublicID && (target.Kind == catalog.KindStream || target.Kind == catalog.KindQueue || target.Kind == catalog.KindSchedule || target.Kind == catalog.KindEvent) {
+			if ns == catalog.PublicID && (target.Kind == catalog.KindStream || target.Kind == catalog.KindQueue || target.Kind == catalog.KindEvent) {
 				streamNames[target.ID] = name
 				continue
 			}
-		case streamcheck.IsStreamKey(k), checkcore.IsEventKey(k), consumercheck.IsConsumerKey(k), bytes.HasPrefix(k, keys.ScheduleState.Tag()):
+		case streamcheck.IsStreamKey(k), checkcore.IsEventKey(k), consumercheck.IsConsumerKey(k):
 			// The keys of the events hold the times and the positions that
 			// the server gives the events when it commits them, and the keys
 			// of the Consumers the deliveries, which only the run makes. The
-			// state of the firing of a Schedule holds the times that the
-			// clock of the run passed. The checks of the Streams, of the
-			// Consumers, and of the Schedules follow them through the
-			// entries.
+			// checks of the Streams and of the Consumers follow them through
+			// the entries.
 			continue
 		case checkcore.IsStatsKey(k), isShardLocalJobProgressKey(k):
 			// Statement stats, tenant stats, and job_progress records hold

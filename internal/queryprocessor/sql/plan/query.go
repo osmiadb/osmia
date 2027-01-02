@@ -98,7 +98,7 @@ type PagePlan struct {
 	Scan *Scan
 	// Event is the scan of an EVENT log, Stream the scan of a Stream,
 	// DeadLetters the scan of a DLQ, and Unsettled the scan of the unsettled
-	// events of a Consumer, Queue, or Schedule. Each is nil for a read of
+	// events of a Consumer or Queue. Each is nil for a read of
 	// another source.
 	Event       *EventPage
 	Stream      *StreamPage

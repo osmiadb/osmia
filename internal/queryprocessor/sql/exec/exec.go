@@ -933,7 +933,7 @@ func useDeadLetterColumns(tx SchemaUseRecorder, d *bind.EventOwner, use txn.Colu
 	switch d.Kind {
 	case catalog.KindQueue:
 		tx.UseQueue(d.EventsObjectID, d.EventsSchema, d.EventsObject, d.EventsIdent)
-	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindConsumer, catalog.KindType, catalog.KindSchedule, catalog.KindEvent:
+	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindConsumer, catalog.KindType, catalog.KindEvent:
 		tx.UseStream(d.EventsObjectID, d.EventsSchema, d.EventsObject, d.EventsIdent)
 	}
 	use.Read = readEventColumns(&d.Events.ColumnSchema, d.Reads)

@@ -1055,7 +1055,6 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 		n.o.Metrics.ObserveCatalog(metaProc.CatalogVersions, metaProc.CatalogBytes)
 		n.o.Metrics.ObserveBuffers(n.metricsCol.Buffers)
 		n.o.Metrics.ObserveDeliveries(n.metricsCol.Deliveries)
-		n.o.Metrics.ObserveSchedules(n.metricsCol.Schedules)
 		n.o.Metrics.ObserveOutbox(n.metricsCol.Outbox)
 		n.o.Metrics.ObserveBackgroundPaused(n.metricsCol.BackgroundPaused)
 		n.o.Metrics.ObserveFencedTenants(n.FencedTenantCount)

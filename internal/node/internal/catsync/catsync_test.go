@@ -64,18 +64,6 @@ func testStream(id catalog.ObjectID) *catalog.Stream {
 	return s
 }
 
-func testSchedule(id catalog.ObjectID) *catalog.Schedule {
-	return &catalog.Schedule{
-		ID:             id,
-		Cron:           "0 9 * * *",
-		TimeZone:       "UTC",
-		MaxSizeBytes:   64 << 20,
-		PausedAt:       opt.Some[ids.EpochMicros](1),
-		Anchor:         catalog.CommitTimeAt(ids.EpochMicros(1)),
-		DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](1), AckWait: 300_000_000, MaxDeliver: 5, MaxDefer: 100, RetryDelayMin: 5_000_000, RetryDelayMax: 300_000_000},
-	}
-}
-
 func TestThePutOfADefinitionIsNoWriteOfTheSync(t *testing.T) {
 	def := catalog.NewTable(9)
 	if _, err := def.AddColumn("id", types.Of(types.Int64)); err != nil {
@@ -101,7 +89,6 @@ func TestThePutOfADefinitionIsNoWriteOfTheSync(t *testing.T) {
 		{"consumer", logentry.TablePut{Key: catalog.DescriptorKey(11), Value: encode(testConsumer(11, 10, false))}, true},
 		{"nominal type", logentry.TablePut{Key: catalog.DescriptorKey(12), Value: encode(&catalog.NominalType{ID: 12, Base: types.Of(types.Int64)})}, true},
 		{"queue", logentry.TablePut{Key: catalog.DescriptorKey(13), Value: encode(testQueue(13, false))}, true},
-		{"schedule", logentry.TablePut{Key: catalog.DescriptorKey(14), Value: encode(testSchedule(14))}, true},
 		{"namespace", logentry.TablePut{Key: catalog.DescriptorKey(catalog.PublicID), Value: encode(&catalog.Namespace{ID: catalog.PublicID})}, false},
 		{"name", logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "t"), Value: []byte{1}}, false},
 		{"auth role", logentry.TablePut{Key: catalog.RoleSpan().Start, Value: []byte{1}}, false},
@@ -118,7 +105,7 @@ func TestThePutOfADefinitionIsNoWriteOfTheSync(t *testing.T) {
 	if _, err := isDefinition(bad); err == nil || !strings.Contains(err.Error(), "object 9") {
 		t.Errorf("isDefinition on corrupt descriptor = %v, want error naming object 9", err)
 	}
-	if _, _, err := descriptorFlags(bad); err == nil || !strings.Contains(err.Error(), "object 9") {
+	if _, err := descriptorFlags(bad); err == nil || !strings.Contains(err.Error(), "object 9") {
 		t.Errorf("descriptorFlags on corrupt descriptor = %v, want error naming object 9", err)
 	}
 	for _, tc := range []struct {
@@ -129,7 +116,7 @@ func TestThePutOfADefinitionIsNoWriteOfTheSync(t *testing.T) {
 		{"key version zero", []byte{0x12, 0x00}},
 	} {
 		put := logentry.TablePut{Key: catalog.DescriptorKey(9), Value: tc.value}
-		if _, _, err := descriptorFlags(put); err == nil || !strings.Contains(err.Error(), "object 9") {
+		if _, err := descriptorFlags(put); err == nil || !strings.Contains(err.Error(), "object 9") {
 			t.Errorf("descriptorFlags(%s) = %v, want error naming object 9", tc.name, err)
 		}
 		// isDefinition peeks only the outer kind; RecordDelta validates the full descriptor first.
@@ -137,11 +124,8 @@ func TestThePutOfADefinitionIsNoWriteOfTheSync(t *testing.T) {
 			t.Errorf("isDefinition(%s) = (%v, %v), want (true, nil)", tc.name, got, err)
 		}
 	}
-	if isSched, isEv, err := descriptorFlags(logentry.TablePut{Key: catalog.DescriptorKey(14), Value: encode(testSchedule(14))}); err != nil || !isSched || isEv {
-		t.Errorf("descriptorFlags(schedule) = (%v, %v, %v), want (true, false, nil)", isSched, isEv, err)
-	}
-	if isSched, isEv, err := descriptorFlags(logentry.TablePut{Key: catalog.DescriptorKey(9), Value: encode(def)}); err != nil || isSched || isEv {
-		t.Errorf("descriptorFlags(table) = (%v, %v, %v), want (false, false, nil)", isSched, isEv, err)
+	if isEv, err := descriptorFlags(logentry.TablePut{Key: catalog.DescriptorKey(9), Value: encode(def)}); err != nil || isEv {
+		t.Errorf("descriptorFlags(table) = (%v, %v), want (false, nil)", isEv, err)
 	}
 }
 
@@ -166,7 +150,14 @@ func TestRecordDeltaRejectsCorruptAndInvalidTableDescriptors(t *testing.T) {
 		value []byte
 	}{
 		{"corrupt outer wire bytes", []byte{0xff}},
+		{"corrupt inner namespace payload", []byte{0x0a, 0x01, 0xff}},
 		{"corrupt inner table payload", []byte{0x12, 0x01, 0xff}},
+		{"corrupt inner stream payload", []byte{0x1a, 0x01, 0xff}},
+		{"corrupt inner consumer payload", []byte{0x22, 0x01, 0xff}},
+		{"corrupt inner nominal type payload", []byte{0x2a, 0x01, 0xff}},
+		{"corrupt inner queue payload", []byte{0x32, 0x01, 0xff}},
+		{"corrupt inner event payload", []byte{0x42, 0x01, 0xff}},
+		{"retired wire field 7", []byte{0x3a, 0x00}},
 		{"key version zero", []byte{0x12, 0x00}},
 	} {
 		if _, err := s.RecordDelta(1, opt.None[ids.Stamp](), []logentry.Mutation{
@@ -185,22 +176,19 @@ func TestTheUnpausedDeliveriesAreTheConsumersAndQueuesNotPaused(t *testing.T) {
 		}
 		return logentry.TablePut{Key: catalog.DescriptorKey(d.Object().ID), Value: value}
 	}
-	got, schedules, err := unpausedDeliveries([]logentry.Mutation{
+	got, err := unpausedDeliveries([]logentry.Mutation{
 		put(testStream(1)), put(testConsumer(2, 1, false)), put(testConsumer(3, 1, true)),
-		put(testQueue(4, false)), put(testQueue(5, true)), put(testSchedule(7)),
+		put(testQueue(4, false)), put(testQueue(5, true)),
 		logentry.TablePut{Key: catalog.IDCounterKey(), Value: []byte{1}},
 		logentry.TableDelete{Key: catalog.DescriptorKey(6)},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []ids.ObjectID{2, 4, 7}; !slices.Equal(got, want) || !schedules {
-		t.Fatalf("unpausedDeliveries = (%v, %v), want (%v, true)", got, schedules, want)
+	if want := []ids.ObjectID{2, 4}; !slices.Equal(got, want) {
+		t.Fatalf("unpausedDeliveries = %v, want %v", got, want)
 	}
-	if _, schedules, err := unpausedDeliveries([]logentry.Mutation{put(testStream(1)), put(testQueue(4, false))}); err != nil || schedules {
-		t.Fatalf("unpausedDeliveries without schedule = (%v, %v), want (false, nil)", schedules, err)
-	}
-	if _, _, err := unpausedDeliveries([]logentry.Mutation{logentry.TablePut{Key: catalog.DescriptorKey(8), Value: []byte{0xff}}}); err == nil || !strings.Contains(err.Error(), "object 8") {
+	if _, err := unpausedDeliveries([]logentry.Mutation{logentry.TablePut{Key: catalog.DescriptorKey(8), Value: []byte{0xff}}}); err == nil || !strings.Contains(err.Error(), "object 8") {
 		t.Errorf("unpausedDeliveries on corrupt descriptor = %v, want error naming object 8", err)
 	}
 }
@@ -216,7 +204,6 @@ func TestRecordDeltaResetAndLag(t *testing.T) {
 		},
 		DataShards: []Shard{{
 			ID:                 "global",
-			IsGlobal:           true,
 			CatalogVersion:     func() logentry.LSN { return 0 },
 			CommittedLSN:       nil,
 			Leading:            nil,
@@ -235,19 +222,15 @@ func TestRecordDeltaResetAndLag(t *testing.T) {
 		ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
 		OnDroppedTables: nil,
 	})
-	schedRaw, err := catalog.EncodeDescriptor(testSchedule(7))
-	if err != nil {
-		t.Fatal(err)
-	}
 	nameMut := logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "t"), Value: []byte{1}}
-	schedMut := logentry.TablePut{Key: catalog.DescriptorKey(7), Value: schedRaw}
+	nameMut2 := logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "u"), Value: []byte{1}}
 	eff, err := s.RecordDelta(3, opt.None[ids.Stamp](), []logentry.Mutation{nameMut})
-	if err != nil || eff.Schedules || eff.Drops {
+	if err != nil || eff.Drops || eff.ControlState || eff.Events {
 		t.Fatalf("RecordDelta(3) = (%+v, %v), want zero effects", eff, err)
 	}
-	eff, err = s.RecordDelta(5, opt.None[ids.Stamp](), []logentry.Mutation{schedMut})
-	if err != nil || !eff.Schedules || eff.Drops || s.ScheduleVersion() != 5 || s.DropVersion() != 0 {
-		t.Fatalf("RecordDelta(5) = (%+v, %v) schedVer=%d dropVer=%d, want schedules=true 5 0", eff, err, s.ScheduleVersion(), s.DropVersion())
+	eff, err = s.RecordDelta(5, opt.None[ids.Stamp](), []logentry.Mutation{nameMut2})
+	if err != nil || eff.Drops || eff.ControlState || eff.Events {
+		t.Fatalf("RecordDelta(5) = (%+v, %v), want zero effects", eff, err)
 	}
 	if _, ok := s.deltasFor(0, 5); !ok {
 		t.Fatal("deltasFor(0, 5) = false, want true")
@@ -255,13 +238,10 @@ func TestRecordDeltaResetAndLag(t *testing.T) {
 	if got := s.LagVersions(0, 5); got != 2 {
 		t.Fatalf("LagVersions(0, 5) = %d, want 2", got)
 	}
-	// Reset raises baseVersion, schedules, and drops.
+	// Reset raises baseVersion and drops.
 	s.Reset(4)
 	if _, ok := s.deltasFor(0, 5); ok {
 		t.Fatal("deltasFor(0, 5) = true after Reset(4)")
-	}
-	if s.ScheduleVersion() != 5 {
-		t.Fatalf("ScheduleVersion after Reset(4) = %d, want 5", s.ScheduleVersion())
 	}
 	if s.DropVersion() != 4 {
 		t.Fatalf("DropVersion after Reset(4) = %d, want 4", s.DropVersion())
@@ -279,7 +259,6 @@ func TestApplyDeltaAndSyncFromDiffRejectUnknownShard(t *testing.T) {
 		},
 		DataShards: []Shard{{
 			ID:                 "shard_1",
-			IsGlobal:           false,
 			CatalogVersion:     func() logentry.LSN { return 0 },
 			CommittedLSN:       nil,
 			Leading:            nil,
@@ -344,7 +323,6 @@ func TestMetaAdjudicatorDDLGateSerializesCatalogCommits(t *testing.T) {
 			},
 			DataShards: []Shard{{
 				ID:                 "global",
-				IsGlobal:           true,
 				CatalogVersion:     func() logentry.LSN { return 0 },
 				CommittedLSN:       nil,
 				Leading:            nil,
@@ -441,7 +419,6 @@ func TestApplyDeltaRetriesOnAbortedAndStopsWhenCatalogReached(t *testing.T) {
 		},
 		DataShards: []Shard{{
 			ID:                 "shard_1",
-			IsGlobal:           false,
 			CatalogVersion:     func() logentry.LSN { return logentry.LSN(catVer.Load()) },
 			CommittedLSN:       func() logentry.LSN { return 2 },
 			Leading:            func() (shardcommit.Leader, error) { return fl, nil },
@@ -608,8 +585,8 @@ func TestRecordDeltaTracksDropVersion(t *testing.T) {
 			if err != nil {
 				t.Fatalf("RecordDelta(drop %d): %v", id, err)
 			}
-			if !eff.Drops || eff.Schedules || s.DropVersion() != ver {
-				t.Fatalf("RecordDelta(drop %d) = (%+v, dropVer=%d), want drops=true schedules=false %d", id, eff, s.DropVersion(), ver)
+			if !eff.Drops || s.DropVersion() != ver {
+				t.Fatalf("RecordDelta(drop %d) = (%+v, dropVer=%d), want drops=true %d", id, eff, s.DropVersion(), ver)
 			}
 		}
 		// TableDeleteRange alongside a catalog key update (e.g. DROP TABLE or
@@ -623,8 +600,8 @@ func TestRecordDeltaTracksDropVersion(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RecordDelta(TableDeleteRange): %v", err)
 		}
-		if !eff.Drops || eff.Schedules || s.DropVersion() != 5 {
-			t.Fatalf("RecordDelta(TableDeleteRange) = (%+v, dropVer=%d), want drops=true schedules=false 5", eff, s.DropVersion())
+		if !eff.Drops || s.DropVersion() != 5 {
+			t.Fatalf("RecordDelta(TableDeleteRange) = (%+v, dropVer=%d), want drops=true 5", eff, s.DropVersion())
 		}
 	})
 }
@@ -660,7 +637,6 @@ func TestApplyDiffRefreshPreservesDiffPendingAndPropagatesCloseErr(t *testing.T)
 				},
 				DataShards: []Shard{{
 					ID:                 "shard_1",
-					IsGlobal:           false,
 					CatalogVersion:     func() logentry.LSN { return 0 },
 					CommittedLSN:       func() logentry.LSN { return 1 },
 					Leading:            func() (shardcommit.Leader, error) { return fl, nil },
@@ -749,7 +725,6 @@ func TestApplyDiffRefreshPreservesDiffPendingAndPropagatesCloseErr(t *testing.T)
 				},
 				DataShards: []Shard{{
 					ID:                 "shard_1",
-					IsGlobal:           false,
 					CatalogVersion:     func() logentry.LSN { return 0 },
 					CommittedLSN:       func() logentry.LSN { return 2 },
 					Leading:            func() (shardcommit.Leader, error) { return fl, nil },
@@ -799,7 +774,6 @@ func TestSyncPropagatesMetaLeaderTimeInMinCommitTime(t *testing.T) {
 			},
 			DataShards: []Shard{{
 				ID:                 "shard_1",
-				IsGlobal:           false,
 				CatalogVersion:     func() logentry.LSN { return logentry.LSN(catVer.Load()) },
 				CommittedLSN:       func() logentry.LSN { return 0 },
 				Leading:            func() (shardcommit.Leader, error) { return fl, nil },
@@ -864,7 +838,6 @@ func TestSyncPropagatesMetaLeaderTimeInMinCommitTime(t *testing.T) {
 				},
 				DataShards: []Shard{{
 					ID:                 "shard_1",
-					IsGlobal:           false,
 					CatalogVersion:     sh.CatalogVersion,
 					CommittedLSN:       func() logentry.LSN { return 0 },
 					Leading:            func() (shardcommit.Leader, error) { return fl, nil },
@@ -934,13 +907,10 @@ func TestRecordDeltaAndWakeUnpausedForBackgroundControl(t *testing.T) {
 			return logentry.TablePut{Key: keys.ControlState.Tag(), Value: raw}
 		}
 
-		// Populate stream 1, active consumer 2, paused consumer 3, active queue 4, paused queue 5, active schedule 7, paused schedule 8.
+		// Populate stream 1, active consumer 2, paused consumer 3, active queue 4, paused queue 5.
 		s1 := testStream(1)
 		c2, c3 := testConsumer(2, 1, false), testConsumer(3, 1, true)
 		q4, q5 := testQueue(4, false), testQueue(5, true)
-		sc7 := testSchedule(7)
-		sc7.PausedAt = opt.None[ids.EpochMicros]()
-		sc8 := testSchedule(8)
 		initData := encodeEntry(1,
 			putName(catalog.NoNamespace, catalog.PublicName, catalog.NameTarget{Kind: catalog.KindNamespace, ID: catalog.PublicID}),
 			putDesc(s1), putName(catalog.PublicID, "s1", s1.Object()),
@@ -948,8 +918,6 @@ func TestRecordDeltaAndWakeUnpausedForBackgroundControl(t *testing.T) {
 			putDesc(c3), putName(catalog.PublicID, "c3", c3.Object()),
 			putDesc(q4), putName(catalog.PublicID, "q4", q4.Object()),
 			putDesc(q5), putName(catalog.PublicID, "q5", q5.Object()),
-			putDesc(sc7), putName(catalog.PublicID, "sc7", sc7.Object()),
-			putDesc(sc8), putName(catalog.PublicID, "sc8", sc8.Object()),
 		)
 		if err := m.Apply(1, initData); err != nil {
 			t.Fatal(err)
@@ -967,7 +935,6 @@ func TestRecordDeltaAndWakeUnpausedForBackgroundControl(t *testing.T) {
 			},
 			DataShards: []Shard{{
 				ID:                 "global",
-				IsGlobal:           true,
 				CatalogVersion:     m.CatalogVersion,
 				CommittedLSN:       nil,
 				Leading:            nil,
@@ -994,8 +961,8 @@ func TestRecordDeltaAndWakeUnpausedForBackgroundControl(t *testing.T) {
 			BackgroundPausedAtMicros: opt.Some(ids.EpochMicros(100)),
 		})
 		eff, err := s.RecordDelta(2, opt.None[ids.Stamp](), []logentry.Mutation{pauseMut})
-		if err != nil || !eff.Schedules || !eff.ControlState || s.ScheduleVersion() != 2 || s.ControlStateVersion() != 2 {
-			t.Fatalf("RecordDelta(pause) = (%+v, %v), schedVer=%d ctrlVer=%d, want Schedules=true ControlState=true ver=2", eff, err, s.ScheduleVersion(), s.ControlStateVersion())
+		if err != nil || !eff.ControlState || s.ControlStateVersion() != 2 {
+			t.Fatalf("RecordDelta(pause) = (%+v, %v), ctrlVer=%d, want ControlState=true ver=2", eff, err, s.ControlStateVersion())
 		}
 		if err := s.WakeUnpaused("global", 2, encodeEntry(2, pauseMut)); err != nil {
 			t.Fatal(err)
@@ -1006,8 +973,8 @@ func TestRecordDeltaAndWakeUnpausedForBackgroundControl(t *testing.T) {
 
 		delCtrl := logentry.TableDelete{Key: append([]byte(nil), keys.ControlState.Tag()...)}
 		delEff, err := s.RecordDelta(3, opt.None[ids.Stamp](), []logentry.Mutation{delCtrl})
-		if err != nil || !delEff.Schedules || !delEff.ControlState || s.ControlStateVersion() != 3 {
-			t.Fatalf("RecordDelta(delete control_state) = (%+v, %v), ctrlVer=%d, want Schedules=true ControlState=true ver=3", delEff, err, s.ControlStateVersion())
+		if err != nil || !delEff.ControlState || s.ControlStateVersion() != 3 {
+			t.Fatalf("RecordDelta(delete control_state) = (%+v, %v), ctrlVer=%d, want ControlState=true ver=3", delEff, err, s.ControlStateVersion())
 		}
 		s.Reset(7)
 		if s.ControlStateVersion() != 7 {
@@ -1035,8 +1002,8 @@ func TestRecordDeltaAndWakeUnpausedForBackgroundControl(t *testing.T) {
 		if err := s.WakeUnpaused("global", 3, encodeEntry(3, resumeMut)); err != nil {
 			t.Fatal(err)
 		}
-		if wokeTrans != 1 || wokeOutbox != 1 || !slices.Equal(ready, []ids.ObjectID{2, 4, 7}) {
-			t.Fatalf("after RESUME BACKGROUND: wokeTrans=%d wokeOutbox=%d ready=%v, want 1 1 [2 4 7]", wokeTrans, wokeOutbox, ready)
+		if wokeTrans != 1 || wokeOutbox != 1 || !slices.Equal(ready, []ids.ObjectID{2, 4}) {
+			t.Fatalf("after RESUME BACKGROUND: wokeTrans=%d wokeOutbox=%d ready=%v, want 1 1 [2 4]", wokeTrans, wokeOutbox, ready)
 		}
 	})
 }
@@ -1065,7 +1032,7 @@ func TestRecordDeltaTracksEventVersionAndBaseVersionSeed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !eff.Events || eff.Schedules || eff.Drops || seeded.EventVersion() != 15 {
+	if !eff.Events || eff.Drops || seeded.EventVersion() != 15 {
 		t.Fatalf("RecordDelta(event) = (%+v, eventVer=%d), want Events=true ver=15", eff, seeded.EventVersion())
 	}
 	seeded.Reset(19)

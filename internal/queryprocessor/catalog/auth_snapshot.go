@@ -17,8 +17,7 @@ import (
 )
 
 // EventPrivilegeTarget validates schema and object names and returns the
-// corresponding authz.PrivilegeTarget for a Consumer, Queue, Schedule, or
-// Stream.
+// corresponding authz.PrivilegeTarget for a Consumer, Queue, or Stream.
 func EventPrivilegeTarget(kind ObjectKind, schema, object string) (authz.PrivilegeTarget, error) {
 	sn, err := types.ParseName("schema", schema)
 	if err != nil {
@@ -33,8 +32,6 @@ func EventPrivilegeTarget(kind ObjectKind, schema, object string) (authz.Privile
 		return authz.ConsumerTarget(sn, on), nil
 	case KindQueue:
 		return authz.QueueTarget(sn, on), nil
-	case KindSchedule:
-		return authz.ScheduleTarget(sn, on), nil
 	case KindStream:
 		return authz.StreamTarget(sn, on), nil
 	case KindNamespace, KindTable, KindType, KindEvent:
@@ -186,8 +183,6 @@ func targetKindOf(k ObjectKind) (authz.TargetKind, bool) {
 		return authz.TargetKindQueue, true
 	case KindConsumer:
 		return authz.TargetKindConsumer, true
-	case KindSchedule:
-		return authz.TargetKindSchedule, true
 	case KindEvent:
 		return authz.TargetKindEvent, true
 	case KindNamespace, KindType:
@@ -582,7 +577,6 @@ func (s AuthSnapshot) HasPrivilege(roles []authz.RoleName, req authz.RequiredPri
 			Stream:     func(types.ValidName, types.ValidName) bool { return true },
 			Queue:      func(types.ValidName, types.ValidName) bool { return true },
 			Consumer:   func(types.ValidName, types.ValidName) bool { return true },
-			Schedule:   func(types.ValidName, types.ValidName) bool { return true },
 			Event:      func(types.ValidName, types.ValidName) bool { return true },
 			SystemView: func(types.ValidName) bool { return false },
 		}) {
@@ -596,7 +590,6 @@ func (s AuthSnapshot) HasPrivilege(roles []authz.RoleName, req authz.RequiredPri
 			Stream:     func(types.ValidName, types.ValidName) bool { return false },
 			Queue:      func(types.ValidName, types.ValidName) bool { return false },
 			Consumer:   func(types.ValidName, types.ValidName) bool { return false },
-			Schedule:   func(types.ValidName, types.ValidName) bool { return false },
 			Event:      func(types.ValidName, types.ValidName) bool { return false },
 			SystemView: func(types.ValidName) bool { return false },
 		}) {
@@ -634,9 +627,6 @@ func (s AuthSnapshot) HasPrivilege(roles []authz.RoleName, req authz.RequiredPri
 		},
 		Consumer: func(schema, name types.ValidName) resolved {
 			return resolved{target: ConsumerGrantTarget(schema, name), schema: schema, allowAll: true, ok: true}
-		},
-		Schedule: func(schema, name types.ValidName) resolved {
-			return resolved{target: ScheduleGrantTarget(schema, name), schema: schema, allowAll: true, ok: true}
 		},
 		Event: func(schema, name types.ValidName) resolved {
 			return resolved{target: EventGrantTarget(schema, name), schema: schema, allowAll: true, ok: true}

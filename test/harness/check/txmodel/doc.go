@@ -4,7 +4,7 @@
 //
 // Invariants:
 //   - Entry decoding classifies mutations into catalog, table, stream,
-//     consumer, schedule, fence, and outbox changes without mutating Model.
+//     consumer, fence, and outbox changes without mutating Model.
 //   - Model.Apply applies range deletes before point deletes and writes,
 //     projects existing rows across ALTER TABLE descriptor updates by column
 //     and struct-field IDs, and records a new TableVersion for every changed

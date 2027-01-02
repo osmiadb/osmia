@@ -110,7 +110,6 @@ var purgeNonTableKindSpans = keys.NewTable(keys.Cases[func(keyspace.Scope) (opt.
 	ColumnarMark:      noPurgeNonTableSpan,
 	StreamEvent:       noPurgeNonTableSpan,
 	StreamMeta:        noPurgeNonTableSpan,
-	ScheduleState:     noPurgeNonTableSpan,
 	TenantFence:       noPurgeNonTableSpan,
 	OutboxMeta:        noPurgeNonTableSpan,
 	OutboxPayload:     noPurgeNonTableSpan,

@@ -57,17 +57,6 @@ func DescribeTenant(has bool, tn string) string {
 	return "of the tenant " + tn
 }
 
-// TickTag returns the tag of the tick with the event ID id, as the checks
-// name a tick, which has no payload.
-func TickTag(id string) string { return "<the tick " + id + ">" }
-
-// IsCronTick reports whether an event is a tick that the automatic firing of
-// a Schedule appended.
-func IsCronTick(tick opt.Val[logentry.TickTrigger]) bool {
-	trigger, ok := tick.Get()
-	return ok && trigger == logentry.TickCron
-}
-
 // EventText returns the type and the payload of the event e of the load,
 // which the bytes of its columns hold, or a description of bytes that are
 // not such columns in place of each.
@@ -107,17 +96,6 @@ func GroupRef(layout sqlmodel.TenantLayout, tn keyspace.Tenant) string {
 		return ""
 	}
 	return layout.Ref(tn.TypeID(), id)
-}
-
-// TickTrigger returns the value of _trigger of a tick with the trigger t.
-func TickTrigger(t logentry.TickTrigger) string {
-	switch t {
-	case logentry.TickCron:
-		return "cron"
-	case logentry.TickManual:
-		return "manual"
-	}
-	return fmt.Sprintf("<the trigger %d>", t)
 }
 
 // MicrosText returns the text of a time in microseconds since the Unix

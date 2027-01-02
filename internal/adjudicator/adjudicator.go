@@ -159,8 +159,7 @@
 // of DeadlineKind, and the answer gives the earliest as NextDue: the
 // visible_at of a scheduled event, the expiry of an event of a Stream with
 // a max_age, the end of the ack_wait of a delivery, the time at which a
-// waiting event is due again, the age of the oldest event of a DLQ, and the
-// next scheduled time of a Schedule. The node runs the transitions over
+// waiting event is due again, and the age of the oldest event of a DLQ. The node runs the transitions over
 // time at that time.
 //
 // The state of a Stream on a shard is in the KV Store, as the package
@@ -424,7 +423,7 @@
 // The LeaderClock returns the machine clock W as the date and a monotonic
 // stamp that grows across commits, restarts, and backward jumps of W. The
 // stamp orders entries, events, UUIDv7 values, and outbox hours; the date W
-// supplies NOW(), event times, TTL and schedule deadlines, and ages.
+// supplies NOW(), event times, TTL deadlines, and ages.
 //
 // For ack_wait, each entry pairs its wall-clock date W with two readings of
 // the monotonic clock M taken immediately before and after reading W:
@@ -441,9 +440,7 @@
 //
 // When W is wrong or steps back, the following limits apply:
 //
-//   - While W is ahead, waiting events become due early, and each schedule
-//     ticks at once for its latest planned time and then at each planned time
-//     of the wrong clock. Nothing takes those ticks back.
+//   - While W is ahead, waiting events become due early.
 //   - Values written while W is wrong keep their date. A delay written while
 //     W is ahead ends late, and a delay written while W is behind ends early.
 //   - While W is behind, an event that waited since before the step comes
@@ -647,7 +644,7 @@ func Start(c Config) *Adjudicator {
 		ids:             objectIDs{highest: c.ObjectIDs},
 		counters:        counters{held: map[string]*counter{}, max: heldMax, flush: flushMax, floor: c.Floor, deleteBudget: delBudget, deletesFrom: c.Floor},
 		bitmaps:         newBitmapCache(c.Floor, bmMax),
-		streams:         newStreamCache(c.Floor, streamMax, lc.NewV7, c.IsDiskFull),
+		streams:         newStreamCache(c.Floor, streamMax),
 		extensions:      newDomainExtensions(c.Extensions),
 		readChunk:       c.ReadChunk,
 		readState:       c.ReadState,
@@ -1173,7 +1170,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	}
 	if len(run.mutations()) == 0 && len(extDecision.Mutations) == 0 && !fence.Writes() && transitionOnly(req) {
 		a.streams.applyConsumers(run)
-		return commitrequest.Answer{Kind: commitrequest.Committed, LSN: pre.promoted.LSN(), Ticket: pre.promoted, CommitPos: opt.None[commitrequest.CommitPos](), More: run.more() || extDecision.More, NextDue: run.nextDue().Merge(extDecision.NextDue), TickLeft: run.tickGone(),
+		return commitrequest.Answer{Kind: commitrequest.Committed, LSN: pre.promoted.LSN(), Ticket: pre.promoted, CommitPos: opt.None[commitrequest.CommitPos](), More: run.more() || extDecision.More, NextDue: run.nextDue().Merge(extDecision.NextDue),
 			OutboxDeliver: run.outboxDeliver(), OutboxDiscarded: run.outboxDiscarded(), OutboxSweepNext: run.outboxSweepNext()}, false, nil
 	}
 	var token [32]byte
@@ -1309,7 +1306,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 			a.catalog = logentry.LSN(target)
 		}
 	}
-	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: lsn, Ticket: ticket, CommitTime: now, CommitStamp: stamp, CommitPos: opt.Some(pos), Emits: mergedEmits, Deliveries: run.deliveries(), More: run.more() || extDecision.More, NextDue: run.nextDue().Merge(extDecision.NextDue), TickLeft: run.tickGone(),
+	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: lsn, Ticket: ticket, CommitTime: now, CommitStamp: stamp, CommitPos: opt.Some(pos), Emits: mergedEmits, Deliveries: run.deliveries(), More: run.more() || extDecision.More, NextDue: run.nextDue().Merge(extDecision.NextDue),
 		OutboxDeliver: run.outboxDeliver(), OutboxDiscarded: run.outboxDiscarded(), OutboxSweepNext: run.outboxSweepNext()}, false, nil
 }
 

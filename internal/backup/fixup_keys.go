@@ -39,7 +39,6 @@ var clearedOnClone = keys.NewTable(keys.Cases[bool]{
 	ColumnarMark:      false,
 	StreamEvent:       false,
 	StreamMeta:        false,
-	ScheduleState:     false,
 	TenantFence:       false,
 	OutboxMeta:        false,
 	OutboxPayload:     false,

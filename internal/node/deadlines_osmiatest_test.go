@@ -13,15 +13,11 @@ import (
 	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
-	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
 	"github.com/osmiadb/osmia/internal/node/internal/streamupkeep"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
-	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
 
 // deadlineCase sets up a deadline of one kind on the node n, which runs on
@@ -97,55 +93,6 @@ var deadlineCases = map[adjudicator.DeadlineKind]deadlineCase{
 		}
 		return at, func() bool { return deadLetters(t, n, id) == 0 }
 	},
-	adjudicator.DeadlineScheduleFire: func(t *testing.T, n *Node, _ *background.Executor, clk *clock.Virtual) (time.Time, func() bool) {
-		s := pausedScheduleDef()
-		s.Cron, s.PausedAt, s.Anchor = "* * * * *", opt.None[ids.EpochMicros](), catalog.CommitTimeAt(ids.EpochMicrosOf(clk.WallNow().Time()))
-		id := createSchedule(t, n, "tick", s)
-		at := clk.WallNow().Time().Truncate(time.Minute).Add(time.Minute)
-		return at, func() bool {
-			st := readState(t, n.global, func(v *statemachine.View) (streamkey.ScheduleState, error) {
-				return consumerupkeep.ReadScheduleState(v, id)
-			})
-			return st.HasLastScheduled && st.LastScheduledMicros == ids.EpochMicros(at.UnixMicro())
-		}
-	},
-}
-
-// createSchedule creates the Schedule s with the name name in the namespace
-// public, and returns its ID.
-func createSchedule(t *testing.T, n *Node, name string, s catalog.Schedule) catalog.ObjectID {
-	t.Helper()
-	id, err := n.metaAdj.NewObjectID()
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.ID = catalog.ObjectID(id)
-	target, err := catalog.EncodeNameTarget(s.Object())
-	if err != nil {
-		t.Fatal(err)
-	}
-	desc, err := catalog.EncodeDescriptor(&s)
-	if err != nil {
-		t.Fatal(err)
-	}
-	changeCatalog(t, n, []logentry.Mutation{
-		logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, name), Value: target},
-		logentry.TablePut{Key: catalog.DescriptorKey(s.ID), Value: desc},
-	}, []commitrequest.Mark{{Key: catalog.IDCounterKey(), Prefix: catalog.IDCounterPrefix(), Value: commitrequest.HighestObjectID}})
-	return s.ID
-}
-
-// pausedScheduleDef returns a Schedule with the default settings whose
-// automatic firing PAUSE SCHEDULE stopped.
-func pausedScheduleDef() catalog.Schedule {
-	return catalog.Schedule{
-		Cron:           "0 9 * * *",
-		TimeZone:       "UTC",
-		MaxSizeBytes:   64 << 20,
-		PausedAt:       opt.Some[ids.EpochMicros](1),
-		Anchor:         catalog.CommitTimeAt(ids.EpochMicros(1)),
-		DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](1), AckWait: 300_000_000, MaxDeliver: 5, MaxDefer: 100, RetryDelayMin: 5_000_000, RetryDelayMax: 300_000_000},
-	}
 }
 
 // visibleCount returns the number of the visible events of the stream id

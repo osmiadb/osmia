@@ -281,7 +281,7 @@ metrics {
 metrics {
   name: "osmia_background_paused"
   type: METRIC_TYPE_GAUGE
-  description: "1 while `PAUSE BACKGROUND` or `--quiesce` pauses the background work of the instance, otherwise 0"
+  description: "1 while `PAUSE BACKGROUND`, `--quiesce`, `osmia restore`, or `osmia clone` pauses the background work of the instance, otherwise 0"
   nodes: METRIC_NODES_META_LEADER
 }
 metrics {
@@ -370,7 +370,7 @@ metrics {
   labels: "object_type"
   labels: "schema_name"
   labels: "object_name"
-  description: "The number of the events that the Stream, the Event, the Queue, or the Schedule keeps, visible and scheduled. For a Schedule, the ticks that are not settled. `object_type` is `STREAM`, `EVENT`, `QUEUE`, or `SCHEDULE`"
+  description: "The number of the events that the Stream, the Event, or the Queue keeps, visible and scheduled. `object_type` is `STREAM`, `EVENT`, or `QUEUE`"
   nodes: METRIC_NODES_LEADER
 }
 metrics {
@@ -379,7 +379,7 @@ metrics {
   labels: "object_type"
   labels: "schema_name"
   labels: "object_name"
-  description: "The size of the events that the Stream, the Event, the Queue, or the Schedule keeps"
+  description: "The size of the events that the Stream, the Event, or the Queue keeps"
   nodes: METRIC_NODES_LEADER
 }
 metrics {
@@ -388,7 +388,7 @@ metrics {
   labels: "object_type"
   labels: "schema_name"
   labels: "object_name"
-  description: "The value of the `max_bytes` setting of the Stream, the Event, the Queue, or the Schedule"
+  description: "The value of the `max_bytes` setting of the Stream, the Event, or the Queue"
   nodes: METRIC_NODES_LEADER
 }
 metrics {
@@ -397,24 +397,7 @@ metrics {
   labels: "object_type"
   labels: "schema_name"
   labels: "object_name"
-  description: "The number of the events that commits added to the Stream, the Event, or the Queue, and of the ticks that the Schedule added"
-  nodes: METRIC_NODES_LEADER
-}
-metrics {
-  name: "osmia_schedule_overdue_seconds"
-  type: METRIC_TYPE_GAUGE
-  labels: "schema_name"
-  labels: "schedule_name"
-  description: "The time since the scheduled time, when a tick waits because it cannot be added. 0 when no tick waits"
-  nodes: METRIC_NODES_LEADER
-}
-metrics {
-  name: "osmia_schedule_skipped_total"
-  type: METRIC_TYPE_COUNTER
-  labels: "schema_name"
-  labels: "schedule_name"
-  labels: "reason"
-  description: "The number of the scheduled times for which no tick was added. `reason` is `still_running` (the tick of the automatic firing before was not settled) or `missed` (a later scheduled time had passed too)"
+  description: "The number of the events that commits added to the Stream, the Event, or the Queue"
   nodes: METRIC_NODES_LEADER
 }
 metrics {
@@ -423,7 +406,7 @@ metrics {
   labels: "object_type"
   labels: "schema_name"
   labels: "object_name"
-  description: "The number of the `Consume` streams connected to the Consumer, the Queue, or the Schedule. `object_type` is `CONSUMER`, `QUEUE`, or `SCHEDULE`"
+  description: "The number of the `Consume` streams connected to the Consumer or the Queue. `object_type` is `CONSUMER` or `QUEUE`"
   nodes: METRIC_NODES_LEADER
 }
 metrics {
@@ -828,3 +811,5 @@ retired: "osmia_jobs_active"
 retired: "osmia_completed_events"
 retired: "osmia_completed_size_bytes"
 retired: "osmia_table_ttl_cleared_columns_total"
+retired: "osmia_schedule_overdue_seconds"
+retired: "osmia_schedule_skipped_total"

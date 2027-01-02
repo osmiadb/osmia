@@ -91,8 +91,6 @@ func (ConsumerBackfill) DefaultDiskFullPolicy() DiskFullPolicy  { return DiskFul
 func (ConsumerRedrive) DefaultDiskFullPolicy() DiskFullPolicy   { return DiskFullRejectClient }
 func (ConsumerDeleteDLQ) DefaultDiskFullPolicy() DiskFullPolicy { return DiskFullRejectClient }
 func (ConsumerInsertDLQ) DefaultDiskFullPolicy() DiskFullPolicy { return DiskFullRejectClient }
-func (ScheduleFire) DefaultDiskFullPolicy() DiskFullPolicy      { return DiskFullAllowInternal }
-func (ScheduleLiquidate) DefaultDiskFullPolicy() DiskFullPolicy { return DiskFullAllowInternal }
 func (OutboxEmit) DefaultDiskFullPolicy() DiskFullPolicy        { return DiskFullRejectClient }
 func (OutboxDeliver) DefaultDiskFullPolicy() DiskFullPolicy     { return DiskFullRejectClient }
 func (OutboxAck) DefaultDiskFullPolicy() DiskFullPolicy         { return DiskFullAllowInternal }

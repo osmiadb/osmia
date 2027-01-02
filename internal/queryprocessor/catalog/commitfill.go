@@ -14,23 +14,20 @@ import (
 const (
 	descriptorConsumerField protowire.Number = 4
 	descriptorQueueField    protowire.Number = 6
-	descriptorScheduleField protowire.Number = 7
 
 	consumerPausedAtField         protowire.Number = 19
 	consumerStartCommittedAtField protowire.Number = 25
 	queuePausedAtField            protowire.Number = 18
-	schedulePausedAtField         protowire.Number = 15
-	scheduleAnchorField           protowire.Number = 16
 
 	controlStateScheduleResumeField     protowire.Number = 3
 	controlStateBackgroundPausedAtField protowire.Number = 4
 )
 
 // EncodeDescriptorCommitFill encodes d as a ValueTemplate when d holds a
-// pending commit time (*Consumer start_committed_at_micros or *Schedule
-// anchor_micros). It returns (zero, false, nil) when d has no pending commit
-// time. The span offset is extracted by walking Protobuf wire tags so user
-// strings matching the placeholder bytes are never touched.
+// pending commit time (*Consumer start_committed_at_micros). It returns
+// (zero, false, nil) when d has no pending commit time. The span offset is
+// extracted by walking Protobuf wire tags so user strings matching the
+// placeholder bytes are never touched.
 func EncodeDescriptorCommitFill(d Descriptor) (commitrequest.ValueTemplate, bool, error) {
 	if d == nil {
 		return commitrequest.ValueTemplate{}, false, nil
@@ -49,19 +46,6 @@ func EncodeDescriptorCommitFill(d Descriptor) (commitrequest.ValueTemplate, bool
 			return commitrequest.ValueTemplate{}, false, err
 		}
 		return tmpl, true, nil
-	case *Schedule:
-		if v == nil || !v.FillsCommitTime() {
-			return commitrequest.ValueTemplate{}, false, nil
-		}
-		raw, err := EncodeDescriptor(v)
-		if err != nil {
-			return commitrequest.ValueTemplate{}, false, err
-		}
-		tmpl, err := descriptorFieldTemplate(raw, descriptorScheduleField, scheduleAnchorField)
-		if err != nil {
-			return commitrequest.ValueTemplate{}, false, err
-		}
-		return tmpl, true, nil
 	case *Namespace, *NominalType, *Table, *Stream, *Queue, *Event:
 		return commitrequest.ValueTemplate{}, false, nil
 	}
@@ -69,10 +53,10 @@ func EncodeDescriptorCommitFill(d Descriptor) (commitrequest.ValueTemplate, bool
 }
 
 // EncodePausedDescriptorCommitFill returns a ValueTemplate encoding a clone
-// of d (*Consumer, *Queue, or *Schedule) with PausedAt set to the commit-time
-// placeholder and a FillCommitTimeMicrosLE64 span over paused_at_micros. It
-// rejects a *Consumer or *Schedule that also has a pending start or anchor
-// commit time so no second placeholder remains unfilled.
+// of d (*Consumer or *Queue) with PausedAt set to the commit-time placeholder
+// and a FillCommitTimeMicrosLE64 span over paused_at_micros. It rejects a
+// *Consumer that also has a pending start commit time so no second
+// placeholder remains unfilled.
 func EncodePausedDescriptorCommitFill(d Descriptor) (commitrequest.ValueTemplate, error) {
 	if d == nil {
 		return commitrequest.ValueTemplate{}, errors.New("encode paused descriptor commit fill: descriptor is nil")
@@ -100,16 +84,6 @@ func EncodePausedDescriptorCommitFill(d Descriptor) (commitrequest.ValueTemplate
 		q := v.Clone()
 		q.PausedAt = opt.Some(ids.EpochMicros(atCommitMicros))
 		clone, kindField, targetField = q, descriptorQueueField, queuePausedAtField
-	case *Schedule:
-		if v == nil {
-			return commitrequest.ValueTemplate{}, errors.New("encode paused descriptor commit fill: schedule descriptor is nil")
-		}
-		if v.FillsCommitTime() {
-			return commitrequest.ValueTemplate{}, fmt.Errorf("encode paused descriptor commit fill: schedule %d has pending anchor commit time", v.ID)
-		}
-		s := v.Clone()
-		s.PausedAt = opt.Some(ids.EpochMicros(atCommitMicros))
-		clone, kindField, targetField = s, descriptorScheduleField, schedulePausedAtField
 	case *Namespace, *NominalType, *Table, *Stream, *Event:
 		return commitrequest.ValueTemplate{}, fmt.Errorf("encode paused descriptor commit fill: descriptor %T cannot be paused", d)
 	}

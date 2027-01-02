@@ -26,6 +26,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
+	"github.com/osmiadb/osmia/internal/testkit/workmeter"
 )
 
 // hasReason reports whether err is an error of the DB with the reason r.
@@ -1315,12 +1316,6 @@ func TestCommitRefusesStreamOperationsThatItCannotDecide(t *testing.T) {
 		{"two limits of one stream", Request{StreamOps: []commitrequest.StreamOp{ok, bad(func(o *commitrequest.StreamEmit) { o.Limits.DropOldest = true })}}, "differ"},
 		{"a mutation of the state of the streams", Request{StreamOps: []commitrequest.StreamOp{ok}, Mutations: []logentry.Mutation{logentry.TableDelete{Key: streamkey.StreamShardStatsKey(1)}}}, "writes the state of the streams"},
 		{"no operation", Request{StreamOps: []commitrequest.StreamOp{nil}}, "the operations are the types"},
-		{"a tick to a stream", Request{StreamOps: []commitrequest.StreamOp{bad(func(o *commitrequest.StreamEmit) { o.Event.HasTick, o.Event.Trigger = true, logentry.TickManual })}}, "a tick: true"},
-		{"a schedule that is no queue", Request{StreamOps: []commitrequest.StreamOp{bad(func(o *commitrequest.StreamEmit) { o.Limits.IsSchedule = true })}}, "not a queue"},
-		{"a commit time of an event that is no tick", Request{StreamOps: []commitrequest.StreamOp{bad(func(o *commitrequest.StreamEmit) { o.TickAtCommit = true })}}, "is no tick"},
-		{"a tick with a tenant", Request{StreamOps: []commitrequest.StreamOp{bad(func(o *commitrequest.StreamEmit) {
-			o.Limits.IsQueue, o.Limits.IsSchedule, o.Event.HasTick, o.Event.Trigger = true, true, true, logentry.TickManual
-		})}}, "a tick with a tenant"},
 	} {
 		if _, err := e.a.Commit(t.Context(), c.req); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: Commit error = %v, want one that says %q", c.name, err, c.want)
@@ -1919,6 +1914,80 @@ func TestAStreamTransitionGivesTheTimeOfTheNextOne(t *testing.T) {
 	nextDelete("a StreamExpire of the last event", e.mustCommit(t, expire), false, 0)
 	ans := e.mustCommit(t, e.emit(1, "c", 10, commitrequest.StreamLimits{MaxAge: opt.Some[ids.DurationMicros](ids.DurationMicros(time.Second.Microseconds()))}))
 	nextDelete("an EMIT", ans, true, ans.CommitTime.Add(time.Second).UnixMicro())
+}
+
+func TestWorkStreamPromoteFlatAcrossIdleQueues(t *testing.T) {
+	sizes := workmeter.Sizes{Small: 10, Large: 100}
+	run := func(t *testing.T, idleQueues int) (reads, muts uint64) {
+		t.Helper()
+		const retiredScheduleTag byte = 0x1d
+		lim := commitrequest.StreamLimits{IsQueue: true}
+		target := testQueue(1, lim)
+		set := newTestSet().add(target)
+		for i := range idleQueues {
+			set = set.add(testQueue(uint64(2+i), lim))
+		}
+		e := newConsumerEnv(set)
+		e.mustCommit(t, after(e.queueEvent(target, ""), 2*time.Second, 1))
+		e.clk.add(2 * time.Second)
+		e.dropStreamCache()
+
+		beforeReads := e.cs.stateEntryCount()
+		beforeLSN := e.j.last
+		ans := e.mustCommit(t, commitrequest.StreamPromote{Stream: target.Stream})
+		if ans.Kind != commitrequest.Committed || ans.LSN != beforeLSN+1 {
+			t.Fatalf("StreamPromote = %+v, want Committed at LSN %d", ans, beforeLSN+1)
+		}
+		reads = uint64(e.cs.stateEntryCount() - beforeReads)
+
+		raw, ok := e.j.entries[ans.LSN]
+		if !ok {
+			t.Fatalf("missing journal entry at LSN %d", ans.LSN)
+		}
+		entry, err := logentry.DecodeEntry(ans.LSN, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		muts = uint64(len(entry.Mutations))
+		if reads == 0 || muts == 0 {
+			t.Fatalf("StreamPromote measured reads=%d muts=%d, want both > 0", reads, muts)
+		}
+		for _, m := range entry.Mutations {
+			switch m := m.(type) {
+			case logentry.TablePut:
+				if len(m.Key) > 0 && m.Key[0] == retiredScheduleTag {
+					t.Fatalf("StreamPromote wrote retired 0x1d key %x", m.Key)
+				}
+			case logentry.TableDelete:
+				if len(m.Key) > 0 && m.Key[0] == retiredScheduleTag {
+					t.Fatalf("StreamPromote deleted retired 0x1d key %x", m.Key)
+				}
+			case logentry.TableDeleteRange:
+				if len(m.Lower) > 0 && m.Lower[0] == retiredScheduleTag {
+					t.Fatalf("StreamPromote ranged retired 0x1d key %x", m.Lower)
+				}
+			}
+		}
+		for _, k := range e.cs.keys {
+			if len(k) > 0 && k[0] == retiredScheduleTag {
+				t.Fatalf("chunkStore holds retired 0x1d key %x", k)
+			}
+		}
+		return reads, muts
+	}
+
+	t.Run("reads", func(t *testing.T) {
+		workmeter.Check(t, "StreamPromote KV reads", sizes, workmeter.Flat{Slack: 0}, func(n int) uint64 {
+			reads, _ := run(t, n)
+			return reads
+		})
+	})
+	t.Run("mutations", func(t *testing.T) {
+		workmeter.Check(t, "StreamPromote KV mutations", sizes, workmeter.Flat{Slack: 0}, func(n int) uint64 {
+			_, muts := run(t, n)
+			return muts
+		})
+	})
 }
 
 // testTenantType is the tenant type ID of the tenants of the tests.

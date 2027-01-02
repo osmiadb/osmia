@@ -620,7 +620,7 @@ func Group(key []byte) int {
 	var rest []byte
 	var err error
 	switch kind {
-	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Descriptor, keys.Name, keys.ConsumerState, keys.Token, keys.Issuer, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarWatermark, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarMark, keys.StreamEvent, keys.StreamMeta, keys.ScheduleState, keys.OutboxPayload, keys.RetiredDedup, keys.TableJobLease, keys.RowCell, keys.EventEntry, keys.EventMeta:
+	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Descriptor, keys.Name, keys.ConsumerState, keys.Token, keys.Issuer, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarWatermark, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarMark, keys.StreamEvent, keys.StreamMeta, keys.OutboxPayload, keys.RetiredDedup, keys.TableJobLease, keys.RowCell, keys.EventEntry, keys.EventMeta:
 		_, rest, err = keyenc.DecodeUint(key[tag:])
 	case keys.IdempotencyKey, keys.TenantFence, keys.OutboxMeta, keys.InboxDedup, keys.TenantStats, keys.TenantJob, keys.ActiveDmlJob, keys.JobData:
 		_, rest, err = keyenc.DecodeTenant(key[tag:])
@@ -643,7 +643,7 @@ func GroupID(key []byte) (kind keys.Kind, id uint64, ok bool) {
 		return keys.Kind{}, 0, false
 	}
 	switch kind {
-	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Descriptor, keys.Name, keys.ConsumerState, keys.Token, keys.Issuer, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarWatermark, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarMark, keys.StreamEvent, keys.StreamMeta, keys.ScheduleState, keys.OutboxPayload, keys.RetiredDedup, keys.TableJobLease, keys.RowCell, keys.EventEntry, keys.EventMeta:
+	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Descriptor, keys.Name, keys.ConsumerState, keys.Token, keys.Issuer, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarWatermark, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarMark, keys.StreamEvent, keys.StreamMeta, keys.OutboxPayload, keys.RetiredDedup, keys.TableJobLease, keys.RowCell, keys.EventEntry, keys.EventMeta:
 		id, _, err := keyenc.DecodeUint(key[len(kind.Tag()):])
 		return kind, id, err == nil
 	}

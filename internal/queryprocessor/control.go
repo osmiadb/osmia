@@ -68,8 +68,7 @@ type ControlResult struct {
 // in the same operational controls key on the Meta Shard while preserving
 // unrelated fields, and wait until every Data Shard applied that catalog
 // version. PAUSE BACKGROUND stamps background_paused_at_micros with the
-// commit time so both delta sync and full-diff sync liquidate overdue
-// Schedule times up to it; RESUME BACKGROUND clears it and stamps
+// commit time; RESUME BACKGROUND clears it and stamps
 // schedule_resume_micros with the commit time.
 //
 // DROP OUTBOX binds in the catalog of the Meta Shard, and then the router
@@ -636,7 +635,7 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, class bind
 			q.PausedAt = opt.None[ids.EpochMicros]()
 		}
 		next = q
-	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Stream, *catalog.Schedule, *catalog.Event:
+	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Stream, *catalog.Event:
 		kind := controlObjectKind(t.object)
 		return ControlResult{}, nil, 0, abort(tx, fmt.Errorf("the name of the %s %d names no definition of a %s", kind, d.Object().ID, kind))
 	}
@@ -670,7 +669,7 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, class bind
 		tk = idempotency.PrivTargetConsumer
 	case catalog.KindQueue:
 		tk = idempotency.PrivTargetQueue
-	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindType, catalog.KindSchedule, catalog.KindEvent:
+	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindType, catalog.KindEvent:
 		return ControlResult{}, nil, 0, abort(tx, dberr.Internal(errors.New("control target has an unsupported object kind")))
 	}
 	privs := []idempotency.PrivilegeEntry{idempotency.ObjectPrivilege(tk, authz.PrivPause, nsTarget.ID, d.Object().ID)}
@@ -817,7 +816,7 @@ func controlTarget(get catalog.Get, t pauseTarget) (catalog.Descriptor, dberr.Id
 	}
 	switch d.(type) {
 	case *catalog.Consumer, *catalog.Queue:
-	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Stream, *catalog.Schedule, *catalog.Event:
+	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Stream, *catalog.Event:
 		return nil, dberr.Ident{}, fmt.Errorf("the name of the %s %d names no definition of a %s", kind, target.ID, kind)
 	default:
 		return nil, dberr.Ident{}, fmt.Errorf("the name of the %s %d names no definition of a %s", kind, target.ID, kind)

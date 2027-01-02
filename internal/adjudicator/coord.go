@@ -55,25 +55,6 @@ type streamHooks struct {
 	streamTenant    func(id logentry.StreamID, tenant keyspace.Tenant) kvstage.Step[*runTenant]
 }
 
-// scheduleHooks holds the unidirectional callbacks from the Consumer domain
-// units to scheduleDecider operations.
-//
-//exhaustruct:enforce
-type scheduleHooks struct {
-	tickLeft func(id ids.ObjectID, seq ids.StreamSeq) kvstage.Step[struct{}]
-}
-
-// scheduleStreamHooks holds the unidirectional callbacks from scheduleDecider
-// to streamDecider operations.
-//
-//exhaustruct:enforce
-type scheduleStreamHooks struct {
-	ensureStream func(id logentry.StreamID)
-	shardEvents  func(id logentry.StreamID) kvstage.Step[uint64]
-	emit         func(e commitrequest.StreamEmit) kvstage.Step[struct{}]
-	lastEmit     func() commitrequest.AssignedEmit
-}
-
 var (
 	_ outboxstage.HoldTarget    = (*streamHoldTarget)(nil)
 	_ outboxstage.DeliverTarget = (*streamOutboxTarget)(nil)
@@ -140,9 +121,10 @@ type consumerUnits struct {
 // runCoord coordinates the domain deciders of one request run over a shared
 // kvstage.Stage without modifying the cache until commit:
 //
-//   - str decides Stream/Queue state (including outbox delivery capacity and append).
-//   - con bundles the Consumer domain units and run fence transition state.
-//   - sch decides automatic Schedule firing and liquidation state.
+//   - str decides Stream/Queue state and lifecycle operations, including
+//     outbox delivery capacity and append.
+//   - con bundles the Consumer domain units and run fence transition state,
+//     and decides Consumer/Queue delivery state and lifecycle operations.
 //   - ob decides EMIT ASYNC INTO outbox and inbox/retired dedup state.
 type runCoord struct {
 	kv        *kvstage.Stage
@@ -154,7 +136,6 @@ type runCoord struct {
 
 	str *streamDecider
 	con *consumerUnits
-	sch *scheduleDecider
 	ob  *outboxstage.Decider
 }
 
@@ -167,7 +148,7 @@ var noStreamRun runCoord
 // D lags W.
 func (r *runCoord) leave(kind DeadlineKind, at ids.EpochMicros) {
 	switch kind {
-	case DeadlineScheduled, DeadlineRedelivery, DeadlineScheduleFire:
+	case DeadlineScheduled, DeadlineRedelivery:
 		r.sched.NextDue = r.sched.NextDue.Merge(commitrequest.NextDue{Date: opt.Some(at)})
 	case DeadlineMaxAge, DeadlineDLQAge:
 		r.sched.NextDue = r.sched.NextDue.Merge(commitrequest.NextDue{DeleteDate: opt.Some(at)})
@@ -230,15 +211,6 @@ func (r *runCoord) more() bool {
 }
 
 func (r *runCoord) nextDue() commitrequest.NextDue { return r.sched.NextDue }
-
-func (r *runCoord) tickGone() bool { return r.sch != nil && r.sch.tickGone }
-
-func (r *runCoord) skipped() map[ids.ObjectID]ScheduleSkips {
-	if r.sch == nil {
-		return nil
-	}
-	return r.sch.skipped
-}
 
 func (r *runCoord) writes() []commitrequest.Range {
 	if r.kv == nil {
@@ -358,20 +330,6 @@ func (c *streamCache) newRun(loads *streamLoads, et entryTime, deletable ids.Epo
 		setMore:     r.setMore,
 		byID:        map[logentry.StreamID]*runStream{},
 	}
-	sch := &scheduleDecider{
-		kv:       stage,
-		now:      epochNow,
-		set:      set,
-		newID:    c.newID,
-		diskFull: c.diskFull,
-		str: scheduleStreamHooks{
-			ensureStream: str.ensureStream,
-			shardEvents:  str.shardEvents,
-			emit:         str.emit,
-			lastEmit:     str.lastEmit,
-		},
-		leave: r.leave,
-	}
 	fenceState := &runFenceState{cons: &c.cons, change: opt.None[runFence]()}
 	con := &consumerDecider{
 		kv:        stage,
@@ -390,9 +348,6 @@ func (c *streamCache) newRun(loads *streamLoads, et entryTime, deletable ids.Epo
 			queueEnter:      str.QueueEnter,
 			queueFits:       str.QueueFits,
 			streamTenant:    str.streamTenant,
-		},
-		sch: scheduleHooks{
-			tickLeft: sch.tickLeft,
 		},
 		leave:        r.leave,
 		leaveSizeDue: r.leaveSizeDue,
@@ -435,7 +390,6 @@ func (c *streamCache) newRun(loads *streamLoads, et entryTime, deletable ids.Epo
 		settle:     settle,
 		deliver:    deliver,
 	}
-	r.sch = sch
 	r.ob = outboxstage.NewDecider(&c.outbox, stage, &streamOutboxTarget{
 		outboxPaused:     set.OutboxPaused,
 		backgroundPaused: set.BackgroundPaused,
@@ -702,14 +656,6 @@ func (o *opRun) VisitConsumerDeleteDLQ(op commitrequest.ConsumerDeleteDLQ) error
 
 func (o *opRun) VisitConsumerInsertDLQ(op commitrequest.ConsumerInsertDLQ) error {
 	return o.set(o.r.con.dlq.insertDLQ(op))
-}
-
-func (o *opRun) VisitScheduleFire(op commitrequest.ScheduleFire) error {
-	return o.set(o.r.sch.fire(op))
-}
-
-func (o *opRun) VisitScheduleLiquidate(op commitrequest.ScheduleLiquidate) error {
-	return o.set(o.r.sch.liquidate(op))
 }
 
 func (o *opRun) VisitOutboxEmit(op commitrequest.OutboxEmit) error {

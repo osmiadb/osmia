@@ -361,7 +361,7 @@ func checkDroppedObjectAbsent(v *statemachine.View, sid ids.ShardID, d catalog.D
 		} else if ok {
 			vs = append(vs, check.ShardViolation("SH-3", "shard %q still holds Stream Store root for dropped event %d after node.Lead", sid, obj.ID))
 		}
-	case *catalog.Namespace, *catalog.NominalType, *catalog.Queue, *catalog.Schedule:
+	case *catalog.Namespace, *catalog.NominalType, *catalog.Queue:
 	}
 	return vs
 }

@@ -66,9 +66,6 @@ func (fakeEventSchema) QueueDef(catalog.ObjectID) (catalog.Queue, bool) {
 func (fakeEventSchema) ConsumerDef(ids.ObjectID) (catalog.Consumer, bool) {
 	return catalog.Consumer{}, false
 }
-func (fakeEventSchema) ScheduleDef(catalog.ObjectID) (catalog.Schedule, bool) {
-	return catalog.Schedule{}, false
-}
 func (fakeEventSchema) EventDefAt(catalog.ObjectID, logentry.LSN) (sqlmodel.EventDef, bool) {
 	return sqlmodel.EventDef{}, false
 }

@@ -279,7 +279,6 @@ func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimi
 	for i, sh := range n.dataShards {
 		catShards[i] = catsync.Shard{
 			ID:             sh.id,
-			IsGlobal:       sh == n.global,
 			CatalogVersion: sh.catalogVersion,
 			CommittedLSN:   sh.log.CommittedLSN,
 			Leading:        func() (shardcommit.Leader, error) { return sh.leading() },
@@ -302,7 +301,6 @@ func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimi
 		}
 		streamShards[i] = streamupkeep.Shard{
 			ID:           sh.id,
-			IsGlobal:     sh == n.global,
 			Machine:      sh.machine,
 			CommittedLSN: sh.log.CommittedLSN,
 			Leading:      func() (shardcommit.Leader, error) { return sh.leading() },
@@ -326,7 +324,6 @@ func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimi
 		}
 		consumerShards[i] = consumerupkeep.Shard{
 			ID:             sh.id,
-			IsGlobal:       sh == n.global,
 			Machine:        sh.machine,
 			CommittedLSN:   sh.log.CommittedLSN,
 			CatalogVersion: sh.catalogVersion,
@@ -367,9 +364,6 @@ func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimi
 		},
 		ConsumersReady: n.consumers.Ready,
 		DiskFull:       n.diskMon.IsDiskFull,
-		OnScheduleFired: func(shardID ids.ShardID, origin logentry.LSN, commitTime time.Time, count uint64) {
-			recordScheduleFire(n, shardID, origin, commitTime, count)
-		},
 	})
 	n.streamUpkeep = streamupkeep.New(streamupkeep.Config{
 		Clock:         o.Clock,
@@ -382,13 +376,6 @@ func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimi
 		WakeRoom:      n.outbox.WakeRoom,
 		WakeUpkeep:    n.outbox.WakeUpkeep,
 		WakeEmit:      n.outbox.WakeEmit,
-		SyncSchedules: func(ctx context.Context) error {
-			target := n.syncer.ScheduleVersion()
-			if n.global.catalogVersion() >= target {
-				return nil
-			}
-			return n.syncer.SyncShardsTo(ctx, target, n.global.id)
-		},
 		SyncControlState: func(ctx context.Context, shardID ids.ShardID) error {
 			target := n.syncer.ControlStateVersion()
 			sh := n.byID[shardID]
@@ -407,7 +394,6 @@ func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimi
 		},
 		Checkpoint:   func() error { return n.checkpointer.Checkpoint() },
 		RunConsumers: n.consumerUpkeep.RunConsumers,
-		RunSchedules: n.consumerUpkeep.RunSchedules,
 	})
 	n.eventUpkeep = eventupkeep.New(eventupkeep.Config{
 		Clock:         o.Clock,
@@ -553,7 +539,6 @@ func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimi
 		RouterEpoch:     func() ids.ShardMapEpoch { return n.router.currentMap().Epoch },
 		LagVersions:     n.syncer.LagVersions,
 		ConsumerWorkers: n.consumers.Workers,
-		ScheduleOverdue: consumerupkeep.ScheduleOverdue,
 		Backup:          func() metrics.Backup { return backupMetricsOf(n) },
 	})
 	if o.HoldForTakeover {

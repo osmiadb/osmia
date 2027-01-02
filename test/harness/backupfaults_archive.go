@@ -456,7 +456,7 @@ func runBackupKillInBaseUpload(ctx context.Context, dir string, s Seed, defects 
 		return err
 	}
 	if holdGlobalBase3 {
-		// Pause autonomous background work (such as schedule upkeep on Global)
+		// Pause autonomous background work (such as the transitions over time on Global)
 		// before jumping to tBase3 so only the backup shipper runs ahead of
 		// bump3.
 		ctrl, err := sendControlSQL(ctx, cl1.db, rec, 0, 1, "PAUSE", workload.KindBackground, "", "PAUSE "+workload.KindBackground)

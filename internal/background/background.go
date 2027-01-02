@@ -159,8 +159,8 @@ type Class uint8
 
 const (
 	// Autonomous tasks change the state that clients read, over time and
-	// with no request: deliveries, the expiry of deliveries, the fires of
-	// schedules, and the transitions of events over time.
+	// with no request: deliveries, the expiry of deliveries, and the
+	// transitions of events over time.
 	Autonomous Class = iota
 	// Maintenance tasks keep the physical state, and change no answer:
 	// compaction, checkpoints, and the removal of records that no answer

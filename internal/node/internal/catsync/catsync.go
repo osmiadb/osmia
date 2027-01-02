@@ -4,7 +4,7 @@
 // Invariants:
 //   - RecordDelta keeps catalog mutations (excluding unrelated Meta keys) in
 //     increasing catalog version order, adding drop mutations for deleted
-//     Streams, Consumers, Queues, and Schedules read from Meta before apply.
+//     Streams, Consumers, and Queues read from Meta before apply.
 //   - syncShard (via SyncAllTo and SyncShardsTo) serializes catalog
 //     synchronization per Data Shard through a single-slot gate on Syncer.
 //   - ApplyDelta commits at most one entry per catalog version through
@@ -20,11 +20,11 @@
 //     Adjudicator entry Ticket and the per-shard sync gate are released, and
 //     cannot fail an already-committed catalog sync.
 //   - Reset drops deltas up to the installed Meta snapshot version and raises
-//     baseVersion, schedules, drops, controlState, and events to that version
-//     so lagging Data Shards catch up via catalog.Diff.
-//   - RecordDelta tracks controlState and events alongside schedules and
-//     drops; New seeds controlState and events from BaseVersion so lagging
-//     Data Shards catch up autonomously after restart or leader takeover.
+//     baseVersion, drops, controlState, and events to that version so lagging
+//     Data Shards catch up via catalog.Diff.
+//   - RecordDelta tracks controlState and events alongside drops; New seeds
+//     controlState and events from BaseVersion so lagging Data Shards catch
+//     up autonomously after restart or leader takeover.
 //   - MetaAdjudicator serializes catalog-changing commits and Alone runs on
 //     Meta through ddlGate, waiting for every Data Shard to apply V_k before
 //     Meta commits V_{k+1}.
@@ -80,7 +80,6 @@ type DropJobKillPlan struct {
 //exhaustruct:enforce
 type Shard struct {
 	ID                 ids.ShardID
-	IsGlobal           bool
 	CatalogVersion     func() logentry.LSN
 	CommittedLSN       func() logentry.LSN
 	Leading            func() (shardcommit.Leader, error)
@@ -161,13 +160,8 @@ type Syncer struct {
 	mu          sync.Mutex
 	baseVersion logentry.LSN
 	deltas      []catalogDelta
-	// schedules is the last catalog version that changed the definition of
-	// a Schedule, or a version at or after it: the Global Shard fires the
-	// Schedules of its own catalog, so the pass of the transitions catches
-	// it up to this version.
-	schedules logentry.LSN
-	// drops is the last catalog version that deleted a Stream, Queue,
-	// Consumer, or Schedule, or recorded a TableDeleteRange span (such as
+	// drops is the last catalog version that deleted a Stream, Queue, or
+	// Consumer, or recorded a TableDeleteRange span (such as
 	// DROP TABLE, DROP SCHEMA, or ALTER TABLE dropping spans), or a version
 	// at or after it: the retirement pass catches every Data Shard up to this
 	// version so dropped data is removed without waiting for a later request.
@@ -188,7 +182,6 @@ type Syncer struct {
 // DeltaEffects summarizes which background sync passes a recorded Meta catalog
 // delta must wake after Meta applies the entry.
 type DeltaEffects struct {
-	Schedules    bool
 	Drops        bool
 	ControlState bool
 	Events       bool
@@ -222,10 +215,10 @@ func New(cfg Config) *Syncer {
 // before Meta applies it. Mutations unrelated to catalog sync (such as Meta
 // idempotency keys or ShardMap) are excluded while catalog keys and
 // dropped-table TableDeleteRange spans are preserved. Deletions of Streams,
-// Consumers, Queues, and Schedules read from Meta before apply receive their
-// corresponding drop mutations. It reports whether the entry changed a
-// Schedule definition, or dropped a Stream, Consumer, Queue, Schedule, or
-// table/column span via TableDeleteRange.
+// Consumers, and Queues read from Meta before apply receive their
+// corresponding drop mutations. It reports whether the entry dropped a
+// Stream, Consumer, Queue, or table/column span via TableDeleteRange,
+// changed ControlState, or changed an Event descriptor.
 func (s *Syncer) RecordDelta(version logentry.LSN, leaderTime opt.Val[ids.Stamp], mutations []logentry.Mutation) (effects DeltaEffects, err error) {
 	if !slices.ContainsFunc(mutations, logentry.ChangesCatalog) {
 		return DeltaEffects{}, nil
@@ -240,22 +233,19 @@ func (s *Syncer) RecordDelta(version logentry.LSN, leaderTime opt.Val[ids.Stamp]
 					Value: bytes.Clone(m.Value),
 				})
 				if bytes.Equal(m.Key, keys.ControlState.Tag()) {
-					effects.Schedules = true
 					effects.ControlState = true
 					effects.Events = true
 				}
-				isSchedule, isEvent, err := descriptorFlags(m)
+				isEvent, err := descriptorFlags(m)
 				if err != nil {
 					return DeltaEffects{}, err
 				}
-				effects.Schedules = effects.Schedules || isSchedule
 				effects.Events = effects.Events || isEvent
 			}
 		case logentry.TableDelete:
 			if logentry.ChangesCatalog(m) {
 				kept = append(kept, logentry.TableDelete{Key: bytes.Clone(m.Key)})
 				if bytes.Equal(m.Key, keys.ControlState.Tag()) {
-					effects.Schedules = true
 					effects.ControlState = true
 					effects.Events = true
 				}
@@ -266,7 +256,6 @@ func (s *Syncer) RecordDelta(version logentry.LSN, leaderTime opt.Val[ids.Stamp]
 				if len(drop) > 0 {
 					effects.Drops = true
 				}
-				effects.Schedules = effects.Schedules || slices.ContainsFunc(drop, deletesScheduleState)
 				kept = append(kept, drop...)
 			}
 		case logentry.TableDeleteRange:
@@ -282,9 +271,6 @@ func (s *Syncer) RecordDelta(version logentry.LSN, leaderTime opt.Val[ids.Stamp]
 	if len(s.deltas) == 0 || s.deltas[len(s.deltas)-1].version < version {
 		s.deltas = append(s.deltas, catalogDelta{version: version, leaderTime: leaderTime, mutations: kept})
 	}
-	if effects.Schedules {
-		s.schedules = max(s.schedules, version)
-	}
 	if effects.Drops {
 		s.drops = max(s.drops, version)
 	}
@@ -299,47 +285,32 @@ func (s *Syncer) RecordDelta(version logentry.LSN, leaderTime opt.Val[ids.Stamp]
 
 // descriptorFlags decodes m when it puts a descriptor key so RecordDelta
 // rejects corrupt or invalid payloads before Meta applies the entry and
-// classifies Schedule and Event descriptors in one pass.
-func descriptorFlags(m logentry.TablePut) (isSchedule, isEvent bool, err error) {
+// classifies Event descriptors in one pass.
+func descriptorFlags(m logentry.TablePut) (isEvent bool, err error) {
 	if !bytes.HasPrefix(m.Key, keys.Descriptor.Tag()) {
-		return false, false, nil
+		return false, nil
 	}
 	id, err := catalog.DecodeDescriptorKey(m.Key)
 	if err != nil {
-		return false, false, err
+		return false, err
 	}
 	d, err := catalog.DecodeDescriptor(id, m.Value)
 	if err != nil {
-		return false, false, err
+		return false, err
 	}
 	switch d.(type) {
-	case *catalog.Schedule:
-		return true, false, nil
 	case *catalog.Event:
-		return false, true, nil
+		return true, nil
 	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Stream, *catalog.Queue, *catalog.Consumer:
-		return false, false, nil
+		return false, nil
 	default:
-		return false, false, nil
+		return false, nil
 	}
-}
-
-func deletesScheduleState(m logentry.Mutation) bool {
-	d, ok := m.(logentry.TableDelete)
-	return ok && bytes.HasPrefix(d.Key, keys.ScheduleState.Tag())
-}
-
-// ScheduleVersion returns the catalog version that the Global Shard needs to
-// fire the Schedules of the catalog of Meta.
-func (s *Syncer) ScheduleVersion() logentry.LSN {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.schedules
 }
 
 // DropVersion returns the catalog version that every Data Shard needs to
-// apply deletions of Streams, Queues, Consumers, Schedules, and
-// TableDeleteRange spans from Meta.
+// apply deletions of Streams, Queues, Consumers, and TableDeleteRange spans
+// from Meta.
 func (s *Syncer) DropVersion() logentry.LSN {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -412,7 +383,6 @@ func (s *Syncer) Reset(version logentry.LSN) {
 	}
 	s.deltas = slices.Clone(s.deltas[n:])
 	s.baseVersion = version
-	s.schedules = max(s.schedules, version)
 	s.drops = max(s.drops, version)
 	s.controlState = max(s.controlState, version)
 	s.events = max(s.events, version)
@@ -654,12 +624,6 @@ func (s *Syncer) commitCatalog(ctx context.Context, sh Shard, snapshot, version 
 	if err != nil {
 		return nil, err
 	}
-	var liquidations []commitrequest.StreamOp
-	if sh.IsGlobal {
-		if liquidations, err = scheduleLiquidations(sh, mutations); err != nil {
-			return nil, err
-		}
-	}
 	baseReads := reads
 	baseMutations := slices.Concat(mutations, rewritten)
 	req := commitrequest.Request{
@@ -667,7 +631,6 @@ func (s *Syncer) commitCatalog(ctx context.Context, sh Shard, snapshot, version 
 		Reads:              baseReads,
 		Writes:             baseWrites,
 		Mutations:          baseMutations,
-		StreamOps:          liquidations,
 		BaseCatalogVersion: ids.CatalogVersion(curCatalog),
 		CatalogChange:      opt.Some(commitrequest.CatalogChange{Target: opt.Some(ids.CatalogVersion(version))}),
 		MinCommitTime:      minCommitTime,
@@ -921,29 +884,6 @@ func mayTriggerRetirement(mutations []logentry.Mutation) bool {
 	return false
 }
 
-func scheduleLiquidations(sh Shard, mutations []logentry.Mutation) ([]commitrequest.StreamOp, error) {
-	v, err := sh.View()
-	if err != nil {
-		return nil, err
-	}
-	ls, err := catalog.ScheduleLiquidations(v.Get, v.Scan, mutations)
-	err = errors.Join(err, v.Close())
-	if err != nil {
-		return nil, err
-	}
-	ops := make([]commitrequest.StreamOp, len(ls))
-	for i, l := range ls {
-		ops[i] = commitrequest.ScheduleLiquidate{
-			Schedule:        l.Schedule,
-			OldCron:         l.OldCron,
-			OldTimeZone:     l.OldTimeZone,
-			OldAnchorMicros: l.OldAnchorMicros,
-			UpToMicros:      l.UpToMicros,
-		}
-	}
-	return ops, nil
-}
-
 // WakeUnpaused wakes outbox retry, unpaused Consumer/Queue workers, and the
 // transition pass after a Data Shard applies a catalog-changing entry.
 func (s *Syncer) WakeUnpaused(shardID ids.ShardID, lsn logentry.LSN, data []byte) error {
@@ -954,7 +894,7 @@ func (s *Syncer) WakeUnpaused(shardID ids.ShardID, lsn logentry.LSN, data []byte
 	if slices.ContainsFunc(e.Mutations, changesOutboxTargets) {
 		s.wakeOutboxRetry()
 	}
-	consumers, schedules, err := unpausedDeliveries(e.Mutations)
+	consumers, err := unpausedDeliveries(e.Mutations)
 	if err != nil {
 		return err
 	}
@@ -962,8 +902,9 @@ func (s *Syncer) WakeUnpaused(shardID ids.ShardID, lsn logentry.LSN, data []byte
 	if err != nil {
 		return err
 	}
+	wakeTrans := false
 	if hasControl && !control.BackgroundPaused {
-		schedules = true
+		wakeTrans = true
 		if sh, ok := s.byID[shardID]; ok && sh.View != nil {
 			resumed, err := unpausedFromShard(sh)
 			if err != nil {
@@ -977,7 +918,7 @@ func (s *Syncer) WakeUnpaused(shardID ids.ShardID, lsn logentry.LSN, data []byte
 	if len(consumers) > 0 {
 		s.consumersReady(shardID, consumers)
 	}
-	if schedules {
+	if wakeTrans {
 		s.wakeTransitions()
 	}
 	return nil
@@ -1032,21 +973,11 @@ func unpausedFromShard(sh Shard) ([]ids.ObjectID, error) {
 			}
 		}
 	}
-	if err == nil && sh.IsGlobal {
-		var scheds []catalog.Named[*catalog.Schedule]
-		scheds, err = catalog.ListObjects[*catalog.Schedule](v.Scan, v.Get)
-		if err == nil {
-			for _, sc := range scheds {
-				if !sc.Def.PausedAt.IsSome() {
-					out = append(out, sc.Def.ID)
-				}
-			}
-		}
-	}
 	return out, errors.Join(err, v.Close())
 }
 
-func unpausedDeliveries(mutations []logentry.Mutation) (consumers []ids.ObjectID, schedules bool, err error) {
+func unpausedDeliveries(mutations []logentry.Mutation) ([]ids.ObjectID, error) {
+	var consumers []ids.ObjectID
 	for _, m := range mutations {
 		put, ok := m.(logentry.TablePut)
 		if !ok || !bytes.HasPrefix(put.Key, keys.Descriptor.Tag()) {
@@ -1054,31 +985,28 @@ func unpausedDeliveries(mutations []logentry.Mutation) (consumers []ids.ObjectID
 		}
 		id, err := catalog.DecodeDescriptorKey(put.Key)
 		if err != nil {
-			return nil, false, err
+			return nil, err
 		}
 		kind, err := catalog.PeekDescriptorKind(put.Value)
 		if err != nil {
-			return nil, false, fmt.Errorf("decode the descriptor of the object %d: %w", id, err)
+			return nil, fmt.Errorf("decode the descriptor of the object %d: %w", id, err)
 		}
 		switch kind {
-		case catalog.KindConsumer, catalog.KindQueue, catalog.KindSchedule:
+		case catalog.KindConsumer, catalog.KindQueue:
 		case catalog.KindNamespace, catalog.KindType, catalog.KindTable, catalog.KindStream, catalog.KindEvent:
 			continue
 		default:
-			return nil, false, fmt.Errorf("the descriptor of the object %d has a kind that this build does not know", id)
+			return nil, fmt.Errorf("the descriptor of the object %d has a kind that this build does not know", id)
 		}
 		d, err := catalog.DecodeDescriptor(id, put.Value)
 		if err != nil {
-			return nil, false, err
+			return nil, err
 		}
 		if paused, ok := deliveryPaused(d); ok && !paused {
 			consumers = append(consumers, id)
 		}
-		if kind == catalog.KindSchedule {
-			schedules = true
-		}
 	}
-	return consumers, schedules, nil
+	return consumers, nil
 }
 
 func changesOutboxTargets(m logentry.Mutation) bool {
@@ -1100,8 +1028,6 @@ func deliveryPaused(d catalog.Descriptor) (paused, ok bool) {
 		return d.PausedAt.IsSome(), true
 	case *catalog.Queue:
 		return d.PausedAt.IsSome(), true
-	case *catalog.Schedule:
-		return false, true
 	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Stream, *catalog.Event:
 		return false, false
 	}
@@ -1124,7 +1050,7 @@ func isDefinition(m logentry.TablePut) (bool, error) {
 		return false, fmt.Errorf("decode the descriptor of the object %d: %w", id, err)
 	}
 	switch kind {
-	case catalog.KindTable, catalog.KindStream, catalog.KindQueue, catalog.KindConsumer, catalog.KindSchedule, catalog.KindType, catalog.KindEvent:
+	case catalog.KindTable, catalog.KindStream, catalog.KindQueue, catalog.KindConsumer, catalog.KindType, catalog.KindEvent:
 		return true, nil
 	case catalog.KindNamespace:
 		return false, nil

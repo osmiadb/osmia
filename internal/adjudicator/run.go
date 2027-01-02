@@ -3,9 +3,7 @@ package adjudicator
 import (
 	"bytes"
 	"context"
-	"maps"
 	"slices"
-	"uuid"
 
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/outboxstage"
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -33,28 +31,18 @@ const (
 
 // streamCache holds the state of the Streams of the shard that the decisions
 // read: a kvstage.Cache of its points and windows, the Consumers of the shard,
-// the tick UUID generator, and the outbox configuration.
+// and the outbox configuration.
 type streamCache struct {
 	cache *kvstage.Cache
 	// cons holds the Consumers of the shard. Only the holder of the token
 	// of serial uses it.
 	cons consumers
-	// newID gives the event IDs of the ticks of the automatic firing of the
-	// Schedules: UUIDs of version 7 of the leader clock.
-	newID func() uuid.UUID
 	// outbox is what the operations of EMIT ASYNC INTO need of the shard.
 	outbox outboxstage.Config
-	// diskFull reports whether free disk space is currently below
-	// disk_write_stop_bytes.
-	diskFull func() bool
 }
 
-func newStreamCache(floor logentry.LSN, maxBytes int64, newID func() uuid.UUID, diskFull func() bool) streamCache {
-	return streamCache{
-		cache:    kvstage.NewCache(floor, maxBytes),
-		newID:    newID,
-		diskFull: diskFull,
-	}
+func newStreamCache(floor logentry.LSN, maxBytes int64) streamCache {
+	return streamCache{cache: kvstage.NewCache(floor, maxBytes)}
 }
 
 // streamLoads holds what the decisions of one request need, and what preload
@@ -101,9 +89,9 @@ type TransitionSchedule struct {
 }
 
 // transitionOnly reports whether req does nothing but the changes over time
-// of the Streams, the Consumers, and the Schedules: StreamExpire,
-// StreamPromote, ConsumerDeliver, ConsumerExpire, ConsumerBackfill, and
-// ScheduleFire, or an operation of EMIT ASYNC INTO that runs alone. Its
+// of the Streams and the Consumers: StreamExpire,
+// StreamPromote, ConsumerDeliver, ConsumerExpire, and ConsumerBackfill,
+// or an operation of EMIT ASYNC INTO that runs alone. Its
 // entry is empty when nothing changes, and then it makes no entry.
 func transitionOnly(req commitrequest.Request) bool {
 	if (len(req.StreamOps) == 0 && len(req.DomainOps) == 0) || len(req.Mutations) > 0 || len(req.Marks) > 0 || len(req.CommitFills) > 0 ||
@@ -161,9 +149,6 @@ func (c *streamCache) commit(lsn logentry.LSN, mutations []logentry.Mutation, r 
 		if em.Count > 0 {
 			c.cons.metrics.StreamEmitted(em.ObjectID, em.Count)
 		}
-	}
-	for _, id := range slices.Sorted(maps.Keys(r.skipped())) {
-		c.cons.metrics.ScheduleSkipped(id, r.sch.skipped[id])
 	}
 	if n := r.outboxDelivered(); n > 0 {
 		c.cons.metrics.OutboxDelivered(n)

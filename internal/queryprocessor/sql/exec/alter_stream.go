@@ -139,7 +139,7 @@ func cloneEvents(d catalog.Descriptor) catalog.Descriptor {
 		return d.Clone()
 	case *catalog.Queue:
 		return d.Clone()
-	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Consumer, *catalog.Schedule, *catalog.Event:
+	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Consumer, *catalog.Event:
 	}
 	return d
 }

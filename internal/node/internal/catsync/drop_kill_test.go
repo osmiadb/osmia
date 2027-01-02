@@ -133,7 +133,6 @@ func TestDropSyncInvokesOnDroppedTablesOnBuildAbortedAndBuildAgain(t *testing.T)
 			},
 			DataShards: []Shard{{
 				ID:             "shard_1",
-				IsGlobal:       false,
 				CatalogVersion: func() logentry.LSN { return logentry.LSN(catVer.Load()) },
 				CommittedLSN:   func() logentry.LSN { return 1 },
 				Leading:        func() (shardcommit.Leader, error) { return fl, nil },
@@ -253,7 +252,6 @@ func TestDropSyncAntiStarvationEscalatesToAlone(t *testing.T) {
 			},
 			DataShards: []Shard{{
 				ID:             "shard_1",
-				IsGlobal:       false,
 				CatalogVersion: func() logentry.LSN { return logentry.LSN(catVer.Load()) },
 				CommittedLSN:   func() logentry.LSN { return logentry.LSN(latestLSN.Load()) },
 				Leading:        func() (shardcommit.Leader, error) { return fl, nil },
@@ -344,7 +342,6 @@ func TestDropPlanRebuildsDiffPendingFromSameView(t *testing.T) {
 		},
 		DataShards: []Shard{{
 			ID:                 "shard_1",
-			IsGlobal:           false,
 			CatalogVersion:     func() logentry.LSN { return 0 },
 			CommittedLSN:       func() logentry.LSN { return 2 },
 			Leading:            func() (shardcommit.Leader, error) { return fl, nil },
@@ -407,7 +404,6 @@ func TestDropSyncReleasesTicketAndGateBeforePartnerRelease(t *testing.T) {
 			},
 			DataShards: []Shard{{
 				ID:             "shard_1",
-				IsGlobal:       false,
 				CatalogVersion: func() logentry.LSN { return logentry.LSN(catVer.Load()) },
 				CommittedLSN:   func() logentry.LSN { return 1 },
 				Leading:        func() (shardcommit.Leader, error) { return fl, nil },
@@ -502,7 +498,6 @@ func TestDropSyncEndsAloneOnEveryExitPath(t *testing.T) {
 					},
 					DataShards: []Shard{{
 						ID:             "shard_1",
-						IsGlobal:       false,
 						CatalogVersion: func() logentry.LSN { return 1 },
 						CommittedLSN:   func() logentry.LSN { return 1 },
 						Leading: func() (shardcommit.Leader, error) {
@@ -620,7 +615,6 @@ func TestAlreadySyncedReturnsViewCloseErr(t *testing.T) {
 			},
 			DataShards: []Shard{{
 				ID:                 "shard_1",
-				IsGlobal:           false,
 				CatalogVersion:     func() logentry.LSN { return 0 },
 				CommittedLSN:       func() logentry.LSN { return 2 },
 				Leading:            func() (shardcommit.Leader, error) { return fl, nil },
@@ -692,7 +686,6 @@ func TestDropSyncReplacesKilledSliceHandlesWaitFailureAndUnknownTicket(t *testin
 				Meta:        MetaShard{View: m.Views().View, WaitApplied: nil, WaitCatalogApplied: nil, CatalogVersion: nil},
 				DataShards: []Shard{{
 					ID:                 "shard_1",
-					IsGlobal:           false,
 					CatalogVersion:     func() logentry.LSN { return 1 },
 					CommittedLSN:       func() logentry.LSN { return 1 },
 					Leading:            func() (shardcommit.Leader, error) { return fl, nil },
@@ -782,7 +775,6 @@ func TestDropSyncReplacesKilledSliceHandlesWaitFailureAndUnknownTicket(t *testin
 						Meta:        MetaShard{View: m.Views().View, WaitApplied: nil, WaitCatalogApplied: nil, CatalogVersion: nil},
 						DataShards: []Shard{{
 							ID:                 "shard_1",
-							IsGlobal:           false,
 							CatalogVersion:     func() logentry.LSN { return 1 },
 							CommittedLSN:       func() logentry.LSN { return 1 },
 							Leading:            func() (shardcommit.Leader, error) { return fl, nil },

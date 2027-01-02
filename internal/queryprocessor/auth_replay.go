@@ -139,9 +139,6 @@ func resolvePrivilegeEntries(cat catalog.Reader, tn tenant.Key, isCatalog bool, 
 				e, err := resolveObj(idempotency.PrivTargetConsumer, catalog.KindConsumer, req.Privilege, s, n)
 				return res{entry: e, err: err}
 			},
-			Schedule: func(types.ValidName, types.ValidName) res {
-				return res{err: dberr.Internal(errors.New("bound privilege references unsupported schedule target"))}
-			},
 			Event: func(s, n types.ValidName) res {
 				e, err := resolveObj(idempotency.PrivTargetEvent, catalog.KindEvent, req.Privilege, s, n)
 				return res{entry: e, err: err}

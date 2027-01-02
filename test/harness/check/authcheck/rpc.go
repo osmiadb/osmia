@@ -66,7 +66,7 @@ type controlOpVisitor interface {
 	dropOutboxTenant(DropOutboxTenantOp)
 }
 
-// PauseTargetOp models PAUSE or RESUME on a Consumer, Queue, or Schedule.
+// PauseTargetOp models PAUSE or RESUME on a Consumer or Queue.
 type PauseTargetOp struct {
 	Target authz.PrivilegeTarget
 }

@@ -40,7 +40,7 @@ func eventKindOf(k catalog.ObjectKind) (eventKind, error) {
 		return eventConsumer, nil
 	case catalog.KindEvent:
 		return eventEvent, nil
-	case catalog.KindNamespace, catalog.KindTable, catalog.KindType, catalog.KindSchedule:
+	case catalog.KindNamespace, catalog.KindTable, catalog.KindType:
 	}
 	return 0, dberr.Internal(fmt.Errorf("object kind %d is not an event privilege target", k))
 }
@@ -248,7 +248,7 @@ func SelectPrivilege(kind catalog.ObjectKind, schema, name string, linkPath opt.
 		if on, err := types.ParseName("event", name); err == nil {
 			target = authz.EventTarget(sn, on)
 		}
-	case catalog.KindNamespace, catalog.KindType, catalog.KindSchedule:
+	case catalog.KindNamespace, catalog.KindType:
 		return authz.RequiredPrivilege{}, false
 	}
 	if !target.Valid() {
@@ -317,7 +317,6 @@ func privilegeTargetKey(t authz.PrivilegeTarget) string {
 		Stream:     func(s, n types.ValidName) string { return "4:" + s.String() + "\x00" + n.String() },
 		Queue:      func(s, n types.ValidName) string { return "5:" + s.String() + "\x00" + n.String() },
 		Consumer:   func(s, n types.ValidName) string { return "6:" + s.String() + "\x00" + n.String() },
-		Schedule:   func(s, n types.ValidName) string { return "7:" + s.String() + "\x00" + n.String() },
 		Event:      func(s, n types.ValidName) string { return "9:" + s.String() + "\x00" + n.String() },
 		SystemView: func(v types.ValidName) string { return "8:" + v.String() },
 	})

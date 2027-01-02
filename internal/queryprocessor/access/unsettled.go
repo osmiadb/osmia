@@ -92,12 +92,8 @@ type UnsettledOwner struct {
 	// the Queue itself.
 	ID     catalog.ObjectID
 	Stream catalog.ObjectID
-	// Queue is true for a Queue or a Schedule, which has only the band in
-	// the Stream. Ticks is true for a Schedule, whose events are ticks: a
-	// row of an event has the columns of catalog.DeadLetters.UnsettledColumns
-	// of a Schedule.
+	// Queue is true for a Queue, which has only the band in the Stream.
 	Queue bool
-	Ticks bool
 	// Events is the EventSchema of the events.
 	Events *catalog.EventSchema
 }
@@ -677,11 +673,7 @@ func (r *unsettledReader) event(e *unsettledEntry) (ev unsettledEvent, ok bool, 
 // other values are NULL. A page token after a row of an event that the
 // range does not take is built from them.
 func (r *unsettledReader) orderValues(e *unsettledEntry) ([]types.Value, error) {
-	shift := 0
-	if r.o.Ticks {
-		shift = catalog.TickColumnCount
-	}
-	base := len(catalog.UnsettledSystemColumns()) + shift
+	base := len(catalog.UnsettledSystemColumns())
 	values := make([]types.Value, base+len(r.o.Events.Columns))
 	values[catalog.SeqColumn] = types.Uint64Value(uint64(e.seq))
 	if r.tenantPos >= 0 {
@@ -692,7 +684,7 @@ func (r *unsettledReader) orderValues(e *unsettledEntry) ([]types.Value, error) 
 		if !ok {
 			return nil, fmt.Errorf("the event %d is due at %d microseconds, outside the range of TIMESTAMP", e.seq, e.due)
 		}
-		values[catalog.UnsettledDueAtColumn+shift] = types.TimestampValue(due)
+		values[catalog.UnsettledDueAtColumn] = types.TimestampValue(due)
 	}
 	return values, nil
 }
@@ -755,7 +747,7 @@ func (r *unsettledReader) values(e *unsettledEntry, ev unsettledEvent) ([]types.
 	se.Seq, se.EmittedAt, se.VisibleAt = ev.event.Seq, ev.event.EmittedAt, ev.event.VisibleAt
 	if !ev.inProcess {
 		p := ev.pending
-		return ownerEventValues(se, r.o.Ticks, r.o.Events.Columns,
+		return EventValues(se, r.o.Events.Columns,
 			types.StringValue(StatePending),
 			types.Null(),
 			types.Null(),
@@ -778,7 +770,7 @@ func (r *unsettledReader) values(e *unsettledEntry, ev unsettledEvent) ([]types.
 	if !ok {
 		return nil, fmt.Errorf("the event %d is due at %d microseconds, outside the range of TIMESTAMP", e.seq, f.DueAt)
 	}
-	return ownerEventValues(se, r.o.Ticks, r.o.Events.Columns,
+	return EventValues(se, r.o.Events.Columns,
 		types.StringValue(name),
 		types.TimestampValue(delivered),
 		types.TimestampValue(due),

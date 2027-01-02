@@ -302,7 +302,7 @@ func TestThePausedTimeHasAFixedSize(t *testing.T) {
 
 // A message of the settings of the deliveries that holds the value of a
 // setting that it marks as missing is broken data: the catalog refuses it
-// for a Consumer, a Queue, and a Schedule.
+// for a Consumer and a Queue.
 func TestTheCatalogRefusesADeliveryValueThatTheMessageMarksAsMissing(t *testing.T) {
 	type marks struct {
 		hasAge, hasSize, hasPerTenant *bool
@@ -328,14 +328,9 @@ func TestTheCatalogRefusesADeliveryValueThatTheMessageMarksAsMissing(t *testing.
 			t.Fatal(err)
 		}
 		c.change(marks{&qm.HasDeadLetterMaxAge, &qm.HasDeadLetterMaxSize, &qm.HasDeadLetterMaxSizePerTenant, &qm.DeadLetterMaxAgeMicros, &qm.DeadLetterMaxSizeBytes, &qm.DeadLetterMaxSizePerTenantBytes})
-		sm := scheduleMessage(newSchedule(5))
-		c.change(marks{hasAge: &sm.HasDeadLetterMaxAge, hasSize: &sm.HasDeadLetterMaxSize, age: &sm.DeadLetterMaxAgeMicros, size: &sm.DeadLetterMaxSizeBytes})
 		msgs := map[string]*internalv1.Descriptor{
 			"consumer": {Kind: &internalv1.Descriptor_Consumer{Consumer: cm}},
 			"queue":    {Kind: &internalv1.Descriptor_Queue{Queue: qm}},
-		}
-		if c.name != "dead_letter_max_bytes_per_tenant" {
-			msgs["schedule"] = &internalv1.Descriptor{Kind: &internalv1.Descriptor_Schedule{Schedule: sm}}
 		}
 		for kind, msg := range msgs {
 			if got, err := DecodeDescriptor(5, mustMarshal(t, msg)); err == nil {

@@ -66,13 +66,6 @@ func recordDeliveries(n *Node, shardID ids.ShardID, origin logentry.LSN, commitT
 	}
 }
 
-func recordScheduleFire(n *Node, shardID ids.ShardID, origin logentry.LSN, commitTime time.Time, count uint64) {
-	if n.stats == nil || count == 0 {
-		return
-	}
-	n.stats.RecordScheduleFire(shardID, queryprocessor.CommitOrigin{LSN: origin}, commitTime, count)
-}
-
 func openTenantStatsStreams(n *Node) ([]sysview.TenantStatsStream, error) {
 	sm := n.router.currentMap()
 	return n.stats.OpenTenantStreams(func(shardID ids.ShardID, tn keyspace.Tenant) bool {

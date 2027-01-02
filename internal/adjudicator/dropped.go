@@ -66,7 +66,6 @@ var droppedKindOf = keys.NewTable(keys.Cases[droppedKind]{
 	RowIdMap:          droppedNone,
 	ColumnarMark:      droppedNone,
 	StreamMeta:        droppedNone,
-	ScheduleState:     droppedNone,
 	TenantFence:       droppedNone,
 	OutboxMeta:        droppedNone,
 	OutboxPayload:     droppedNone,

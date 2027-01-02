@@ -654,10 +654,6 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 			if shardID == shardmap.MetaID {
 				vs = append(vs, ShardViolation("SH-1", "stream metadata key %x placed on %q (%s)", key, shardID, where))
 			}
-		case bytes.HasPrefix(key, keys.ScheduleState.Tag()):
-			if shardID != shardmap.GlobalID {
-				vs = append(vs, ShardViolation("SH-1", "schedule_state key %x is on shard %q (%s), want %q", key, shardID, where, shardmap.GlobalID))
-			}
 		case bytes.HasPrefix(key, keys.TenantFence.Tag()):
 			tn, derr := keyspace.DecodeTenantFenceKey(key)
 			if derr != nil {
@@ -733,12 +729,6 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 				case logentry.TablePut:
 					checkKey(sid, mut.Key, opt.Some(mut.Value), where)
 				case logentry.TableDelete:
-					if isSync && bytes.HasPrefix(mut.Key, keys.ScheduleState.Tag()) {
-						// The sync of the drop of a Schedule deletes the state
-						// of its firing on every Data Shard; a shard that does
-						// not hold the key keeps nothing.
-						continue
-					}
 					checkKey(sid, mut.Key, opt.None[[]byte](), where)
 				case logentry.StreamAppend:
 					for _, raw := range mut.Events {
@@ -755,10 +745,8 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 //   - Before Meta commits catalog version V_{k+1}, every Data Shard already committed >= V_k.
 //   - Data Shard catalog sync entries carry strictly increasing CatalogVersion <= metaCatalogVer
 //     and mutate only catalog keys, the TableDeleteRange spans of dropped
-//     tables and of the keys that a change of a definition takes away, the
-//     StreamDelete of a dropped Stream, the delete of the state of the
-//     firing of a dropped Schedule, and the state of the firing of a
-//     Schedule on the Global Shard.
+//     tables and of the keys that a change of a definition takes away, and
+//     the StreamDelete of a dropped Stream.
 //   - A Data Shard op starting after a CREATE TABLE succeeded, or carrying
 //     x-osmia-min-catalog-version, never fails with OBJECT_NOT_FOUND of a
 //     table unless a DROP TABLE, or an ALTER TABLE ... RENAME TO that took the
@@ -804,17 +792,12 @@ func CheckCatalogSync(frames []commitlog.FrameEntry, ops []history.Op) []history
 			for _, mut := range e.Mutations {
 				switch m := mut.(type) {
 				case logentry.TablePut:
-					// The sync of a change that ends the rule of a Schedule, or
-					// pauses it, counts the scheduled times of the rule on the
-					// Global Shard.
-					liquidates := fe.ShardID == shardmap.GlobalID && bytes.HasPrefix(m.Key, keys.ScheduleState.Tag())
-					if !logentry.ChangesCatalog(m) && !liquidates && !allowCatalogSyncJobPut(fe.ShardID, m, e.EntryDate().Time()) {
+					if !logentry.ChangesCatalog(m) && !allowCatalogSyncJobPut(fe.ShardID, m, e.EntryDate().Time()) {
 						vs = append(vs, ShardViolation("SH-3", "catalog sync entry on %q at LSN %d wrote non-catalog key %x", fe.ShardID, fe.LSN, m.Key))
 					}
 				case logentry.TableDelete:
-					// The sync of the drop of a Schedule deletes the state of
-					// its firing; a table drop sync deletes 0x2a and 0x2b(01,02).
-					if !logentry.ChangesCatalog(m) && !bytes.HasPrefix(m.Key, keys.ScheduleState.Tag()) && !allowCatalogSyncJobDelete(fe.ShardID, m) {
+					// A table drop sync deletes 0x2a and 0x2b(01,02).
+					if !logentry.ChangesCatalog(m) && !allowCatalogSyncJobDelete(fe.ShardID, m) {
 						vs = append(vs, ShardViolation("SH-3", "catalog sync entry on %q at LSN %d deleted non-catalog key %x", fe.ShardID, fe.LSN, m.Key))
 					}
 				case logentry.TableDeleteRange:
@@ -1076,8 +1059,8 @@ func missingTableFromError(errMsg string) (string, bool) {
 //
 // CatalogSyncer entries on Data Shards (CatalogVersion strictly greater than
 // the shard's previous catalog version) are omitted from the unified model
-// commit stream unless they change control_state (OP-4) or, on the Global
-// Shard, change Schedules, in which case Commit.CatalogSync is true. Non-sync
+// commit stream unless they change control_state (OP-4), in which case
+// Commit.CatalogSync is true. Non-sync
 // Data Shard entries are kept with Commit.CatalogSync false. Meta's entry in
 // that epoch already applied the catalog changes and dropped-table spans, and
 // CheckCatalogSync + per-shard CheckReplay validate the sync entries directly.

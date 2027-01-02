@@ -609,7 +609,7 @@ func snapshotObjects(kv map[string][]byte) ([]eventTargetEntry, []consumeTargetE
 		if err != nil {
 			continue
 		}
-		if nt.Kind != catalog.KindStream && nt.Kind != catalog.KindQueue && nt.Kind != catalog.KindConsumer && nt.Kind != catalog.KindSchedule && nt.Kind != catalog.KindTable {
+		if nt.Kind != catalog.KindStream && nt.Kind != catalog.KindQueue && nt.Kind != catalog.KindConsumer && nt.Kind != catalog.KindTable {
 			continue
 		}
 		schema, found, err := schemaNameOf(kv, nsID)
@@ -652,15 +652,6 @@ func snapshotObjects(kv map[string][]byte) ([]eventTargetEntry, []consumeTargetE
 					key:        schema + "." + name,
 					target:     authz.ConsumerTarget(sv, ov),
 					tenantType: tt,
-				})
-			}
-		case *catalog.Schedule:
-			sv, err1 := types.ParseName("schema", schema)
-			ov, err2 := types.ParseName("schedule", name)
-			if err1 == nil && err2 == nil {
-				consumeTargets = append(consumeTargets, consumeTargetEntry{
-					key:    schema + "." + name,
-					target: authz.ScheduleTarget(sv, ov),
 				})
 			}
 		case *catalog.Table:

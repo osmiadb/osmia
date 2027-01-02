@@ -193,7 +193,7 @@ func (c *Checker) applyCatalog(e logentry.Entry) error {
 					c.tables[id] = dd
 				case *catalog.NominalType:
 					c.types[id] = dd
-				case *catalog.Namespace, *catalog.Stream, *catalog.Queue, *catalog.Consumer, *catalog.Schedule, *catalog.Event:
+				case *catalog.Namespace, *catalog.Stream, *catalog.Queue, *catalog.Consumer, *catalog.Event:
 				}
 			case bytes.HasPrefix(m.Key, keys.Name.Tag()):
 				ns, name, err := catalog.DecodeNameKey(m.Key)
@@ -213,7 +213,7 @@ func (c *Checker) applyCatalog(e logentry.Entry) error {
 					c.tableName[target.ID] = name
 				case catalog.KindType:
 					c.typeNames[name] = target.ID
-				case catalog.KindNamespace, catalog.KindStream, catalog.KindQueue, catalog.KindConsumer, catalog.KindSchedule, catalog.KindEvent:
+				case catalog.KindNamespace, catalog.KindStream, catalog.KindQueue, catalog.KindConsumer, catalog.KindEvent:
 				}
 			}
 		}

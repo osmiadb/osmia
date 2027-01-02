@@ -96,13 +96,7 @@ func (f *fakeStreamView) HeldBytes(logentry.StreamID, ids.ShardID, checkcore.Hel
 func (f *fakeStreamView) EventTag(id [16]byte) (string, bool) {
 	ev, ok := f.raw[id]
 	if !ok {
-		if _, ok2 := f.byID[id]; ok2 {
-			return checkcore.TickTag(checkcore.EventIDText(id)), true
-		}
 		return "", false
-	}
-	if ev.HasTick {
-		return checkcore.TickTag(checkcore.EventIDText(id)), true
 	}
 	_, payload := checkcore.EventText(ev)
 	if payload == "" {
@@ -171,9 +165,6 @@ func (*fakeStreamView) QueueDef(catalog.ObjectID) (catalog.Queue, bool) {
 }
 func (*fakeStreamView) ConsumerDef(ids.ObjectID) (catalog.Consumer, bool) {
 	return catalog.Consumer{}, false
-}
-func (*fakeStreamView) ScheduleDef(catalog.ObjectID) (catalog.Schedule, bool) {
-	return catalog.Schedule{}, false
 }
 func (*fakeStreamView) EventDefAt(catalog.ObjectID, logentry.LSN) (sqlmodel.EventDef, bool) {
 	return sqlmodel.EventDef{}, false

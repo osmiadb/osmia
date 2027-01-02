@@ -986,7 +986,6 @@ var counterKeyChecks = keys.NewTable(keys.Cases[func(def *catalog.Table, key []b
 	ColumnarMark:      keepOtherCounter,
 	StreamEvent:       keepOtherCounter,
 	StreamMeta:        keepOtherCounter,
-	ScheduleState:     keepOtherCounter,
 	TenantFence:       keepOtherCounter,
 	OutboxMeta:        keepOtherCounter,
 	OutboxPayload:     keepOtherCounter,

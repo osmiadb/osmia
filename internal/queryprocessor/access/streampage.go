@@ -2,7 +2,6 @@ package access
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
@@ -680,57 +679,62 @@ func firstSeqFrom(tx source.EventScanSource, acct *account.Statement, id ids.Obj
 		// event.
 		return opt.None[seqStamp](), nil
 	}
-	lookupFirst := func(loKey, hiKey []byte) (ids.StreamSeq, ids.Stamp, bool, error) {
-		var (
-			seq   ids.StreamSeq
-			stamp ids.Stamp
-			found bool
-		)
-		lerr := tx.LookupRange(loKey, hiKey, func(key, value []byte) error {
-			if err := acct.Pass(len(key) + len(value)); err != nil {
-				return err
-			}
+	return firstBySeqFrom(
+		tx, acct, whole,
+		func(seq ids.StreamSeq) ([]byte, error) { return streamkey.StreamBySeqKey(id, kt, seq) },
+		func(key, value []byte) (ids.StreamSeq, ids.Stamp, error) {
 			_, _, s, err := streamkey.DecodeStreamBySeqKey(key)
 			if err != nil {
-				return err
+				return 0, 0, err
 			}
 			v, err := streamkey.DecodeStreamBySeqValue(value)
 			if err != nil {
-				return err
+				return 0, 0, err
 			}
-			seq, stamp, found = s, v.Stamp, true
-			return errPageStop
-		})
-		if lerr != nil && !errors.Is(lerr, errPageStop) {
-			return 0, 0, false, lerr
+			return s, v.Stamp, nil
+		},
+		target,
+	)
+}
+
+// firstBySeqFrom binary searches over whole for the first entry whose monotonic
+// stamp is at or after target.
+func firstBySeqFrom(
+	tx source.EventScanSource,
+	acct *account.Statement,
+	whole keyspace.Span,
+	keyAt func(ids.StreamSeq) ([]byte, error),
+	decode func(key, value []byte) (ids.StreamSeq, ids.Stamp, error),
+	target ids.Stamp,
+) (opt.Val[seqStamp], error) {
+	lookupEdge := func(reverse bool, loKey, hiKey []byte) (ids.StreamSeq, ids.Stamp, bool, error) {
+		var (
+			key, value []byte
+			found      bool
+			err        error
+		)
+		if reverse {
+			key, value, found, err = tx.LookupLast(loKey, hiKey)
+		} else {
+			key, value, found, err = tx.LookupFirst(loKey, hiKey)
 		}
-		return seq, stamp, found, nil
+		if err != nil || !found {
+			return 0, 0, false, err
+		}
+		if err := acct.Pass(len(key) + len(value)); err != nil {
+			return 0, 0, false, err
+		}
+		s, st, err := decode(key, value)
+		if err != nil {
+			return 0, 0, false, err
+		}
+		return s, st, true, nil
+	}
+	lookupFirst := func(loKey, hiKey []byte) (ids.StreamSeq, ids.Stamp, bool, error) {
+		return lookupEdge(false, loKey, hiKey)
 	}
 	lookupLast := func(loKey, hiKey []byte) (ids.StreamSeq, ids.Stamp, bool, error) {
-		var (
-			seq   ids.StreamSeq
-			stamp ids.Stamp
-			found bool
-		)
-		lerr := tx.LookupRangeReverse(loKey, hiKey, func(key, value []byte) error {
-			if err := acct.Pass(len(key) + len(value)); err != nil {
-				return err
-			}
-			_, _, s, err := streamkey.DecodeStreamBySeqKey(key)
-			if err != nil {
-				return err
-			}
-			v, err := streamkey.DecodeStreamBySeqValue(value)
-			if err != nil {
-				return err
-			}
-			seq, stamp, found = s, v.Stamp, true
-			return errPageStop
-		})
-		if lerr != nil && !errors.Is(lerr, errPageStop) {
-			return 0, 0, false, lerr
-		}
-		return seq, stamp, found, nil
+		return lookupEdge(true, loKey, hiKey)
 	}
 
 	loSeq, loStamp, ok, err := lookupFirst(whole.Start, whole.End)
@@ -750,11 +754,11 @@ func firstSeqFrom(tx source.EventScanSource, acct *account.Statement, id ids.Obj
 	ans, searchHi := seqStamp{seq: hiSeq, stamp: hiStamp}, hiSeq
 	for searchHi-loSeq > 1 {
 		mid := loSeq + (searchHi-loSeq)/2
-		midKey, err := streamkey.StreamBySeqKey(id, kt, mid)
+		midKey, err := keyAt(mid)
 		if err != nil {
 			return opt.None[seqStamp](), err
 		}
-		hiKey, err := streamkey.StreamBySeqKey(id, kt, searchHi)
+		hiKey, err := keyAt(searchHi)
 		if err != nil {
 			return opt.None[seqStamp](), err
 		}

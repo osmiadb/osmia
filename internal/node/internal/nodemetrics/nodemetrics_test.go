@@ -9,9 +9,19 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
+	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace/eventkey"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
+	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/storage/stream"
 )
 
 func TestAggregatorPrunesDroppedAndClonesOutboxMap(t *testing.T) {
@@ -41,7 +51,7 @@ func TestAggregatorPrunesDroppedAndClonesOutboxMap(t *testing.T) {
 
 	// Prune objects <= 5 except ID 2 (including boundary id == highest = 5);
 	// ID 10 is above highest and must remain.
-	agg.forgetDroppedStreams([]ids.ObjectID{2}, 5)
+	agg.forgetDroppedStreams([]bufferTarget{{id: 2}}, 5)
 	if agg.emittedInto(1) != 0 || agg.emittedInto(2) != 7 || agg.emittedInto(5) != 0 || agg.emittedInto(10) != 9 || agg.emittedLen() != 2 {
 		t.Fatalf("emitted after prune: 1=%d 2=%d 5=%d 10=%d len=%d", agg.emittedInto(1), agg.emittedInto(2), agg.emittedInto(5), agg.emittedInto(10), agg.emittedLen())
 	}
@@ -166,5 +176,119 @@ func TestCollectorStorageAggregatesUnverifiedOldestAgeAcrossShardsAndRefKV(t *te
 	}
 	if st.WriteStall != 500*time.Millisecond {
 		t.Fatalf("WriteStall = %s, want 500ms summed across shards", st.WriteStall)
+	}
+}
+
+func openTestMachine(t *testing.T, name string, pool *kv.Pool, clk clock.Clock, ex *background.Executor) *statemachine.Machine {
+	t.Helper()
+	m, err := statemachine.Open(vfs.NewMem(), name, statemachine.Options{
+		Tables: kv.Options{OnBroken: func(error) {}, Clock: clk, Pool: pool, Executor: ex},
+		Streams: stream.Options{
+			OnBroken:    func(error) {},
+			Files:       pool.Files(),
+			SegmentSize: 1 << 20,
+			Timeline:    stream.LiveTimeline{Now: func() time.Duration { return 0 }},
+		},
+		Columnar: columnar.Options{Cache: columnar.NewChunkCache(0), OnCorrupt: func(error) {}, OnFatalIO: func(error) {}, Files: pool.Files()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	return m
+}
+
+func applyMutations(t *testing.T, m *statemachine.Machine, muts ...logentry.Mutation) {
+	t.Helper()
+	data, err := logentry.EncodeEntry(logentry.Entry{Mutations: muts})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Apply(1, data); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCollectorBuffersPrunesDroppedEvents(t *testing.T) {
+	clk := clock.NewVirtual(clock.Real{})
+	ex := background.New(background.Options{Clock: clk, Stepped: true})
+	t.Cleanup(func() { _ = ex.Close() })
+	pool := kv.NewPool(kv.PoolOptions{MemoryBudget: 64 << 20})
+	t.Cleanup(func() { _ = pool.Close() })
+
+	meta := openTestMachine(t, "meta", pool, clk, ex)
+	data := openTestMachine(t, "shard_1", pool, clk, ex)
+
+	liveEv := catalog.NewEvent(2)
+	liveEv.MaxSize = opt.Some(uint64(2 << 20))
+	liveTarget, err := catalog.EncodeNameTarget(liveEv.Object())
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveDesc, err := catalog.EncodeDescriptor(liveEv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counter, err := catalog.EncodeIDCounter(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubTarget, err := catalog.EncodeNameTarget(catalog.NameTarget{Kind: catalog.KindNamespace, ID: catalog.PublicID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	applyMutations(t, meta,
+		logentry.TablePut{Key: catalog.IDCounterKey(), Value: counter},
+		logentry.TablePut{Key: catalog.NameKey(catalog.NoNamespace, catalog.PublicName), Value: pubTarget},
+		logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "live_ev"), Value: liveTarget},
+		logentry.TablePut{Key: catalog.DescriptorKey(liveEv.ID), Value: liveDesc},
+	)
+	applyMutations(t, data,
+		logentry.TablePut{
+			Key:   eventkey.EventShardStatsKey(liveEv.ID),
+			Value: eventkey.EncodeEventShardStats(eventkey.EventShardStats{Count: 3, Bytes: 4096}),
+		},
+	)
+
+	reg, err := metrics.NewRegistry(func() uint64 { return 0 }, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agg := NewAggregator(reg)
+	sink := agg.ForShard("shard_1")
+	sink.StreamEmitted(2, 7)  // live EVENT
+	sink.StreamEmitted(5, 11) // dropped EVENT (<= highest=10)
+	sink.StreamEmitted(12, 9) // ID above highest=10 must stay
+
+	c := NewCollector(Config{
+		Clock:           clk,
+		Pool:            pool,
+		RefStats:        nil,
+		Meta:            Shard{ID: "meta", Machine: meta, CatalogVersion: nil, OldestSnapshotAge: nil},
+		Global:          Shard{ID: "global", Machine: data, CatalogVersion: nil, OldestSnapshotAge: nil},
+		AllShards:       []Shard{{ID: "meta", Machine: meta, CatalogVersion: nil, OldestSnapshotAge: nil}, {ID: "global", Machine: data, CatalogVersion: nil, OldestSnapshotAge: nil}},
+		DataShards:      []Shard{{ID: "global", Machine: data, CatalogVersion: nil, OldestSnapshotAge: nil}},
+		Agg:             agg,
+		RouterEpoch:     nil,
+		LagVersions:     nil,
+		ConsumerWorkers: nil,
+		ScheduleOverdue: nil,
+		Backup:          nil,
+	})
+	bufs, err := c.Buffers()
+	if err != nil {
+		t.Fatalf("Buffers: %v", err)
+	}
+	if len(bufs) != 1 {
+		t.Fatalf("Buffers = %+v, want 1 live EVENT entry", bufs)
+	}
+	got := bufs[0]
+	if got.ObjectType != metrics.ObjectEvent || got.SchemaName != catalog.PublicName || got.ObjectName != "live_ev" ||
+		got.Events != 3 || got.SizeBytes != 4096 || got.EmittedEvents != 7 || got.MaxSizeBytes != opt.Some(uint64(2<<20)) {
+		t.Fatalf("Buffer = %+v, want live_ev EVENT with events=3 size=4096 emitted=7 maxSize=2MiB", got)
+	}
+	if agg.emittedInto(2) != 7 || agg.emittedInto(5) != 0 || agg.emittedInto(12) != 9 || agg.emittedLen() != 2 {
+		t.Fatalf("emitted after Buffers(): 2=%d 5=%d 12=%d len=%d, want 7, 0, 9, len=2",
+			agg.emittedInto(2), agg.emittedInto(5), agg.emittedInto(12), agg.emittedLen())
 	}
 }

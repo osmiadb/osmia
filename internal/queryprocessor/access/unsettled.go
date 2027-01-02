@@ -709,21 +709,32 @@ func (o UnsettledOwner) tenantColumn(kt keyspace.Tenant) (int, types.Value, erro
 // column and its value for kt. The position is -1 when events have no TENANT
 // KEY or kt has no tenant ID.
 func eventTenantColumn(events *catalog.EventSchema, kind string, id ids.ObjectID, kt keyspace.Tenant) (int, types.Value, error) {
+	var tenantCol opt.Val[catalog.ColumnID]
+	if events.HasTenant() {
+		tenantCol = opt.Some(events.TenantColumn)
+	}
+	return tenantColumnValue(events.Columns, tenantCol, kind, id, kt)
+}
+
+// tenantColumnValue returns the position in cols of tenantCol and its typed
+// value for kt, or -1 when tenantCol is absent or kt has no tenant ID.
+func tenantColumnValue(cols []catalog.Column, tenantCol opt.Val[catalog.ColumnID], kind string, id ids.ObjectID, kt keyspace.Tenant) (int, types.Value, error) {
 	tid, ok := kt.ID()
-	if !ok || !events.HasTenant() {
+	colID, hasTenant := tenantCol.Get()
+	if !ok || !hasTenant {
 		return -1, types.Value{}, nil
 	}
-	pos, found := events.ColumnIndex(events.TenantColumn)
-	if !found {
-		return 0, types.Value{}, fmt.Errorf("the events of the %s %d have the tenant column ID %d, which is no column of the events", kind, id, events.TenantColumn)
+	pos := slices.IndexFunc(cols, func(c catalog.Column) bool { return c.ID == colID })
+	if pos < 0 {
+		return 0, types.Value{}, fmt.Errorf("the events of the %s %d have the tenant column ID %d, which is no column of the events", kind, id, colID)
 	}
-	c := events.Columns[pos]
+	c := cols[pos]
 	k, err := tenant.Parse(kt.TypeID(), tid, "the tenant of a key of the events")
 	v, ok := k.Value(c.Type.ValueType().Kind())
 	if err != nil || !ok {
 		return 0, types.Value{}, fmt.Errorf("the tenant of a key of the events of the %s %d is no value of the tenant column %q of the type %s", kind, id, c.Name, c.Type)
 	}
-	return int(pos), v, nil
+	return pos, v, nil
 }
 
 // values reads the bytes of the event ev of the entry e, and returns its

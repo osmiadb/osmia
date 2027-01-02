@@ -278,6 +278,7 @@ func TestSystemViewsAreReadOnly(t *testing.T) {
 // operation of every tenant.
 var crossTenantOnlyViews = map[systemviews.View]bool{
 	systemviews.TableTenants:    true,
+	systemviews.EventTenants:    true,
 	systemviews.StreamTenants:   true,
 	systemviews.QueueTenants:    true,
 	systemviews.ConsumerTenants: true,
@@ -324,12 +325,12 @@ func TestEachSystemViewAnswersInTheModesOfItsKind(t *testing.T) {
 				got, _ := tx.execute(t, sqlStep(sql))
 				checkFailure(t, "a read-only transaction of the tenant a of "+sql, got, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST", metadata: map[string]string{}})
 			}
-			perTenant := map[systemviews.View]bool{systemviews.TableTenants: true, systemviews.StreamTenants: true, systemviews.QueueTenants: true, systemviews.ConsumerTenants: true}
+			perTenant := map[systemviews.View]bool{systemviews.TableTenants: true, systemviews.EventTenants: true, systemviews.StreamTenants: true, systemviews.QueueTenants: true, systemviews.ConsumerTenants: true}
 			for _, v := range []systemviews.View{
 				systemviews.Schemas, systemviews.Types, systemviews.Tables, systemviews.TableStats, systemviews.Columns,
-				systemviews.Constraints, systemviews.Links, systemviews.Indexes, systemviews.Streams, systemviews.StreamStats,
+				systemviews.Constraints, systemviews.Links, systemviews.Indexes, systemviews.Events, systemviews.EventStats, systemviews.Streams, systemviews.StreamStats,
 				systemviews.Queues, systemviews.QueueStats, systemviews.Consumers, systemviews.ConsumerStats, systemviews.Schedules,
-				systemviews.Server, systemviews.Queries, systemviews.Watches, systemviews.StatementStats, systemviews.TableTenants, systemviews.StreamTenants, systemviews.QueueTenants, systemviews.ConsumerTenants,
+				systemviews.Server, systemviews.Queries, systemviews.Watches, systemviews.StatementStats, systemviews.TableTenants, systemviews.EventTenants, systemviews.StreamTenants, systemviews.QueueTenants, systemviews.ConsumerTenants,
 				systemviews.TenantFences, systemviews.Outbox, systemviews.TenantStats,
 			} {
 				sql := "SELECT * FROM " + v.String() + " LIMIT 0"

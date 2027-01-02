@@ -1,6 +1,7 @@
 package multiview
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"slices"
@@ -222,6 +223,41 @@ func (q *SingleView) SnapshotLookupRangeReverse(lower, upper []byte, fn func(key
 		return err
 	}
 	return q.chunksReverse(shared, lower, upper, fn, func(v snapshots.View) (scanner, error) { return v, nil })
+}
+
+func (q *SingleView) SnapshotLookupFirst(lower, upper []byte) ([]byte, []byte, bool, error) {
+	shared, err := q.isSharedKey(lower)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	return q.lookupEdge(shared, lower, upper, false)
+}
+
+func (q *SingleView) SnapshotLookupLast(lower, upper []byte) ([]byte, []byte, bool, error) {
+	shared, err := q.isSharedKey(lower)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	return q.lookupEdge(shared, lower, upper, true)
+}
+
+func (q *SingleView) lookupEdge(shared bool, lower, upper []byte, reverse bool) (key, value []byte, found bool, err error) {
+	err = q.readView(shared, func(v snapshots.View) error {
+		visit := func(k, val []byte) error {
+			key = bytes.Clone(k)
+			value = bytes.Clone(val)
+			found = true
+			return errEdgeFound
+		}
+		if reverse {
+			return v.ScanReverse(lower, upper, visit)
+		}
+		return v.Scan(lower, upper, visit)
+	})
+	if errors.Is(err, errEdgeFound) {
+		return key, value, true, nil
+	}
+	return nil, nil, false, err
 }
 
 func (q *SingleView) chunks(shared bool, lower, upper []byte, fn func(key, value []byte) error, by func(v snapshots.View) (scanner, error)) error {

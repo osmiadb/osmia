@@ -26,10 +26,52 @@ func (mv *MultiView) SnapshotLookupRange(lower, upper []byte, fn func(key, value
 	})
 }
 
+var errEdgeFound = errors.New("edge key found")
+
 func (mv *MultiView) SnapshotLookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
 	return mv.scanReverseWith(lower, upper, fn, func(sn *shardSnap) (scanner, error) {
 		return sn.view, nil
 	})
+}
+
+func (mv *MultiView) SnapshotLookupFirst(lower, upper []byte) ([]byte, []byte, bool, error) {
+	return mv.lookupEdge(lower, upper, false)
+}
+
+func (mv *MultiView) SnapshotLookupLast(lower, upper []byte) ([]byte, []byte, bool, error) {
+	return mv.lookupEdge(lower, upper, true)
+}
+
+func (mv *MultiView) lookupEdge(lower, upper []byte, reverse bool) (key, value []byte, found bool, err error) {
+	if err := mv.acct.Check(); err != nil {
+		return nil, nil, false, err
+	}
+	shards, err := mv.scanShards(lower, upper)
+	switch {
+	case err != nil || len(shards) == 0:
+		return nil, nil, false, err
+	case len(shards) != 1:
+		return nil, nil, false, fmt.Errorf("edge lookup across %d shards is unsupported", len(shards))
+	}
+	err = shards[0].read(func(v snapshots.View) error {
+		if mv.ctx.Err() != nil {
+			return context.Cause(mv.ctx)
+		}
+		visit := func(k, val []byte) error {
+			key = bytes.Clone(k)
+			value = bytes.Clone(val)
+			found = true
+			return errEdgeFound
+		}
+		if reverse {
+			return v.ScanReverse(lower, upper, visit)
+		}
+		return v.Scan(lower, upper, visit)
+	})
+	if errors.Is(err, errEdgeFound) {
+		return key, value, true, nil
+	}
+	return nil, nil, false, err
 }
 
 func (mv *MultiView) scanWith(lower, upper []byte, fn func(key, value []byte) error, getScanner func(*shardSnap) (scanner, error)) error {

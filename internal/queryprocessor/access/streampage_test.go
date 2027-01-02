@@ -2,6 +2,7 @@ package access
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand/v2"
@@ -37,6 +38,28 @@ type streamMemTxn struct {
 func (*streamMemTxn) Columnar() (txn.Columnar, bool, error) { return nil, false, nil }
 func (*streamMemTxn) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
 	return false, nil
+}
+
+func (m *streamMemTxn) LookupFirst(lower, upper []byte) (key, value []byte, found bool, err error) {
+	err = m.LookupRange(lower, upper, func(k, v []byte) error {
+		key, value, found = append([]byte(nil), k...), append([]byte(nil), v...), true
+		return errPageStop
+	})
+	if errors.Is(err, errPageStop) {
+		return key, value, true, nil
+	}
+	return nil, nil, false, err
+}
+
+func (m *streamMemTxn) LookupLast(lower, upper []byte) (key, value []byte, found bool, err error) {
+	err = m.LookupRangeReverse(lower, upper, func(k, v []byte) error {
+		key, value, found = append([]byte(nil), k...), append([]byte(nil), v...), true
+		return errPageStop
+	})
+	if errors.Is(err, errPageStop) {
+		return key, value, true, nil
+	}
+	return nil, nil, false, err
 }
 
 func (m *streamMemTxn) StreamEventAt(_ logentry.StreamID, key []byte, pos uint64) ([]byte, error) {

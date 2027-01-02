@@ -290,6 +290,12 @@ func checkOrderingKey(k string) error {
 // events of a Stream.
 type EventReader interface {
 	Reader
+	// LookupFirst returns the first key-value pair in [lower, upper) without
+	// recording an OCC read.
+	LookupFirst(lower, upper []byte) (key, value []byte, found bool, err error)
+	// LookupLast returns the last key-value pair in [lower, upper) without
+	// recording an OCC read.
+	LookupLast(lower, upper []byte) (key, value []byte, found bool, err error)
 	// StreamEvent returns the bytes of the event at the position pos of the
 	// Stream layer, whose key in an index of its Stream is key: the shard
 	// of the key holds the event. It reads the state that the transaction

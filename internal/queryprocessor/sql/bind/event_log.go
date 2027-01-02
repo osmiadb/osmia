@@ -17,8 +17,12 @@ import (
 type Event struct {
 	catalog.EventRef
 	Schema, Object string
+	As             string
+	AsIdent        dberr.Ident
 	Reads          *ColumnSet
 }
+
+func (*Event) source() {}
 
 // TruncateEvent is a bound TRUNCATE EVENT statement.
 type TruncateEvent struct {
@@ -85,33 +89,42 @@ func (b binder) useEvent(name *syntax.ObjectName) (Event, error) {
 		Def:       def,
 		Name:      full,
 		NameIdent: qualifiedIdent(full),
+		Every:     b.s.ec.cross,
 	}
-	if err := b.checkEventLogAccess(ref); err != nil {
+	across, err := b.checkEventLogAccess(ref)
+	if err != nil {
 		return Event{}, err
 	}
+	b.s.out.readsAcross(across)
 	return Event{
 		EventRef: ref,
 		Schema:   nsName,
 		Object:   name.Name.Name,
+		As:       name.Name.Name,
+		AsIdent:  dberr.IdentOf(name.Name),
 		Reads:    newColumnSet(len(def.Columns)),
 	}, nil
 }
 
-func (b binder) checkEventLogAccess(ev catalog.EventRef) error {
+func (b binder) checkEventLogAccess(ev catalog.EventRef) (across bool, err error) {
 	evID := qualifiedIdent(ev.Name)
 	tenantKey := ev.Def.HasTenant()
 	typeID, has := b.s.cfg.scope.TenantType.Get()
 	switch {
 	case has && !tenantKey:
-		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a request with a tenant ID cannot access the event %s without TENANT KEY; send it without a tenant ID", evID))
+		return false, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a request with a tenant ID cannot access the event %s without TENANT KEY; send it without a tenant ID", evID))
 	case has && ev.Def.TenantTypeID() != typeID:
-		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the TENANT KEY event %s has another tenant type than the tenant of the request; a request with a tenant accesses only the objects of its tenant type", evID))
+		return false, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the TENANT KEY event %s has another tenant type than the tenant of the request; a request with a tenant accesses only the objects of its tenant type", evID))
 	case has:
-		return nil
+		return false, nil
+	case b.s.ec.cross && !tenantKey:
+		return false, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a CROSS TENANT query cannot read the event %s without TENANT KEY; read it with a query without CROSS TENANT", evID))
+	case b.s.ec.cross:
+		return true, nil
 	case tenantKey:
-		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a request without a tenant cannot access the TENANT KEY event %s; specify the tenant on the request, or read the events of every tenant with CROSS TENANT on Query", evID))
+		return false, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a request without a tenant cannot access the TENANT KEY event %s; specify the tenant on the request, or read the events of every tenant with CROSS TENANT on Query", evID))
 	}
-	return nil
+	return false, nil
 }
 
 func eventLogWriteRow(ev Event) writeRow {
@@ -125,8 +138,12 @@ func eventLogWriteRow(ev Event) writeRow {
 	}
 }
 
-func eventLogRelation(ev Event) *relation {
+func eventLogRelation(ev Event, alias *syntax.Ident) *relation {
 	sys := catalog.EventLogSystemColumns()
+	nameID := nameIdent("object", ev.Object)
+	if alias != nil {
+		nameID = dberr.IdentOf(alias)
+	}
 	cols := make([]Column, 0, len(sys)+len(ev.Def.Columns))
 	colIDs := make([]dberr.Ident, 0, len(sys)+len(ev.Def.Columns))
 	for _, c := range sys {
@@ -137,8 +154,8 @@ func eventLogRelation(ev Event) *relation {
 		cols = append(cols, Column{Name: c.Name, Type: c.Type})
 		colIDs = append(colIDs, dberr.IdentOf(c))
 	}
-	return &relation{
-		name:       opt.Some(nameIdent("object", ev.Object)),
+	r := &relation{
+		name:       opt.Some(nameID),
 		columns:    cols,
 		colIDs:     colIDs,
 		reads:      ev.Reads,
@@ -147,8 +164,40 @@ func eventLogRelation(ev Event) *relation {
 		eventBase:  len(sys),
 		eventsID:   ev.ID,
 		eventsName: ev.Schema + "." + ev.Object,
-		qualifiers: []qualifier{{name: ev.Object}, {schema: ev.Schema, name: ev.Object}},
 	}
+	if ev.Every {
+		if spec, ok := ev.Def.TenantKey.Get(); ok {
+			if pos, found := ev.Def.ColumnIndex(spec.Column); found {
+				r.tenant = len(sys) + int(pos) + 1
+			}
+		}
+	}
+	if alias != nil {
+		r.qualifiers = []qualifier{{name: alias.Name}}
+	} else {
+		r.qualifiers = []qualifier{{name: ev.Object}, {schema: ev.Schema, name: ev.Object}}
+	}
+	return r
+}
+
+func (b binder) eventLogSource(name *syntax.TableName, sc *scope) (Source, error) {
+	ev, err := b.useEvent(name.Name)
+	if err != nil {
+		return nil, err
+	}
+	if err := b.s.out.recordEventLogRead(ev.Schema, ev.Object, ev.Def, ev.Every, b.s.ec.crossPriv()); err != nil {
+		return nil, err
+	}
+	r := eventLogRelation(ev, name.Alias)
+	r.at = name.Pos()
+	if err := sc.add(r, name.Pos()); err != nil {
+		return nil, err
+	}
+	if name.Alias != nil {
+		ev.As = name.Alias.Name
+		ev.AsIdent = dberr.IdentOf(name.Alias)
+	}
+	return &ev, nil
 }
 
 func (b binder) bindTruncateEvent(s *syntax.TruncateEvent) (Statement, error) {
@@ -225,7 +274,7 @@ func (b binder) bindEmitEvent(s *syntax.Emit) (Statement, error) {
 		return nil, err
 	}
 	if s.Returning != nil {
-		if out.Returning, out.Deferred, err = b.committedReturning(s.Returning, eventLogRelation(ev), eventLogCommittedColumns); err != nil {
+		if out.Returning, out.Deferred, err = b.committedReturning(s.Returning, eventLogRelation(ev, nil), eventLogCommittedColumns); err != nil {
 			return nil, err
 		}
 	}

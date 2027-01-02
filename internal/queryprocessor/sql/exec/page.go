@@ -171,6 +171,9 @@ const (
 	// tableCrossLinkPage reads in the order of a column of the target of
 	// a link and then of the primary key.
 	tableCrossLinkPage
+	// eventSeqPage reads an EVENT log in _seq order.
+	eventSeqPage
+	eventHeapPage
 	// streamSeqPage reads the visible events of a Stream in the order of
 	// seq, and streamScheduledPage the scheduled events in the order of
 	// visible_at and seq.
@@ -189,6 +192,10 @@ const (
 func kindOfPage(pp *plan.PagePlan) pageKind {
 	heap := pp.KeyOrder == plan.NoKeyOrder
 	switch {
+	case pp.Event != nil && heap:
+		return eventHeapPage
+	case pp.Event != nil:
+		return eventSeqPage
 	case pp.Stream != nil && heap:
 		return streamHeapPage
 	case pp.Stream != nil && pp.Stream.Scan.Scheduled:
@@ -239,6 +246,8 @@ func (pe *pageExecutor) selectPage(p *plan.Select, env *bind.Env, page PageReque
 		return 0, PageTokens{}, err
 	}
 	switch kind := kindOfPage(pp); kind {
+	case eventSeqPage, eventHeapPage:
+		return pe.eventSelectPage(pp, tokOpt, page, env, out)
 	case streamSeqPage, streamScheduledPage, streamHeapPage:
 		return pe.streamSelectPage(pp, tokOpt, page, env, out)
 	case deadLetterKeyPage, deadLetterHeapPage:
@@ -282,7 +291,7 @@ func (pe *pageExecutor) tableKeyOrderPage(kind pageKind, pp *plan.PagePlan, tokO
 			return 0, PageTokens{}, false, nil
 		}
 		outcome, err = pe.keyRangePageScan(kind, pp, left, tokOpt, page, env)
-	case tableHeapPage, streamSeqPage, streamScheduledPage, streamHeapPage, deadLetterKeyPage, deadLetterHeapPage, unsettledKeyPage, unsettledHeapPage, pageKinds:
+	case tableHeapPage, eventSeqPage, eventHeapPage, streamSeqPage, streamScheduledPage, streamHeapPage, deadLetterKeyPage, deadLetterHeapPage, unsettledKeyPage, unsettledHeapPage, pageKinds:
 		return 0, PageTokens{}, false, nil
 	}
 	if err != nil {
@@ -306,6 +315,68 @@ func (pe *pageExecutor) tableKeyOrderPage(kind pageKind, pp *plan.PagePlan, tokO
 // reverse order when reverse is true, acts on the PageAction of fn, and
 // reports how the read ended.
 type pageScan func(reverse bool, fn pageRowFunc) (pageEnd, error)
+
+// eventSelectPage runs a paginated SELECT pp over an EVENT log. A read ordered
+// by _seq scans a page of EventBySeq (0x2e/0x01); any other order scans every
+// matching event as runHeapPage does. A paginated SELECT reads one tenant, or
+// the events of a global EVENT.
+func (pe *pageExecutor) eventSelectPage(pp *plan.PagePlan, tokOpt opt.Val[decodedPageToken], page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
+	tok, hasTok := tokOpt.Get()
+	if hasTok && tok.skipValue {
+		return 0, PageTokens{}, invalidPageToken()
+	}
+	ep := pp.Event
+	rng, ok, err := eventLogRange(ep.Scan, pe.tx.Tenant(), nil, env)
+	if err != nil {
+		return 0, PageTokens{}, err
+	}
+	if !ok {
+		return 0, emptyPageTokens(tokOpt, page.Fingerprint), nil
+	}
+	if pp.KeyOrder == plan.NoKeyOrder {
+		return pe.runHeapPage(pp, func(scanAcct *account.Statement, fn func(row codec.Row, size int) (bool, error)) error {
+			err := scanEventLog(pe.tx, scanAcct, ep.Scan, rng, func(values []types.Value) error {
+				ok, err := holds(pp.Where, values, env)
+				if err != nil || !ok {
+					return err
+				}
+				more, err := fn(codec.Row{Values: values}, account.ValuesMemorySize(values))
+				if err == nil && !more {
+					err = errEnough
+				}
+				return err
+			})
+			if errors.Is(err, errEnough) {
+				return nil
+			}
+			return err
+		}, tokOpt, page, env, out)
+	}
+	seqRng, timeRng := rng, access.EventLogRange{Tenant: rng.Tenant, Index: catalog.IndexEmittedAt}
+	if rng.Index == catalog.IndexEmittedAt {
+		seqRng, timeRng = access.EventLogRange{Tenant: rng.Tenant}, rng
+	} else if len(ep.TimeLower)+len(ep.TimeUpper) > 0 {
+		byTime := *ep.Scan
+		byTime.Index, byTime.Lower, byTime.Upper = catalog.IndexEmittedAt, ep.TimeLower, ep.TimeUpper
+		if timeRng, ok, err = eventLogRange(&byTime, pe.tx.Tenant(), nil, env); err != nil {
+			return 0, PageTokens{}, err
+		} else if !ok {
+			return 0, emptyPageTokens(tokOpt, page.Fingerprint), nil
+		}
+	}
+	opts := access.StreamPageOptions{ScanLimit: page.ScanLimit}
+	if hasTok {
+		opts.Boundary = opt.Some(access.StreamBoundary{Seq: ids.StreamSeq(tok.values[ep.SeqKey].AsUint64()), Inclusive: tok.inclusive})
+	}
+	scan := func(reverse bool, fn func(row codec.Row, size int) (access.PageAction, error)) (pageEnd, error) {
+		opts.Reverse = reverse
+		res, err := access.ScanEventLogPage(pe.tx.eventSource(), ep.Scan, pe.acct, eventInTenant(ep.Scan.Event.EventRef, pe.tx.Tenant()), seqRng, timeRng, opts, func(values []types.Value, size int) (access.PageAction, error) {
+			return fn(codec.Row{Values: values}, size)
+		})
+		return scanPageEnd(res), err
+	}
+	return pe.runKeyOrderPage(pp, scan, tokOpt, page, env, out)
+}
 
 // streamSelectPage runs the paginated SELECT pp of the events of a Stream.
 // A read of the visible events in the order of seq reads a page of the index

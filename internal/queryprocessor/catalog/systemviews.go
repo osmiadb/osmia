@@ -122,6 +122,8 @@ var systemViewSpecs = systemviews.NewTable(systemviews.Cases[SystemViewSpec]{
 	Links:            withCategory(metaOnly, authz.Category1A),
 	Constraints:      withCategory(metaOnly, authz.Category1A),
 	Events:           withCategory(metaOnly, authz.Category1A),
+	EventStats:       withCategory(totals, authz.Category2),
+	EventTenants:     withCategory(tenantRows, authz.Category3A),
 	Streams:          withCategory(metaOnly, authz.Category1A),
 	StreamStats:      withCategory(totals, authz.Category2),
 	StreamTenants:    withCategory(tenantRows, authz.Category3A),

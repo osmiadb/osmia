@@ -312,7 +312,20 @@ func (f *fenceState) eventTenants(e *catalog.EventSchema, tr *plan.TenantRange, 
 		return access.FencedSet{}, true, nil
 	}
 	pos, _ := e.ColumnIndex(e.TenantColumn)
-	col := tenantColumnOf(e.Columns[pos])
+	return f.eventTenantsFor(e.Columns[pos], tr, left, env, every, kt)
+}
+
+func (f *fenceState) eventLogTenants(def *catalog.Event, tr *plan.TenantRange, left []types.Value, env *bind.Env, every bool, kt keyspace.Tenant) (fenced access.FencedSet, ok bool, err error) {
+	spec, has := def.TenantKey.Get()
+	if !has {
+		return access.FencedSet{}, true, nil
+	}
+	pos, _ := def.ColumnIndex(spec.Column)
+	return f.eventTenantsFor(def.Columns[pos], tr, left, env, every, kt)
+}
+
+func (f *fenceState) eventTenantsFor(colDef catalog.Column, tr *plan.TenantRange, left []types.Value, env *bind.Env, every bool, kt keyspace.Tenant) (fenced access.FencedSet, ok bool, err error) {
+	col := tenantColumnOf(colDef)
 	scope := f.acct.Scope()
 	defer scope.Release()
 	acct := func() *account.Statement { return scope }

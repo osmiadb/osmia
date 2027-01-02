@@ -576,6 +576,9 @@ func (tableFunctions) ScheduledEvents(functions.Signature) tableKernel {
 		if err != nil {
 			return nil, err
 		}
+		if err := b.noEventLog(name, "scheduled_events()"); err != nil {
+			return nil, err
+		}
 		s, err := b.useEvents(name, catalog.ObjectStream, catalog.KindStream, catalog.KindQueue)
 		if err != nil {
 			return nil, typerule.At(err, c.written[0].Pos())
@@ -617,6 +620,9 @@ func (tableFunctions) DeadLetters(functions.Signature) tableKernel {
 	return func(b binder, c *call, f *syntax.TableFunc, sc *scope) (Source, error) {
 		name, err := objectArg(c, "a consumer or a queue")
 		if err != nil {
+			return nil, err
+		}
+		if err := b.noEventLog(name, "dead_letters()"); err != nil {
 			return nil, err
 		}
 		src, err := b.deadLetters(name, c.written[0].Pos())
@@ -747,6 +753,9 @@ func (tableFunctions) UnsettledEvents(functions.Signature) tableKernel {
 	return func(b binder, c *call, f *syntax.TableFunc, sc *scope) (Source, error) {
 		name, err := objectArg(c, "a consumer or a queue")
 		if err != nil {
+			return nil, err
+		}
+		if err := b.noEventLog(name, "unsettled_events()"); err != nil {
 			return nil, err
 		}
 		owner, err := b.eventOwner(name, c.written[0].Pos())

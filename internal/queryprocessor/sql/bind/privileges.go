@@ -188,16 +188,30 @@ func (o *stmtOutput) recordEventRead(kind catalog.ObjectKind, schema, name strin
 	if err != nil {
 		return err
 	}
+	if across && events == nil {
+		return dberr.Internal(errors.New("cross-tenant event read has nil event schema"))
+	}
+	var tenantType opt.Val[ids.TenantTypeID]
+	if events != nil && events.HasTenant() {
+		tenantType = opt.Some(events.TenantType)
+	}
+	return o.recordEventScopeRead(ek, schema, name, tenantType, across, crossPriv)
+}
+
+func (o *stmtOutput) recordEventLogRead(schema, name string, def *catalog.Event, across bool, crossPriv authz.Privilege) error {
+	var tenantType opt.Val[ids.TenantTypeID]
+	if spec, ok := def.TenantKey.Get(); ok {
+		tenantType = opt.Some(spec.Type)
+	}
+	return o.recordEventScopeRead(eventEvent, schema, name, tenantType, across, crossPriv)
+}
+
+func (o *stmtOutput) recordEventScopeRead(ek eventKind, schema, name string, tenantType opt.Val[ids.TenantTypeID], across bool, crossPriv authz.Privilege) error {
 	if err := o.recordEventPriv(authz.PrivSelect, ek, schema, name); err != nil {
 		return err
 	}
-	if across {
-		if events == nil {
-			return dberr.Internal(errors.New("cross-tenant event read has nil event schema"))
-		}
-		if events.HasTenant() {
-			return o.recordTenantTypePriv(crossPriv, events.TenantType)
-		}
+	if tt, hasTenant := tenantType.Get(); across && hasTenant {
+		return o.recordTenantTypePriv(crossPriv, tt)
 	}
 	return nil
 }

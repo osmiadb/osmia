@@ -463,6 +463,7 @@ func nonWatchableSourceMsg(src Source) (dberr.Msg, bool) {
 	}
 	r := MatchSource(src, SourceHandlers[res]{
 		Table:           func(*Table) res { return res{} },
+		Event:           func(*Event) res { return res{} },
 		Stream:          func(*Stream) res { return res{} },
 		ScheduledEvents: func(*ScheduledEvents) res { return res{} },
 		DeadLetters:     func(*DeadLetters) res { return res{} },
@@ -600,6 +601,12 @@ func (c *watchChecker) sourceUniqueKeys(src Source) (atMostOne bool, keys []watc
 		Table: func(t *Table) res {
 			one, keys := tableUniqueKeys(t)
 			return res{one: one, keys: keys}
+		},
+		Event: func(*Event) res {
+			return res{keys: []watchUniqueKey{
+				{cols: []fromSlot{catalog.EventLogSeqColumn}, orderOK: true},
+				{cols: []fromSlot{catalog.EventLogEventIDColumn}, orderOK: true},
+			}}
 		},
 		Stream: func(*Stream) res {
 			return res{keys: []watchUniqueKey{

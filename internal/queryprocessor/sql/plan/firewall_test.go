@@ -196,6 +196,9 @@ func TestExportedPlanStructsCarryNoBoundASTOrNested(t *testing.T) {
 		reflect.TypeFor[DropSchedule](),
 		// schedule_dml.go
 		reflect.TypeFor[TriggerSchedule](),
+		// event.go
+		reflect.TypeFor[EventScan](),
+		reflect.TypeFor[EventPage](),
 		// stream.go
 		reflect.TypeFor[StreamScan](),
 		reflect.TypeFor[StreamPage](),

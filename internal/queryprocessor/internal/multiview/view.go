@@ -1089,7 +1089,7 @@ func planNeeds(p plan.Plan) shardNeeds {
 			needs.global = true
 		}
 	}
-	if len(plan.StreamScans(p)) > 0 {
+	if len(plan.StreamScans(p)) > 0 || len(plan.EventScans(p)) > 0 {
 		needs.dataShards = true
 	}
 	views, shardViews := 0, 0

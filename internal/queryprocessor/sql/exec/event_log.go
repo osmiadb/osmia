@@ -6,6 +6,8 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -18,6 +20,119 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
+
+func (r *run) eventScan(n *plan.EventScan, env *bind.Env, left []types.Value, out emit) error {
+	var fenced access.FencedSet
+	if n.Event.Every {
+		every, kt, _ := eventLogTenant(n, r.tx.Tenant(), left, env)
+		var ok bool
+		var err error
+		if fenced, ok, err = r.fences.eventLogTenants(n.Event.Def, n.Tenants, left, env, every, kt); err != nil || !ok {
+			return err
+		}
+	}
+	rng, ok, err := eventLogRange(n, r.tx.Tenant(), left, env)
+	if err != nil || !ok {
+		return err
+	}
+	rng.Fenced = fenced
+	err = scanEventLog(r.tx, r.acct, n, rng, func(values []types.Value) error {
+		more, err := out(values, account.ValuesMemorySize(values))
+		switch {
+		case err != nil:
+			return err
+		case !more:
+			return errEnough
+		}
+		return nil
+	})
+	if errors.Is(err, errEnough) {
+		return nil
+	}
+	return err
+}
+
+func scanEventLog(tx ReadContext, acct *account.Statement, n *plan.EventScan, rng access.EventLogRange, fn func(values []types.Value) error) error {
+	return access.ScanEventLog(tx.eventSource(), n, acct, eventInTenant(n.Event.EventRef, tx.Tenant()), rng, fn)
+}
+
+func eventLogRange(n *plan.EventScan, tn tenant.Key, left []types.Value, env *bind.Env) (rng access.EventLogRange, ok bool, err error) {
+	every, kt, ok := eventLogTenant(n, tn, left, env)
+	switch {
+	case !ok:
+		return rng, false, nil
+	case every:
+		return access.EventLogRange{Every: true}, true, nil
+	}
+	rng.Index = n.Index
+	rng.Tenant = kt
+	byTime := n.Index != catalog.IndexEventSeq
+	for _, b := range n.Lower {
+		v, ok, empty := streamBound(b, byTime, true, left, env)
+		switch {
+		case empty:
+			return rng, false, nil
+		case !ok:
+		case byTime:
+			at := ids.EpochMicros(v.time)
+			if prev, has := rng.TimeLower.Get(); !has || at > prev {
+				rng.TimeLower = opt.Some(at)
+			}
+		default:
+			seq := ids.StreamSeq(v.seq)
+			if prev, has := rng.SeqLower.Get(); !has || seq > prev {
+				rng.SeqLower = opt.Some(seq)
+			}
+		}
+	}
+	for _, b := range n.Upper {
+		v, ok, empty := streamBound(b, byTime, false, left, env)
+		switch {
+		case empty:
+			return rng, false, nil
+		case !ok:
+		case byTime:
+			at := ids.EpochMicros(v.time)
+			if prev, has := rng.TimeUpper.Get(); !has || at < prev {
+				rng.TimeUpper = opt.Some(at)
+			}
+		default:
+			seq := ids.StreamSeq(v.seq)
+			if prev, has := rng.SeqUpper.Get(); !has || seq < prev {
+				rng.SeqUpper = opt.Some(seq)
+			}
+		}
+	}
+	return rng, true, nil
+}
+
+func eventLogTenant(n *plan.EventScan, tn tenant.Key, left []types.Value, env *bind.Env) (every bool, kt keyspace.Tenant, ok bool) {
+	ev := n.Event
+	tenExpr, hasTen := n.Tenant.Get()
+	switch {
+	case ev.Every && hasTen:
+		v, err := tenExpr.Eval(left, env)
+		if err != nil {
+			return true, keyspace.Tenant{}, true
+		}
+		if v.IsNull() {
+			return false, keyspace.Tenant{}, false
+		}
+		typeID := ev.Def.TenantTypeID()
+		key, err := tenant.Of(typeID, v, "the value of the column of TENANT KEY")
+		if err != nil {
+			return false, keyspace.Tenant{}, false
+		}
+		id, _ := key.Get()
+		return false, keyspace.ForTenant(typeID, id), true
+	case ev.Every:
+		return true, keyspace.Tenant{}, true
+	}
+	if id, has := tn.Get(); has {
+		return false, keyspace.ForTenant(tn.TypeID(), id), true
+	}
+	return false, keyspace.Tenant{}, true
+}
 
 // EventLogStager stages EVENT log append and truncate operations for commit.
 type EventLogStager interface {

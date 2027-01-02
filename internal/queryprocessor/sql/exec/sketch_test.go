@@ -250,6 +250,12 @@ func (s testSnap) SnapshotLookupRangeReverse(lower, upper []byte, fn func(key, v
 }
 func (s testSnap) SnapshotCursor() (txn.ReadCursor, error)               { return s.tx.Cursor() }
 func (s testSnap) SnapshotColumnar() (txn.ColumnarSnapshot, bool, error) { return nil, false, nil }
+func (s testSnap) SnapshotLookupFirst(lower, upper []byte) ([]byte, []byte, bool, error) {
+	return s.tx.LookupFirst(lower, upper)
+}
+func (s testSnap) SnapshotLookupLast(lower, upper []byte) ([]byte, []byte, bool, error) {
+	return s.tx.LookupLast(lower, upper)
+}
 func (s testSnap) StreamEvent(key []byte, pos uint64) ([]byte, error) {
 	return s.tx.StreamEvent(key, pos)
 }

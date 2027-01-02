@@ -112,7 +112,7 @@ func Lookup(name string) (View, bool) {
 
 // All returns every view, in the order of the list.
 func All() []View {
-	return []View{Server, Cluster, Shards, Settings, Schemas, Types, Tables, TableStats, TableTenants, TenantFences, Columns, AutoIncrements, Indexes, Links, Constraints, Events, Streams, StreamStats, StreamTenants, Queues, QueueStats, QueueTenants, Consumers, ConsumerStats, ConsumerTenants, Outbox, Schedules, ScheduleStats, Jobs, Queries, Watches, StatementStats, TenantStats, Tokens, TokenIssuers, TokenIssuerStats, Roles, Grants}
+	return []View{Server, Cluster, Shards, Settings, Schemas, Types, Tables, TableStats, TableTenants, TenantFences, Columns, AutoIncrements, Indexes, Links, Constraints, Events, EventStats, EventTenants, Streams, StreamStats, StreamTenants, Queues, QueueStats, QueueTenants, Consumers, ConsumerStats, ConsumerTenants, Outbox, Schedules, ScheduleStats, Jobs, Queries, Watches, StatementStats, TenantStats, Tokens, TokenIssuers, TokenIssuerStats, Roles, Grants}
 }
 
 // The views of the list, in the order of the list.
@@ -133,28 +133,30 @@ var (
 	Links            = View{14} // system.links
 	Constraints      = View{15} // system.constraints
 	Events           = View{16} // system.events
-	Streams          = View{17} // system.streams
-	StreamStats      = View{18} // system.stream_stats
-	StreamTenants    = View{19} // system.stream_tenants
-	Queues           = View{20} // system.queues
-	QueueStats       = View{21} // system.queue_stats
-	QueueTenants     = View{22} // system.queue_tenants
-	Consumers        = View{23} // system.consumers
-	ConsumerStats    = View{24} // system.consumer_stats
-	ConsumerTenants  = View{25} // system.consumer_tenants
-	Outbox           = View{26} // system.outbox
-	Schedules        = View{27} // system.schedules
-	ScheduleStats    = View{28} // system.schedule_stats
-	Jobs             = View{29} // system.jobs
-	Queries          = View{30} // system.queries
-	Watches          = View{31} // system.watches
-	StatementStats   = View{32} // system.statement_stats
-	TenantStats      = View{33} // system.tenant_stats
-	Tokens           = View{34} // system.tokens
-	TokenIssuers     = View{35} // system.token_issuers
-	TokenIssuerStats = View{36} // system.token_issuer_stats
-	Roles            = View{37} // system.roles
-	Grants           = View{38} // system.grants
+	EventStats       = View{17} // system.event_stats
+	EventTenants     = View{18} // system.event_tenants
+	Streams          = View{19} // system.streams
+	StreamStats      = View{20} // system.stream_stats
+	StreamTenants    = View{21} // system.stream_tenants
+	Queues           = View{22} // system.queues
+	QueueStats       = View{23} // system.queue_stats
+	QueueTenants     = View{24} // system.queue_tenants
+	Consumers        = View{25} // system.consumers
+	ConsumerStats    = View{26} // system.consumer_stats
+	ConsumerTenants  = View{27} // system.consumer_tenants
+	Outbox           = View{28} // system.outbox
+	Schedules        = View{29} // system.schedules
+	ScheduleStats    = View{30} // system.schedule_stats
+	Jobs             = View{31} // system.jobs
+	Queries          = View{32} // system.queries
+	Watches          = View{33} // system.watches
+	StatementStats   = View{34} // system.statement_stats
+	TenantStats      = View{35} // system.tenant_stats
+	Tokens           = View{36} // system.tokens
+	TokenIssuers     = View{37} // system.token_issuers
+	TokenIssuerStats = View{38} // system.token_issuer_stats
+	Roles            = View{39} // system.roles
+	Grants           = View{40} // system.grants
 )
 
 // Column is a column of a view or of the rows of a statement. Code outside
@@ -312,6 +314,10 @@ type Handlers[C, V any] interface {
 	Constraints(v View) Reader[C, ConstraintsRow[V]]
 	// Events returns what reads system.events.
 	Events(v View) Reader[C, EventsRow[V]]
+	// EventStats returns what reads system.event_stats.
+	EventStats(v View) Reader[C, EventStatsRow[V]]
+	// EventTenants returns what reads system.event_tenants.
+	EventTenants(v View) Reader[C, EventTenantsRow[V]]
 	// Streams returns what reads system.streams.
 	Streams(v View) Reader[C, StreamsRow[V]]
 	// StreamStats returns what reads system.stream_stats.
@@ -377,28 +383,30 @@ func NewReaders[C, V any](impl Handlers[C, V]) Readers[C, V] {
 	t.r[14] = values(impl.Links(Links))
 	t.r[15] = values(impl.Constraints(Constraints))
 	t.r[16] = values(impl.Events(Events))
-	t.r[17] = values(impl.Streams(Streams))
-	t.r[18] = values(impl.StreamStats(StreamStats))
-	t.r[19] = values(impl.StreamTenants(StreamTenants))
-	t.r[20] = values(impl.Queues(Queues))
-	t.r[21] = values(impl.QueueStats(QueueStats))
-	t.r[22] = values(impl.QueueTenants(QueueTenants))
-	t.r[23] = values(impl.Consumers(Consumers))
-	t.r[24] = values(impl.ConsumerStats(ConsumerStats))
-	t.r[25] = values(impl.ConsumerTenants(ConsumerTenants))
-	t.r[26] = values(impl.Outbox(Outbox))
-	t.r[27] = values(impl.Schedules(Schedules))
-	t.r[28] = values(impl.ScheduleStats(ScheduleStats))
-	t.r[29] = values(impl.Jobs(Jobs))
-	t.r[30] = values(impl.Queries(Queries))
-	t.r[31] = values(impl.Watches(Watches))
-	t.r[32] = values(impl.StatementStats(StatementStats))
-	t.r[33] = values(impl.TenantStats(TenantStats))
-	t.r[34] = values(impl.Tokens(Tokens))
-	t.r[35] = values(impl.TokenIssuers(TokenIssuers))
-	t.r[36] = values(impl.TokenIssuerStats(TokenIssuerStats))
-	t.r[37] = values(impl.Roles(Roles))
-	t.r[38] = values(impl.Grants(Grants))
+	t.r[17] = values(impl.EventStats(EventStats))
+	t.r[18] = values(impl.EventTenants(EventTenants))
+	t.r[19] = values(impl.Streams(Streams))
+	t.r[20] = values(impl.StreamStats(StreamStats))
+	t.r[21] = values(impl.StreamTenants(StreamTenants))
+	t.r[22] = values(impl.Queues(Queues))
+	t.r[23] = values(impl.QueueStats(QueueStats))
+	t.r[24] = values(impl.QueueTenants(QueueTenants))
+	t.r[25] = values(impl.Consumers(Consumers))
+	t.r[26] = values(impl.ConsumerStats(ConsumerStats))
+	t.r[27] = values(impl.ConsumerTenants(ConsumerTenants))
+	t.r[28] = values(impl.Outbox(Outbox))
+	t.r[29] = values(impl.Schedules(Schedules))
+	t.r[30] = values(impl.ScheduleStats(ScheduleStats))
+	t.r[31] = values(impl.Jobs(Jobs))
+	t.r[32] = values(impl.Queries(Queries))
+	t.r[33] = values(impl.Watches(Watches))
+	t.r[34] = values(impl.StatementStats(StatementStats))
+	t.r[35] = values(impl.TenantStats(TenantStats))
+	t.r[36] = values(impl.Tokens(Tokens))
+	t.r[37] = values(impl.TokenIssuers(TokenIssuers))
+	t.r[38] = values(impl.TokenIssuerStats(TokenIssuerStats))
+	t.r[39] = values(impl.Roles(Roles))
+	t.r[40] = values(impl.Grants(Grants))
 	return t
 }
 
@@ -752,6 +760,43 @@ type EventsSettings[V any] struct {
 	MaxAge            V // max_age Nullable(INTERVAL)
 	MaxBytes          V // max_bytes Nullable(UINT64)
 	MaxBytesPerTenant V // max_bytes_per_tenant Nullable(UINT64)
+}
+
+// EventStatsRow is a row of system.event_stats, with one field for each column. The linter
+// exhaustruct fails on a literal of it that does not set every field.
+//
+//exhaustruct:enforce
+type EventStatsRow[V any] struct {
+	SchemaName     V // schema_name STRING
+	EventName      V // event_name STRING
+	Scope          V // scope STRING
+	EventCount     V // event_count UINT64
+	SizeBytes      V // size_bytes UINT64
+	UtilizationPct V // utilization_pct Nullable(FLOAT64)
+}
+
+// Values returns the values of the row, in the order of the columns.
+func (r EventStatsRow[V]) Values() []V {
+	return []V{r.SchemaName, r.EventName, r.Scope, r.EventCount, r.SizeBytes, r.UtilizationPct}
+}
+
+// EventTenantsRow is a row of system.event_tenants, with one field for each column. The linter
+// exhaustruct fails on a literal of it that does not set every field.
+//
+//exhaustruct:enforce
+type EventTenantsRow[V any] struct {
+	SchemaName     V // schema_name STRING
+	EventName      V // event_name STRING
+	TenantType     V // tenant_type STRING
+	Tenant         V // tenant STRING
+	EventCount     V // event_count UINT64
+	SizeBytes      V // size_bytes UINT64
+	UtilizationPct V // utilization_pct Nullable(FLOAT64)
+}
+
+// Values returns the values of the row, in the order of the columns.
+func (r EventTenantsRow[V]) Values() []V {
+	return []V{r.SchemaName, r.EventName, r.TenantType, r.Tenant, r.EventCount, r.SizeBytes, r.UtilizationPct}
 }
 
 // StreamsRow is a row of system.streams, with one field for each column. The linter
@@ -1579,6 +1624,23 @@ var viewTable = [...]viewEntry{
 		{name: "max_bytes", typeName: "Nullable(UINT64)", typ: sqltypes.Uint64, nullable: true, settingGroup: SettingGroupCapacity, byteSize: true, description: "The setting `max_bytes`, in bytes. `NULL` when there is no limit"},
 		{name: "max_bytes_per_tenant", typeName: "Nullable(UINT64)", typ: sqltypes.Uint64, nullable: true, settingGroup: SettingGroupCapacity, byteSize: true, description: "The setting `max_bytes_per_tenant`, in bytes. `NULL` when there is no limit"},
 	}},
+	{name: "event_stats", columns: []Column{
+		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
+		{name: "event_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the Event"},
+		{name: "scope", typeName: "STRING", typ: sqltypes.String, description: "`'TENANT'` with `TENANT KEY`, and `'GLOBAL'` without it"},
+		{name: "event_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the events that it holds"},
+		{name: "size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of what it holds, in bytes"},
+		{name: "utilization_pct", typeName: "Nullable(FLOAT64)", typ: sqltypes.Float64, nullable: true, description: "The use relative to `max_bytes` (0 to 100), on the shard that is closest to the limit. `NULL` when there is no limit"},
+	}},
+	{name: "event_tenants", columns: []Column{
+		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
+		{name: "event_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the Event"},
+		{name: "tenant_type", typeName: "STRING", typ: sqltypes.String, description: "The tenant type, as `<schema>.<type>`"},
+		{name: "tenant", typeName: "STRING", typ: sqltypes.String, description: "The tenant ID"},
+		{name: "event_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the events of the tenant that it holds"},
+		{name: "size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of what it holds of the tenant, in bytes"},
+		{name: "utilization_pct", typeName: "Nullable(FLOAT64)", typ: sqltypes.Float64, nullable: true, description: "The use relative to `max_bytes_per_tenant` (0 to 100). `NULL` when there is no limit"},
+	}},
 	{name: "streams", columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
 		{name: "stream_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the Stream"},
@@ -1910,7 +1972,7 @@ var viewTable = [...]viewEntry{
 }
 
 // Count is the number of the views of the list.
-const Count = 38
+const Count = 40
 
 // viewTable has one entry for each view, after the entry of the zero View.
 var _ *[Count + 1]viewEntry = &viewTable
@@ -1941,6 +2003,8 @@ type Cases[V any] struct {
 	Links            V
 	Constraints      V
 	Events           V
+	EventStats       V
+	EventTenants     V
 	Streams          V
 	StreamStats      V
 	StreamTenants    V
@@ -1989,28 +2053,30 @@ func NewTable[V any](c Cases[V]) Table[V] {
 		14: c.Links,
 		15: c.Constraints,
 		16: c.Events,
-		17: c.Streams,
-		18: c.StreamStats,
-		19: c.StreamTenants,
-		20: c.Queues,
-		21: c.QueueStats,
-		22: c.QueueTenants,
-		23: c.Consumers,
-		24: c.ConsumerStats,
-		25: c.ConsumerTenants,
-		26: c.Outbox,
-		27: c.Schedules,
-		28: c.ScheduleStats,
-		29: c.Jobs,
-		30: c.Queries,
-		31: c.Watches,
-		32: c.StatementStats,
-		33: c.TenantStats,
-		34: c.Tokens,
-		35: c.TokenIssuers,
-		36: c.TokenIssuerStats,
-		37: c.Roles,
-		38: c.Grants,
+		17: c.EventStats,
+		18: c.EventTenants,
+		19: c.Streams,
+		20: c.StreamStats,
+		21: c.StreamTenants,
+		22: c.Queues,
+		23: c.QueueStats,
+		24: c.QueueTenants,
+		25: c.Consumers,
+		26: c.ConsumerStats,
+		27: c.ConsumerTenants,
+		28: c.Outbox,
+		29: c.Schedules,
+		30: c.ScheduleStats,
+		31: c.Jobs,
+		32: c.Queries,
+		33: c.Watches,
+		34: c.StatementStats,
+		35: c.TenantStats,
+		36: c.Tokens,
+		37: c.TokenIssuers,
+		38: c.TokenIssuerStats,
+		39: c.Roles,
+		40: c.Grants,
 	}}
 }
 
@@ -2054,48 +2120,52 @@ func (v View) Match[R any](c Cases[R]) R {
 	case 16:
 		return c.Events
 	case 17:
-		return c.Streams
+		return c.EventStats
 	case 18:
-		return c.StreamStats
+		return c.EventTenants
 	case 19:
-		return c.StreamTenants
+		return c.Streams
 	case 20:
-		return c.Queues
+		return c.StreamStats
 	case 21:
-		return c.QueueStats
+		return c.StreamTenants
 	case 22:
-		return c.QueueTenants
+		return c.Queues
 	case 23:
-		return c.Consumers
+		return c.QueueStats
 	case 24:
-		return c.ConsumerStats
+		return c.QueueTenants
 	case 25:
-		return c.ConsumerTenants
+		return c.Consumers
 	case 26:
-		return c.Outbox
+		return c.ConsumerStats
 	case 27:
-		return c.Schedules
+		return c.ConsumerTenants
 	case 28:
-		return c.ScheduleStats
+		return c.Outbox
 	case 29:
-		return c.Jobs
+		return c.Schedules
 	case 30:
-		return c.Queries
+		return c.ScheduleStats
 	case 31:
-		return c.Watches
+		return c.Jobs
 	case 32:
-		return c.StatementStats
+		return c.Queries
 	case 33:
-		return c.TenantStats
+		return c.Watches
 	case 34:
-		return c.Tokens
+		return c.StatementStats
 	case 35:
-		return c.TokenIssuers
+		return c.TenantStats
 	case 36:
-		return c.TokenIssuerStats
+		return c.Tokens
 	case 37:
-		return c.Roles
+		return c.TokenIssuers
 	case 38:
+		return c.TokenIssuerStats
+	case 39:
+		return c.Roles
+	case 40:
 		return c.Grants
 	}
 	var zero R
@@ -2104,10 +2174,10 @@ func (v View) Match[R any](c Cases[R]) R {
 
 // explainColumns holds the columns of the rows of EXPLAIN.
 var explainColumns = []Column{
-	{name: "object_type", typeName: "STRING", typ: sqltypes.String, description: "The kind of the object that it reads: `'TABLE'`, `'STREAM'`, `'QUEUE'`, `'CONSUMER'`, or `'SCHEDULE'`"},
+	{name: "object_type", typeName: "STRING", typ: sqltypes.String, description: "The kind of the object that it reads: `'TABLE'`, `'EVENT'`, `'STREAM'`, `'QUEUE'`, `'CONSUMER'`, or `'SCHEDULE'`"},
 	{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace of the object"},
 	{name: "object_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the object"},
-	{name: "key_type", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The kind of the key that it reads with: `'PRIMARY_KEY'`, `'UNIQUE'` (a unique constraint), or `'INDEX'` (an index) for a table, `'EVENT_SEQ'` for the events of a Stream, `'VISIBLE_AT'` for the scheduled events of a Stream or a Queue, `'DEAD_LETTERED_AT'` for the DLQ of a Consumer or a Queue, and `'ORDERING_KEY'`, `'DELIVERY_STATE'`, or `'EVENT_SEQ'` for the unsettled events of a Consumer or a Queue"},
+	{name: "key_type", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The kind of the key that it reads with: `'PRIMARY_KEY'`, `'UNIQUE'` (a unique constraint), or `'INDEX'` (an index) for a table, `'EVENT_SEQ'` for the events of a Stream or an Event, `'VISIBLE_AT'` for the scheduled events of a Stream or a Queue, `'DEAD_LETTERED_AT'` for the DLQ of a Consumer or a Queue, and `'ORDERING_KEY'`, `'DELIVERY_STATE'`, or `'EVENT_SEQ'` for the unsettled events of a Consumer or a Queue"},
 	{name: "key_name", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The name of the unique constraint or the indexed column whose key it reads with. `NULL` for the other keys"},
 	{name: "range_columns", typeName: "Array(STRING)", typ: sqltypes.Array, element: sqltypes.String, description: "The columns that narrow the range that it reads, in order. An empty array means that no condition narrows the range"},
 	{name: "path", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "Which read of the statement the row shows. For an object that the statement names, its alias, or its name when it has no alias. For a path, the path, such as `e.manager.manager`. `NULL` for a read of a check of a `LINK`, and for the read of the DLQ by `REDRIVE` and `DELETE FROM dead_letters()`"},

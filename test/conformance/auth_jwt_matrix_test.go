@@ -476,6 +476,7 @@ func TestAuthJWTScopeMatrixSystemViewsDoubleLock(t *testing.T) {
 	emptyJWT := e.newBoundJWTWithCustomRole(t, "svemp", "sv-emp").client
 	mode1Grants := []string{
 		"GRANT SELECT ON TABLE system.table_tenants TO %s",
+		"GRANT SELECT ON TABLE system.event_tenants TO %s",
 		"GRANT SELECT ON TABLE system.stream_tenants TO %s",
 		"GRANT SELECT ON TABLE system.queue_tenants TO %s",
 		"GRANT SELECT ON TABLE system.consumer_tenants TO %s",

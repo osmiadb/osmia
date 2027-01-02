@@ -858,6 +858,38 @@ func (t *Tx) LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) 
 	return writesOver{t: t, state: s}.ScanReverse(s, lower, upper, fn)
 }
 
+var errEdgeFound = errors.New("edge key found")
+
+// LookupFirst returns the first key-value pair in [lower, upper) without
+// recording an OCC read.
+func (t *Tx) LookupFirst(lower, upper []byte) (key, value []byte, found bool, err error) {
+	err = t.LookupRange(lower, upper, func(k, v []byte) error {
+		key = bytes.Clone(k)
+		value = bytes.Clone(v)
+		found = true
+		return errEdgeFound
+	})
+	if errors.Is(err, errEdgeFound) {
+		return key, value, true, nil
+	}
+	return nil, nil, false, err
+}
+
+// LookupLast returns the last key-value pair in [lower, upper) without
+// recording an OCC read.
+func (t *Tx) LookupLast(lower, upper []byte) (key, value []byte, found bool, err error) {
+	err = t.LookupRangeReverse(lower, upper, func(k, v []byte) error {
+		key = bytes.Clone(k)
+		value = bytes.Clone(v)
+		found = true
+		return errEdgeFound
+	})
+	if errors.Is(err, errEdgeFound) {
+		return key, value, true, nil
+	}
+	return nil, nil, false, err
+}
+
 // reverseScanner scans a state in reverse key order.
 type reverseScanner interface {
 	ScanReverse(lower, upper []byte, fn func(key, value []byte) error) error

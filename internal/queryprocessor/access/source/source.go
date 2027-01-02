@@ -52,9 +52,18 @@ type SnapshotReader interface {
 	SnapshotColumnar() (txn.ColumnarSnapshot, bool, error)
 }
 
-// EventSnapshotReader extends SnapshotReader with immutable Stream event reads.
+// EventSnapshotReader extends SnapshotReader with immutable Stream event reads
+// and single-entry range edge lookups.
 type EventSnapshotReader interface {
 	SnapshotReader
+	// SnapshotLookupFirst returns the first key-value pair in [lower, upper)
+	// without buffering a multi-entry scan chunk. The range [lower, upper)
+	// must lie within one shard.
+	SnapshotLookupFirst(lower, upper []byte) (key, value []byte, found bool, err error)
+	// SnapshotLookupLast returns the last key-value pair in [lower, upper)
+	// without buffering a multi-entry scan chunk. The range [lower, upper)
+	// must lie within one shard.
+	SnapshotLookupLast(lower, upper []byte) (key, value []byte, found bool, err error)
 	StreamEvent(key []byte, pos uint64) ([]byte, error)
 	StreamEventAt(streamID logentry.StreamID, key []byte, pos uint64) ([]byte, error)
 }
@@ -84,9 +93,18 @@ type OverlayReader interface {
 	Columnar() (txn.Columnar, bool, error)
 }
 
-// EventOverlayReader extends OverlayReader with Stream event reads.
+// EventOverlayReader extends OverlayReader with Stream event reads and
+// single-entry range edge lookups.
 type EventOverlayReader interface {
 	OverlayReader
+	// LookupFirst returns the first key-value pair in [lower, upper) without
+	// recording an OCC read. The range [lower, upper) must lie within one
+	// shard.
+	LookupFirst(lower, upper []byte) (key, value []byte, found bool, err error)
+	// LookupLast returns the last key-value pair in [lower, upper) without
+	// recording an OCC read. The range [lower, upper) must lie within one
+	// shard.
+	LookupLast(lower, upper []byte) (key, value []byte, found bool, err error)
 	StreamEvent(key []byte, pos uint64) ([]byte, error)
 	StreamEventAt(streamID logentry.StreamID, key []byte, pos uint64) ([]byte, error)
 }
@@ -338,10 +356,19 @@ func (s unrecordedOverlayScan) Written(lower []byte, upper opt.Val[[]byte], fn f
 	return s.overlay.Written(lower, upper, fn)
 }
 
-// EventScanSource extends ScanSource with Stream event reads.
+// EventScanSource extends ScanSource with Stream event reads and single-entry
+// range edge lookups.
 type EventScanSource interface {
 	ScanSource
 	eventScanSource()
+	// LookupFirst returns the first key-value pair in [lower, upper) without
+	// recording an OCC read or buffering a scan chunk. The range [lower, upper)
+	// must lie within one shard.
+	LookupFirst(lower, upper []byte) (key, value []byte, found bool, err error)
+	// LookupLast returns the last key-value pair in [lower, upper) without
+	// recording an OCC read or buffering a scan chunk. The range [lower, upper)
+	// must lie within one shard.
+	LookupLast(lower, upper []byte) (key, value []byte, found bool, err error)
 	StreamEvent(key []byte, pos uint64) ([]byte, error)
 	StreamEventAt(streamID logentry.StreamID, key []byte, pos uint64) ([]byte, error)
 }
@@ -378,6 +405,12 @@ type readOnlyEventScan struct {
 }
 
 func (readOnlyEventScan) eventScanSource() {}
+func (s readOnlyEventScan) LookupFirst(lower, upper []byte) ([]byte, []byte, bool, error) {
+	return s.snap.SnapshotLookupFirst(lower, upper)
+}
+func (s readOnlyEventScan) LookupLast(lower, upper []byte) ([]byte, []byte, bool, error) {
+	return s.snap.SnapshotLookupLast(lower, upper)
+}
 func (s readOnlyEventScan) StreamEvent(key []byte, pos uint64) ([]byte, error) {
 	return s.snap.StreamEvent(key, pos)
 }
@@ -391,6 +424,12 @@ type recordedSnapshotEventScan struct {
 }
 
 func (recordedSnapshotEventScan) eventScanSource() {}
+func (s recordedSnapshotEventScan) LookupFirst(lower, upper []byte) ([]byte, []byte, bool, error) {
+	return s.snap.SnapshotLookupFirst(lower, upper)
+}
+func (s recordedSnapshotEventScan) LookupLast(lower, upper []byte) ([]byte, []byte, bool, error) {
+	return s.snap.SnapshotLookupLast(lower, upper)
+}
 func (s recordedSnapshotEventScan) StreamEvent(key []byte, pos uint64) ([]byte, error) {
 	return s.snap.StreamEvent(key, pos)
 }
@@ -404,6 +443,12 @@ type transactionalEventScan struct {
 }
 
 func (transactionalEventScan) eventScanSource() {}
+func (s transactionalEventScan) LookupFirst(lower, upper []byte) ([]byte, []byte, bool, error) {
+	return s.ev.LookupFirst(lower, upper)
+}
+func (s transactionalEventScan) LookupLast(lower, upper []byte) ([]byte, []byte, bool, error) {
+	return s.ev.LookupLast(lower, upper)
+}
 func (s transactionalEventScan) StreamEvent(key []byte, pos uint64) ([]byte, error) {
 	return s.ev.StreamEvent(key, pos)
 }
@@ -417,6 +462,12 @@ type unrecordedEventOverlayScan struct {
 }
 
 func (unrecordedEventOverlayScan) eventScanSource() {}
+func (s unrecordedEventOverlayScan) LookupFirst(lower, upper []byte) ([]byte, []byte, bool, error) {
+	return s.ev.LookupFirst(lower, upper)
+}
+func (s unrecordedEventOverlayScan) LookupLast(lower, upper []byte) ([]byte, []byte, bool, error) {
+	return s.ev.LookupLast(lower, upper)
+}
 func (s unrecordedEventOverlayScan) StreamEvent(key []byte, pos uint64) ([]byte, error) {
 	return s.ev.StreamEvent(key, pos)
 }

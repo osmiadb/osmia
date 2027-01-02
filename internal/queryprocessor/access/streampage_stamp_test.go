@@ -3,6 +3,7 @@ package access
 import (
 	"bytes"
 	"cmp"
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
@@ -119,6 +120,28 @@ func (*countingStreamTxn) Columnar() (txn.Columnar, bool, error) { return nil, f
 func (*countingStreamTxn) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
 	return false, nil
 }
+func (m *countingStreamTxn) LookupFirst(lower, upper []byte) (key, value []byte, found bool, err error) {
+	err = m.LookupRange(lower, upper, func(k, v []byte) error {
+		key, value, found = bytes.Clone(k), bytes.Clone(v), true
+		return errPageStop
+	})
+	if errors.Is(err, errPageStop) {
+		return key, value, true, nil
+	}
+	return nil, nil, false, err
+}
+
+func (m *countingStreamTxn) LookupLast(lower, upper []byte) (key, value []byte, found bool, err error) {
+	err = m.LookupRangeReverse(lower, upper, func(k, v []byte) error {
+		key, value, found = bytes.Clone(k), bytes.Clone(v), true
+		return errPageStop
+	})
+	if errors.Is(err, errPageStop) {
+		return key, value, true, nil
+	}
+	return nil, nil, false, err
+}
+
 func (m *countingStreamTxn) StreamEventAt(_ logentry.StreamID, key []byte, pos uint64) ([]byte, error) {
 	return m.StreamEvent(key, pos)
 }

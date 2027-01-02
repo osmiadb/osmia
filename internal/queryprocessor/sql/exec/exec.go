@@ -462,6 +462,11 @@ func streamInTenant(ref catalog.StreamRef, tn tenant.Key) catalog.StreamRef {
 	return ref
 }
 
+func eventInTenant(ref catalog.EventRef, tn tenant.Key) catalog.EventRef {
+	ref.Tenant = tn
+	return ref
+}
+
 // fillTenant returns the value of the tenant column of def, the columns of
 // the table or of the events name, that has the tenant ID tn, when fills is
 // true: the statement fills that column in each row that it writes. It fails
@@ -776,6 +781,14 @@ func useTables(tx SchemaUseRecorder, p plan.Plan) {
 		read := readColumns(s.Table)
 		tx.UseColumns(s.Table.Def, s.Table.Schema, s.Table.Object, s.Table.NameIdent, txn.ColumnUse{Read: read})
 		useColumnNominalTypes(tx, s.Table.Def.Columns, read)
+	}
+	for _, s := range plan.EventScans(p) {
+		ev := s.Event
+		cs := ev.Def.ColumnSchema()
+		read := readEventColumns(&cs, ev.Reads)
+		tx.UseEvent(ev.ID, ev.Schema, ev.Object, ev.NameIdent)
+		tx.UseEventColumns(ev.EventRef, ev.Schema, ev.Object, ev.NameIdent, txn.ColumnUse{Read: read})
+		useColumnNominalTypes(tx, cs.Columns, read)
 	}
 	for _, s := range plan.StreamScans(p) {
 		useEvents(tx, s.Stream)

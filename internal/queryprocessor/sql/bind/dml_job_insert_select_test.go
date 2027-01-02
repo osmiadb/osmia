@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -105,6 +106,16 @@ func newInsertSelectJobCatalog(t *testing.T) (*privCatalog, tenant.Key) {
 	tk2Stream.Schema.TenantType = typestest.TenantTypeID + 1
 	pc.add(catalog.PublicID, "tk2_stream", tk2Stream)
 
+	// Event source (invalid in subqueries/WITH of TENANT KEY DML jobs).
+	tk1Event := catalog.NewEvent(74)
+	tk1Event.Columns = []catalog.Column{
+		{ID: 1, Name: "tn", Type: tkType, Stage: catalog.StagePublic},
+		{ID: 2, Name: "id", Type: types.Of(types.Int64), Stage: catalog.StagePublic},
+	}
+	tk1Event.MaxColumnID = 2
+	tk1Event.TenantKey = opt.Some(catalog.TenantKeySpec{Column: 1, Type: typestest.TenantTypeID})
+	pc.add(catalog.PublicID, "tk1_event", tk1Event)
+
 	// Consumer of tk1_stream, the source of dead_letters().
 	tk1Stream.Consumers = []catalog.AttachedConsumer{{ID: 73, Namespace: catalog.PublicID, Schema: "public", Name: "c1"}}
 	c1 := catalog.NewConsumer(tk1Stream.ID, catalog.PublicName, "tk1_stream")
@@ -191,9 +202,11 @@ func TestInsertSelectJobValidationMatrix(t *testing.T) {
 		{"cross tenant subquery other tenant stream rejected", "START JOB CROSS TENANT INSERT INTO public.tk_dst (id, val) SELECT id, val FROM public.tk_src WHERE EXISTS (SELECT 1 FROM public.tk2_stream)", globalReq, reasons.InvalidRequest},
 		{"cross tenant subquery other tenant scheduled_events rejected", "START JOB CROSS TENANT INSERT INTO public.tk_dst (id, val) SELECT id, val FROM public.tk_src WHERE EXISTS (SELECT 1 FROM scheduled_events(public.tk2_stream))", globalReq, reasons.InvalidRequest},
 		{"cross tenant subquery same tenant stream rejected", "START JOB CROSS TENANT INSERT INTO public.tk_dst (id, val) SELECT id, val FROM public.tk_src WHERE EXISTS (SELECT 1 FROM public.tk1_stream)", globalReq, reasons.InvalidRequest},
+		{"cross tenant subquery same tenant event rejected", "START JOB CROSS TENANT INSERT INTO public.tk_dst (id, val) SELECT id, val FROM public.tk_src WHERE EXISTS (SELECT 1 FROM public.tk1_event)", globalReq, reasons.InvalidRequest},
 		{"single tenant subquery global rejected", "START JOB INSERT INTO public.tk_dst (id, val) SELECT id, val FROM public.tk_src WHERE EXISTS (SELECT 1 FROM public.g_src)", tenantReq, reasons.InvalidRequest},
 		{"single tenant subquery other tenant type rejected", "START JOB INSERT INTO public.tk_dst (id, val) SELECT id, val FROM public.tk_src WHERE EXISTS (SELECT 1 FROM public.tk2_src)", tenantReq, reasons.InvalidRequest},
 		{"single tenant subquery same tenant stream rejected", "START JOB INSERT INTO public.tk_dst (id, val) SELECT id, val FROM public.tk_src WHERE EXISTS (SELECT 1 FROM public.tk1_stream)", tenantReq, reasons.InvalidRequest},
+		{"single tenant subquery same tenant event rejected", "START JOB INSERT INTO public.tk_dst (id, val) SELECT id, val FROM public.tk_src WHERE EXISTS (SELECT 1 FROM public.tk1_event)", tenantReq, reasons.InvalidRequest},
 		{"single tenant subquery other tenant stream rejected", "START JOB INSERT INTO public.tk_dst (id, val) SELECT id, val FROM public.tk_src WHERE EXISTS (SELECT 1 FROM public.tk2_stream)", tenantReq, reasons.InvalidRequest},
 		{"single tenant subquery dead_letters rejected", "START JOB INSERT INTO public.tk_dst (id, val) SELECT id, val FROM public.tk_src WHERE EXISTS (SELECT 1 FROM dead_letters(public.c1))", tenantReq, reasons.InvalidRequest},
 		{"cross tenant subquery dead_letters rejected", "START JOB CROSS TENANT INSERT INTO public.tk_dst (id, val) SELECT id, val FROM public.tk_src WHERE EXISTS (SELECT 1 FROM dead_letters(public.c1))", globalReq, reasons.InvalidRequest},

@@ -75,6 +75,13 @@ func TestPurgeTenantChecksTheEventsThatAreNotFinished(t *testing.T) {
 			notDrained(t, "PURGE TENANT after an EMIT that followed PURGE TENANT", purge("acme"), "pending", 1)
 			cl.checkTx(t, "acme", "SELECT type FROM dead_letters(w)", typeColumn, nil, false)
 			cl.checkTx(t, "acme", "SELECT type FROM scheduled_events(events)", typeColumn, nil, false)
+			// The Stream holds a dead letter and a scheduled event, so that
+			// TRUNCATE STREAM has both to remove.
+			cl.emitIn(t, "acme",
+				sqlStep("INSERT INTO dead_letters(w) (type) VALUES ('d3')"),
+				sqlStep("EMIT INTO events (type) VALUES ('s4') VISIBLE AFTER 1h"),
+			)
+			notDrained(t, "PURGE TENANT after TRUNCATE QUEUE with events in the Stream", purge("acme", truncateJobs), "dlq", 1)
 			cl.emitIn(t, "acme", truncateJobs, truncateEvents, sqlStep("PURGE TENANT"))
 
 			seven := ofType("tk_int64", "7")

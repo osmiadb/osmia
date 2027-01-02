@@ -650,7 +650,9 @@ func (cw *consumerWorker) refusalSteps() []refusalStep {
 			return history.Step{SQL: "INSERT INTO dead_letters(" + workload.OrgQueueName + ") (type, payload) VALUES ($p1, $p2)", Params: []history.Value{history.StringValue(workload.CwJobType), pad()}}
 		}),
 		purge(workload.RefusalPurgeScheduled, orgTenant("org-purge-scheduled"), "scheduled", func() history.Step {
-			return history.Step{SQL: "EMIT INTO " + workload.OrgQueueName + " (type, payload) VALUES ($p1, $p2) VISIBLE AFTER $p3", Params: []history.Value{history.StringValue(workload.CwJobType), pad(), workload.PeriodValue(24 * time.Hour)}}
+			// The event stays scheduled across each forward wall jump of the
+			// clock faults.
+			return history.Step{SQL: "EMIT INTO " + workload.OrgQueueName + " (type, payload) VALUES ($p1, $p2) VISIBLE AFTER $p3", Params: []history.Value{history.StringValue(workload.CwJobType), pad(), workload.PeriodValue(workload.ClockPatternMargin)}}
 		}),
 	}
 }

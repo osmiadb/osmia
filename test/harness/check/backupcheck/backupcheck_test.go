@@ -813,21 +813,30 @@ func TestCheckRestoreCausalPairs(t *testing.T) {
 	}
 	prefix := history.BackupPrefix{CausalPairs: []history.BackupCausalPairRecord{pair0, pair1}}
 
-	runCase := func(t *testing.T, p0First, p0Second, p1First, p1Second bool) *checkcore.Findings {
+	// written selects which halves of one causal-pair write reach the archive.
+	type written struct{ row, marker bool }
+	var (
+		absent     = written{}
+		both       = written{row: true, marker: true}
+		rowOnly    = written{row: true}
+		markerOnly = written{marker: true}
+	)
+
+	runCase := func(t *testing.T, prefix history.BackupPrefix, p0First, p0Second, p1First, p1Second written) *checkcore.Findings {
 		t.Helper()
 		var globalMuts, srcMuts []logentry.Mutation
-		addPair := func(p history.BackupCausalPairRecord, hasFirst, hasSecond bool, v int64) {
-			if hasFirst {
-				srcMuts = append(srcMuts,
-					mustRowPut(t, fx.outTbl, []types.Value{types.StringValue(fx.src), types.Int64Value(p.First.Key), types.Int64Value(0), types.Int64Value(0), types.StringValue(p.First.Value)}),
-					mustRowPut(t, fx.tnMarkerTbl, []types.Value{types.StringValue(fx.src), types.Int64Value(p.FirstMarker)}),
-				)
+		addPair := func(p history.BackupCausalPairRecord, first, second written, v int64) {
+			if first.row {
+				srcMuts = append(srcMuts, mustRowPut(t, fx.outTbl, []types.Value{types.StringValue(fx.src), types.Int64Value(p.First.Key), types.Int64Value(0), types.Int64Value(0), types.StringValue(p.First.Value)}))
 			}
-			if hasSecond {
-				globalMuts = append(globalMuts,
-					mustRowPut(t, fx.cfgTbl, []types.Value{types.Int64Value(p.Second.Key), types.Int64Value(v), types.StringValue(p.Second.Value)}),
-					mustRowPut(t, fx.markerTbl, []types.Value{types.Int64Value(p.SecondMarker)}),
-				)
+			if first.marker {
+				srcMuts = append(srcMuts, mustRowPut(t, fx.tnMarkerTbl, []types.Value{types.StringValue(fx.src), types.Int64Value(p.FirstMarker)}))
+			}
+			if second.row {
+				globalMuts = append(globalMuts, mustRowPut(t, fx.cfgTbl, []types.Value{types.Int64Value(p.Second.Key), types.Int64Value(v), types.StringValue(p.Second.Value)}))
+			}
+			if second.marker {
+				globalMuts = append(globalMuts, mustRowPut(t, fx.markerTbl, []types.Value{types.Int64Value(p.SecondMarker)}))
 			}
 		}
 		addPair(pair0, p0First, p0Second, 100)
@@ -856,7 +865,7 @@ func TestCheckRestoreCausalPairs(t *testing.T) {
 	}
 
 	t.Run("complete_pairs_clean_no_split_scene", func(t *testing.T) {
-		f := runCase(t, true, true, true, true)
+		f := runCase(t, prefix, both, both, both, both)
 		if vs := f.Violations(); len(vs) != 0 {
 			t.Fatalf("unexpected violations: %+v", vs)
 		}
@@ -866,7 +875,7 @@ func TestCheckRestoreCausalPairs(t *testing.T) {
 	})
 
 	t.Run("split_pair_records_scene", func(t *testing.T) {
-		f := runCase(t, true, true, true, false)
+		f := runCase(t, prefix, both, both, both, absent)
 		if vs := f.Violations(); len(vs) != 0 {
 			t.Fatalf("unexpected violations: %+v", vs)
 		}
@@ -876,7 +885,7 @@ func TestCheckRestoreCausalPairs(t *testing.T) {
 	})
 
 	t.Run("second_without_first_reports_OP2", func(t *testing.T) {
-		f := runCase(t, false, true, false, false)
+		f := runCase(t, prefix, absent, both, absent, absent)
 		if !slices.ContainsFunc(f.Violations(), func(v history.Violation) bool {
 			return v.Invariant == "OP-2" && strings.Contains(v.Message, "restored database") && strings.Contains(v.Message, "second write")
 		}) {
@@ -888,7 +897,7 @@ func TestCheckRestoreCausalPairs(t *testing.T) {
 	})
 
 	t.Run("later_pair_while_earlier_incomplete_reports_OP2", func(t *testing.T) {
-		f := runCase(t, true, false, true, true)
+		f := runCase(t, prefix, both, absent, both, both)
 		if !slices.ContainsFunc(f.Violations(), func(v history.Violation) bool {
 			return v.Invariant == "OP-2" && strings.Contains(v.Message, "restored database") && strings.Contains(v.Message, "earlier pair")
 		}) {
@@ -897,6 +906,48 @@ func TestCheckRestoreCausalPairs(t *testing.T) {
 		if f.Scenes()[backupcheck.SceneRestoreCausalPairSplit] != 0 {
 			t.Fatalf("unexpected %s on violated restore: %+v", backupcheck.SceneRestoreCausalPairSplit, f.Scenes())
 		}
+	})
+
+	wantOP2 := func(t *testing.T, f *checkcore.Findings, parts ...string) {
+		t.Helper()
+		if !slices.ContainsFunc(f.Violations(), func(v history.Violation) bool {
+			return v.Invariant == "OP-2" && !slices.ContainsFunc(parts, func(p string) bool {
+				return !strings.Contains(v.Message, p)
+			})
+		}) {
+			t.Fatalf("violations = %+v, want OP-2 containing %q", f.Violations(), parts)
+		}
+		if f.Scenes()[backupcheck.SceneRestoreCausalPairSplit] != 0 {
+			t.Fatalf("unexpected %s on violated restore: %+v", backupcheck.SceneRestoreCausalPairSplit, f.Scenes())
+		}
+	}
+
+	for _, tc := range []struct {
+		name          string
+		first, second written
+		write         string
+	}{
+		{"first_row_without_marker_reports_OP2", rowOnly, absent, "first write"},
+		{"first_marker_without_row_reports_OP2", markerOnly, absent, "first write"},
+		{"second_row_without_marker_reports_OP2", both, rowOnly, "second write"},
+		{"second_marker_without_row_reports_OP2", both, markerOnly, "second write"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := runCase(t, prefix, tc.first, tc.second, absent, absent)
+			wantOP2(t, f, tc.write, "disagree in restored database")
+		})
+	}
+
+	t.Run("violation_in_backup_archive_reports_OP2", func(t *testing.T) {
+		f := runCase(t, prefix, absent, both, absent, absent)
+		wantOP2(t, f, "second write", "in backup archive")
+	})
+
+	t.Run("unknown_table_reports_OP2", func(t *testing.T) {
+		unknown := pair0
+		unknown.First.Table = "bk.no_such_table"
+		f := runCase(t, history.BackupPrefix{CausalPairs: []history.BackupCausalPairRecord{unknown}}, both, both, absent, absent)
+		wantOP2(t, f, "unknown table", "bk.no_such_table")
 	})
 }
 

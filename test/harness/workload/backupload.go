@@ -125,8 +125,9 @@ func (p BackupWorkloadPlan) MidBurstSteps() []BackupStep {
 	return out
 }
 
-// LastPreCutTenantStep returns the last tenant step committed before
-// CausalPairs begins so its commit stamp stays at or before any split cut.
+// LastPreCutTenantStep returns TenantEmits[1], a tenant step of the mid-burst
+// that MidBurstSteps runs before CausalPairs begins, so its commit stamp is at
+// or before a cut taken at any causal-pair write.
 func (p BackupWorkloadPlan) LastPreCutTenantStep() BackupStep {
 	return p.TenantEmits[1]
 }

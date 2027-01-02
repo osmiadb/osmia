@@ -154,7 +154,7 @@ func verifyCausalPairs(
 	restObs *observedBackupState,
 	findings *checkcore.Findings,
 ) (sawSplit bool, work uint64) {
-	checkSide := func(side string, obs *observedBackupState, incomplete *bool, incompleteIdx *int, i int, pair history.BackupCausalPairRecord) (hasFirst, anySecond bool) {
+	checkSide := func(side string, obs *observedBackupState, firstIncomplete *opt.Val[int], i int, pair history.BackupCausalPairRecord) (hasFirst, anySecond bool) {
 		firstWant := tableWriteObs{tenant: pair.First.Tenant, table: pair.First.Table, key: pair.First.Key, value: pair.First.Value}
 		firstMkWant := markerObs{tenant: pair.First.Tenant, marker: pair.FirstMarker}
 		secondWant := tableWriteObs{tenant: pair.Second.Tenant, table: pair.Second.Table, key: pair.Second.Key, value: pair.Second.Value}
@@ -177,19 +177,16 @@ func verifyCausalPairs(
 		if anySecond && !hasFirst {
 			findings.AddViolation("OP-2", "causal pair %d second write (%s key=%d) present without first write (%s key=%d) in %s", i, pair.Second.Table, pair.Second.Key, pair.First.Table, pair.First.Key, side)
 		}
-		if (anyFirst || anySecond) && *incomplete {
-			findings.AddViolation("OP-2", "causal pair %d present in %s while earlier pair %d is incomplete", i, side, *incompleteIdx)
+		earlier, hasEarlier := firstIncomplete.Get()
+		if hasEarlier && (anyFirst || anySecond) {
+			findings.AddViolation("OP-2", "causal pair %d present in %s while earlier pair %d is incomplete", i, side, earlier)
 		}
-		if !hasFirst || !hasSecond {
-			if !*incomplete {
-				*incomplete = true
-				*incompleteIdx = i
-			}
+		if !hasEarlier && (!hasFirst || !hasSecond) {
+			*firstIncomplete = opt.Some(i)
 		}
 		return hasFirst, anySecond
 	}
-	var archIncomplete, restIncomplete bool
-	archIncompleteIdx, restIncompleteIdx := -1, -1
+	var archIncomplete, restIncomplete opt.Val[int]
 	for i, pair := range pairs {
 		work++
 		if err := pair.Validate(); err != nil {
@@ -200,11 +197,11 @@ func verifyCausalPairs(
 			findings.AddViolation("OP-2", "causal pair %d references unknown table %q or %q", i, pair.First.Table, pair.Second.Table)
 			return sawSplit, work
 		}
-		checkSide("backup archive", archObs, &archIncomplete, &archIncompleteIdx, i, pair)
+		checkSide("backup archive", archObs, &archIncomplete, i, pair)
 		if restObs == nil {
 			continue
 		}
-		if hasFirst, anySecond := checkSide("restored database", restObs, &restIncomplete, &restIncompleteIdx, i, pair); hasFirst && !anySecond {
+		if hasFirst, anySecond := checkSide("restored database", restObs, &restIncomplete, i, pair); hasFirst && !anySecond {
 			sawSplit = true
 		}
 	}

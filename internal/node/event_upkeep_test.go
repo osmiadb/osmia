@@ -1,7 +1,9 @@
 package node
 
 import (
+	"context"
 	"errors"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -229,78 +231,179 @@ func TestEventSnapshotInstallResetsShard(t *testing.T) {
 	})
 }
 
-func TestEventTruncateWakesIdleRetirement(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		clk := clock.NewVirtual(clock.Real{})
-		n := streamNode(t, clk, nil)
-		evID := createEvent(t, n, "retire_ev", catalog.Event{})
-		sh := n.global
-		adj := shardAdjudicator{termAdjudicator{n: n, sh: sh}}
-		tnA := keyspace.ForTenant(testNodeTenantType, "a")
-		tnB := keyspace.ForTenant(testNodeTenantType, "b")
-		emitTn := func(tn keyspace.Tenant, idByte byte) commitrequest.EventEmit {
-			var eid [16]byte
-			eid[15] = idByte
-			tid, _ := tn.ID()
-			return commitrequest.EventEmit{
-				Event: evID,
-				Name:  dberr.IdentOf(testEventIdent("public.retire_ev")),
-				Payload: logentry.StreamEvent{
-					EventID:      eid,
-					HasTenant:    true,
-					TenantTypeID: tn.TypeID(),
-					Tenant:       tid,
-					Payload:      logentry.NewEventBytes([]byte("hello")),
-				},
-			}
-		}
+// testNodeTenantEmit is an emit of an event of the tenant tn.
+func testNodeTenantEmit(evID ids.ObjectID, tn keyspace.Tenant, idByte byte) commitrequest.EventEmit {
+	e := testNodeEventEmit(evID, idByte, commitrequest.EventLimits{})
+	tid, _ := tn.ID()
+	e.Payload.HasTenant = true
+	e.Payload.TenantTypeID = tn.TypeID()
+	e.Payload.Tenant = tid
+	return e
+}
 
-		ans, err := adj.Commit(t.Context(), commitrequest.Request{
-			Snapshot:           sh.log.CommittedLSN(),
-			BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
-			DomainOps:          []commitrequest.DomainOp{emitTn(tnA, 1), emitTn(tnB, 2)},
-		})
-		if err != nil || ans.Kind != commitrequest.Committed {
-			t.Fatalf("EventEmit = (%+v, %v)", ans, err)
-		}
-		adj.Release(ans.Ticket)
-		if err := n.waitShardAppliedLSN(t.Context(), sh, ans.LSN); err != nil {
-			t.Fatal(err)
-		}
-		// Let retirement run its initial pass and go Idle (no periodic sweep).
-		n.o.Executor.RunUntilQuiet()
-
-		tans, err := adj.Commit(t.Context(), commitrequest.Request{
-			Snapshot:           sh.log.CommittedLSN(),
-			BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
-			DomainOps:          []commitrequest.DomainOp{commitrequest.EventTruncate{Event: evID, Tenant: tnA}},
-		})
-		if err != nil || tans.Kind != commitrequest.Committed {
-			t.Fatalf("EventTruncate = (%+v, %v)", tans, err)
-		}
-		adj.Release(tans.Ticket)
-		if err := n.waitShardAppliedLSN(t.Context(), sh, tans.LSN); err != nil {
-			t.Fatal(err)
-		}
-		counts := n.o.Executor.RunUntilQuiet()
-		if counts["event position retirement"] == 0 {
-			t.Fatalf("EventTruncate on idle shard did not wake event position retirement: %v", counts)
-		}
-		v, err := sh.machine.Views().View()
+// commitShardOps commits ops on sh and waits until sh applies them. It does
+// not run the executor of the node. With alone, the commit is a run alone.
+func commitShardOps(t *testing.T, n *Node, sh *shardUnit, alone bool, ops ...commitrequest.DomainOp) {
+	t.Helper()
+	adj := shardAdjudicator{termAdjudicator{n: n, sh: sh}}
+	commit := adj.Commit
+	if alone {
+		run, err := adj.Alone(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer func() { _ = v.Close() }()
-		if _, exists, err := v.Get(eventkey.EventDiffPendingKey(evID)); err != nil || exists {
-			t.Fatalf("EventDiffPending still exists after idle retirement: exists=%v err=%v", exists, err)
-		}
-		root, ok, err := v.StreamRoot(evID)
-		if err != nil || !ok {
-			t.Fatalf("StreamRoot = (%+v, %v, %v)", root, ok, err)
-		}
-		if !root.Deleted.Contains(0) || root.Deleted.Contains(1) {
-			t.Fatalf("positions deleted: pos0=%v pos1=%v, want true false", root.Deleted.Contains(0), root.Deleted.Contains(1))
-		}
+		defer run.End()
+		commit = run.Commit
+	}
+	ans, err := commit(t.Context(), commitrequest.Request{
+		Snapshot:           sh.log.CommittedLSN(),
+		BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
+		DomainOps:          ops,
+	})
+	if err != nil || ans.Kind != commitrequest.Committed {
+		t.Fatalf("Commit = (%+v, %v)", ans, err)
+	}
+	adj.Release(ans.Ticket)
+	if err := n.waitShardAppliedLSN(t.Context(), sh, ans.LSN); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func eventDiffPending(t *testing.T, sh *shardUnit, evID ids.ObjectID) bool {
+	t.Helper()
+	v, err := sh.machine.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = v.Close() }()
+	_, exists, err := v.Get(eventkey.EventDiffPendingKey(evID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return exists
+}
+
+func TestEventTruncateWakesIdleRetirement(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		alone bool
+	}{
+		{name: "commit"},
+		{name: "run_alone", alone: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				clk := clock.NewVirtual(clock.Real{})
+				n := streamNode(t, clk, nil)
+				evID := createEvent(t, n, "retire_ev", catalog.Event{})
+				sh := n.global
+				tnA := keyspace.ForTenant(testNodeTenantType, "a")
+				tnB := keyspace.ForTenant(testNodeTenantType, "b")
+
+				commitShardOps(t, n, sh, false, testNodeTenantEmit(evID, tnA, 1), testNodeTenantEmit(evID, tnB, 2))
+				// Let retirement run its initial pass and go Idle (no periodic sweep).
+				n.o.Executor.RunUntilQuiet()
+
+				commitShardOps(t, n, sh, tc.alone, commitrequest.EventTruncate{Event: evID, Tenant: tnA})
+				counts := n.o.Executor.RunUntilQuiet()
+				if counts["event position retirement"] == 0 {
+					t.Fatalf("EventTruncate on idle shard did not wake event position retirement: %v", counts)
+				}
+				if eventDiffPending(t, sh, evID) {
+					t.Fatal("EventDiffPending still exists after idle retirement")
+				}
+				v, err := sh.machine.Views().View()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = v.Close() }()
+				root, ok, err := v.StreamRoot(evID)
+				if err != nil || !ok {
+					t.Fatalf("StreamRoot = (%+v, %v, %v)", root, ok, err)
+				}
+				if !root.Deleted.Contains(0) || root.Deleted.Contains(1) {
+					t.Fatalf("positions deleted: pos0=%v pos1=%v, want true false", root.Deleted.Contains(0), root.Deleted.Contains(1))
+				}
+			})
+		})
+	}
+}
+
+// startTermByWatch runs the watch of the leadership of sh until the executor
+// of the node is quiet, and stops it. The caller is in a bubble of synctest.
+func startTermByWatch(t *testing.T, n *Node, sh *shardUnit) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		_ = n.watchLeadership(ctx, sh)
+	})
+	synctest.Wait()
+	n.o.Executor.RunUntilQuiet()
+	cancel()
+	wg.Wait()
+}
+
+// TestEventTermStartWakesUpkeep verifies that the watch of the leadership
+// wakes both passes of eventUpkeep when it starts a term: the passes do no
+// work on a shard without a term, and no commit wakes them for what the
+// shard holds at the start of one.
+func TestEventTermStartWakesUpkeep(t *testing.T) {
+	t.Run("retirement", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
+			evID := createEvent(t, n, "term_retire_ev", catalog.Event{})
+			sh := n.global
+			tn := keyspace.ForTenant(testNodeTenantType, "a")
+			other := keyspace.ForTenant(testNodeTenantType, "b")
+			commitShardOps(t, n, sh, false, testNodeTenantEmit(evID, tn, 1), testNodeTenantEmit(evID, other, 2))
+			n.o.Executor.RunUntilQuiet()
+
+			// The term ends before retirement runs for the TRUNCATE, so the
+			// pass takes the wake of the commit without a term.
+			resume := pauseBackgroundTasks(n.o.Executor)
+			commitShardOps(t, n, sh, false, commitrequest.EventTruncate{Event: evID, Tenant: tn})
+			n.endTerm(sh)
+			resume()
+			n.o.Executor.RunUntilQuiet()
+			if !eventDiffPending(t, sh, evID) {
+				t.Fatal("the positions were retired without a term")
+			}
+
+			startTermByWatch(t, n, sh)
+			if eventDiffPending(t, sh, evID) {
+				t.Fatal("term start did not wake event position retirement: EventDiffPending still exists")
+			}
+		})
+	})
+
+	t.Run("expiry", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clk := clock.NewVirtual(clock.Real{})
+			n := streamNode(t, clk, nil)
+			maxAge := opt.Some(ids.DurationMicrosOf(time.Hour))
+			evID := createEvent(t, n, "term_expire_ev", catalog.Event{MaxAge: maxAge})
+			sh := n.global
+			commitShardOps(t, n, sh, false, testNodeEventEmit(evID, 1, commitrequest.EventLimits{MaxAge: maxAge}))
+			n.o.Executor.RunUntilQuiet()
+
+			n.endTerm(sh)
+			if _, err := clk.Advance(2 * time.Hour); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			n.o.Executor.RunUntilQuiet()
+			if got := shardEventCount(t, sh, evID); got != 1 {
+				t.Fatalf("event count without a term = %d, want 1", got)
+			}
+
+			// The clock does not move from here, so the periodic sweep of the
+			// transitions cannot be what expires the event.
+			startTermByWatch(t, n, sh)
+			if got := shardEventCount(t, sh, evID); got != 0 {
+				t.Fatalf("term start did not wake event expiry: event count = %d, want 0", got)
+			}
+		})
 	})
 }
 

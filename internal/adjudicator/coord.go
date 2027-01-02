@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/dropfence"
-	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvstage"
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/outboxstage"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -18,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/kvstage"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 

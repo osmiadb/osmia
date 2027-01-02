@@ -6,10 +6,10 @@ import (
 	"cmp"
 	"slices"
 
-	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvstage"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/kvstage"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 

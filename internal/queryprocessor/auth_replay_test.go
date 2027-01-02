@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -28,8 +29,10 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/admission"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -797,6 +800,151 @@ func TestStartRequiresPendingAudits(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "PendingAudits") {
 		t.Fatalf("Start with nil PendingAudits err = %v, want error naming PendingAudits", err)
+	}
+}
+
+func seedEventDescriptor(t *testing.T, p *Processor, evID ids.ObjectID, name string) {
+	t.Helper()
+	ev := catalog.NewEvent(evID)
+	ev.MaxColumnID = 1
+	ev.Columns = []catalog.Column{{ID: 1, Name: "amount", Type: types.Of(types.Int64), Stage: catalog.StagePublic}}
+	rawDesc, err := catalog.EncodeDescriptor(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawName, err := catalog.EncodeNameTarget(catalog.NameTarget{Kind: catalog.KindEvent, ID: evID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := begin(t, p)
+	if err := tx.Put(catalog.DescriptorKey(evID), rawDesc); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Put(catalog.NameKey(catalog.PublicID, name), rawName); err != nil {
+		t.Fatal(err)
+	}
+	ca := &commitAuth{
+		principal: internalcap.MintLoopbackCatalogTx().Principal(),
+		isCatalog: true,
+	}
+	if _, err := p.commitCatalog(t.Context(), tx, p.adj.Commit, commitrequest.DiskFullRejectClient, ca, commitEffects{}); err != nil {
+		t.Fatalf("seedEventDescriptor(%s): %v", name, err)
+	}
+}
+
+func setEventSelectGrant(t *testing.T, p *Processor, roleName, schemaName, eventName string, grant bool) {
+	t.Helper()
+	role, err := authz.ParseRoleName(roleName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sn, err := types.ParseName("schema", schemaName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	en, err := types.ParseName("event", eventName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := catalog.GrantRecord{
+		Role:      role,
+		Privilege: authz.PrivSelect,
+		Target:    catalog.EventGrantTarget(sn, en),
+	}
+	key, err := catalog.GrantKey(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := begin(t, p)
+	if grant {
+		val, err := catalog.EncodeGrantRecord(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Put(key, val); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		if err := tx.Delete(key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ca := &commitAuth{
+		principal: internalcap.MintLoopbackCatalogTx().Principal(),
+		isCatalog: true,
+	}
+	if _, err := p.commitCatalog(t.Context(), tx, p.adj.Commit, commitrequest.DiskFullRejectClient, ca, commitEffects{}); err != nil {
+		t.Fatalf("setEventSelectGrant(%s, %s.%s, %v): %v", roleName, schemaName, eventName, grant, err)
+	}
+}
+
+func TestPrivTargetEventReplayRoundTrip(t *testing.T) {
+	f := newFenceTest(t)
+	const evID ids.ObjectID = 900
+	seedEventDescriptor(t, f.l, evID, "audit_ev")
+	batch(t, f.l, step("CREATE ROLE ev_reader"))
+	setEventSelectGrant(t, f.l, "ev_reader", catalog.PublicName, "audit_ev", true)
+	_, lp := mintNamedToken(t, f.l, "ev_reader", "tok_ev", 95)
+	pubName, err := types.ParseName("schema", catalog.PublicName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evName, err := types.ParseName("event", "audit_ev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound := &plancache.Bound{
+		Privileges: []authz.RequiredPrivilege{{
+			Privilege: authz.PrivSelect,
+			Target:    authz.EventTarget(pubName, evName),
+		}},
+	}
+	entries, _, err := resolvePrivilegeEntries(catalog.Get(lastStateOf(t, f.l).Get), tenant.Key{}, false, bound, statements.Select)
+	if err != nil {
+		t.Fatalf("resolvePrivilegeEntries(Event): %v", err)
+	}
+	if len(entries) != 1 || !entries[0].Valid() {
+		t.Fatalf("entries = %+v, want 1 valid PrivTargetEvent entry", entries)
+	}
+	if _, err := idempotency.EncodePrivileges(entries); err != nil {
+		t.Fatalf("EncodePrivileges: %v", err)
+	}
+	var gotKind idempotency.PrivilegeTargetKind
+	var gotObj ids.ObjectID
+	entries[0].Match(idempotency.PrivilegeTargetCases[struct{}]{
+		Admin:      func() struct{} { return struct{}{} },
+		Instance:   func(authz.Privilege) struct{} { return struct{}{} },
+		Schema:     func(authz.Privilege, ids.ObjectID) struct{} { return struct{}{} },
+		TenantType: func(authz.Privilege, ids.TenantTypeID) struct{} { return struct{}{} },
+		Object: func(k idempotency.PrivilegeTargetKind, _ authz.Privilege, _, oid ids.ObjectID) struct{} {
+			gotKind, gotObj = k, oid
+			return struct{}{}
+		},
+		SystemView: func(systemviews.View) struct{} { return struct{}{} },
+	})
+	if gotKind != idempotency.PrivTargetEvent || gotObj != evID {
+		t.Fatalf("resolved privilege entry = (kind=%v, obj=%d), want (PrivTargetEvent, %d)", gotKind, gotObj, evID)
+	}
+	decoded := idempotency.Record{Kind: idempotency.RecordOfExecuteTx, Privileges: idempotency.RecordedPrivileges(entries)}
+	check := func() error {
+		out, err := f.l.auth.checkReplayAuth(t.Context(), lp.Principal(), tenant.Key{}, false, 0, decoded)
+		if err != nil {
+			return err
+		}
+		return admission.MatchReplayAuth(out, admission.ReplayAuthCases[error]{
+			Allowed: func() error { return nil },
+			Unauth:  func(e error) error { return e },
+			Denied:  func(e error) error { return e },
+		})
+	}
+	if err := check(); err != nil {
+		t.Fatalf("checkReplayAuth before revoke failed: %v", err)
+	}
+	setEventSelectGrant(t, f.l, "ev_reader", catalog.PublicName, "audit_ev", false)
+	wantReason(t, "checkReplayAuth after revoke", check(), reasons.PermissionDenied)
+	setEventSelectGrant(t, f.l, "ev_reader", catalog.PublicName, "audit_ev", true)
+	if err := check(); err != nil {
+		t.Fatalf("checkReplayAuth after re-grant failed: %v", err)
 	}
 }
 

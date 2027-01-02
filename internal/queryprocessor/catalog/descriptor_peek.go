@@ -16,6 +16,7 @@ const (
 	descriptorFieldNominalType protowire.Number = 5
 	descriptorFieldQueue       protowire.Number = 6
 	descriptorFieldSchedule    protowire.Number = 7
+	descriptorFieldEvent       protowire.Number = 8
 
 	tableDescriptorFieldIsShared protowire.Number = 16
 	typeDescriptorFieldIsTenant  protowire.Number = 3
@@ -39,6 +40,8 @@ func descriptorKindForField(num protowire.Number) (ObjectKind, bool) {
 		return KindQueue, true
 	case int32(descriptorFieldSchedule):
 		return KindSchedule, true
+	case int32(descriptorFieldEvent):
+		return KindEvent, true
 	default:
 		return 0, false
 	}

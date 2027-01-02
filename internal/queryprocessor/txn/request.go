@@ -288,7 +288,7 @@ func (t *Tx) addRecord(req *commitrequest.Request, causedBy [][16]byte) error {
 	if hasHook && hook.complete == nil {
 		return dberr.Internal(errors.New("emit completion callback is missing"))
 	}
-	if hasHook && hasEmit(req.StreamOps) {
+	if hasHook && (hasEmit(req.StreamOps) || hasDomainEmit(req.DomainOps)) {
 		if hasRec {
 			if hook.response == nil {
 				return dberr.Internal(errors.New("emit completion response callback is missing for idempotency record"))

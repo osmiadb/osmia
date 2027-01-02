@@ -125,7 +125,7 @@ func splitPeerDescriptors(primary *catalog.Table, peers []catalog.Descriptor) (
 			streams[d.ID] = d
 		case *catalog.Queue:
 			queues[d.ID] = d
-		case *catalog.Namespace, *catalog.NominalType, *catalog.Consumer, *catalog.Schedule:
+		case *catalog.Namespace, *catalog.NominalType, *catalog.Consumer, *catalog.Schedule, *catalog.Event:
 			return nil, nil, nil, fmt.Errorf("unexpected online DDL peer descriptor %T", p)
 		default:
 			return nil, nil, nil, fmt.Errorf("unexpected online DDL peer descriptor %T", p)

@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/eventkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -35,7 +36,17 @@ func DropMutations(d Descriptor) []logentry.Mutation {
 			return slices.Concat(streamDrop(s.ID), consumerDrop(s.ID),
 				[]logentry.Mutation{logentry.TableDelete{Key: streamkey.ScheduleStateKey(s.ID)}})
 		},
+		Event: func(e *Event) []logentry.Mutation { return eventDrop(e.ID) },
 	})
+}
+
+func eventDrop(id ObjectID) []logentry.Mutation {
+	entries, meta := eventkey.EventEntryGroupSpan(id), eventkey.EventMetaGroupSpan(id)
+	return []logentry.Mutation{
+		logentry.TableDeleteRange{Lower: entries.Start, Upper: entries.End},
+		logentry.TableDeleteRange{Lower: meta.Start, Upper: meta.End},
+		logentry.StreamDelete{Stream: logentry.StreamID(id), Drop: true},
+	}
 }
 
 // streamDrop returns the mutations that delete the Stream id from a Data
@@ -192,7 +203,7 @@ func deletedKeys(key, value []byte) (muts []logentry.Mutation, streamID ObjectID
 		}
 	case *Consumer:
 		streamID, hasStream = desc.Stream, true
-	case *Namespace, *NominalType, *Stream, *Queue, *Schedule:
+	case *Namespace, *NominalType, *Stream, *Queue, *Schedule, *Event:
 	}
 	return append(out, DropMutations(d)...), streamID, hasStream, nil
 }

@@ -138,7 +138,7 @@ func ownerType(kind catalog.ObjectKind) string {
 		return catalog.ObjectQueue
 	case catalog.KindSchedule:
 		return catalog.ObjectSchedule
-	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindConsumer, catalog.KindType:
+	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindConsumer, catalog.KindType, catalog.KindEvent:
 	}
 	return catalog.ObjectConsumer
 }

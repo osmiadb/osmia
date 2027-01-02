@@ -432,6 +432,8 @@ var tenantRangeChecks = keys.NewTable(keys.Cases[tenantRangeCheck]{
 	ControlState:    notTenantRange,
 	DatabaseId:      notTenantRange,
 	StampSigningKey: notTenantRange,
+	EventEntry:      notTenantRange,
+	EventMeta:       notTenantRange,
 	TenantStats: statelessTenantRange(func(lower []byte) bool {
 		tn, rest, err := keyspace.DecodeTenantStatsPrefix(lower)
 		return err == nil && tn.HasTenant() && len(rest) == 0

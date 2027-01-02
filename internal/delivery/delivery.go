@@ -375,7 +375,7 @@ func descriptorMaxDeliver(d catalog.Descriptor, kind catalog.ObjectKind) (uint64
 		return d.MaxDeliver, kind == catalog.KindQueue
 	case *catalog.Schedule:
 		return d.MaxDeliver, kind == catalog.KindSchedule
-	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Stream:
+	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Stream, *catalog.Event:
 		return 0, false
 	default:
 		return 0, false
@@ -923,7 +923,7 @@ func (s *Service) eventTarget(name string, notFound catalog.ObjectKind, kinds ..
 	case *catalog.Schedule:
 		out.schema, out.maxDeliver = d.Events(), d.MaxDeliver
 		return out, nil
-	case *catalog.Namespace, *catalog.NominalType, *catalog.Table:
+	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Event:
 	}
 	return eventTarget{}, fmt.Errorf("the name of the object %d names no definition of a consumer, a queue, a stream, or a schedule", target.ID)
 }

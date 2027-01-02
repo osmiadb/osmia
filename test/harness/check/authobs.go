@@ -673,7 +673,7 @@ func snapshotObjects(kv map[string][]byte) ([]eventTargetEntry, []consumeTargetE
 				links: slices.Clone(d.Links),
 				cols:  cols,
 			})
-		case *catalog.Namespace, *catalog.NominalType:
+		case *catalog.Namespace, *catalog.NominalType, *catalog.Event:
 		}
 	}
 	slices.SortFunc(consumeTargets, func(a, b consumeTargetEntry) int {

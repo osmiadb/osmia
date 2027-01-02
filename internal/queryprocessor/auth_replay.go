@@ -143,6 +143,10 @@ func resolvePrivilegeEntries(cat catalog.Reader, tn tenant.Key, isCatalog bool, 
 				e, err := resolveObj(idempotency.PrivTargetSchedule, catalog.KindSchedule, req.Privilege, s, n)
 				return res{entry: e, err: err}
 			},
+			Event: func(s, n types.ValidName) res {
+				e, err := resolveObj(idempotency.PrivTargetEvent, catalog.KindEvent, req.Privilege, s, n)
+				return res{entry: e, err: err}
+			},
 			SystemView: func(v types.ValidName) res {
 				sv, ok := systemviews.Lookup(v.String())
 				if !ok {
@@ -288,6 +292,8 @@ func checkPrivilegeEntries(lp auth.LivePrincipal, scan catalog.Scan, tn tenant.K
 					catKind, makeTarget = catalog.KindConsumer, authz.ConsumerTarget
 				case idempotency.PrivTargetSchedule:
 					catKind, makeTarget = catalog.KindSchedule, authz.ScheduleTarget
+				case idempotency.PrivTargetEvent:
+					catKind, makeTarget = catalog.KindEvent, authz.EventTarget
 				case idempotency.PrivTargetAdmin, idempotency.PrivTargetInstance,
 					idempotency.PrivTargetSchema, idempotency.PrivTargetTenantType,
 					idempotency.PrivTargetSystemView:

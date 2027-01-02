@@ -86,6 +86,7 @@ func readGrants(c *Context, yield func(row systemviews.GrantsRow[types.Value]) e
 			Queue:      obj(catalog.GrantTargetQueue),
 			Consumer:   obj(catalog.GrantTargetConsumer),
 			Schedule:   obj(catalog.GrantTargetSchedule),
+			Event:      obj(catalog.GrantTargetEvent),
 		})
 		return yield(systemviews.GrantsRow[types.Value]{
 			RoleName:   types.StringValue(rec.Role.String()),

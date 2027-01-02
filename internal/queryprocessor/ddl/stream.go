@@ -23,7 +23,7 @@ func eventSchema(d catalog.Descriptor) (*catalog.EventSchema, error) {
 		return &d.Schema, nil
 	case *catalog.Queue:
 		return &d.Schema, nil
-	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Consumer, *catalog.Schedule:
+	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Consumer, *catalog.Schedule, *catalog.Event:
 	}
 	return nil, fmt.Errorf("the object %d is no Stream and no Queue", d.Object().ID)
 }

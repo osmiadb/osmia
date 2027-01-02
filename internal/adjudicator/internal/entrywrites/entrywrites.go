@@ -5,9 +5,10 @@
 //   - Every key kind in defs/keys is explicitly classified in tracksHistoryKind
 //     through keys.NewTable; exhaustruct in golangci-lint (not the Go compiler)
 //     fails on a new key kind until classified.
-//   - TableRow, IndexEntry, UniqueEntry, Descriptor, Name, and RowIdMap are
-//     always tracked. StreamEvent is tracked except tenant-stats keys
-//     (streamkey.IsTenantStatsKey). ConsumerState is tracked only for DLQ
+//   - TableRow, IndexEntry, UniqueEntry, Descriptor, Name, RowIdMap,
+//     and RowCell are always tracked. StreamEvent and EventEntry are tracked
+//     except tenant-stats keys (streamkey.IsTenantStatsKey and
+//     eventkey.IsEventTenantStatsKey). ConsumerState is tracked only for DLQ
 //     index keys (consumerkey.IsDeadLetterIndexKey).
 //   - A TableDeleteRange whose span overlaps only untracked key kinds is
 //     omitted; a span that overlaps a tracked kind or no registered kind tag is
@@ -22,6 +23,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/eventkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -31,6 +33,10 @@ func trackAll([]byte) bool { return true }
 
 func isTrackedStreamEvent(key []byte) bool {
 	return !streamkey.IsTenantStatsKey(key)
+}
+
+func isTrackedEventEntry(key []byte) bool {
+	return !eventkey.IsEventTenantStatsKey(key)
 }
 
 func isTrackedConsumerState(key []byte) bool {
@@ -84,6 +90,8 @@ var tracksHistoryKind = keys.NewTable(keys.Cases[func([]byte) bool]{
 	JobData:           nil,
 	RowCell:           trackAll,
 	StampSigningKey:   nil,
+	EventEntry:        isTrackedEventEntry,
+	EventMeta:         nil,
 })
 
 // Derive returns the tracked write ranges of mutations.

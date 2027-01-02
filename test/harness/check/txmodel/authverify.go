@@ -83,6 +83,8 @@ var authKeyKinds = keys.NewTable(keys.Cases[authKeyKind]{
 	JobData:           authKeyOther,
 	RowCell:           authKeyOther,
 	StampSigningKey:   authKeyOther,
+	EventEntry:        authKeyOther,
+	EventMeta:         authKeyOther,
 })
 
 func classifyAuthKey(key []byte) authKeyKind {
@@ -474,7 +476,7 @@ func formatGrantTarget(t authGrantTarget) string {
 	case catalog.GrantTargetSchema:
 		return t.schema
 	case catalog.GrantTargetUnspecified, catalog.GrantTargetTenantType, catalog.GrantTargetTable,
-		catalog.GrantTargetStream, catalog.GrantTargetQueue, catalog.GrantTargetConsumer, catalog.GrantTargetSchedule:
+		catalog.GrantTargetStream, catalog.GrantTargetQueue, catalog.GrantTargetConsumer, catalog.GrantTargetSchedule, catalog.GrantTargetEvent:
 		return t.schema + "." + t.object
 	}
 	return fmt.Sprintf("%s:%s.%s", t.kind, t.schema, t.object)

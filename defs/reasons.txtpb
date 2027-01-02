@@ -275,6 +275,7 @@ metadata_fields {
   values: "TYPE"
   values: "TABLE"
   values: "STREAM"
+  values: "EVENT"
   values: "QUEUE"
   values: "CONSUMER"
   values: "SCHEDULE"

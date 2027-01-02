@@ -224,7 +224,7 @@ func buildConsumerSet(v *statemachine.View, global bool) (*ConsumerSet, error) {
 					return err
 				}
 				set.tenantTypes[ids.TenantTypeID(target.ID)] = nameIdent
-			case catalog.KindNamespace, catalog.KindTable, catalog.KindConsumer:
+			case catalog.KindNamespace, catalog.KindTable, catalog.KindConsumer, catalog.KindEvent:
 			}
 			return nil
 		})

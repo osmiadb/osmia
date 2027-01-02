@@ -553,6 +553,7 @@ osmia/
 ├── internal/
 │   ├── format/                     # 別の版のバイナリが読む永続バイト列（colpart / keyspace / logentry / shardmap）と共通 ID 型（ids）
 │   ├── commitrequest/              # Query Processor と Adjudicator が受け渡す commit request
+│   ├── kvstage/                    # 決定論的 KV キャッシュ（kvcache）と段階実行・DomainExtension 境界
 │   ├── queryprocessor/             # Query Processor（sql / access / txn / catalog / account / ddl / scanplan / types / internal）
 │   ├── adjudicator/                # Adjudicator（競合検証・conflict history・mark・リーダー時計・internal）
 │   ├── journal/                    # Journal インターフェースと実装（commitlog / mem）
@@ -579,7 +580,7 @@ osmia/
 * `internal/` のディレクトリは、パッケージか、パッケージをまとめるだけのディレクトリである。子の名前だけでは、何を共有するのかが分からないときに、子をまとめるディレクトリを作る。まとめるだけのディレクトリには、Go のファイルを置かない。よく知られた名前（`server`、`logging` など）は、`internal/` の直下に置く。
 * 配線や調停を担うハブパッケージは、状態・ロック・バックグラウンドループ・ライフサイクル・キー符号化を `<hub>/internal/<owner>` の非公開サブパッケージへ分離する。
   * `internal/node/internal/`（`catsync`、`checkpointer`、`colbuild`、`consumerupkeep`、`nodemetrics`、`refkv`、`shardcommit`、`streamupkeep`）がシャード横断の同期・保守・メトリクス・投影を所有する。
-  * `internal/adjudicator/internal/`（`dropfence`、`kvcache`、`kvstage`、`outboxstage`、`ring`）が削除フェンス・決定論的 KV キャッシュ／段階実行・Outbox 判定・巡回木を所有する。
+  * `internal/adjudicator/internal/`（`dropfence`、`entrywrites`、`outboxstage`、`ring`）が削除フェンス・書き込み追跡・Outbox 判定・巡回木を所有する。決定論的 KV キャッシュ（`kvcache`）と段階実行・`DomainExtension` 境界は Boundary 層の `internal/kvstage` に置く。
   * `internal/server/internal/`（`conns`、`consumegate`、`idempotency`、`lifecycle`）が接続追跡・Consume 枠制御・冪等性ハッシュ検証・起動停止遷移を所有し、`internal/server/boot` が `node` と `server` の起動配線を担う。
   * `internal/queryprocessor/internal/`（`holdcounter`、`idempotency`、`interactive`、`keyroute`、`multiview`、`plancache`、`sharedrefs`、`slotgate`、`snapshots`、`stepbind`）および `access/`・`sql/bind/internal/`・`txn/internal/` のサブパッケージがセッション・実行枠・計画キャッシュ・スナップショット・キー経路・型判定規則を所有する。
   * `internal/journal/commitlog/internal/`（`logstate`、`reclaim`、`segindex`、`walformat`）および `internal/storage/kv/internal/`・`internal/storage/internal/`・`internal/format/keyspace/internal/` も同様に永続化内部状態を非公開サブパッケージに閉じ込める。

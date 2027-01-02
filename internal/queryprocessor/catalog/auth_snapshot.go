@@ -37,7 +37,7 @@ func EventPrivilegeTarget(kind ObjectKind, schema, object string) (authz.Privile
 		return authz.ScheduleTarget(sn, on), nil
 	case KindStream:
 		return authz.StreamTarget(sn, on), nil
-	case KindNamespace, KindTable, KindType:
+	case KindNamespace, KindTable, KindType, KindEvent:
 		return authz.PrivilegeTarget{}, fmt.Errorf("unexpected event target kind %d", kind)
 	default:
 		return authz.PrivilegeTarget{}, fmt.Errorf("unexpected event target kind %d", kind)
@@ -188,6 +188,8 @@ func targetKindOf(k ObjectKind) (authz.TargetKind, bool) {
 		return authz.TargetKindConsumer, true
 	case KindSchedule:
 		return authz.TargetKindSchedule, true
+	case KindEvent:
+		return authz.TargetKindEvent, true
 	case KindNamespace, KindType:
 		return authz.TargetKindUnspecified, false
 	}
@@ -581,6 +583,7 @@ func (s AuthSnapshot) HasPrivilege(roles []authz.RoleName, req authz.RequiredPri
 			Queue:      func(types.ValidName, types.ValidName) bool { return true },
 			Consumer:   func(types.ValidName, types.ValidName) bool { return true },
 			Schedule:   func(types.ValidName, types.ValidName) bool { return true },
+			Event:      func(types.ValidName, types.ValidName) bool { return true },
 			SystemView: func(types.ValidName) bool { return false },
 		}) {
 			return true
@@ -594,6 +597,7 @@ func (s AuthSnapshot) HasPrivilege(roles []authz.RoleName, req authz.RequiredPri
 			Queue:      func(types.ValidName, types.ValidName) bool { return false },
 			Consumer:   func(types.ValidName, types.ValidName) bool { return false },
 			Schedule:   func(types.ValidName, types.ValidName) bool { return false },
+			Event:      func(types.ValidName, types.ValidName) bool { return false },
 			SystemView: func(types.ValidName) bool { return false },
 		}) {
 			return true
@@ -633,6 +637,9 @@ func (s AuthSnapshot) HasPrivilege(roles []authz.RoleName, req authz.RequiredPri
 		},
 		Schedule: func(schema, name types.ValidName) resolved {
 			return resolved{target: ScheduleGrantTarget(schema, name), schema: schema, allowAll: true, ok: true}
+		},
+		Event: func(schema, name types.ValidName) resolved {
+			return resolved{target: EventGrantTarget(schema, name), schema: schema, allowAll: true, ok: true}
 		},
 		SystemView: func(view types.ValidName) resolved {
 			if req.Privilege != authz.PrivSelect {

@@ -13,8 +13,8 @@ package internal.v1;
 // only where a link between two tables is: a table-level LINK holds the
 // target table name, and the target table holds the incoming table links.
 // A Consumer has the name of its Stream, and a Stream has the names of its
-// Consumers. A nominal type has the names of the tables, Streams, and Queues
-// that use it.
+// Consumers. A nominal type has the names of the tables, Streams, Queues, and
+// Events that use it.
 //
 // A build that finds a kind that it does not know refuses the value.
 message Descriptor {
@@ -33,6 +33,8 @@ message Descriptor {
     QueueDescriptor queue = 6;
     // Skip: as stream, for a Schedule.
     ScheduleDescriptor schedule = 7;
+    // Skip: as stream, for an Event.
+    EventDescriptor event = 8;
   }
 }
 
@@ -40,9 +42,10 @@ message Descriptor {
 message TypeDescriptor {
   // The underlying ordered scalar type (never Nullable, never nominal).
   ColumnType base_type = 1;
-  // The columns of tables, Streams, and Queues that use this nominal type
-  // (including inside Nullable, Array, Struct, or Map), in the order of the
-  // kinds of their objects, then their object IDs, and then their column IDs.
+  // The columns of tables, Streams, Queues, and Events that use this nominal
+  // type (including inside Nullable, Array, Struct, or Map), in the order of
+  // the kinds of their objects, then their object IDs, and then their column
+  // IDs.
   repeated TypeUser users = 2;
   // Whether the type is a tenant type.
   //
@@ -51,16 +54,17 @@ message TypeDescriptor {
   bool is_tenant = 3;
 }
 
-// TypeUser is a column of a table, a Stream, or a Queue that uses a nominal
-// type.
+// TypeUser is a column of a table, a Stream, a Queue, or an Event that uses a
+// nominal type.
 message TypeUser {
-  // The object ID of the table, the Stream, or the Queue.
+  // The object ID of the table, the Stream, the Queue, or the Event.
   uint64 table_id = 1;
   uint32 column_id = 2;
   // The name of the object with its namespace, such as "public.tasks".
   string table_name = 3;
-  // The kind of the object: OBJECT_KIND_TABLE, OBJECT_KIND_STREAM, or
-  // OBJECT_KIND_QUEUE. OBJECT_KIND_UNSPECIFIED is a table.
+  // The kind of the object: OBJECT_KIND_TABLE, OBJECT_KIND_STREAM,
+  // OBJECT_KIND_QUEUE, or OBJECT_KIND_EVENT. OBJECT_KIND_UNSPECIFIED is a
+  // table.
   //
   // Skip: an old binary that skips this field applies each entry as a new
   // binary does, because the State Machine never reads a descriptor.
@@ -576,6 +580,35 @@ message ScheduleDescriptor {
   reserved "completed_max_age_micros", "completed_max_size_bytes";
 }
 
+// EventDescriptor is the definition of an Event. A limit that the Event does
+// not have has its has_ field false and its value 0.
+message EventDescriptor {
+  // The columns, in the order of their definition.
+  repeated ColumnDescriptor columns = 1;
+  // The highest ID that the Event gave to a column and to a constraint. Each
+  // only grows. 0 is the value before the Event gives the first ID.
+  uint32 max_column_id = 2;
+  uint32 max_constraint_id = 3;
+  // The ID of the column of TENANT KEY, or 0 when the Event has no TENANT
+  // KEY, and the object ID of its tenant type, or 0.
+  uint32 tenant_column_id = 4;
+  uint64 tenant_type_id = 5;
+  // The CHECK constraints, in the order of their IDs.
+  repeated CheckDescriptor checks = 6;
+  // The longest time that the Event keeps an event after it was emitted, in
+  // microseconds. It is at least 1 second.
+  bool has_max_age = 7;
+  int64 max_age_micros = 8;
+  // The most bytes of events that the Event keeps on one shard. It is at
+  // least 1 MiB.
+  bool has_max_size = 9;
+  uint64 max_size_bytes = 10;
+  // The most bytes of events that the Event keeps for one tenant. It is at
+  // least 1 MiB.
+  bool has_max_size_per_tenant = 11;
+  uint64 max_size_per_tenant_bytes = 12;
+}
+
 // ConsumerStartAt is where a Consumer starts to receive the events. A build
 // that finds a value that it does not know refuses the descriptor.
 enum ConsumerStartAt {
@@ -815,6 +848,7 @@ enum ObjectKind {
   OBJECT_KIND_TYPE = 5;
   OBJECT_KIND_QUEUE = 6;
   OBJECT_KIND_SCHEDULE = 7;
+  OBJECT_KIND_EVENT = 8;
 }
 
 // IdCounter is the value of the id_counter key.

@@ -20,9 +20,10 @@ const (
 	streamKeys   = "streamkey"
 	consumerKeys = "consumerkey"
 	outboxKeys   = "outboxkey"
+	eventKeys    = "eventkey"
 )
 
-var keyPackageOrder = []string{sharedKeys, tableKeys, streamKeys, consumerKeys, outboxKeys}
+var keyPackageOrder = []string{sharedKeys, tableKeys, streamKeys, consumerKeys, outboxKeys, eventKeys}
 
 var keyPackages = map[string]string{
 	"table_row":          tableKeys,
@@ -67,6 +68,8 @@ var keyPackages = map[string]string{
 	"job_data":           sharedKeys,
 	"row_cell":           tableKeys,
 	"stamp_signing_key":  sharedKeys,
+	"event_entry":        eventKeys,
+	"event_meta":         eventKeys,
 }
 
 func checkKeyPackagesFor(k model.KeyList, packages map[string]string) error {

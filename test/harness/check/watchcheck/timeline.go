@@ -10,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/eventkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -167,7 +168,7 @@ func BuildRawTimeline(frames []commitlog.FrameEntry) (*RawTimeline, error) {
 					if overlapsKeyKind(mut.Lower, mut.Upper, keys.Descriptor) || overlapsKeyKind(mut.Lower, mut.Upper, keys.Name) {
 						pt.CatalogChanged = true
 					}
-					if overlapsKeyKind(mut.Lower, mut.Upper, keys.StreamEvent) {
+					if overlapsKeyKind(mut.Lower, mut.Upper, keys.StreamEvent) || overlapsKeyKind(mut.Lower, mut.Upper, keys.EventEntry) {
 						pt.HasStreamMutation = true
 					}
 					if overlapsKeyKind(mut.Lower, mut.Upper, keys.ConsumerState) {
@@ -335,6 +336,8 @@ var keyClasses = keys.NewTable(keys.Cases[keyKindClass]{
 	JobData:           keyKindNonResult,
 	RowCell:           keyKindData,
 	StampSigningKey:   keyKindData,
+	EventEntry:        keyKindStream,
+	EventMeta:         keyKindData,
 })
 
 // exhaustruct in golangci-lint (not the Go compiler) checks keys.Cases.
@@ -381,6 +384,8 @@ var rowObjectIDKinds = keys.NewTable(keys.Cases[uint8]{
 	JobData:           0,
 	RowCell:           2,
 	StampSigningKey:   0,
+	EventEntry:        0,
+	EventMeta:         0,
 })
 
 func isNonResultKind(key []byte) bool {
@@ -498,6 +503,17 @@ func recordDataMutation(pt *TimelinePoint, key []byte) error {
 		return nil
 	}
 	if cls := keyClasses.Get(k); cls == keyKindStream {
+		if k == keys.EventEntry {
+			if !eventkey.IsEventTenantStatsKey(key) {
+				pt.HasStreamMutation = true
+				eid, _, _, err := eventkey.DecodeEventEntryPrefix(key)
+				if err != nil {
+					return fmt.Errorf("decode event entry prefix: %w", err)
+				}
+				pt.TouchedObjects[eid] = true
+			}
+			return nil
+		}
 		if !streamkey.IsTenantStatsKey(key) {
 			pt.HasStreamMutation = true
 			sid, _, _, err := streamkey.DecodeStreamEventPrefix(key)

@@ -307,8 +307,8 @@ func typeDef(tx Txn, id catalog.ObjectID) (*catalog.NominalType, error) {
 	return nt, nil
 }
 
-// dropType removes dt when no column of a table, a Stream, or a Queue uses
-// it, or fails with DEPENDENTS_EXIST naming the first column that still uses
+// dropType removes dt when no column of a table, a Stream, a Queue, or an
+// Event uses it, or fails with DEPENDENTS_EXIST naming the first column that still uses
 // it.
 func dropType(tx Txn, dt droppedType, what dberr.ConstMsg) error {
 	nt, err := typeDef(tx, dt.id)
@@ -346,8 +346,8 @@ func dropType(tx Txn, dt droppedType, what dberr.ConstMsg) error {
 	return tx.Delete(catalog.DescriptorKey(dt.id))
 }
 
-// objectColumns returns the columns of the table, the Stream, or the Queue
-// id, which tx reads.
+// objectColumns returns the columns of the table, the Stream, the Queue, or
+// the Event id, which tx reads.
 func objectColumns(tx Txn, id catalog.ObjectID) ([]catalog.Column, error) {
 	d, found, err := catalog.Get(unnamed(tx)).Descriptor(id)
 	if err != nil {
@@ -363,6 +363,8 @@ func objectColumns(tx Txn, id catalog.ObjectID) ([]catalog.Column, error) {
 		return d.Schema.Columns, nil
 	case *catalog.Queue:
 		return d.Schema.Columns, nil
+	case *catalog.Event:
+		return d.Columns, nil
 	case *catalog.Namespace, *catalog.NominalType, *catalog.Consumer, *catalog.Schedule:
 	}
 	return nil, fmt.Errorf("the object %d, whose column uses a nominal type, has no definition with columns (found %t)", id, found)
@@ -581,7 +583,7 @@ func CheckTableLinkTypes(c catalog.Reader, tableID catalog.ObjectID, tableFull s
 			cols, links = child.Schema.Columns, child.Schema.Links
 		case *catalog.Queue:
 			cols, links = child.Schema.Columns, child.Schema.Links
-		case *catalog.Namespace, *catalog.NominalType, *catalog.Consumer, *catalog.Schedule:
+		case *catalog.Namespace, *catalog.NominalType, *catalog.Consumer, *catalog.Schedule, *catalog.Event:
 			continue
 		default:
 			continue

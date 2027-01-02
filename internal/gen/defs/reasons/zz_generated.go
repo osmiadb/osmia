@@ -724,7 +724,7 @@ var fieldTable = [...]fieldEntry{
 	{},
 	{name: "stepIndex"},
 	{name: "rowIndex"},
-	{name: "objectType", values: []string{"SCHEMA", "TYPE", "TABLE", "STREAM", "QUEUE", "CONSUMER", "SCHEDULE", "COLUMN", "LINK", "INDEX", "CONSTRAINT", "ROLE", "TOKEN", "TOKEN_ISSUER", "JOB", "QUERY", "NODE", "SHARD"}},
+	{name: "objectType", values: []string{"SCHEMA", "TYPE", "TABLE", "STREAM", "EVENT", "QUEUE", "CONSUMER", "SCHEDULE", "COLUMN", "LINK", "INDEX", "CONSTRAINT", "ROLE", "TOKEN", "TOKEN_ISSUER", "JOB", "QUERY", "NODE", "SHARD"}},
 	{name: "objectName"},
 	{name: "constraint"},
 	{name: "column"},

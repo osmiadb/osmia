@@ -83,6 +83,8 @@ var tenantKeyChecks = keys.NewTable(keys.Cases[func(t *testing.T, key []byte, tn
 	ScheduleState:     notTenantKey,
 	TenantFence:       notTenantKey,
 	ControlState:      notTenantKey,
+	EventEntry:        notTenantKey,
+	EventMeta:         notTenantKey,
 	DatabaseId:        notTenantKey,
 	TenantStats:       notTenantKey,
 	JobProgress:       notTenantKey,

@@ -545,6 +545,7 @@ func TestPrivilegeTargetValidationAndMatch(t *testing.T) {
 		Queue:      func(s, n types.ValidName) string { return "queue:" + s.String() + "." + n.String() },
 		Consumer:   func(s, n types.ValidName) string { return "consumer:" + s.String() + "." + n.String() },
 		Schedule:   func(s, n types.ValidName) string { return "schedule:" + s.String() + "." + n.String() },
+		Event:      func(s, n types.ValidName) string { return "event:" + s.String() + "." + n.String() },
 		SystemView: func(v types.ValidName) string { return "sysview:" + v.String() },
 	}
 	for _, tc := range []struct {
@@ -559,6 +560,7 @@ func TestPrivilegeTargetValidationAndMatch(t *testing.T) {
 		{QueueTarget(publicName, jobsName), "queue:public.jobs"},
 		{ConsumerTarget(publicName, c1Name), "consumer:public.c1"},
 		{ScheduleTarget(publicName, s1Name), "schedule:public.s1"},
+		{EventTarget(publicName, eventsName), "event:public.events"},
 		{SystemViewTarget(tablesView), "sysview:tables"},
 	} {
 		if !tc.target.Valid() {
@@ -597,6 +599,7 @@ func TestTargetKindAndCatalogObjectIdentity(t *testing.T) {
 		{TargetKindQueue, QueueTarget(schema, obj)},
 		{TargetKindConsumer, ConsumerTarget(schema, obj)},
 		{TargetKindSchedule, ScheduleTarget(schema, obj)},
+		{TargetKindEvent, EventTarget(schema, obj)},
 	} {
 		if !tc.kind.Valid() {
 			t.Errorf("TargetKind %d reported invalid", tc.kind)

@@ -1607,7 +1607,7 @@ type OsmiaBufferEventsMetric struct {
 // RegisterOsmiaBufferEvents registers the gauge osmia_buffer_events in r.
 // It fails when r has the metric already.
 func (r *Registry) RegisterOsmiaBufferEvents() (*OsmiaBufferEventsMetric, error) {
-	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_buffer_events", Help: "The number of the events that the Stream, the Queue, or the Schedule keeps, visible and scheduled. For a Schedule, the ticks that are not settled. `object_type` is `STREAM`, `QUEUE`, or `SCHEDULE`"}, []string{"object_type", "schema_name", "object_name"})
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_buffer_events", Help: "The number of the events that the Stream, the Event, the Queue, or the Schedule keeps, visible and scheduled. For a Schedule, the ticks that are not settled. `object_type` is `STREAM`, `EVENT`, `QUEUE`, or `SCHEDULE`"}, []string{"object_type", "schema_name", "object_name"})
 	if err := r.reg.Register(v); err != nil {
 		return nil, err
 	}
@@ -1625,7 +1625,7 @@ func (m *OsmiaBufferEventsMetric) Set(objectType, schemaName, objectName string,
 // When f fails, r cannot collect the metric.
 // It fails when r has the metric already.
 func (r *Registry) RegisterOsmiaBufferEventsFunc(f func(add func(objectType, schemaName, objectName string, n float64)) error) error {
-	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_buffer_events", "The number of the events that the Stream, the Queue, or the Schedule keeps, visible and scheduled. For a Schedule, the ticks that are not settled. `object_type` is `STREAM`, `QUEUE`, or `SCHEDULE`", []string{"object_type", "schema_name", "object_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_buffer_events", "The number of the events that the Stream, the Event, the Queue, or the Schedule keeps, visible and scheduled. For a Schedule, the ticks that are not settled. `object_type` is `STREAM`, `EVENT`, `QUEUE`, or `SCHEDULE`", []string{"object_type", "schema_name", "object_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
 		return f(func(objectType, schemaName, objectName string, n float64) { add(n, objectType, schemaName, objectName) })
 	}})
 }
@@ -1638,7 +1638,7 @@ type OsmiaBufferSizeBytesMetric struct {
 // RegisterOsmiaBufferSizeBytes registers the gauge osmia_buffer_size_bytes in r.
 // It fails when r has the metric already.
 func (r *Registry) RegisterOsmiaBufferSizeBytes() (*OsmiaBufferSizeBytesMetric, error) {
-	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_buffer_size_bytes", Help: "The size of the events that the Stream, the Queue, or the Schedule keeps"}, []string{"object_type", "schema_name", "object_name"})
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_buffer_size_bytes", Help: "The size of the events that the Stream, the Event, the Queue, or the Schedule keeps"}, []string{"object_type", "schema_name", "object_name"})
 	if err := r.reg.Register(v); err != nil {
 		return nil, err
 	}
@@ -1656,7 +1656,7 @@ func (m *OsmiaBufferSizeBytesMetric) Set(objectType, schemaName, objectName stri
 // When f fails, r cannot collect the metric.
 // It fails when r has the metric already.
 func (r *Registry) RegisterOsmiaBufferSizeBytesFunc(f func(add func(objectType, schemaName, objectName string, n float64)) error) error {
-	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_buffer_size_bytes", "The size of the events that the Stream, the Queue, or the Schedule keeps", []string{"object_type", "schema_name", "object_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_buffer_size_bytes", "The size of the events that the Stream, the Event, the Queue, or the Schedule keeps", []string{"object_type", "schema_name", "object_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
 		return f(func(objectType, schemaName, objectName string, n float64) { add(n, objectType, schemaName, objectName) })
 	}})
 }
@@ -1669,7 +1669,7 @@ type OsmiaBufferMaxSizeBytesMetric struct {
 // RegisterOsmiaBufferMaxSizeBytes registers the gauge osmia_buffer_max_size_bytes in r.
 // It fails when r has the metric already.
 func (r *Registry) RegisterOsmiaBufferMaxSizeBytes() (*OsmiaBufferMaxSizeBytesMetric, error) {
-	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_buffer_max_size_bytes", Help: "The value of the `max_bytes` setting of the Stream, the Queue, or the Schedule"}, []string{"object_type", "schema_name", "object_name"})
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_buffer_max_size_bytes", Help: "The value of the `max_bytes` setting of the Stream, the Event, the Queue, or the Schedule"}, []string{"object_type", "schema_name", "object_name"})
 	if err := r.reg.Register(v); err != nil {
 		return nil, err
 	}
@@ -1687,7 +1687,7 @@ func (m *OsmiaBufferMaxSizeBytesMetric) Set(objectType, schemaName, objectName s
 // When f fails, r cannot collect the metric.
 // It fails when r has the metric already.
 func (r *Registry) RegisterOsmiaBufferMaxSizeBytesFunc(f func(add func(objectType, schemaName, objectName string, n float64)) error) error {
-	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_buffer_max_size_bytes", "The value of the `max_bytes` setting of the Stream, the Queue, or the Schedule", []string{"object_type", "schema_name", "object_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_buffer_max_size_bytes", "The value of the `max_bytes` setting of the Stream, the Event, the Queue, or the Schedule", []string{"object_type", "schema_name", "object_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
 		return f(func(objectType, schemaName, objectName string, n float64) { add(n, objectType, schemaName, objectName) })
 	}})
 }
@@ -1700,7 +1700,7 @@ type OsmiaEmittedEventsTotalMetric struct {
 // RegisterOsmiaEmittedEventsTotal registers the counter osmia_emitted_events_total in r.
 // It fails when r has the metric already.
 func (r *Registry) RegisterOsmiaEmittedEventsTotal() (*OsmiaEmittedEventsTotalMetric, error) {
-	v := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "osmia_emitted_events_total", Help: "The number of the events that commits added to the Stream or the Queue, and of the ticks that the Schedule added"}, []string{"object_type", "schema_name", "object_name"})
+	v := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "osmia_emitted_events_total", Help: "The number of the events that commits added to the Stream, the Event, or the Queue, and of the ticks that the Schedule added"}, []string{"object_type", "schema_name", "object_name"})
 	if err := r.reg.Register(v); err != nil {
 		return nil, err
 	}
@@ -1723,7 +1723,7 @@ func (m *OsmiaEmittedEventsTotalMetric) Add(objectType, schemaName, objectName s
 // When f fails, r cannot collect the metric.
 // It fails when r has the metric already.
 func (r *Registry) RegisterOsmiaEmittedEventsTotalFunc(f func(add func(objectType, schemaName, objectName string, n float64)) error) error {
-	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_emitted_events_total", "The number of the events that commits added to the Stream or the Queue, and of the ticks that the Schedule added", []string{"object_type", "schema_name", "object_name"}, nil), typ: prometheus.CounterValue, f: func(add func(float64, ...string)) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_emitted_events_total", "The number of the events that commits added to the Stream, the Event, or the Queue, and of the ticks that the Schedule added", []string{"object_type", "schema_name", "object_name"}, nil), typ: prometheus.CounterValue, f: func(add func(float64, ...string)) error {
 		return f(func(objectType, schemaName, objectName string, n float64) { add(n, objectType, schemaName, objectName) })
 	}})
 }

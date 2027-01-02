@@ -92,6 +92,8 @@ func statsRuleFor(kind keys.Kind) statsRule {
 		JobData:         none,
 		RowCell:         none,
 		StampSigningKey: none,
+		EventEntry:      none,
+		EventMeta:       none,
 	})
 }
 

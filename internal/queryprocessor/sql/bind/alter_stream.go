@@ -40,7 +40,7 @@ func cloneEvents(d catalog.Descriptor) (catalog.Descriptor, *catalog.EventSchema
 	case *catalog.Queue:
 		c := d.Clone()
 		return c, &c.Schema, true
-	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Consumer, *catalog.Schedule:
+	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Consumer, *catalog.Schedule, *catalog.Event:
 	}
 	return d, nil, false
 }
@@ -350,7 +350,7 @@ func setEventSettings(d catalog.Descriptor, list []*syntax.Setting, op ddlsettin
 			return err
 		}
 		return setQueue(d, values)
-	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Consumer, *catalog.Schedule:
+	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Consumer, *catalog.Schedule, *catalog.Event:
 	}
 	return fmt.Errorf("the settings of %T, which is no Stream and no Queue", d)
 }

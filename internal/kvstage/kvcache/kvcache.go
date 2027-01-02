@@ -18,13 +18,17 @@
 // item. A point holds the value of its key as of its LSN, and a known window
 // holds the first keys of its range, or all of them when it is complete.
 // For a key or a strict window with no item, every state at the strict floor
-// or after it holds the same value or keys. For a loose window, a range that
-// no run replays, the cache keeps a bounded log of recent point writes. The
-// loose floor covers only writes that left that log (because a log limit was
-// exceeded, or space or pool pressure dropped an entry). Range writes raise
-// the strict floor instead. LooseFloor starts from the later of the strict
-// floor and the loose floor. For a loose window over a span with no item,
-// every state at LooseFloor(span) or after it holds the same keys.
+// or after it holds the same value or keys. For strict windows, the cache also
+// keeps a bounded windowLog of coalesced per-window commit ops (at most one
+// entry per touched window per commit) so PutWindowAt can replay post-snapshot
+// commits onto a freshly scanned window when at >= max(floor, windowFloor).
+// For a loose window, a range that no run replays, the cache keeps a bounded
+// log of recent point writes. The loose floor covers only writes that left
+// that log (because a log limit was exceeded, or space or pool pressure
+// dropped an entry). Range writes raise the strict floor instead. LooseFloor
+// starts from the later of the strict floor and the loose floor. For a loose
+// window over a span with no item, every state at LooseFloor(span) or after
+// it holds the same keys.
 //
 // Fresh tells whether a read of a key or a strict window from the state at an
 // LSN holds what the current state holds: the read is at the strict floor or
@@ -51,33 +55,41 @@
 // # Memory
 //
 // The cache counts the bytes of each item (the size of the item, its ID, its
-// keys and values, and the size of each entry of a window) and of each entry
-// in the recent write log (the entry struct, one string header per unique key,
-// and the key bytes). Allocator rounding and the spare capacity of the outer
-// log slice are not counted; that spare capacity stays bounded by the entry
-// limit. Bytes is the sum of the item sizes and the log sizes, and stays at
-// maxBytes or below when an operation returns. The log is bounded by entry
-// count, key count, and maxBytes / 4.
+// keys and values, and the size of each entry of a window), of each entry in
+// the recent write log (the entry struct, one string header per unique key,
+// and the key bytes), and of each entry in windowLog (the entry struct, window
+// ID, minimum key, and optional firstPut key and value). Allocator rounding
+// and the spare capacity of the outer log slices are not counted; their spare
+// capacity stays bounded by their entry limits. Bytes is the sum of the item
+// sizes, the recent write log sizes, and the windowLog sizes, and stays at
+// maxBytes or below when an operation returns. The recent write log is bounded
+// by entry count, key count, and maxBytes / 4. windowLog is bounded by
+// defaultMaxWindowLogOps (4096 entries) and maxBytes / 4; an entry larger than
+// maxBytes / 4 clears windowLog and raises windowFloor to that entry's LSN.
 //
 // A put lets go of the least recently used items (other than the item that it
-// puts) while the cache is over maxBytes, and removes the oldest log entries
-// only if it is still over maxBytes, so on a full cache the log can take up
-// to maxBytes / 4 from items. A put holds no item larger than maxBytes;
-// instead it raises the strict floor to the LSN of that item, which also
-// removes log entries at or before that LSN. Letting go of an item raises the
-// strict floor to its LSN, so that the states from the strict floor still
-// agree on what it held.
+// puts) while the cache is over maxBytes, then removes the oldest recent write
+// log entries, and then removes the oldest windowLog entries only if it is
+// still over maxBytes, so on a full cache each log can take up to
+// maxBytes / 4 from items. A put holds no item larger than maxBytes; instead
+// it raises the strict floor to the LSN of that item, which also removes
+// recent write log and windowLog entries at or before that LSN. Letting go of
+// an item raises the strict floor to its LSN, so that the states from the
+// strict floor still agree on what it held.
 //
 // A Cache that Share gave a pool of the budget of the node holds Bytes in
 // its Account. Inside an operation, bytes are published to the Account before
 // the cache makes room. While the cache is over its part in an over-limit
 // pool, a put trims only applied LSNs, in this order:
 //
-//  1. Remove the oldest log entries while the log is over a quarter of the
-//     part of the cache.
+//  1. Remove the oldest recent write log entries while the recent write log is
+//     over a quarter of the part of the cache, then remove the oldest
+//     windowLog entries while windowLog is over a quarter of the part of the
+//     cache.
 //  2. Let go of the least recently used items (other than the item that it
 //     puts) while the cache is over its part.
-//  3. If the cache is still over its part, remove the remaining log entries.
+//  3. If the cache is still over its part, remove the remaining recent write
+//     log entries, then the remaining windowLog entries.
 //
 // A floor above the last applied LSN would make each read of a key with no
 // item wait for the sync of the entries before it.
@@ -103,16 +115,69 @@ import (
 )
 
 const (
-	defaultMaxRecent     = 1024
-	defaultMaxRecentKeys = 65536
+	defaultMaxRecent       = 1024
+	defaultMaxRecentKeys   = 65536
+	defaultMaxWindowLogOps = 4096
 )
 
 var (
 	sizeOfItem      = int64(uintptr(unsafe.Sizeof(*new(Item))))
 	sizeOfEntry     = int64(uintptr(unsafe.Sizeof(*new(commitrequest.KeyValue))))
 	sizeOfRecentLog = int64(uintptr(unsafe.Sizeof(*new(recentWrite))))
+	sizeOfWindowLog = int64(uintptr(unsafe.Sizeof(*new(windowLogEntry))))
 	sizeOfStringHdr = int64(uintptr(unsafe.Sizeof("")))
 )
+
+// windowLogEntry records the coalesced change of one strict window in one
+// committed entry at lsn.
+type windowLogEntry struct {
+	lsn       logentry.LSN
+	id        string
+	minKey    []byte
+	firstPut  opt.Val[commitrequest.KeyValue]
+	singlePut bool
+	truncated bool
+	size      int64
+}
+
+func windowLogEntrySize(e windowLogEntry) int64 {
+	n := sizeOfWindowLog + int64(len(e.id)+len(e.minKey))
+	if kv, ok := e.firstPut.Get(); ok {
+		n += int64(len(kv.Key) + len(kv.Value))
+	}
+	return n
+}
+
+func coalesceWindowLog(id string, lsn logentry.LSN, ops []windowOp) windowLogEntry {
+	for _, op := range ops {
+		if op.truncate {
+			entry := windowLogEntry{lsn: lsn, id: id, truncated: true}
+			entry.size = windowLogEntrySize(entry)
+			return entry
+		}
+	}
+	var minOp windowOp
+	for i, op := range ops {
+		if i == 0 || bytes.Compare(op.key, minOp.key) <= 0 {
+			minOp = op
+		}
+	}
+	minKey := bytes.Clone(minOp.key)
+	entry := windowLogEntry{
+		lsn:       lsn,
+		id:        id,
+		minKey:    minKey,
+		singlePut: len(ops) == 1 && !ops[0].del,
+	}
+	if !minOp.del {
+		entry.firstPut = opt.Some(commitrequest.KeyValue{
+			Key:   minKey,
+			Value: bytes.Clone(minOp.value),
+		})
+	}
+	entry.size = windowLogEntrySize(entry)
+	return entry
+}
 
 // recentWrite records the sorted unique point keys written by one entry at
 // lsn, together with its accounted byte size.
@@ -216,6 +281,14 @@ type Cache struct {
 	maxBytes   int64
 	floor      logentry.LSN
 	looseFloor logentry.LSN
+	// last is the highest LSN seen by ApplyCommit (or the initial floor).
+	last logentry.LSN
+	// windowFloor is the LSN through which trimmed windowLog entries may be
+	// missing for PutWindowAt replay.
+	windowFloor     logentry.LSN
+	windowLog       []windowLogEntry
+	windowLogBytes  int64
+	maxWindowLogOps int
 	// loose holds the loose windows: the ranges that no run replays, which
 	// ApplyCommit drops when an entry writes into them.
 	loose         map[string]*Item
@@ -241,17 +314,21 @@ type sharedPool struct {
 // New returns an empty Cache whose floor is floor, bounded at maxBytes.
 func New(floor logentry.LSN, maxBytes int64) *Cache {
 	return &Cache{
-		items:         map[string]*Item{},
-		maxBytes:      maxBytes,
-		floor:         floor,
-		looseFloor:    floor,
-		loose:         map[string]*Item{},
-		maxRecent:     defaultMaxRecent,
-		maxRecentKeys: defaultMaxRecentKeys,
+		items:           map[string]*Item{},
+		maxBytes:        maxBytes,
+		floor:           floor,
+		looseFloor:      floor,
+		last:            floor,
+		windowFloor:     floor,
+		maxWindowLogOps: defaultMaxWindowLogOps,
+		loose:           map[string]*Item{},
+		maxRecent:       defaultMaxRecent,
+		maxRecentKeys:   defaultMaxRecentKeys,
 	}
 }
 
-func (c *Cache) maxRecentBytes() int64 { return c.maxBytes / 4 }
+func (c *Cache) maxRecentBytes() int64    { return c.maxBytes / 4 }
+func (c *Cache) maxWindowLogBytes() int64 { return c.maxBytes / 4 }
 
 // Share makes the Account mem hold the bytes of c in the pool of the budget
 // of the node, from now on, and makes each put trim applied log entries and
@@ -262,8 +339,8 @@ func (c *Cache) Share(pool *memlimit.Class, mem *memlimit.Account, applied func(
 	mem.Set(c.bytes)
 }
 
-// account adds delta to the bytes of c (items and recent write log), and to
-// its Account in the pool of the node when it has one.
+// account adds delta to the bytes of c (items, recent write log, and
+// windowLog), and to its Account in the pool of the node when it has one.
 func (c *Cache) account(delta int64) {
 	c.bytes += delta
 	if s, ok := c.shared.Get(); ok {
@@ -278,7 +355,8 @@ func (c *Cache) yields() bool {
 	return ok && s.pool.OverPart(c.bytes) && s.applied(c.tail.lsn)
 }
 
-// Bytes returns the bytes of the items and the recent write log that c holds.
+// Bytes returns the bytes of the items, recent write log, and windowLog that c
+// holds.
 func (c *Cache) Bytes() int64 { return c.bytes }
 
 // Get returns the item with the ID id, or nil. It does not change the order
@@ -365,6 +443,80 @@ func (c *Cache) PutWindow(span keyspace.Span, entries []commitrequest.KeyValue, 
 	c.put(&Item{id: WindowID(span), key: span.Start, end: span.End, window: true, known: true, entries: entries, complete: complete, lsn: lsn, loose: loose})
 }
 
+// PutWindowAt inserts a strict window read at snapshot LSN at, replaying any
+// post-at coalesced windowLog entries for that window when at < c.last and
+// at >= max(c.floor, c.windowFloor). Every windowLog entry for the window with
+// op.lsn > at advances replayedLSN (even tail appends that leave an incomplete
+// prefix unchanged), never advancing to global c.last. It returns
+// (replayedEntries, replayedComplete, replayedLSN, true) on success, or
+// (nil, false, 0, false) when the read must be retried.
+func (c *Cache) PutWindowAt(span keyspace.Span, entries []commitrequest.KeyValue, complete bool, at logentry.LSN) ([]commitrequest.KeyValue, bool, logentry.LSN, bool) {
+	id := WindowID(span)
+	if at < c.floor {
+		return nil, false, 0, false
+	}
+	it := c.items[id]
+	if at >= c.last {
+		if it != nil && it.lsn > at {
+			return nil, false, 0, false
+		}
+		if it != nil && it.known && it.lsn == at && (it.complete || (!complete && len(it.entries) >= len(entries))) {
+			c.Touch(it)
+			return it.entries, it.complete, it.lsn, true
+		}
+		c.put(&Item{id: id, key: span.Start, end: span.End, window: true, known: true, entries: entries, complete: complete, lsn: at})
+		return entries, complete, at, true
+	}
+	if at < max(c.floor, c.windowFloor) {
+		return nil, false, 0, false
+	}
+	replayed := slices.Clone(entries)
+	replayedComplete := complete
+	var lastSeenWindowOpLSN logentry.LSN
+	for _, op := range c.windowLog {
+		if op.lsn <= at || op.id != id {
+			continue
+		}
+		if op.truncated {
+			return nil, false, 0, false
+		}
+		lastSeenWindowOpLSN = op.lsn
+		if op.singlePut {
+			kv, _ := op.firstPut.Get()
+			i, found := slices.BinarySearchFunc(replayed, kv.Key, compareEntry)
+			switch {
+			case found:
+				replayed[i].Value = kv.Value
+			case replayedComplete || i < len(replayed):
+				replayed = slices.Insert(replayed, i, kv)
+			}
+			continue
+		}
+		if !replayedComplete && len(replayed) > 0 && bytes.Compare(op.minKey, replayed[len(replayed)-1].Key) > 0 {
+			continue
+		}
+		cut, _ := slices.BinarySearchFunc(replayed, op.minKey, compareEntry)
+		replayed = replayed[:cut]
+		if kv, ok := op.firstPut.Get(); ok {
+			replayed = append(replayed, kv)
+		}
+		replayedComplete = false
+		if len(replayed) == 0 {
+			return nil, false, 0, false
+		}
+	}
+	replayedLSN := max(at, lastSeenWindowOpLSN)
+	if it != nil && replayedLSN < it.lsn {
+		return nil, false, 0, false
+	}
+	if it != nil && it.known && it.lsn == replayedLSN && (it.complete || (!replayedComplete && len(it.entries) >= len(replayed))) {
+		c.Touch(it)
+		return it.entries, it.complete, it.lsn, true
+	}
+	c.put(&Item{id: id, key: span.Start, end: span.End, window: true, known: true, entries: replayed, complete: replayedComplete, lsn: replayedLSN})
+	return replayed, replayedComplete, replayedLSN, true
+}
+
 func (c *Cache) pushFront(it *Item) {
 	it.prev, it.next = nil, c.head
 	if c.head != nil {
@@ -390,12 +542,13 @@ func (c *Cache) unlink(it *Item) {
 }
 
 // advanceFloor raises the strict floor to lsn if higher, and drops every
-// recent write log entry at or before the new strict floor.
+// recent write log and windowLog entry at or before the new strict floor.
 func (c *Cache) advanceFloor(lsn logentry.LSN) {
 	if lsn <= c.floor {
 		return
 	}
 	c.floor = lsn
+	c.windowFloor = max(c.windowFloor, c.floor)
 	var removed int64
 	var i int
 	for i < len(c.recent) && c.recent[i].lsn <= c.floor {
@@ -404,15 +557,72 @@ func (c *Cache) advanceFloor(lsn logentry.LSN) {
 		c.recent[i] = recentWrite{}
 		i++
 	}
-	if i == 0 {
+	if i > 0 {
+		c.recent = c.recent[i:]
+		if len(c.recent) == 0 {
+			c.recent = nil
+		}
+		c.recentBytes -= removed
+		c.account(-removed)
+	}
+	var wRemoved int64
+	var wi int
+	for wi < len(c.windowLog) && c.windowLog[wi].lsn <= c.floor {
+		wRemoved += c.windowLog[wi].size
+		c.windowLog[wi] = windowLogEntry{}
+		wi++
+	}
+	if wi > 0 {
+		c.windowLog = c.windowLog[wi:]
+		if len(c.windowLog) == 0 {
+			c.windowLog = nil
+		}
+		c.windowLogBytes -= wRemoved
+		c.account(-wRemoved)
+	}
+}
+
+func (c *Cache) dropOldestWindowLog() {
+	old := c.windowLog[0]
+	c.windowLog[0] = windowLogEntry{}
+	c.windowLog = c.windowLog[1:]
+	if len(c.windowLog) == 0 {
+		c.windowLog = nil
+	}
+	c.windowLogBytes -= old.size
+	c.account(-old.size)
+	c.windowFloor = max(c.windowFloor, old.lsn)
+}
+
+func (c *Cache) clearWindowLog() {
+	if len(c.windowLog) == 0 {
 		return
 	}
-	c.recent = c.recent[i:]
-	if len(c.recent) == 0 {
-		c.recent = nil
+	for i := range c.windowLog {
+		c.windowFloor = max(c.windowFloor, c.windowLog[i].lsn)
+		c.windowLog[i] = windowLogEntry{}
 	}
-	c.recentBytes -= removed
+	c.windowLog = nil
+	removed := c.windowLogBytes
+	c.windowLogBytes = 0
 	c.account(-removed)
+}
+
+func (c *Cache) recordWindowLog(entry windowLogEntry) {
+	if entry.lsn <= c.floor {
+		return
+	}
+	if c.maxWindowLogOps <= 0 || entry.size > c.maxWindowLogBytes() {
+		c.clearWindowLog()
+		c.windowFloor = max(c.windowFloor, entry.lsn)
+		return
+	}
+	c.windowLog = append(c.windowLog, entry)
+	c.windowLogBytes += entry.size
+	c.account(entry.size)
+	for len(c.windowLog) > c.maxWindowLogOps || c.windowLogBytes > c.maxWindowLogBytes() {
+		c.dropOldestWindowLog()
+	}
 }
 
 // dropOldestRecent removes the oldest entry from the recent write log and
@@ -509,17 +719,26 @@ func (c *Cache) put(it *Item) {
 	for c.bytes > c.maxBytes && len(c.recent) > 0 {
 		c.dropOldestRecent()
 	}
+	for c.bytes > c.maxBytes && len(c.windowLog) > 0 {
+		c.dropOldestWindowLog()
+	}
 	if s, ok := c.shared.Get(); ok {
-		// recordRecent keeps c.recentBytes <= c.maxBytes/4 <= math.MaxInt64/4,
-		// so 4*c.recentBytes cannot overflow int64.
+		// recordRecent and recordWindowLog keep each log <= c.maxBytes/4 <=
+		// math.MaxInt64/4, so multiplying by 4 cannot overflow int64.
 		for len(c.recent) > 0 && s.pool.OverPart(c.bytes) && s.pool.OverPart(4*c.recentBytes) && s.applied(c.recent[0].lsn) {
 			c.dropOldestRecent()
+		}
+		for len(c.windowLog) > 0 && s.pool.OverPart(c.bytes) && s.pool.OverPart(4*c.windowLogBytes) && s.applied(c.windowLog[0].lsn) {
+			c.dropOldestWindowLog()
 		}
 		for c.tail != nil && c.tail != it && c.yields() {
 			c.drop(c.tail)
 		}
 		for len(c.recent) > 0 && s.pool.OverPart(c.bytes) && s.applied(c.recent[0].lsn) {
 			c.dropOldestRecent()
+		}
+		for len(c.windowLog) > 0 && s.pool.OverPart(c.bytes) && s.applied(c.windowLog[0].lsn) {
+			c.dropOldestWindowLog()
 		}
 	}
 }
@@ -553,6 +772,7 @@ type Point struct {
 // replays each Window of e. It appends to neither e.Ranges nor e.Points, so
 // their spare capacity stays as the caller left it.
 func (c *Cache) ApplyCommit(e Commit) {
+	c.last = max(c.last, e.LSN)
 	c.invalidate(e.LSN, e.Ranges)
 	written := make([]string, 0, len(e.Points))
 	for _, p := range e.Points {
@@ -626,6 +846,7 @@ func (c *Cache) replay(w *Window, lsn logentry.LSN) {
 	if len(w.log) == 0 {
 		return
 	}
+	c.recordWindowLog(coalesceWindowLog(w.id, lsn, w.log))
 	it, ok := c.items[w.id]
 	if !ok || !it.known {
 		c.put(&Item{id: w.id, key: w.span.Start, end: w.span.End, window: true, lsn: lsn})

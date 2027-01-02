@@ -228,7 +228,7 @@ func (v *catalogView) targetLimits(id ids.ObjectID, kind outboxkey.OutboxTargetK
 		if kind == outboxkey.OutboxTargetQueue {
 			return consumerupkeep.AdjudicatorLimits(d.Limits()), true, nil
 		}
-	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Consumer, *catalog.Schedule:
+	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Consumer, *catalog.Schedule, *catalog.Event:
 	}
 	return commitrequest.StreamLimits{}, false, nil
 }

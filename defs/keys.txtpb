@@ -457,6 +457,30 @@ kinds {
   description: "The secret signing key written in Meta when the database is initialized, restored, or cloned, and at the first start after a takeover. Stored as data so catalog synchronization does not copy it from Meta to Data Shards"
   class: KEY_CLASS_DATA
 }
+kinds {
+  name: "event_entry"
+  tag: "2e"
+  parts: "event ID"
+  parts: "tenant ID (empty when the event belongs to no tenant)"
+  parts: "kind and key of the record"
+  value: "One entry of an index of the events, or the counts of the events of the tenant"
+  description: "The events of one Event for one tenant on the shard: the indexes of the events and their counts"
+  encodings: "uint"
+  encodings: "tenant"
+  encodings: "opaque"
+  class: KEY_CLASS_DATA
+}
+kinds {
+  name: "event_meta"
+  tag: "2f"
+  parts: "event ID"
+  parts: "kind and key of the metadata"
+  value: "The counts of the events of the Event on the shard, one entry for each tenant at its oldest event or at the lowest position of its events, or the cursor and follow-up flag of a pending scattered position retirement pass"
+  description: "The state of one Event on the shard that belongs to no one tenant"
+  encodings: "uint"
+  encodings: "opaque"
+  class: KEY_CLASS_DATA
+}
 retired: "reclaim"
 retired: "columnar_tombstone"
 retired: "columnar_seq"

@@ -71,6 +71,9 @@
 //     reaches internal/storage/**.
 //   - internal/cli and its subpackages (including their test files) never
 //     transitively reach the exact root package internal/queryprocessor.
+//   - internal/adjudicator/** (including tests) never reaches internal/eventlog/**
+//     or internal/taskledger/**, and internal/eventlog/** and
+//     internal/taskledger/** never reach each other or internal/adjudicator/**.
 //
 // Outside internal/, suites.go checks cmd/, cmd/osmia-sdk-testserver,
 // test/conformance, test/sdkcontract, test/querygen,
@@ -182,8 +185,10 @@ var defaultRules = Rules{
 		"commithistory":  Boundary,
 		"commitrequest":  Boundary,
 		"keyrange":       Boundary,
+		"kvstage":        Boundary,
 		"queryprocessor": Engine,
 		"adjudicator":    Engine,
+		"eventlog":       Engine,
 		"journal":        Engine,
 		"storage":        Engine,
 		"node":           Wiring,

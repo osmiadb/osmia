@@ -156,7 +156,7 @@ func TestTenantStatsTxReplayTruncatePurgeAndConflicts(t *testing.T) {
 		t.Fatalf("rolled back interactive tx = %+v, want aborted with write_bytes=0", txs[beforeAbort:])
 	}
 
-	// StreamOpStats visitor counts EMIT, EMIT ASYNC, ACK/NAK/DEFER/TERM (not Extend), and Purge.
+	// StreamOpStats visitor counts EMIT, EMIT ASYNC, EventEmit, ACK/NAK/DEFER/TERM (not Extend), and Purge.
 	em, st, purged := streamOpStats([]commitrequest.StreamOp{
 		commitrequest.StreamEmit{},
 		commitrequest.OutboxEmit{},
@@ -166,13 +166,21 @@ func TestTenantStatsTxReplayTruncatePurgeAndConflicts(t *testing.T) {
 		commitrequest.ConsumerSettle{Action: commitrequest.SettleDefer},
 		commitrequest.ConsumerSettle{Action: commitrequest.SettleTerm},
 		commitrequest.ConsumerSettle{Action: commitrequest.SettleExtend},
+	}, []commitrequest.DomainOp{
+		commitrequest.EventEmit{},
+		commitrequest.EventTruncate{},
+		commitrequest.EventExpire{},
 	})
-	if em != 2 || st != 4 || purged {
-		t.Fatalf("streamOpStats = (emitted=%d, settled=%d, purged=%v), want (2, 4, false)", em, st, purged)
+	if em != 3 || st != 4 || purged {
+		t.Fatalf("streamOpStats = (emitted=%d, settled=%d, purged=%v), want (3, 4, false)", em, st, purged)
 	}
-	_, _, purged = streamOpStats([]commitrequest.StreamOp{commitrequest.TenantPurge{}})
+	_, _, purged = streamOpStats([]commitrequest.StreamOp{commitrequest.TenantPurge{}}, nil)
 	if !purged {
 		t.Fatal("streamOpStats(TenantPurge) purged = false, want true")
+	}
+	em, _, purged = streamOpStats(nil, []commitrequest.DomainOp{commitrequest.EventPurgeTenant{}})
+	if em != 0 || !purged {
+		t.Fatalf("streamOpStats(EventPurgeTenant) = (emitted=%d, purged=%v), want (0, true)", em, purged)
 	}
 
 	// Sanity check dberr conflict path doesn't leak into Query count.

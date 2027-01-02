@@ -53,6 +53,7 @@ const (
 	KindType
 	KindQueue
 	KindSchedule
+	KindEvent
 )
 
 // String returns the name of the kind, such as "table".
@@ -72,6 +73,8 @@ func (k ObjectKind) String() string {
 		return "queue"
 	case KindSchedule:
 		return "schedule"
+	case KindEvent:
+		return "event"
 	}
 	return fmt.Sprintf("ObjectKind(%d)", uint8(k))
 }
@@ -93,6 +96,8 @@ func (k ObjectKind) IdentName() string {
 		return "queue"
 	case KindSchedule:
 		return "schedule"
+	case KindEvent:
+		return "event"
 	}
 	return "object"
 }
@@ -115,6 +120,8 @@ func (k ObjectKind) ObjectType() string {
 		return ObjectQueue
 	case KindSchedule:
 		return ObjectSchedule
+	case KindEvent:
+		return ObjectEvent
 	}
 	return k.String()
 }
@@ -131,7 +138,7 @@ func (k ObjectKind) ReceiptKind() (commitrequest.ReceiptObjectKind, bool) {
 		return commitrequest.ReceiptObjectConsumer, true
 	case KindSchedule:
 		return commitrequest.ReceiptObjectSchedule, true
-	case KindNamespace, KindTable, KindType:
+	case KindNamespace, KindTable, KindType, KindEvent:
 		return 0, false
 	}
 	return 0, false
@@ -200,6 +207,8 @@ func objectKindMessage(k ObjectKind) internalv1.ObjectKind {
 		return internalv1.ObjectKind_OBJECT_KIND_QUEUE
 	case KindSchedule:
 		return internalv1.ObjectKind_OBJECT_KIND_SCHEDULE
+	case KindEvent:
+		return internalv1.ObjectKind_OBJECT_KIND_EVENT
 	}
 	return internalv1.ObjectKind_OBJECT_KIND_UNSPECIFIED
 }
@@ -222,6 +231,8 @@ func objectKind(msg internalv1.ObjectKind) ObjectKind {
 		return KindQueue
 	case internalv1.ObjectKind_OBJECT_KIND_SCHEDULE:
 		return KindSchedule
+	case internalv1.ObjectKind_OBJECT_KIND_EVENT:
+		return KindEvent
 	case internalv1.ObjectKind_OBJECT_KIND_UNSPECIFIED:
 	}
 	return 0
@@ -236,10 +247,16 @@ func childKind(msg internalv1.ObjectKind) ObjectKind {
 	return objectKind(msg)
 }
 
-// eventOrTableKind reports whether k is the kind of an object that has
-// columns: a table, a Stream, or a Queue.
-func eventOrTableKind(k ObjectKind) bool {
+// linkChildKind reports whether k is the kind of an object that can hold a
+// LINK: a table, a Stream, or a Queue.
+func linkChildKind(k ObjectKind) bool {
 	return k == KindTable || k == KindStream || k == KindQueue
+}
+
+// columnOwnerKind reports whether k is the kind of an object that has
+// columns: a table, a Stream, a Queue, or an Event.
+func columnOwnerKind(k ObjectKind) bool {
+	return linkChildKind(k) || k == KindEvent
 }
 
 // DecodeNameTarget decodes the value of a name key.
@@ -257,7 +274,7 @@ func DecodeNameTarget(value []byte) (NameTarget, error) {
 
 func (t NameTarget) validate() error {
 	switch {
-	case t.Kind < KindNamespace || t.Kind > KindSchedule:
+	case t.Kind < KindNamespace || t.Kind > KindEvent:
 		return fmt.Errorf("the object has a kind that this build does not know")
 	case t.ID == 0:
 		return fmt.Errorf("the %s has the object ID 0", t.Kind)
@@ -333,6 +350,8 @@ func ObjectTypeField(objectType string) (dberr.FieldValue, bool) {
 		return dberr.Field(reasons.MetadataObjectType, ObjectConsumer), true
 	case ObjectSchedule:
 		return dberr.Field(reasons.MetadataObjectType, ObjectSchedule), true
+	case ObjectEvent:
+		return dberr.Field(reasons.MetadataObjectType, ObjectEvent), true
 	case ObjectColumn:
 		return dberr.Field(reasons.MetadataObjectType, ObjectColumn), true
 	case ObjectLink:
@@ -363,6 +382,8 @@ func KindWordsMsg(objectType string) dberr.Msg {
 		return dberr.Sprintf("consumer")
 	case ObjectSchedule:
 		return dberr.Sprintf("schedule")
+	case ObjectEvent:
+		return dberr.Sprintf("event")
 	case ObjectColumn:
 		return dberr.Sprintf("column")
 	case ObjectLink:

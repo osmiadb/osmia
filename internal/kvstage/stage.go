@@ -9,10 +9,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvcache"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/kvstage/kvcache"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/process/memlimit"
 )
@@ -107,14 +107,20 @@ type want struct {
 	id       string
 	key, end []byte
 	window   bool
-	// n is the number of the first keys of a range.
-	n int
+	// need is the minimum number of leading keys required to satisfy the
+	// decision; fill is the lookahead scan size requested from storage.
+	need int
+	fill int
 	// loose is true for a range that no run replays.
 	loose bool
 }
 
 func (w want) span() keyspace.Span {
 	return keyspace.Span{Start: w.key, End: w.end}
+}
+
+func (w want) scanLimit() int {
+	return max(w.need, w.fill)
 }
 
 func wantFloor(c *kvcache.Cache, w want) logentry.LSN {
@@ -142,7 +148,7 @@ type loaded struct {
 }
 
 func (l loaded) holds(w want) bool {
-	return !w.window || l.complete || len(l.entries) >= w.n
+	return !w.window || l.complete || len(l.entries) >= w.need
 }
 
 // Loads holds the keys and ranges that the decisions of one request need, and
@@ -167,31 +173,49 @@ func (l *Loads) WantPoint(key []byte) {
 	}
 }
 
-// WantWindow adds the first n keys of span to the preload set.
+// WantWindow adds the first n keys of span to the preload set, requiring and
+// fetching n keys.
 func (l *Loads) WantWindow(span keyspace.Span, n int) {
-	l.addWant(span, n, false)
+	l.addWant(span, n, n, false)
+}
+
+// WantWindowFill adds span to the preload set, requiring at least need keys
+// while fetching max(need, fill) keys from storage on a cache miss.
+func (l *Loads) WantWindowFill(span keyspace.Span, need, fill int) {
+	l.addWant(span, need, fill, false)
 }
 
 // WantLoose adds the first n keys of a range that no run replays.
 func (l *Loads) WantLoose(span keyspace.Span, n int) {
-	l.addWant(span, n, true)
+	l.addWant(span, n, n, true)
 }
 
-func (l *Loads) addWant(span keyspace.Span, n int, loose bool) {
+func (l *Loads) addWant(span keyspace.Span, need, fill int, loose bool) {
 	id := kvcache.WindowID(span)
+	fill = max(need, fill)
 	if i, ok := l.byID[id]; ok {
-		l.wants[i].n = max(l.wants[i].n, n)
+		l.wants[i].need = max(l.wants[i].need, need)
+		l.wants[i].fill = max(l.wants[i].fill, fill)
 		return
 	}
 	l.byID[id] = len(l.wants)
-	l.wants = append(l.wants, want{id: id, key: span.Start, end: span.End, window: true, n: n, loose: loose})
+	l.wants = append(l.wants, want{id: id, key: span.Start, end: span.End, window: true, need: need, fill: fill, loose: loose})
 }
 
-// WindowSize returns the number of keys of the range with id that the
+// WindowSize returns the required key count of the range with id that the
 // decisions asked for.
 func (l *Loads) WindowSize(id string) int {
 	if i, ok := l.byID[id]; ok {
-		return l.wants[i].n
+		return l.wants[i].need
+	}
+	return DefaultWindow
+}
+
+// WindowFill returns the lookahead scan limit of the range with id that the
+// decisions asked for.
+func (l *Loads) WindowFill(id string) int {
+	if i, ok := l.byID[id]; ok {
+		return l.wants[i].scanLimit()
 	}
 	return DefaultWindow
 }
@@ -223,7 +247,7 @@ func (c *Cache) Preload(ctx context.Context, loads *Loads, read commitrequest.Re
 		c.mu.Lock()
 		for _, w := range pending {
 			it := c.cache.Get(w.id)
-			if it != nil && it.Holds(w.n) {
+			if it != nil && it.Holds(w.need) {
 				c.cache.Touch(it)
 				continue
 			}
@@ -247,20 +271,42 @@ func (c *Cache) Preload(ctx context.Context, loads *Loads, read commitrequest.Re
 		pending = pending[:0]
 		c.mu.Lock()
 		for i, w := range need {
-			if !wantFresh(c.cache, w, at) {
-				// An entry changed the key or the range after the state
-				// that the read saw.
-				pending = append(pending, w)
-				continue
-			}
 			l := got[i]
-			loads.loaded[w.id] = l
 			switch value, found := l.value.Get(); {
+			case w.window && !w.loose:
+				replayed, replayedComplete, replayedLSN, ok := c.cache.PutWindowAt(w.span(), l.entries, l.complete, l.at)
+				if !ok {
+					// A concurrent commit changed the window past what
+					// windowLog can replay.
+					pending = append(pending, w)
+					continue
+				}
+				l.entries, l.complete, l.at = replayed, replayedComplete, replayedLSN
+				loads.loaded[w.id] = l
+				if !l.holds(w) {
+					pending = append(pending, w)
+					continue
+				}
 			case w.window:
-				c.cache.PutWindow(keyspace.Span{Start: w.key, End: w.end}, l.entries, l.complete, l.at, w.loose)
+				if !wantFresh(c.cache, w, at) {
+					pending = append(pending, w)
+					continue
+				}
+				loads.loaded[w.id] = l
+				c.cache.PutWindow(w.span(), l.entries, l.complete, l.at, true)
 			case found:
+				if !wantFresh(c.cache, w, at) {
+					pending = append(pending, w)
+					continue
+				}
+				loads.loaded[w.id] = l
 				c.cache.PutPoint(w.key, value, l.at)
 			default:
+				if !wantFresh(c.cache, w, at) {
+					pending = append(pending, w)
+					continue
+				}
+				loads.loaded[w.id] = l
 				c.cache.PutAbsent(w.key, l.at)
 			}
 		}
@@ -287,8 +333,9 @@ func readWants(ctx context.Context, read commitrequest.ReadState, from logentry.
 	for i, w := range wants {
 		l := loaded{at: at}
 		if w.window {
-			l.entries, err = r.Scan(w.key, w.end, w.n)
-			l.complete = len(l.entries) < w.n
+			limit := w.scanLimit()
+			l.entries, err = r.Scan(w.key, w.end, limit)
+			l.complete = len(l.entries) < limit
 		} else {
 			l.value, err = r.Get(w.key)
 		}
@@ -338,6 +385,12 @@ func (k *Stage) WantPoint(key []byte) { k.loads.WantPoint(key) }
 // WantWindow records the first n keys of span as needed for preload.
 func (k *Stage) WantWindow(span keyspace.Span, n int) { k.loads.WantWindow(span, n) }
 
+// WantWindowFill records span as needing at least need keys while scanning up
+// to max(need, fill) keys on a miss.
+func (k *Stage) WantWindowFill(span keyspace.Span, need, fill int) {
+	k.loads.WantWindowFill(span, need, fill)
+}
+
 // WantLoose records the first n keys of a loose range as needed for preload.
 func (k *Stage) WantLoose(span keyspace.Span, n int) { k.loads.WantLoose(span, n) }
 
@@ -379,13 +432,16 @@ func (k *Stage) Lookup(key []byte) Step[opt.Val[[]byte]] {
 // Load populates w with the first keys of its range in the state, as many as
 // Loads asked for. It returns Missing when the run does not have them.
 func (k *Stage) Load(w *kvcache.Window) Step[struct{}] {
+	return k.loadWindow(w, k.loads.WindowSize(w.ID()), k.loads.WindowFill(w.ID()))
+}
+
+func (k *Stage) loadWindow(w *kvcache.Window, need, fill int) Step[struct{}] {
 	if w.Loaded() || w.Truncated() {
 		return Ready(struct{}{})
 	}
-	n := k.loads.WindowSize(w.ID())
 	k.cache.mu.Lock()
 	it := k.cache.cache.Get(w.ID())
-	if it != nil && it.Holds(n) {
+	if it != nil && it.Holds(need) {
 		base, complete := it.Entries(), it.Complete()
 		k.cache.mu.Unlock()
 		w.Load(base, complete)
@@ -393,7 +449,7 @@ func (k *Stage) Load(w *kvcache.Window) Step[struct{}] {
 	}
 	l, found := k.loads.loaded[w.ID()]
 	usable := false
-	if found && (l.complete || len(l.entries) >= n) {
+	if found && (l.complete || len(l.entries) >= need) {
 		sp := w.Span()
 		usable = wantFresh(k.cache.cache, want{id: w.ID(), key: sp.Start, end: sp.End, loose: k.loads.IsLoose(w.ID())}, l.at)
 	}
@@ -402,20 +458,27 @@ func (k *Stage) Load(w *kvcache.Window) Step[struct{}] {
 		w.Load(l.entries, l.complete)
 		return Ready(struct{}{})
 	}
-	k.loads.WantWindow(w.Span(), n)
+	k.loads.WantWindowFill(w.Span(), need, fill)
 	return Missing[struct{}]()
 }
 
 // First returns the first key of the range of w after the staged changes of
 // the run, which holds no value when the range is empty, or Missing when the
-// run does not have it.
+// run does not have it. It requires at least 1 key while filling DefaultWindow
+// keys on a miss, escalating only when intra-run deletions exhaust the base.
 func (k *Stage) First(w *kvcache.Window) Step[opt.Val[commitrequest.KeyValue]] {
-	if _, ab, ok := k.Load(w).Unwrap(); !ok {
+	need, fill := 1, DefaultWindow
+	if _, ok := k.loads.byID[w.ID()]; ok {
+		need = max(1, k.loads.WindowSize(w.ID()))
+		fill = max(need, k.loads.WindowFill(w.ID()))
+	}
+	if _, ab, ok := k.loadWindow(w, need, fill).Unwrap(); !ok {
 		return ab.Into[opt.Val[commitrequest.KeyValue]]()
 	}
 	kv, found, holds := w.First()
 	if !holds {
-		k.loads.WantWindow(w.Span(), max(DefaultWindow, 2*len(w.Base())))
+		baseLen := len(w.Base())
+		k.loads.WantWindowFill(w.Span(), baseLen+1, max(DefaultWindow, 2*baseLen))
 		return Missing[opt.Val[commitrequest.KeyValue]]()
 	}
 	if !found {

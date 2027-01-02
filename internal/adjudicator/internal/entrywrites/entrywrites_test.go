@@ -7,6 +7,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/eventkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -57,9 +58,11 @@ func TestDeriveTracksAlwaysTrackedAndSkipsUntrackedKinds(t *testing.T) {
 		JobData:           false,
 		RowCell:           true,
 		StampSigningKey:   false,
+		EventEntry:        true,
+		EventMeta:         false,
 	})
 	for _, k := range keys.Kinds() {
-		if k == keys.StreamEvent || k == keys.ConsumerState {
+		if k == keys.StreamEvent || k == keys.ConsumerState || k == keys.EventEntry {
 			continue
 		}
 		key := append(k.Tag(), "payload"...)
@@ -105,6 +108,31 @@ func TestDeriveSubkeyFiltersAndStreamNoOps(t *testing.T) {
 	for name, k := range map[string][]byte{"bySeq": bySeqKey, "byVis": byVisKey, "sched": schedKey} {
 		if got := Derive([]logentry.Mutation{logentry.TablePut{Key: k}}); len(got) != 1 {
 			t.Errorf("stream_event %s tracked %d writes, want 1", name, len(got))
+		}
+	}
+
+	evStatsKey, err := eventkey.EventTenantStatsKey(sid, tn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evBySeqKey, err := eventkey.EventBySeqKey(sid, tn, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evByEmitKey, err := eventkey.EventByEmittedAtKey(sid, tn, 100, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evMetaKey := eventkey.EventShardStatsKey(sid)
+	if got := Derive([]logentry.Mutation{logentry.TablePut{Key: evStatsKey, Value: []byte("s")}}); len(got) != 0 {
+		t.Fatalf("EventTenantStatsKey tracked %d writes, want 0", len(got))
+	}
+	if got := Derive([]logentry.Mutation{logentry.TablePut{Key: evMetaKey, Value: []byte("m")}}); len(got) != 0 {
+		t.Fatalf("EventShardStatsKey tracked %d writes, want 0", len(got))
+	}
+	for name, k := range map[string][]byte{"bySeq": evBySeqKey, "byEmit": evByEmitKey} {
+		if got := Derive([]logentry.Mutation{logentry.TablePut{Key: k}}); len(got) != 1 {
+			t.Errorf("event_entry %s tracked %d writes, want 1", name, len(got))
 		}
 	}
 

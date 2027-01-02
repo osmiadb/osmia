@@ -7,6 +7,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/kvstage"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/process/memlimit"
 )
@@ -76,8 +77,11 @@ type Config struct {
 	ReadChunk commitrequest.ReadChunk
 	// ReadState opens the reads of the keys and the ranges of the state of
 	// the Streams that the Adjudicator does not hold. Required when commit
-	// requests carry StreamOps; may be nil otherwise.
+	// requests carry StreamOps or DomainOps; may be nil otherwise.
 	ReadState commitrequest.ReadState
+	// Extensions registers commit-point DomainExtension implementations invoked
+	// serially against the Adjudicator's shared kvstage.Cache.
+	Extensions []kvstage.DomainExtension
 	// Consumers is what the Adjudicator of a shard whose Streams have
 	// Consumers runs on. When it holds no value, the Streams of the shard
 	// have no Consumers.

@@ -146,6 +146,8 @@ var routes = keys.NewTable(keys.Cases[Route]{
 	JobData:           shardOwned,
 	RowCell:           rowData,
 	StampSigningKey:   meta,
+	EventEntry:        Route{Placement: Stream, Object: true},
+	EventMeta:         stream,
 })
 
 // Of returns the route of the keys of the kind k, or the zero Route for

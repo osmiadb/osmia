@@ -65,6 +65,8 @@ func objectKindWord(k catalog.ObjectKind) dberr.Msg {
 		return dberr.Sprintf("queue")
 	case catalog.KindSchedule:
 		return dberr.Sprintf("schedule")
+	case catalog.KindEvent:
+		return dberr.Sprintf("event")
 	}
 	panic(fmt.Sprintf("bind: unknown catalog.ObjectKind %d", k)) // unreachable: exhaustive switch covers all catalog.ObjectKind values
 }
@@ -85,6 +87,8 @@ func objectKindUpper(k catalog.ObjectKind) dberr.Msg {
 		return dberr.Sprintf("QUEUE")
 	case catalog.KindSchedule:
 		return dberr.Sprintf("SCHEDULE")
+	case catalog.KindEvent:
+		return dberr.Sprintf("EVENT")
 	}
 	panic(fmt.Sprintf("bind: unknown catalog.ObjectKind %d", k)) // unreachable: exhaustive switch covers all catalog.ObjectKind values
 }
@@ -103,6 +107,7 @@ const (
 	objNominalType
 	objQueue
 	objSchedule
+	objEvent
 )
 
 func bindObjectTypeOfKind(k catalog.ObjectKind) bindObjectType {
@@ -121,6 +126,8 @@ func bindObjectTypeOfKind(k catalog.ObjectKind) bindObjectType {
 		return objQueue
 	case catalog.KindSchedule:
 		return objSchedule
+	case catalog.KindEvent:
+		return objEvent
 	}
 	panic(fmt.Sprintf("bind: unknown catalog.ObjectKind %d", k)) // unreachable: exhaustive switch covers all catalog.ObjectKind values
 }
@@ -149,6 +156,8 @@ func (t bindObjectType) field() dberr.FieldValue {
 		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectQueue)
 	case objSchedule:
 		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectSchedule)
+	case objEvent:
+		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectEvent)
 	}
 	panic(fmt.Sprintf("bind: unknown bindObjectType %d", t)) // unreachable: exhaustive switch covers all bindObjectType values
 }
@@ -177,6 +186,8 @@ func (t bindObjectType) word() dberr.Msg {
 		return dberr.Sprintf("queue")
 	case objSchedule:
 		return dberr.Sprintf("schedule")
+	case objEvent:
+		return dberr.Sprintf("event")
 	}
 	panic(fmt.Sprintf("bind: unknown bindObjectType %d", t)) // unreachable: exhaustive switch covers all bindObjectType values
 }

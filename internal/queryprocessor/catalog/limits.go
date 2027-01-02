@@ -12,10 +12,11 @@ import (
 // applies.
 const (
 	// ColumnsMax is the limit of the number of the columns of a table, of a
-	// Stream, and of a Queue.
+	// Stream, of a Queue, and of an Event.
 	ColumnsMax = 1000
 	// EventChecksMax and EventLinksMax are the limits of the number of the
-	// CHECK constraints and of the LINKs of a Stream and of a Queue.
+	// CHECK constraints (of a Stream, of a Queue, and of an Event) and of the
+	// LINKs (of a Stream and of a Queue).
 	EventChecksMax = 64
 	EventLinksMax  = 64
 	// DefinitionMaxBytes is the limit of the size of one definition, counted
@@ -32,11 +33,11 @@ const (
 
 // CheckDefinition checks the limits of one definition on d, the definition
 // of the object name, which a statement creates or changes, and value, its
-// encoded definition. A table, a Stream, or a Queue with more than
-// ColumnsMax columns, and a Stream or a Queue with more than EventChecksMax
-// CHECK constraints or more than EventLinksMax LINKs, give INVALID_VALUE. A
-// value larger than DefinitionMaxBytes gives SIZE_LIMIT_EXCEEDED with the
-// limit definition.
+// encoded definition. A table, a Stream, a Queue, or an Event with more than
+// ColumnsMax columns, a Stream, a Queue, or an Event with more than
+// EventChecksMax CHECK constraints, and a Stream or a Queue with more than
+// EventLinksMax LINKs, give INVALID_VALUE. A value larger than
+// DefinitionMaxBytes gives SIZE_LIMIT_EXCEEDED with the limit definition.
 func CheckDefinition(d Descriptor, name dberr.Ident, value []byte) error {
 	kind := d.Object().Kind
 	if t, ok := d.(*Table); ok {
@@ -50,6 +51,15 @@ func CheckDefinition(d Descriptor, name dberr.Ident, value []byte) error {
 		events = &d.Schema
 	case *Queue:
 		events = &d.Schema
+	case *Event:
+		for _, l := range []struct {
+			what     dberr.Msg
+			n, limit int
+		}{{dberr.Sprintf("columns"), len(d.Columns), ColumnsMax}, {dberr.Sprintf("CHECK constraints"), len(d.Checks), EventChecksMax}} {
+			if l.n > l.limit {
+				return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the %s %s would have %d %s, more than the limit of %d %s of an %s", dberr.IdentOf(kind), name, l.n, l.what, l.limit, l.what, dberr.IdentOf(kind)))
+			}
+		}
 	case *Namespace, *NominalType, *Table, *Consumer, *Schedule:
 	}
 	if events != nil {

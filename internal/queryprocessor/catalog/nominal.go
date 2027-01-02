@@ -23,17 +23,17 @@ type NominalType struct {
 	// of a tenant type can be the column of TENANT KEY. A type never changes
 	// between a tenant type and another nominal type.
 	IsTenant bool
-	// Users are the columns of tables, Streams, and Queues that use this
-	// nominal type (including inside Nullable, Array, Struct, or Map), in the
-	// order of the kinds of their objects, then their objects, and then
+	// Users are the columns of tables, Streams, Queues, and Events that use
+	// this nominal type (including inside Nullable, Array, Struct, or Map), in
+	// the order of the kinds of their objects, then their objects, and then
 	// their columns.
 	Users []TypeUser
 }
 
-// TypeUser is a column of a table, a Stream, or a Queue that uses a nominal
-// type. UserKind is the kind of the object: KindTable, KindStream, or
-// KindQueue. Table is the object ID and TableName the name of the object with
-// its namespace.
+// TypeUser is a column of a table, a Stream, a Queue, or an Event that uses a
+// nominal type. UserKind is the kind of the object: KindTable, KindStream,
+// KindQueue, or KindEvent. Table is the object ID and TableName the name of
+// the object with its namespace.
 type TypeUser struct {
 	UserKind  ObjectKind
 	Table     ObjectID
@@ -89,8 +89,8 @@ func (n *NominalType) validate() error {
 	}
 	for i, u := range n.Users {
 		switch {
-		case !eventOrTableKind(u.UserKind):
-			return fmt.Errorf("a user of the nominal type %d is a %s, and a user is a table, a stream, or a queue", n.ID, u.UserKind)
+		case !columnOwnerKind(u.UserKind):
+			return fmt.Errorf("a user of the nominal type %d is a %s, and a user is a table, a stream, a queue, or an event", n.ID, u.UserKind)
 		case u.Table == 0 || u.Column == 0 || u.TableName == "":
 			return fmt.Errorf("a user of the nominal type %d has no object, no column, or no name of its object", n.ID)
 		case i > 0 && compareTypeUsers(n.Users[i-1], u) >= 0:

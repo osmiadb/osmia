@@ -70,6 +70,8 @@ var countsTowardCatalogMaxBytes = keys.NewTable(keys.Cases[bool]{
 	JobData:           false,
 	RowCell:           false,
 	StampSigningKey:   false,
+	EventEntry:        false,
+	EventMeta:         false,
 })
 
 // SizeSpans returns the key spans whose value byte sizes count toward
@@ -175,11 +177,12 @@ const (
 	GrantTargetQueue
 	GrantTargetConsumer
 	GrantTargetSchedule
+	GrantTargetEvent
 )
 
 // Valid reports whether k is a defined grant target kind.
 func (k GrantTargetKind) Valid() bool {
-	return k >= GrantTargetInstance && k <= GrantTargetSchedule
+	return k >= GrantTargetInstance && k <= GrantTargetEvent
 }
 
 // String returns the SQL keyword form of k.
@@ -201,6 +204,8 @@ func (k GrantTargetKind) String() string {
 		return "CONSUMER"
 	case GrantTargetSchedule:
 		return "SCHEDULE"
+	case GrantTargetEvent:
+		return "EVENT"
 	case GrantTargetUnspecified:
 	}
 	return fmt.Sprintf("GrantTargetKind(%d)", uint8(k))
@@ -224,6 +229,8 @@ func (k GrantTargetKind) SysviewType() string {
 		return "CONSUMER"
 	case GrantTargetSchedule:
 		return "SCHEDULE"
+	case GrantTargetEvent:
+		return "EVENT"
 	case GrantTargetUnspecified, GrantTargetInstance:
 	}
 	return ""
@@ -246,6 +253,8 @@ func GrantTargetKindOf(k ObjectKind) (GrantTargetKind, bool) {
 		return GrantTargetConsumer, true
 	case KindSchedule:
 		return GrantTargetSchedule, true
+	case KindEvent:
+		return GrantTargetEvent, true
 	}
 	return GrantTargetUnspecified, false
 }
@@ -269,6 +278,8 @@ func grantTargetKindMessage(k GrantTargetKind) internalv1.GrantTargetKind {
 		return internalv1.GrantTargetKind_GRANT_TARGET_KIND_CONSUMER
 	case GrantTargetSchedule:
 		return internalv1.GrantTargetKind_GRANT_TARGET_KIND_SCHEDULE
+	case GrantTargetEvent:
+		return internalv1.GrantTargetKind_GRANT_TARGET_KIND_EVENT
 	case GrantTargetUnspecified:
 	}
 	return internalv1.GrantTargetKind_GRANT_TARGET_KIND_UNSPECIFIED
@@ -293,6 +304,8 @@ func grantTargetKindFromMessage(m internalv1.GrantTargetKind) GrantTargetKind {
 		return GrantTargetConsumer
 	case internalv1.GrantTargetKind_GRANT_TARGET_KIND_SCHEDULE:
 		return GrantTargetSchedule
+	case internalv1.GrantTargetKind_GRANT_TARGET_KIND_EVENT:
+		return GrantTargetEvent
 	case internalv1.GrantTargetKind_GRANT_TARGET_KIND_UNSPECIFIED:
 	}
 	return GrantTargetUnspecified
@@ -318,6 +331,7 @@ type grantTargetVisitor interface {
 	queue(schema, object types.ValidName)
 	consumer(schema, object types.ValidName)
 	schedule(schema, object types.ValidName)
+	event(schema, object types.ValidName)
 }
 
 type instanceGrantTarget struct{}
@@ -328,6 +342,7 @@ type streamGrantTarget struct{ schema, object types.ValidName }
 type queueGrantTarget struct{ schema, object types.ValidName }
 type consumerGrantTarget struct{ schema, object types.ValidName }
 type scheduleGrantTarget struct{ schema, object types.ValidName }
+type eventGrantTarget struct{ schema, object types.ValidName }
 
 func (instanceGrantTarget) acceptGrantTarget(v grantTargetVisitor) { v.instance() }
 func (t schemaGrantTarget) acceptGrantTarget(v grantTargetVisitor) { v.schema(t.schema) }
@@ -339,6 +354,7 @@ func (t streamGrantTarget) acceptGrantTarget(v grantTargetVisitor)   { v.stream(
 func (t queueGrantTarget) acceptGrantTarget(v grantTargetVisitor)    { v.queue(t.schema, t.object) }
 func (t consumerGrantTarget) acceptGrantTarget(v grantTargetVisitor) { v.consumer(t.schema, t.object) }
 func (t scheduleGrantTarget) acceptGrantTarget(v grantTargetVisitor) { v.schedule(t.schema, t.object) }
+func (t eventGrantTarget) acceptGrantTarget(v grantTargetVisitor)    { v.event(t.schema, t.object) }
 
 // GrantTargetCases handles every GrantTarget variant.
 //
@@ -352,6 +368,7 @@ type GrantTargetCases[R any] struct {
 	Queue      func(schema, object types.ValidName) R
 	Consumer   func(schema, object types.ValidName) R
 	Schedule   func(schema, object types.ValidName) R
+	Event      func(schema, object types.ValidName) R
 }
 
 type grantTargetMatcher[R any] struct {
@@ -367,6 +384,7 @@ func (m *grantTargetMatcher[R]) stream(s, o types.ValidName)     { m.out = m.cas
 func (m *grantTargetMatcher[R]) queue(s, o types.ValidName)      { m.out = m.cases.Queue(s, o) }
 func (m *grantTargetMatcher[R]) consumer(s, o types.ValidName)   { m.out = m.cases.Consumer(s, o) }
 func (m *grantTargetMatcher[R]) schedule(s, o types.ValidName)   { m.out = m.cases.Schedule(s, o) }
+func (m *grantTargetMatcher[R]) event(s, o types.ValidName)      { m.out = m.cases.Event(s, o) }
 
 func validGrantSchema(schema types.ValidName) bool {
 	return schema != (types.ValidName{}) && types.CheckName("schema", schema.String()) == nil
@@ -435,6 +453,14 @@ func ScheduleGrantTarget(schema, object types.ValidName) GrantTarget {
 	return GrantTarget{impl: scheduleGrantTarget{schema: schema, object: object}}
 }
 
+// EventGrantTarget returns a GrantTarget for event schema.object, or zero if invalid.
+func EventGrantTarget(schema, object types.ValidName) GrantTarget {
+	if !validGrantObject(schema, object) {
+		return GrantTarget{}
+	}
+	return GrantTarget{impl: eventGrantTarget{schema: schema, object: object}}
+}
+
 // ObjectGrantTarget builds the GrantTarget for a schema-scoped object kind.
 func ObjectGrantTarget(kind GrantTargetKind, schema, object types.ValidName) (GrantTarget, bool) {
 	var t GrantTarget
@@ -451,6 +477,8 @@ func ObjectGrantTarget(kind GrantTargetKind, schema, object types.ValidName) (Gr
 		t = ConsumerGrantTarget(schema, object)
 	case GrantTargetSchedule:
 		t = ScheduleGrantTarget(schema, object)
+	case GrantTargetEvent:
+		t = EventGrantTarget(schema, object)
 	case GrantTargetUnspecified, GrantTargetInstance, GrantTargetSchema:
 		return GrantTarget{}, false
 	}
@@ -481,6 +509,7 @@ func (t GrantTarget) Kind() GrantTargetKind {
 		Queue:      func(types.ValidName, types.ValidName) GrantTargetKind { return GrantTargetQueue },
 		Consumer:   func(types.ValidName, types.ValidName) GrantTargetKind { return GrantTargetConsumer },
 		Schedule:   func(types.ValidName, types.ValidName) GrantTargetKind { return GrantTargetSchedule },
+		Event:      func(types.ValidName, types.ValidName) GrantTargetKind { return GrantTargetEvent },
 	})
 }
 
@@ -500,6 +529,7 @@ func (t GrantTarget) Locator() string {
 		Queue:      obj,
 		Consumer:   obj,
 		Schedule:   obj,
+		Event:      obj,
 	})
 }
 
@@ -520,6 +550,7 @@ func (t GrantTarget) Ident() dberr.Ident {
 		Queue:      obj,
 		Consumer:   obj,
 		Schedule:   obj,
+		Event:      obj,
 	})
 }
 
@@ -627,7 +658,7 @@ var privilegeSpecs = []privilegeSpec{
 	{authz.PrivCrossTenantSelect, targetMask(GrantTargetTenantType)},
 	{authz.PrivFence, targetMask(GrantTargetTenantType)},
 	{authz.PrivPurge, targetMask(GrantTargetTenantType)},
-	{authz.PrivSelect, targetMask(GrantTargetTable, GrantTargetStream, GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule)},
+	{authz.PrivSelect, targetMask(GrantTargetTable, GrantTargetStream, GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule, GrantTargetEvent)},
 	{authz.PrivInsert, targetMask(GrantTargetTable, GrantTargetQueue, GrantTargetConsumer)},
 	{authz.PrivUpdate, targetMask(GrantTargetTable)},
 	{authz.PrivDelete, targetMask(GrantTargetTable, GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule)},
@@ -798,7 +829,7 @@ func parseGrantTarget(kind GrantTargetKind, locator string) (GrantTarget, error)
 			return GrantTarget{}, err
 		}
 		return SchemaGrantTarget(sn), nil
-	case GrantTargetTenantType, GrantTargetTable, GrantTargetStream, GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule:
+	case GrantTargetTenantType, GrantTargetTable, GrantTargetStream, GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule, GrantTargetEvent:
 		s, o, ok := strings.Cut(locator, ".")
 		if !ok {
 			return GrantTarget{}, fmt.Errorf("%s grant target locator lacks '.'", kind)
@@ -942,6 +973,7 @@ func EncodeGrantRecord(g GrantRecord) ([]byte, error) {
 		Queue:      obj(GrantTargetQueue),
 		Consumer:   obj(GrantTargetConsumer),
 		Schedule:   obj(GrantTargetSchedule),
+		Event:      obj(GrantTargetEvent),
 	})
 	b, err := marshal(&internalv1.GrantRecord{
 		RoleName:   g.Role.String(),
@@ -995,7 +1027,7 @@ func DecodeGrantRecord(value []byte) (GrantRecord, error) {
 			return GrantRecord{}, fmt.Errorf("decode grant record: %w", err)
 		}
 		target = SchemaGrantTarget(schema)
-	case GrantTargetTenantType, GrantTargetTable, GrantTargetStream, GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule:
+	case GrantTargetTenantType, GrantTargetTable, GrantTargetStream, GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule, GrantTargetEvent:
 		schema, err := types.ParseName("schema", rawSchema)
 		if err != nil {
 			return GrantRecord{}, fmt.Errorf("decode grant record: %w", err)

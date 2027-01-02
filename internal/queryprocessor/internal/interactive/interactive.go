@@ -192,7 +192,7 @@ type Deps[S any] struct {
 	CatchUpCatalog    func(ctx context.Context, target logentry.LSN, shardIDs ...ids.ShardID) error
 	NewTx             func(s, shared *snapshots.Handle, req *account.Request) *txn.Tx
 	NewTxCustomShared func(s *snapshots.Handle, shared txn.Snapshot, req *account.Request) *txn.Tx
-	CommitTx          func(ctx context.Context, tx *txn.Tx, policy commitrequest.DiskFullPolicy, ca CommitAuth, minCommitTime opt.Val[ids.Stamp]) (opt.Val[commitrequest.CommitPos], logentry.LSN, error)
+	CommitTx          func(ctx context.Context, tx *txn.Tx, policy commitrequest.DiskFullPolicy, ca CommitAuth, afterStamp, sharedLeaderTime opt.Val[ids.Stamp]) (opt.Val[commitrequest.CommitPos], logentry.LSN, error)
 	CheckDatabaseID   func() error
 	CheckMinWatermark func(ctx context.Context, tn tenant.Key, raw string) (minLSN, minCatVer logentry.LSN, refLSN opt.Val[logentry.LSN], err error)
 	CheckAfterStamp   func(raw string) (ids.Stamp, error)
@@ -734,16 +734,8 @@ func (it *Session[S]) commit(ctx context.Context) error {
 		commitPos opt.Val[commitrequest.CommitPos]
 		ansLSN    logentry.LSN
 	)
-	minCommitTime := sharedLT
-	if as, hasAS := afterStamp.Get(); hasAS {
-		if sl, hasSL := sharedLT.Get(); hasSL {
-			minCommitTime = opt.Some(max(as, sl))
-		} else {
-			minCommitTime = opt.Some(as)
-		}
-	}
 	if err == nil {
-		commitPos, ansLSN, err = it.deps.CommitTx(ctx, tx, policy, ca, minCommitTime)
+		commitPos, ansLSN, err = it.deps.CommitTx(ctx, tx, policy, ca, afterStamp, sharedLT)
 	}
 	if err == nil {
 		err = it.deps.OnCommitWatermark(commitPos, sLSN, ansLSN, sharedLSN, catVer, it.localLeaderTime, sharedLT)

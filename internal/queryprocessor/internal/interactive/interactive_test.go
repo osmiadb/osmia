@@ -315,7 +315,7 @@ func TestSessionMapsErrorsViaCallbackNotContextCause(t *testing.T) {
 					return nil
 				},
 				OnReplayWatermark: func(opt.Val[commitrequest.CommitPos]) error { return nil },
-				CommitTx: func(context.Context, *txn.Tx, commitrequest.DiskFullPolicy, CommitAuth, opt.Val[ids.Stamp]) (opt.Val[commitrequest.CommitPos], logentry.LSN, error) {
+				CommitTx: func(context.Context, *txn.Tx, commitrequest.DiskFullPolicy, CommitAuth, opt.Val[ids.Stamp], opt.Val[ids.Stamp]) (opt.Val[commitrequest.CommitPos], logentry.LSN, error) {
 					return opt.None[commitrequest.CommitPos](), 0, commitErr
 				},
 				PeekReplayAuth: nil,
@@ -531,7 +531,7 @@ func testInteractiveDeps(t *testing.T, views []*mapView, checkDB func() error, o
 		NewTxCustomShared: func(s *snapshots.Handle, shared txn.Snapshot, req *account.Request) *txn.Tx {
 			return txn.NewWithShared(s, shared, nil, req)
 		},
-		CommitTx: func(context.Context, *txn.Tx, commitrequest.DiskFullPolicy, CommitAuth, opt.Val[ids.Stamp]) (opt.Val[commitrequest.CommitPos], logentry.LSN, error) {
+		CommitTx: func(context.Context, *txn.Tx, commitrequest.DiskFullPolicy, CommitAuth, opt.Val[ids.Stamp], opt.Val[ids.Stamp]) (opt.Val[commitrequest.CommitPos], logentry.LSN, error) {
 			return opt.None[commitrequest.CommitPos](), views[len(views)-1].lsn, nil
 		},
 		CheckDatabaseID: checkDB,
@@ -867,7 +867,7 @@ func TestRequiredWatermarkCallbacksReturnInternalWhenNil(t *testing.T) {
 	t.Run("nil OnCommitWatermark returns INTERNAL", func(t *testing.T) {
 		committed := false
 		deps := testInteractiveDeps(t, []*mapView{snap}, noopCheckDB, nil, noopReplay)
-		deps.CommitTx = func(context.Context, *txn.Tx, commitrequest.DiskFullPolicy, CommitAuth, opt.Val[ids.Stamp]) (opt.Val[commitrequest.CommitPos], logentry.LSN, error) {
+		deps.CommitTx = func(context.Context, *txn.Tx, commitrequest.DiskFullPolicy, CommitAuth, opt.Val[ids.Stamp], opt.Val[ids.Stamp]) (opt.Val[commitrequest.CommitPos], logentry.LSN, error) {
 			committed = true
 			return opt.None[commitrequest.CommitPos](), 1, nil
 		}
@@ -997,7 +997,7 @@ func TestAfterStampCommitValidationAndMinCommitTime(t *testing.T) {
 		deps.CheckAfterStamp = func(string) (ids.Stamp, error) {
 			return 0, dberr.New(reasons.InvalidValue, "bad after_stamp")
 		}
-		deps.CommitTx = func(context.Context, *txn.Tx, commitrequest.DiskFullPolicy, CommitAuth, opt.Val[ids.Stamp]) (opt.Val[commitrequest.CommitPos], logentry.LSN, error) {
+		deps.CommitTx = func(context.Context, *txn.Tx, commitrequest.DiskFullPolicy, CommitAuth, opt.Val[ids.Stamp], opt.Val[ids.Stamp]) (opt.Val[commitrequest.CommitPos], logentry.LSN, error) {
 			commitCalls++
 			return opt.None[commitrequest.CommitPos](), 1, nil
 		}
@@ -1054,17 +1054,15 @@ func TestAfterStampCommitValidationAndMinCommitTime(t *testing.T) {
 		}
 	})
 
-	t.Run("min_commit_time_is_max_of_after_stamp_and_shared", func(t *testing.T) {
+	t.Run("commit_gets_after_stamp_and_shared_leader_time", func(t *testing.T) {
 		for _, tc := range []struct {
 			name     string
 			after    opt.Val[ids.Stamp]
 			sharedLT opt.Val[ids.Stamp]
-			want     opt.Val[ids.Stamp]
 		}{
-			{"after_only", opt.Some(ids.Stamp(300)), opt.None[ids.Stamp](), opt.Some(ids.Stamp(300))},
-			{"shared_only", opt.None[ids.Stamp](), opt.Some(ids.Stamp(500)), opt.Some(ids.Stamp(500))},
-			{"after_greater", opt.Some(ids.Stamp(700)), opt.Some(ids.Stamp(500)), opt.Some(ids.Stamp(700))},
-			{"shared_greater", opt.Some(ids.Stamp(300)), opt.Some(ids.Stamp(500)), opt.Some(ids.Stamp(500))},
+			{"after_only", opt.Some(ids.Stamp(300)), opt.None[ids.Stamp]()},
+			{"shared_only", opt.None[ids.Stamp](), opt.Some(ids.Stamp(500))},
+			{"both", opt.Some(ids.Stamp(300)), opt.Some(ids.Stamp(500))},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				snap := &mapView{lsn: 1, catVer: 1, kv: map[string][]byte{}}
@@ -1073,9 +1071,9 @@ func TestAfterStampCommitValidationAndMinCommitTime(t *testing.T) {
 					v, _ := tc.after.Get()
 					return v, nil
 				}
-				var got opt.Val[ids.Stamp]
-				deps.CommitTx = func(_ context.Context, _ *txn.Tx, _ commitrequest.DiskFullPolicy, _ CommitAuth, minCommitTime opt.Val[ids.Stamp]) (opt.Val[commitrequest.CommitPos], logentry.LSN, error) {
-					got = minCommitTime
+				var gotAfter, gotShared opt.Val[ids.Stamp]
+				deps.CommitTx = func(_ context.Context, _ *txn.Tx, _ commitrequest.DiskFullPolicy, _ CommitAuth, afterStamp, sharedLeaderTime opt.Val[ids.Stamp]) (opt.Val[commitrequest.CommitPos], logentry.LSN, error) {
+					gotAfter, gotShared = afterStamp, sharedLeaderTime
 					return opt.None[commitrequest.CommitPos](), 1, nil
 				}
 				err := Run(t.Context(), deps, Begin{
@@ -1104,8 +1102,8 @@ func TestAfterStampCommitValidationAndMinCommitTime(t *testing.T) {
 				if err != nil {
 					t.Fatalf("Run: %v", err)
 				}
-				if got != tc.want {
-					t.Fatalf("minCommitTime = %v, want %v", got, tc.want)
+				if gotAfter != tc.after || gotShared != tc.sharedLT {
+					t.Fatalf("CommitTx stamps = (%v, %v), want (%v, %v)", gotAfter, gotShared, tc.after, tc.sharedLT)
 				}
 			})
 		}

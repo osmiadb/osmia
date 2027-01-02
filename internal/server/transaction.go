@@ -103,7 +103,7 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 		if err := s.sendTx(ctx, ts, stream, begun); err != nil {
 			return queryprocessor.Rollback, err
 		}
-		stepEnd, err := s.runSteps(ctx, ts, stream, tx, b.ReadOnly)
+		stepEnd, err := s.runSteps(ctx, ts, stream, tx)
 		if err != nil {
 			return queryprocessor.Rollback, err
 		}
@@ -210,7 +210,7 @@ func begin(ctx context.Context, ts *conns.Stream, stream osmiav1connect.Database
 
 // runSteps runs in tx each statement that the client sends on the stream,
 // and sends its result. It returns how the client ends the transaction.
-func (s *databaseService) runSteps(ctx context.Context, ts *conns.Stream, stream txStream, tx *queryprocessor.Interactive, readOnly bool) (queryprocessor.End, error) {
+func (s *databaseService) runSteps(ctx context.Context, ts *conns.Stream, stream txStream, tx *queryprocessor.Interactive) (queryprocessor.End, error) {
 	for {
 		msg, err := stream.Receive()
 		if cause := ts.EvictErr(); cause != nil {
@@ -231,13 +231,8 @@ func (s *databaseService) runSteps(ctx context.Context, ts *conns.Stream, stream
 			if cause := ts.EvictErr(); cause != nil {
 				return queryprocessor.Rollback, cause
 			}
-			if raw := a.Commit.GetAfterStamp(); raw != "" {
-				if readOnly {
-					return queryprocessor.Rollback, dberr.New(reasons.InvalidRequest, "the field read_only of BeginTx is set with after_stamp on CommitTx; a read-only transaction commits nothing, so leave out after_stamp")
-				}
-				if err := tx.SetAfterStamp(raw); err != nil {
-					return queryprocessor.Rollback, err
-				}
+			if err := tx.SetAfterStamp(a.Commit.GetAfterStamp()); err != nil {
+				return queryprocessor.Rollback, err
 			}
 			return queryprocessor.Commit, nil
 		case *osmiav1.TransactionRequest_Rollback:

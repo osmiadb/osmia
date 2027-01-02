@@ -149,7 +149,7 @@ func (p *Processor) interactiveDeps(h *inflight.Handle, targetShard ids.ShardID,
 			ta.beginUnadmitted(s.LSN(), s.Taken())
 			return txn.NewInteractiveWithShared(s, shared, p.txLeader(nil), req)
 		},
-		CommitTx: func(ctx context.Context, tx *txn.Tx, policy commitrequest.DiskFullPolicy, ca interactive.CommitAuth, minCommitTime opt.Val[ids.Stamp]) (opt.Val[commitrequest.CommitPos], logentry.LSN, error) {
+		CommitTx: func(ctx context.Context, tx *txn.Tx, policy commitrequest.DiskFullPolicy, ca interactive.CommitAuth, afterStamp, sharedLeaderTime opt.Val[ids.Stamp]) (opt.Val[commitrequest.CommitPos], logentry.LSN, error) {
 			cr, err := p.commitCatalog(ctx, tx, p.adj.Commit, policy, &commitAuth{
 				principal:    ca.Principal,
 				tenant:       ca.Tenant,
@@ -157,7 +157,7 @@ func (p *Processor) interactiveDeps(h *inflight.Handle, targetShard ids.ShardID,
 				privileges:   ca.Privileges,
 				nonLifecycle: ca.NonLifecycle,
 				audits:       ca.Audits,
-			}, commitEffects{minCommitTime: minCommitTime})
+			}, commitEffects{minCommitTime: maxOptStamp(afterStamp, sharedLeaderTime)})
 			if c, ok := errors.AsType[conflictError](err); ok {
 				return opt.None[commitrequest.CommitPos](), 0, p.conflicted(ctx, tx.Preconditions(), c, ta)
 			}

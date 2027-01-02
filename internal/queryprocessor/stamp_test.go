@@ -909,18 +909,13 @@ func TestAfterStampValidationOrderAndBounds(t *testing.T) {
 		wantReason(t, "bad historyRelation", err, reasons.Internal)
 	}
 
-	// ExecuteBatch rejects read_only, dry_run, and catalog batches with after_stamp.
-	for _, tc := range []struct {
-		name string
-		b    Batch
-	}{
-		{"read_only", Batch{Steps: []Step{step("SELECT 1")}, ReadOnly: true, AfterStamp: validTok, Auth: DataBatch(internalcap.MintLoopbackDataTx())}},
-		{"dry_run", Batch{Steps: []Step{step("INSERT INTO items (id, v) VALUES (99, 'd')")}, DryRun: true, AfterStamp: validTok, Auth: DataBatch(internalcap.MintLoopbackDataTx())}},
-		{"catalog", Batch{Steps: []Step{step("CREATE TABLE x (id INT64, PRIMARY KEY (id))")}, AfterStamp: validTok, Auth: CatalogBatch(internalcap.MintLoopbackCatalogTx())}},
-	} {
-		_, _, err := l.ExecuteBatch(t.Context(), tc.b)
-		wantReason(t, tc.name, err, reasons.InvalidRequest)
-	}
+	// ExecuteBatch rejects a catalog batch with after_stamp.
+	_, _, err = l.ExecuteBatch(t.Context(), Batch{
+		Steps:      []Step{step("CREATE TABLE x (id INT64, PRIMARY KEY (id))")},
+		AfterStamp: validTok,
+		Auth:       CatalogBatch(internalcap.MintLoopbackCatalogTx()),
+	})
+	wantReason(t, "catalog", err, reasons.InvalidRequest)
 
 	// 0-row write without idempotency_key still validates after_stamp and fails
 	// before SQL execution; with valid after_stamp it writes nothing and returns snapshot stamp.

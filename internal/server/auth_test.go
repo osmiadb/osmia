@@ -848,7 +848,7 @@ func TestRunStepsChecksEvictErrOnBufferedFrames(t *testing.T) {
 			{Action: &osmiav1.TransactionRequest_Execute{Execute: &osmiav1.SqlStep{Sql: "INSERT INTO t (id) VALUES (1)"}}},
 			{Action: &osmiav1.TransactionRequest_Commit{Commit: &osmiav1.CommitTx{}}},
 		}}
-		end, err := svc.runSteps(t.Context(), ts, stream, nil, false)
+		end, err := svc.runSteps(t.Context(), ts, stream, nil)
 		if end != queryprocessor.Rollback || !errors.Is(err, evictErr) {
 			t.Fatalf("buffered Execute = (%v, %v), want (Rollback, %v)", end, err, evictErr)
 		}
@@ -864,7 +864,7 @@ func TestRunStepsChecksEvictErrOnBufferedFrames(t *testing.T) {
 		stream := &stubTxServerStream{msgs: []*osmiav1.TransactionRequest{
 			{Action: &osmiav1.TransactionRequest_Commit{Commit: &osmiav1.CommitTx{}}},
 		}}
-		end, err := svc.runSteps(t.Context(), ts, stream, nil, false)
+		end, err := svc.runSteps(t.Context(), ts, stream, nil)
 		if end != queryprocessor.Rollback || !errors.Is(err, evictErr) {
 			t.Fatalf("buffered CommitTx = (%v, %v), want (Rollback, %v)", end, err, evictErr)
 		}

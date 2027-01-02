@@ -202,15 +202,8 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 		return nil, TxMeta{}, err
 	}
 	hasDDL := b.Auth.isCatalog()
-	if b.AfterStamp != "" {
-		switch {
-		case hasDDL:
-			return nil, TxMeta{}, dberr.New(reasons.InvalidRequest, "after_stamp is not supported for catalog transactions")
-		case b.ReadOnly:
-			return nil, TxMeta{}, dberr.New(reasons.InvalidRequest, "the field read_only of ExecuteTxRequest is set with after_stamp; a read-only transaction commits nothing, so leave out after_stamp")
-		case b.DryRun:
-			return nil, TxMeta{}, dberr.New(reasons.InvalidRequest, "the field dry_run of ExecuteTxRequest is set with after_stamp; a dry-run transaction commits nothing, so leave out after_stamp")
-		}
+	if hasDDL && b.AfterStamp != "" {
+		return nil, TxMeta{}, dberr.New(reasons.InvalidRequest, "after_stamp is not supported for catalog transactions")
 	}
 	tn, steps, fit, key := b.Tenant, b.Steps, b.Fit, b.Key
 	rpc := statements.RpcExecuteTx
@@ -416,7 +409,6 @@ type batchRun struct {
 	fenceCaller          func() (keyspace.FenceCaller, error)
 	minWatermark         string
 	afterStamp           string
-	afterStampChecked    bool
 	afterStampVal        opt.Val[ids.Stamp]
 	setWatermark         func(string)
 	watermark            string
@@ -599,13 +591,12 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun, targetShard 
 				continue
 			}
 		}
-		if b.afterStamp != "" && !b.afterStampChecked {
+		if b.afterStamp != "" && !b.afterStampVal.IsSome() {
 			st, serr := decodeAfterStampForRequest(p, b.afterStamp)
 			if serr != nil {
 				return nil, abort(tx, serr)
 			}
 			b.afterStampVal = opt.Some(st)
-			b.afterStampChecked = true
 		}
 		if b.runs > 0 {
 			if err := p.again(s, b); err != nil {
@@ -811,14 +802,6 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 		}
 		if err := p.again(s, b); err != nil {
 			return nil, abort(tx, err)
-		}
-		if b.afterStamp != "" && !b.afterStampChecked {
-			st, serr := decodeAfterStampForRequest(p, b.afterStamp)
-			if serr != nil {
-				return nil, abort(tx, serr)
-			}
-			b.afterStampVal = opt.Some(st)
-			b.afterStampChecked = true
 		}
 		if err := setBatchCandidateWatermark(p, b, tx.Tenant(), s, shared); err != nil {
 			return nil, abort(tx, err)

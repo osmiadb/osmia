@@ -443,6 +443,38 @@ func TestStampReplayAcrossRestoreCloneAndTakeover(t *testing.T) {
 	clk.step(time.Minute + time.Second)
 	waitRestorablePast(t, cl, t0.Add(time.Second))
 
+	// verifyOldAfterStamp checks that srv, which is on another history than
+	// the one that signed oldBatchStamp, refuses it on an unrecorded
+	// ExecuteTx with cause, even when the HMAC is also corrupted, and replays
+	// the recorded key that carries it.
+	verifyOldAfterStamp := func(t *testing.T, srv *osmiaServer, label, cause string) {
+		t.Helper()
+		ecl := newClient(t, srv, entryGRPC)
+		want := map[string]string{"watermarkCause": cause}
+		for _, tc := range []struct {
+			name string
+			tok  string
+		}{
+			{"after_stamp", oldBatchStamp},
+			{"after_stamp_bad_hmac", flipConformanceHex(oldBatchStamp, len(oldBatchStamp)-1)},
+		} {
+			got, _ := ecl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{
+				AfterStamp: tc.tok,
+				Steps:      sqlSteps("INSERT INTO items (id, v) VALUES (901, 'nope')"),
+			})
+			wantError(t, label+" old "+tc.name, got, connect.CodeFailedPrecondition, "WATERMARK_INVALID", want)
+		}
+		got, res := ecl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{
+			IdempotencyKey: batchReq.GetIdempotencyKey(),
+			IdempotencyTtl: batchReq.GetIdempotencyTtl(),
+			AfterStamp:     oldBatchStamp,
+			Steps:          batchReq.GetSteps(),
+		})
+		if got.code != 0 || !res.GetReplayed() || res.GetStamp()[:stampPrefixLen] == oldBatchStamp[:stampPrefixLen] {
+			t.Fatalf("%s replay with old after_stamp = (%v, replayed=%v, stamp=%q)", label, got, res.GetReplayed(), res.GetStamp())
+		}
+	}
+
 	verifyReplayed := func(t *testing.T, srv *osmiaServer, label string) {
 		t.Helper()
 		for _, ep := range entryPoints {
@@ -489,6 +521,7 @@ func TestStampReplayAcrossRestoreCloneAndTakeover(t *testing.T) {
 		// Starts cleanly without RESUME BACKGROUND.
 		rs, _ := startBackupServer(t, rdir, "file://"+t.TempDir(), nil, nil, false)
 		verifyReplayed(t, rs, "restore")
+		verifyOldAfterStamp(t, rs, "restore", "different_database")
 		if code := rs.stop(t); code != 0 {
 			t.Fatalf("restored stop exit = %d, want 0", code)
 		}
@@ -502,6 +535,7 @@ func TestStampReplayAcrossRestoreCloneAndTakeover(t *testing.T) {
 		}
 		cs := awaitServer(t, startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", cloneDir}, nil))
 		verifyReplayed(t, cs, "clone")
+		verifyOldAfterStamp(t, cs, "clone", "different_database")
 		if code := cs.stop(t); code != 0 {
 			t.Fatalf("clone stop exit = %d, want 0", code)
 		}
@@ -519,35 +553,7 @@ func TestStampReplayAcrossRestoreCloneAndTakeover(t *testing.T) {
 		}
 		ts, _ := startBackupServer(t, tkDir, "file://"+bdir, nil, nil, false)
 		verifyReplayed(t, ts, "takeover")
-		// Pre-takeover after_stamp on an unrecorded ExecuteTx fails with
-		// WATERMARK_INVALID/server_newer even when the HMAC is also corrupted,
-		// while retrying the recorded key with the pre-takeover after_stamp replays.
-		tcl := newClient(t, ts, entryGRPC)
-		wantOlder := map[string]string{"watermarkCause": "server_newer"}
-		oldBadMAC := flipConformanceHex(oldBatchStamp, len(oldBatchStamp)-1)
-		for _, tc := range []struct {
-			name string
-			tok  string
-		}{
-			{"pre_takeover_after_stamp", oldBatchStamp},
-			{"pre_takeover_after_stamp_bad_hmac", oldBadMAC},
-		} {
-			got, _ := tcl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{
-				AfterStamp: tc.tok,
-				Steps:      sqlSteps("INSERT INTO items (id, v) VALUES (901, 'nope')"),
-			})
-			wantError(t, tc.name, got, connect.CodeFailedPrecondition, "WATERMARK_INVALID", wantOlder)
-		}
-		repWithOld := &osmiav1.ExecuteTxRequest{
-			IdempotencyKey: batchReq.GetIdempotencyKey(),
-			IdempotencyTtl: batchReq.GetIdempotencyTtl(),
-			AfterStamp:     oldBatchStamp,
-			Steps:          batchReq.GetSteps(),
-		}
-		roGot, roRes := tcl.executeTxResponse(t, repWithOld)
-		if roGot.code != 0 || !roRes.GetReplayed() || roRes.GetStamp()[:stampPrefixLen] == oldBatchStamp[:stampPrefixLen] {
-			t.Fatalf("takeover replay with pre-takeover after_stamp = (%v, replayed=%v, stamp=%q)", roGot, roRes.GetReplayed(), roRes.GetStamp())
-		}
+		verifyOldAfterStamp(t, ts, "takeover", "server_newer")
 		if code := ts.stop(t); code != 0 {
 			t.Fatalf("takeover stop exit = %d, want 0", code)
 		}
@@ -790,5 +796,30 @@ func TestAfterStampInteractive(t *testing.T) {
 			Action: &osmiav1.TransactionRequest_Commit{Commit: &osmiav1.CommitTx{AfterStamp: sB}},
 		})
 		checkFailure(t, "interactive read_only CommitTx with after_stamp", rcGot, failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{}})
+
+		// A writable transaction with a bad CommitTx.after_stamp fails and
+		// commits none of its writes.
+		for i, tc := range []struct {
+			name   string
+			tok    string
+			code   connect.Code
+			reason string
+			meta   map[string]string
+		}{
+			{"flipped_mac", flipConformanceHex(sB, len(sB)-1), connect.CodeInvalidArgument, "INVALID_VALUE", map[string]string{}},
+			{"wrong_database", flipConformanceHex(sB, 5), connect.CodeFailedPrecondition, "WATERMARK_INVALID", map[string]string{"watermarkCause": "different_database"}},
+		} {
+			id := 10 + i
+			tx := cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey("it-chain-b")})
+			tx.run(t, sqlStep(fmt.Sprintf("INSERT INTO t_items (id, v) VALUES (%d, 'bad')", id)))
+			got, _ := tx.call(t, "CommitTx", &osmiav1.TransactionRequest{
+				Action: &osmiav1.TransactionRequest_Commit{Commit: &osmiav1.CommitTx{AfterStamp: tc.tok}},
+			})
+			checkFailure(t, "interactive CommitTx with "+tc.name, got, failure{tc.code, tc.reason, tc.meta})
+			qGot, qRes := cl.query(t, &osmiav1.QueryRequest{Tenant: tenantKey("it-chain-b"), Sql: fmt.Sprintf("SELECT v FROM t_items WHERE id = %d", id)})
+			if qGot.code != 0 || len(qRes.GetRows()) != 0 {
+				t.Fatalf("row after rejected %s = (%v, %v), want no row", tc.name, qGot, qRes.GetRows())
+			}
+		}
 	}))
 }

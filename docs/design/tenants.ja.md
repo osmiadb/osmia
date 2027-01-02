@@ -374,10 +374,13 @@ COMMIT;
 | 異なるテナント型 `TENANT(T)` → `TENANT(T')`、`TENANT` ↔ `GLOBAL`、`SHARED` → `TENANT` | 不可 | 不可 | パーティションと可視性の境界をまたぐため（他軸参照は `EMIT ASYNC INTO` で連携した自分の軸の写しテーブルへ `LINK` を張る） |
 
 * 上の表で不可とした定義（ならびに Stream・Queue 上の `LINK ... ENFORCED`）は、`CREATE` / `ALTER` の時点でエラー（`INVALID_REQUEST`）とする。
-* **書き込み：** `TENANT KEY` テーブルの強制リンク検査は、書く行と同じテナントの中で指す行を探す。他のテナントにだけある主キーの値は、エラー（`REFERENCE_VIOLATION`）とする。
-* **たどる読み取り：** `TENANT KEY` を宣言したオブジェクトの行・イベントから `TENANT(T)` テーブルへのリンクをたどると、常にその行・イベントと同じテナントの中で対象を読む（[リンクをたどる](expressions.ja.md#リンクをたどる)）。そのため、`CROSS TENANT` クエリでリンクをたどっても、テナントをまたいで別のテナントの行につながることはない。TN-1（[不変条件](architecture.ja.md#不変条件)）は、この構造で守られる。
-* `PURGE TENANT` は、リンクを確かめない。リンクが `PURGE TENANT` を止めることはない。強制リンクは 1 つのテナントの中に閉じており、テナントの外の行がテナントの中の行を指すことはないためである。
-* **[`EVENT`](events.ja.md) と [`TASK`](tasks.ja.md) の区画配置と他区画との連携：** `EVENT` と `TASK` も `TENANT KEY (<列>)` の有無によって各 Tenant Shard または Global Shard の単一区画に属する。`TASK` は既定の非強制 `LINK` のみを持てる（`TENANT(T) → TENANT(T)`、`TENANT(T) → SHARED`、`GLOBAL → GLOBAL`、`GLOBAL → SHARED` が可であり、`ENFORCED` は不可）。`TASK` を使って異なるテナントや Global Shard と連携するときは、仕事を自区画の `TASK` に置いてワーカーが相手区画へ冪等に書きに行く（[シャードを跨ぐ仕事](tasks.ja.md#シャードを跨ぐ仕事)）。
+* **書き込み：** `TENANT KEY` テーブルの [`FOREIGN KEY`](tables.ja.md#外部キー制約foreign-key)（および廃止前の強制リンク）検査は、書く行と同じテナントの中で指す行を探す。他のテナントにだけあるキー値は、エラー（`REFERENCE_VIOLATION`）とする。
+* **たどる読み取り：** `TENANT KEY` を宣言したオブジェクトの行・イベントから `TENANT(T)` テーブルへの [`@<table><key>`](expressions.ja.md#候補キー参照関数tablekey)（および廃止前のリンク）を呼ぶと、常にその行・イベントと同じテナント区画の中で対象を物理隔離して読む（`@<table><key>` に別テナントにのみ存在するキー値を渡した場合も `TENANT_MISMATCH` にはせず、不在として `NULL` を返す）。そのため、`CROSS TENANT` クエリで参照しても、テナントをまたいで別のテナントの行につながることはない。TN-1（[不変条件](architecture.ja.md#不変条件)）は、この構造で守られる。
+* `PURGE TENANT` は、`FOREIGN KEY` およびリンクを確かめず、それらが `PURGE TENANT` を止めることはない。`TENANT` テーブルを対象とする `FOREIGN KEY` は 1 つのテナントの中に閉じており、テナントの外の行がテナントの中の行を指すことはないためである。
+* **Milestone 57 / 58 における `@<table><key>`・`FOREIGN KEY`・`TASK` `CANCEL IF ABSENT` のスコープ対応：**
+  * **候補キー参照 [`@<table><key>`](expressions.ja.md#候補キー参照関数tablekey)（参照先は `TABLE` のみ）：** `TENANT(T) → TENANT(T)`（同一テナント型・同一テナント区画内隔離）、`TENANT(T) → SHARED`（ローカル `RefKV` 1 点引き）、`SHARED → SHARED`、`GLOBAL → GLOBAL`、および `GLOBAL → SHARED` のみ可とし（クエリ・DML では `EVENT`・`TASK`・`TABLE`・Stream・Queue の行から呼べる。`tenant = (T, id)` を指定した文は、起点の行の種類や `FROM` の有無によらず、`TENANT(T)` からの参照として扱う。`SHARED` テーブルの `SET ttl` からは `SHARED` テーブルのみ可）、それ以外の組み合わせ（異なるテナント型、`TENANT → GLOBAL`、`SHARED → GLOBAL`、`GLOBAL / SHARED → TENANT`）はバインド時に `INVALID_REQUEST` とする。
+  * **[外部キー制約 `FOREIGN KEY`](tables.ja.md#外部キー制約foreign-key)（親子とも `TABLE` のみ）：** 同一合意シャード内に閉じる `TENANT(T) → TENANT(T)`、`SHARED → SHARED`、`GLOBAL → GLOBAL`、および `GLOBAL → SHARED` のみ可とし、それ以外は `INVALID_REQUEST` とする。
+  * **[`EVENT`](events.ja.md) と [`TASK`](tasks.ja.md) の区画配置と `CANCEL IF ABSENT`：** `EVENT` と `TASK` は `TENANT KEY (<列>)` の有無によって各 Tenant Shard または Global Shard の単一区画に属し、`FOREIGN KEY` は持てない（`LINK` も持たない。旧 `LINK` は Milestone 58 で全体から撤去する）。`TASK` の [`CANCEL IF ABSENT (@[<schema>.]<table><<pk_cols>>(<列>, ...), ...)`](tasks.ja.md#親がないときcancel-if-absent) は親 `TABLE` の `PRIMARY KEY` のみを対象とし、`TENANT(T) → TENANT(T)`（同一テナント型）、`TENANT(T) → SHARED`、`GLOBAL → GLOBAL`、および `GLOBAL → SHARED` を許可し、それ以外を `INVALID_REQUEST` とする。異なるテナントや別シャードと連携するときは、仕事を自区画の `TASK` に置いてワーカーが相手区画へ冪等に書きに行く（[シャードを跨ぐ仕事](tasks.ja.md#シャードを跨ぐ仕事)）。
 
 ## `TRUNCATE` と `PURGE`
 
@@ -407,7 +410,7 @@ PURGE TENANT FORCE;
 * `TRUNCATE TABLE` は、採番のカウンタを戻さない。
 * `TRUNCATE TABLE` と `PURGE TENANT [FORCE]` は、行を 1 つずつ読まずに範囲を一括で消す。そのため、解約したテナントの消去で、テーブルを列挙して先に `DELETE` する必要はない。
   * 外部ストレージの実体（S3 のオブジェクトなど）を持つアプリでは、テナントの解約時に `PURGE TENANT` と同じトランザクションで外部実体の削除を依頼し、`--backup-retention` 以上待ってから物理削除する。具体的な手順は[行の TTL](tables.ja.md#行の-ttl)の外部ストレージの例を参照する。
-* 他のテーブルの**強制リンク**（`LINK ... ENFORCED`）が指すテーブルの `TRUNCATE TABLE` は、エラー（`DEPENDENTS_EXIST`）とする（`ENFORCED` を付けない既定の `LINK` は `TRUNCATE TABLE` を止めない）。`metadata` は、行の削除と同じく、指している強制リンクを示す（[リンクの検査](tables.ja.md#リンクの検査)）。ただし、同じトランザクションが、強制リンクで指しているテーブルのそれぞれを先に `TRUNCATE TABLE` していれば、成功する。その `TRUNCATE TABLE` の範囲は、このテーブルの範囲を含み、その後に、そのテーブルへ行を書いていてはならない。
+* 他のテーブルの[**外部キー制約（`FOREIGN KEY`）**](tables.ja.md#外部キー制約foreign-key)または**強制リンク**（`LINK ... ENFORCED`、Milestone 58 で廃止）が指すテーブルの `TRUNCATE TABLE` は、エラー（`DEPENDENTS_EXIST`）とする（[`@<table><key>`](expressions.ja.md#候補キー参照関数tablekey) や既定の非強制 `LINK` は `TRUNCATE TABLE` を止めない）。`metadata` は、行の削除と同じく、`FOREIGN KEY` では `objectType = "CONSTRAINT"`・`objectName = "<子スキーマ>.<子テーブル>.<制約名>"`、旧強制リンクではその強制リンクを示す（[外部キー制約（`FOREIGN KEY`）](tables.ja.md#外部キー制約foreign-key)、[リンクの検査](tables.ja.md#リンクの検査)）。ただし、同じトランザクションが、`FOREIGN KEY`（および強制リンク）で指している子テーブルのそれぞれを先に `TRUNCATE TABLE` していれば、成功する。その `TRUNCATE TABLE` の範囲は、このテーブルの範囲を含み、その後に、その子テーブルへ行を書いていてはならない。
   * 例：テストのためにデータを空にする場合は、子のテーブルを先に、親のテーブルを後に `TRUNCATE TABLE` する。
 * `TRUNCATE STREAM` はまだ見えていないイベントとその Stream の Consumer の DLQ にあるイベントも消し、`TRUNCATE QUEUE` は待機・処理中の可視イベント、まだ見えていないイベント、および DLQ イベントを一括で消して有効だった `receipt` を失効させる（他シャードや自シャードの送信 Outbox に残っている未配送の `EMIT ASYNC INTO` イベントまでは消さない）。
 * **`PURGE TENANT [FORCE]` の対象・権限・ドレイン確認・消去範囲：**

@@ -32,7 +32,7 @@ CREATE EVENT billing.order_paid (
   * `EVENT` は `0` 個以上の型付き列、`CHECK` 制約、および閉じ括弧 `)` の直後の後置句として最大 `1` つの `TENANT KEY (<列>)` を持つ（`0` 列で `(...)` を省いた `EVENT` は Global Shard に置かれる）。空の `()` と空の `SET` は構文エラー（`SQL_SYNTAX`）とする。
   * 列に使える型（[`NULL`](types.ja.md#null) の非 `Nullable` コレクション不変条件を含む）、`DEFAULT <式>`、[生成列](tables.ja.md#生成列)（`AS (<式>) STORED`）、[`CHECK` 制約](tables.ja.md#check-制約)、`_` で始まる名前の予約（[名前の規則](limits.ja.md#名前の規則)）、ならびに列数（`1,000`）・`CHECK` 制約数（`64`）の上限（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）は、テーブルおよび Stream と同じ規則に従う。
   * 後置 `TENANT KEY (<列>)` を宣言した `EVENT` はテナント分割された `EVENT` となり、`<列>` の[テナント型](types.ja.md#テナント型)と値によって各イベントの所属テナントと担当 Tenant Shard が決まる（[宣言](tenants.ja.md#宣言)）。`TENANT KEY` を宣言しない `EVENT` は Global Shard に置かれる。
-  * `PRIMARY KEY`、`UNIQUE` 制約、`INDEX`、`AUTO_INCREMENT`、`LINK`（外部キー・強制参照）、行の `TTL`、および `SHARED` は持たない（`SHARED` は文法上書けず、`LINK` を含むそれ以外は `INVALID_REQUEST` とする。保持期間中のイベントがテーブルの親行の削除を止めないようにするためである）。
+  * `PRIMARY KEY`、`UNIQUE` 制約、`INDEX`、`AUTO_INCREMENT`、外部キー制約（`FOREIGN KEY`）、`LINK`（外部キー・強制参照）、行の `TTL`、および `SHARED` は持たない（`SHARED` は文法上書けず、`LINK` を含むそれ以外は `INVALID_REQUEST` とする。保持期間中のイベントがテーブルの親行の削除を止めないようにするためである）。
   * イベント 1 件の大きさ（`DEFAULT` 適用と生成列計算後の全定義列の符号化値と `_headers` の合計）の上限は `1 MiB` とし、超える場合は `SIZE_LIMIT_EXCEEDED` とする（保持容量の数え方は、定義列の符号化値と `_headers` の合計バイト数と `64` バイトのうち大きい方とする。[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
 
 ## `EMIT INTO` とシステム列
@@ -62,7 +62,7 @@ EMIT INTO billing.order_paid (order_id, amount)
 * `EVENT` への `EMIT` は、同一区画のトランザクション（`ExecuteTx` または対話型 `Transaction`）からの同期 `EMIT INTO` だけを受け付ける。`EMIT ASYNC INTO <event>`、`ORDERING KEY` 句、専用の `HEADERS` 句、`VISIBLE AT` / `VISIBLE AFTER` / `NAMED` 句、`VALUES (...) FROM ...` 構文、および `CANCEL ON <event>` は持たない（`EVENT` では処理の順序をイベント側ではなく購読する [`TASK`](tasks.ja.md#配り方と親の不在確認) 側で宣言する）。
 * **ヘッダ（`_headers`）：** ヘッダは専用の句ではなく、書き込み可能なシステム列 `_headers`（型は `Map(STRING, STRING)`）として列の並びに書く。省略した場合は空のマップ `MAP[]` が入る。キーと値の文字種・個数・合計サイズの上限（合計 `16 KiB`、`64` 個まで、キーは `64` バイト以内）は[大きさと時間の上限](limits.ja.md#大きさと時間の上限)および[名前の規則](limits.ja.md#名前の規則)に従う。`_headers` 以外のシステム列を `EMIT INTO` の書き込み対象列に書いた場合は `INVALID_REQUEST` とする。
 * `TENANT KEY (<列>)` を宣言した `EVENT` への `EMIT INTO` では、テーブルへの `INSERT` と同じく `TENANT KEY` の列を省略でき、リクエストの `tenant.id` が自動で補われる（明示した値が `tenant.id` と異なる場合は `TENANT_MISMATCH`）。`0` 列の `EVENT`（またはすべての列を省略できる `EVENT`）では列の並びと `VALUES` を省いて `EMIT INTO <event>` と書ける。
-* Row-Indexed な形（`VALUES` または句なしの単独 `FROM unnest($<名前>)`）の `EMIT INTO <event>` には [`ON ROW ERROR SKIP`](sql.ja.md#行単位エラーの捕捉とスキップon-row-error-skip) を付けられる（一般の `<クエリ>` には付けられず `INVALID_REQUEST` とする）。
+* Row-Indexed な形（`VALUES` または `LET` 以外は句なしの単独 `FROM unnest($<名前>)`）の `EMIT INTO <event>` には [`ON ROW ERROR SKIP`](sql.ja.md#行単位エラーの捕捉とスキップon-row-error-skip) を付けられる（一般の `<クエリ>` には付けられず `INVALID_REQUEST` とする）。
 
 | システム列 | 型 | 内容 |
 | --- | --- | --- |

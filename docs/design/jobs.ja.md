@@ -75,7 +75,7 @@ START JOB DELETE FROM audit_logs WHERE created_at < NOW() - 90d;
 * `WHERE` と `SET` の中に、他のテーブルを読むサブクエリ、パラメータ（`$<名前>`）、および [`OPTIONAL`](sql.ja.md#オプショナルな条件と代入optional) を書ける（ただし `START JOB [CROSS TENANT] UPDATE ...` で登録時にすべての `SET` 代入項が省略された場合は、何も書き換えないジョブを作らないため `INVALID_REQUEST` とする）。`WHERE` は省略できる。
 * 次のものは、書けない。
   * 主キーの列および `TENANT KEY` の列への代入（通常の `UPDATE` と同じく `INVALID_REQUEST`。[主キー](tables.ja.md#主キー)）。
-  * 対象のテーブル自身を読むサブクエリと `WITH`。結果が、塊の境目によって変わるためである。
+  * 対象のテーブル自身を読むサブクエリ、`WITH`、および [`@<table><key>`](expressions.ja.md#候補キー参照関数tablekey)。結果が、塊の境目によって変わるためである（`@<table><key>` は、引く先のテーブルの読み取りとして数える）。
   * `ORDER BY`、`LIMIT`、`RETURNING`（`INVALID_REQUEST`）。ジョブは塊ごとに文を当てるので、すべての行の順序も、選ぶ行の数も、返す行もないためである。
 * `INSERT ... SELECT` の規則は、[バックグラウンドの `INSERT ... SELECT`](#バックグラウンドの-insert--select)にある。それ以外の `INSERT` と、`EMIT` には、`START JOB` を付けられない。
 * 実行の前に、次の方法で確かめられる。
@@ -117,15 +117,15 @@ START JOB DELETE FROM audit_logs WHERE created_at < NOW() - 90d;
   * **単一テナントの DML のジョブ：** `StartJobRequest.tenant` に対象テナントを指定し、`CROSS TENANT` を付けない `START JOB { UPDATE | DELETE | INSERT INTO ... SELECT ... }` を `StartJob` で送る。そのテナントの行だけを対象とし、担当 Tenant Shard の中で動く。
   * **全テナント横断の DML のジョブ：** `StartJobRequest.tenant` を省略し、`START JOB CROSS TENANT { UPDATE | DELETE | INSERT INTO ... SELECT ... }` を `StartJob` で送る。すべてのテナントの行を対象とし、塊ごとにその塊のテナントを指定した単一テナントのトランザクションとして各担当 Tenant Shard の中で動く。
 * `TENANT KEY` を宣言していない非テナントテーブル（`GLOBAL` および `SHARED`）に対する DML のジョブは、`StartJobRequest.tenant` を省略し、`CROSS TENANT` を付けない `START JOB { UPDATE | DELETE | INSERT INTO ... SELECT ... }` を `StartJob` で送る（Global Shard で動く。非テナント対象に `CROSS TENANT` を付けた場合、または `TENANT KEY` 対象に `CROSS TENANT` も `tenant` も付けなかった場合はエラー `INVALID_REQUEST` とする）。
-* `TENANT KEY` を宣言したテーブルに対する DML のジョブ（単一テナント・全テナント横断のどちらも）のサブクエリ・`WITH`・リンクパスで読めるのは、同じテナント型の `TENANT KEY` テーブル（常にその塊のテナントの行だけを読む）と、`SHARED` を宣言した共有テーブルだけである。`GLOBAL` テーブルや異なるテナント型のオブジェクトを読む文は、エラー（`INVALID_REQUEST`）とする。`SHARED` テーブルを読む塊の読み取り一貫性と競合検査は、通常のトランザクションと同じ規則（[読み取りの一貫性](transactions.ja.md#読み取りの一貫性)、[競合の条件](transactions.ja.md#競合の条件)）に従う。
-* 非テナント対象（`GLOBAL` テーブル・`SHARED` テーブル）を対象とする DML のジョブはすべて単一の Global Shard 内で動くため、サブクエリ・`WITH`・リンクパスで `GLOBAL` テーブル・`SHARED` テーブルを読める（`TENANT KEY` オブジェクトを読む文は `INVALID_REQUEST`）。
+* `TENANT KEY` を宣言したテーブル（および [`TASK`](tasks.ja.md#利用者の文)）に対する DML のジョブ（単一テナント・全テナント横断のどちらも）のサブクエリ・`WITH`・[`@<table><key>`](expressions.ja.md#候補キー参照関数tablekey)（および廃止前のリンクパス）で読めるのは、同じテナント型の `TENANT KEY` テーブル（常にその塊のテナントの行だけを読む）と、`SHARED` を宣言した共有テーブルだけである。`GLOBAL` テーブルや異なるテナント型のオブジェクトを読む文は、エラー（`INVALID_REQUEST`）とする。`SHARED` テーブルを読む塊の読み取り一貫性と競合検査は、通常のトランザクションと同じ規則（[読み取りの一貫性](transactions.ja.md#読み取りの一貫性)、[競合の条件](transactions.ja.md#競合の条件)）に従う。
+* 非テナント対象（`GLOBAL` テーブル・`SHARED` テーブル・グローバル `TASK`）を対象とする DML のジョブはすべて単一の Global Shard 内で動くため、サブクエリ・`WITH`・[`@<table><key>`](expressions.ja.md#候補キー参照関数tablekey)（および廃止前のリンクパス）で `GLOBAL` テーブル・`SHARED` テーブルを読める（`TENANT KEY` オブジェクトを読む文は `INVALID_REQUEST`）。
 * 必要な権限は、`START JOB` を付けない同じ DML 文と同じ対象権限に加えて、DML ジョブ枠を占有するすべての対象テーブル（`UPDATE` / `DELETE` の対象テーブル、および `INSERT ... SELECT` の入れる先と `FROM` 先頭の読む元の両方）の **`JOB` 権限**（[権限](security.ja.md#権限)）である。`TENANT KEY` オブジェクトを対象とする全テナント横断 DML ジョブ（およびテナント非束縛認証情報での単一テナント DML ジョブ）ではそのテナント型に対する `ANY TENANT` 権限も要り、単一テナント `(T, id)` に縛られた JWT では `StartJobRequest.tenant = (T, id)` を指定した単一テナント DML ジョブのみを登録できる（足りない場合やスコープ外は `PERMISSION_DENIED`）。登録のときと、塊ごとに確かめる。
 
 ## バックグラウンドの `INSERT ... SELECT`
 
 ```sql
-START JOB [CROSS TENANT] INSERT INTO <入れる先> [(<列>, ...)]
-SELECT ... FROM <読む元> [, unnest(<式>)] [WHERE <条件>]
+START JOB [CROSS TENANT] INSERT INTO <入れる先> (<列>, ...)
+SELECT ... FROM <読む元> [, unnest(<式>)] [LET <名前> = <式>, ...] [WHERE <条件>]
 [ON CONFLICT ...];
 ```
 
@@ -151,7 +151,7 @@ FROM customers;
 * `FROM` の最初の要素は、テーブルとする。単独の `unnest`、Stream、Queue、Consumer、`unsettled_events()`、`scheduled_events()`、`dead_letters()`、システムビューは、書けない。
 * 他のテーブルを読むサブクエリと `WITH`、パラメータ、`ON CONFLICT` を書ける。`WHERE` は省略できる。
 * 次のものは、書けない。
-  * 入れる先のテーブルを読むこと。読む元と入れる先が同じオブジェクトである文を含む。入れた行を、後の塊が読むためである。
+  * 入れる先のテーブルを読むこと。読む元と入れる先が同じオブジェクトである文を含む。入れた行を、後の塊が読むためである。[`@<table><key>`](expressions.ja.md#候補キー参照関数tablekey) は、引く先のテーブルの読み取りとして数える。
   * 最上位の `GROUP BY`、`HAVING`、集計関数、`DISTINCT`、`ORDER BY`、`LIMIT`、`UNION`。結果が、塊の境目によって変わるためである。サブクエリの中には、書ける。
   * `VALUES`。分ける行が、ないためである。
   * `RETURNING`、[`ON ROW ERROR SKIP`](sql.ja.md#行単位エラーの捕捉とスキップon-row-error-skip)。

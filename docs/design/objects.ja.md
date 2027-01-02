@@ -45,7 +45,7 @@ CREATE QUEUE billing.payment_retries ( ... );
 | **スコープ** | 後置 `TENANT KEY (<列>)`・`SHARED`・省略（`GLOBAL`） | 後置 `TENANT KEY (<列>)`・省略（`GLOBAL`） | 後置 `TENANT KEY (<列>)`・省略（`GLOBAL`） | 常に `GLOBAL`（Global Shard） |
 | **仕様** | [テーブル](tables.ja.md)、[列指向ストレージ](columnar-storage.ja.md) | [Stream](streams.ja.md)、[Consumer](consumers.ja.md) | [Queue](queues.ja.md) | [Schedule](schedules.ja.md) |
 
-* 追記中心の履歴・監査ログ・利用明細のための別種のオブジェクトは持たない。数千万行に育つ履歴も、主キー・`LINK`・`UPDATE`・`DELETE`・生成列・オンライン索引追加を備えた同じ Table に入れる（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。大きく育ったテーブルの範囲集計を速くする列指向の投影は、DB がテーブルの内部で自動で保つ（[列指向ストレージ](columnar-storage.ja.md)）。物理的な都合を表す構文（時間キーや物理ヒント）は SQL に持ち込まない（[外から説明でき、内部を漏らさない](../principles.ja.md#外から説明でき内部を漏らさない)）。
+* 追記中心の履歴・監査ログ・利用明細のための別種のオブジェクトは持たない。数千万行に育つ履歴も、主キー・[`FOREIGN KEY`](tables.ja.md#外部キー制約foreign-key)（旧 `LINK` は Milestone 58 で廃止）・`UPDATE`・`DELETE`・生成列・オンライン索引追加を備えた同じ Table に入れる（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。大きく育ったテーブルの範囲集計を速くする列指向の投影は、DB がテーブルの内部で自動で保つ（[列指向ストレージ](columnar-storage.ja.md)）。物理的な都合を表す構文（時間キーや物理ヒント）は SQL に持ち込まない（[外から説明でき、内部を漏らさない](../principles.ja.md#外から説明でき内部を漏らさない)）。
 
 同じテナント（同じテナント型かつ同じテナント ID）のテーブル・Stream・Queue はすべて同じ Tenant Shard に配置され、1 つのトランザクションで原子的に更新・`EMIT`・決着できる（[シャードとテナント配置](high-availability.ja.md#シャードとテナント配置)）。同様に、テナントなしのテーブル（`SHARED` を含む）・グローバル Stream・グローバル Queue・Schedule はすべて単一の Global Shard に配置され、1 つのグローバルトランザクションで原子的に扱える。異なるパーティション間のイベント連携には、送信元シャードの Outbox を経由する非同期発行 [`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) を使う。
 
@@ -79,9 +79,9 @@ Stream と Queue を流れる単位はどちらも型付き**イベント**（�
 | オブジェクト | 一意性の範囲 |
 | --- | --- |
 | 名目型（`CREATE [TENANT] TYPE`）、テーブル、[`EVENT`](events.ja.md)、[`TASK`](tasks.ja.md)、Stream、Queue、Consumer、Schedule | 名前空間の中で一意。種類が違っても、同じ名前は使えない。名目型には組み込みの型の名前（[`SCHEDULE`](types.ja.md#schedule) を含む [`defs/sqltypes.txtpb`](../../defs/sqltypes.txtpb) の型名および `Nullable`。大文字と小文字を区別しない）も使えない（`INVALID_REQUEST`） |
-| 列、リンク、制約 | 列とリンクはテーブル・Stream・Queue の中で同じ範囲で一意。制約もテーブル・Stream・Queue の中で一意（単一列の索引は独立した名前を持たず、対象の列で一意に決まる） |
+| 列、リンク（Milestone 58 で廃止）、制約（`PRIMARY KEY`・`UNIQUE`・`CHECK`・Milestone 57 の [`FOREIGN KEY`](tables.ja.md#外部キー制約foreign-key)） | 列とリンク（Milestone 58 で廃止）は各オブジェクトの中で同じ範囲で一意。制約の名前も各オブジェクト（テーブル・`EVENT`・`TASK`・Stream・Queue）の中で一意（単一列の索引は独立した名前を持たず、対象の列で一意に決まる） |
 | ロール、トークン、トークン発行元 | インスタンスの中で一意。名前空間には属さない |
 
-* `CREATE TABLE`、`CREATE STREAM`、`CREATE QUEUE` に同じ名前の列やリンクを 2 つ書いた場合は、エラー（`OBJECT_ALREADY_EXISTS`、`objectType` は `"COLUMN"` または `"LINK"`）とする。同じ名前のオブジェクトがすでにあるという点で、テーブルや制約の名前の重複と同じだからである。列とリンクの名前を同じ範囲で一意にするのは、`t.<名前>` が列（`Struct` を含む）とリンクのどちらを指すか曖昧にならないようにするためである。
+* `CREATE TABLE`、`CREATE EVENT`、`CREATE TASK`、`CREATE STREAM`、`CREATE QUEUE` に同じ名前の列（または廃止前のリンク）や同じ名前の制約（`FOREIGN KEY` を含む）を 2 つ書いた場合は、エラー（`OBJECT_ALREADY_EXISTS`、`objectType` は `"COLUMN"`、`"CONSTRAINT"`、または廃止前の `"LINK"`）とする。列とリンクの名前を同じ範囲で一意にするのは、`t.<名前>` が列（`Struct` を含む）とリンクのどちらを指すか曖昧にならないようにするためである。
 * 名前空間内一意性により、`FROM <target>` の確定データ読み取り対象（テーブルまたは Stream）、`EMIT`・`CANCEL`・`scheduled_events()` の対象（Stream または Queue）、および `Consume`・決着・`unsettled_events()`・`dead_letters()` の対象（Consumer、Queue、または Schedule）は、オブジェクト種別キーワードなしに名前だけで一意に定まる。
 * Consumer は、対象の Stream とは別の名前空間に置ける。その場合も、名前は、自分が置かれた名前空間の中で一意であればよい。

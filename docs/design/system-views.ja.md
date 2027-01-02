@@ -106,17 +106,19 @@ Meta Shard のカタログに定義されたテーブルごとに 1 行を返す
 
 ### `system.links`
 
+> **移行注記：** `system.links` は Milestone 57 の並存期間中のみ維持し（`EVENT` と `TASK` は `LINK` を持たないため行を返さない）、`LINK` を撤去する Milestone 58 で廃止して [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) の `retired` に移す。`FOREIGN KEY` 制約は下の [`system.constraints`](#systemconstraints) に統合する。
+
 テーブル・Stream・Queue に宣言されたリンク（既定の `LINK` および `LINK ... ENFORCED`）ごとに 1 行を返す（[リンク](tables.ja.md#リンク)）。
 
 * 列は、`schema_name`（`STRING`）、`object_type`（`STRING`：`'TABLE'`、`'STREAM'`、または `'QUEUE'`）、`object_name`（`STRING`：リンク元のテーブル・Stream・Queue の名前）、`link_name`（`STRING`）、`column_names`（`Array(STRING)`）、`target_schema`（`STRING`）、`target_name`（`STRING`：対象のテーブルの名前）、`is_enforced`（`BOOL`：`LINK ... ENFORCED` なら `TRUE`、既定の非強制 `LINK` なら `FALSE`）、`target_column_names`（`Array(STRING)`：リンクが指す対象のテーブルのキー（主キーまたはユニーク制約）の列。`column_names` の順に対応する）である（旧 `table_name` の廃止と `object_type`・`object_name`・`is_enforced` の追加は、実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に反映する）。
 
 ### `system.constraints`
 
-テーブル・Stream・Queue の制約（テーブルの主キー・ユニーク制約、および 3 種類すべての `CHECK` 制約）ごとに 1 行を返す。
+テーブル・[`EVENT`](events.ja.md)・[`TASK`](tasks.ja.md)・Stream・Queue の制約（主キー・ユニーク制約・`CHECK` 制約、および Milestone 57 で加わるテーブルの[外部キー制約 `FOREIGN KEY`](tables.ja.md#外部キー制約foreign-key)）ごとに 1 行を返す。
 
-* 列は、`schema_name`（`STRING`）、`object_type`（`STRING`：`'TABLE'`、`'STREAM'`、または `'QUEUE'`）、`object_name`（`STRING`）、`constraint_name`（`STRING`）、`constraint_type`（`STRING`：`'PRIMARY_KEY'`、`'UNIQUE'`、または `'CHECK'`）、`column_names`（`Array(STRING)`：`'PRIMARY_KEY'` と `'UNIQUE'` では構成列の定義順の配列、`'CHECK'` では空配列 `[]`）、`check_expr`（`Nullable(STRING)`：`'CHECK'` では条件式、`'PRIMARY_KEY'` と `'UNIQUE'` では `NULL`）、`key_encoding_version`（`Nullable(UINT64)`：`'PRIMARY_KEY'` と `'UNIQUE'` の[キーの符号化の版](architecture.ja.md#キーの符号化の版)、`'CHECK'` では `NULL`）である（旧 `table_name`・`definition` の廃止と `object_type`・`object_name`・`column_names`・`check_expr` の追加は、実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に反映する）。
+* 列は、`schema_name`（`STRING`）、`object_type`（`STRING`：`'TABLE'`、`'EVENT'`、`'TASK'`、`'STREAM'`、または `'QUEUE'`。`'FOREIGN_KEY'` は `'TABLE'` のみ）、`object_name`（`STRING`）、`constraint_name`（`STRING`）、`constraint_type`（`STRING`：`'PRIMARY_KEY'`、`'UNIQUE'`、`'CHECK'`、または Milestone 57 で追加する `'FOREIGN_KEY'`）、`column_names`（`Array(STRING)`：`'PRIMARY_KEY'`・`'UNIQUE'`・`'FOREIGN_KEY'` では参照元テーブルの構成列の定義順の配列、`'CHECK'` では空配列 `[]`）、`check_expr`（`Nullable(STRING)`：`'CHECK'` では条件式、`'PRIMARY_KEY'`・`'UNIQUE'`・`'FOREIGN_KEY'` では `NULL`）、`key_encoding_version`（`Nullable(UINT64)`：`'PRIMARY_KEY'` と `'UNIQUE'` の[キーの符号化の版](architecture.ja.md#キーの符号化の版)、`'CHECK'` と `'FOREIGN_KEY'` では `NULL`）、ならびに Milestone 57 で追加する `target_schema`（`Nullable(STRING)`：`'FOREIGN_KEY'` では参照先テーブルのスキーマ名、それ以外では `NULL`）、`target_name`（`Nullable(STRING)`：`'FOREIGN_KEY'` では参照先テーブル名、それ以外では `NULL`）、`target_column_names`（`Array(STRING)`：`'FOREIGN_KEY'` では `column_names` と 1 対 1 に対応する参照先テーブルの列名配列で、`REFERENCES <table>` の対象列省略時も解決済みの親 `PRIMARY KEY` 列名を展開格納する。`'FOREIGN_KEY'` 以外では非 `Nullable` コレクション規約に従い空配列 `[]`）である（実装する各 Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に反映する）。
 
-* [`EVENT`](events.ja.md) と [`TASK`](tasks.ja.md) を実装する各 Milestone 以降、`system.columns`・`system.constraints` は `object_type` が `'EVENT'`・`'TASK'` の行も返し、`system.links` は `object_type` が `'TASK'` の行も返し、`system.indexes` と `system.auto_increments` は `TASK` の行も返す（`system.auto_increments` では `table_name` に `TASK` の名前が入る）。
+* [`EVENT`](events.ja.md) と [`TASK`](tasks.ja.md) を実装する各 Milestone 以降、`system.columns` と `system.constraints` は `object_type` が `'EVENT'`・`'TASK'` の行も返し、`system.indexes` と `system.auto_increments` は `TASK` の行も返す（`system.auto_increments` では `table_name` に `TASK` の名前が入る。`EVENT` と `TASK` は `LINK` を持たないため `system.links` に行を持たない）。
 
 ## EVENT・TASK・Stream・Queue・Consumer・Schedule
 
@@ -142,7 +144,7 @@ Meta Shard のカタログに定義された [`EVENT`](events.ja.md) ごとに 1
 
 Meta Shard のカタログに定義された [`TASK`](tasks.ja.md) ごとに 1 行を返す（データシャードへの問い合わせを行わない静的な定義ビューである。一時停止状態、各枠の稼働集計、写しや発火の進行状況は [`system.task_stats`](#systemtask_stats) および [`system.task_tenants`](#systemtask_tenants) で返し、実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
 
-* `schema_name`、`task_name`、`scope`（`'TENANT'` または `'GLOBAL'`）、`tenant_type`、`tenant_key_column`、投入経路と上流対象・配り方（`ON EVENT`・`ON TABLE ... SCHEDULE`・`ON SCHEDULE`・`DELIVER AT`・`ORDERING KEY`・`DELIVERING KEY`・`CANCEL IF ABSENT`）、および [`CREATE TASK`](tasks.ja.md#create-task) の `SET` 設定項目と 1 対 1 に対応する設定列を持つ（作成時専用の `START AT` は列を持たない）。
+* `schema_name`、`task_name`、`scope`（`'TENANT'` または `'GLOBAL'`）、`tenant_type`、`tenant_key_column`、投入経路と上流対象・配り方（`ON EVENT`・`ON TABLE ... SCHEDULE`・`ON SCHEDULE`・`DELIVER AT`・`ORDERING KEY`・`DELIVERING KEY`）、`cancel_if_absent`（`Array(STRING)`：未指定時は空配列 `[]`、指定時は [`CANCEL IF ABSENT`](tasks.ja.md#親がないときcancel-if-absent) の `_last_error` と同一の共通フォーマッタによる正規化文字列 `'@<schema>.<table><<k1>, ...>(<col1>, ...)'` を宣言順で格納）、および [`CREATE TASK`](tasks.ja.md#create-task) の `SET` 設定項目と 1 対 1 に対応する設定列を持つ（作成時専用の `START AT` は列を持たない）。
 
 ### `system.task_stats`
 
@@ -339,8 +341,8 @@ GROUP BY fingerprint, statement, reason;
 
 * リテラルを `?` に置き換える。型付きリテラル（`DATE '...'` など）は、全体を `?` に置き換える。名前付きパラメータ（`$<名前>`）、`TRUE`、`FALSE`、`NULL` は置き換えない（そのため、[`OPTIONAL`](sql.ja.md#オプショナルな条件と代入optional) や [`ORDER BY SWITCH`](sql.ja.md#動的な並べ替えorder-by-switch) を持つ文も、実行時のパラメータ省略やソート分岐ラベルの値にかかわらず 1 つの文の形にまとまる）。
 * 要素がリテラルとパラメータだけのリスト（`IN (...)`、`ARRAY[...]`）は、要素の数にかかわらず `?, ...` と書く。`INSERT ... VALUES`（`INSERT INTO dead_letters(...) VALUES` を含む）または `EMIT ... VALUES` に同じ形の組が続く場合は、2 組目からを `...` と書く。
-* キーワード（`OPTIONAL`、`SWITCH`、`ROW`、`ERROR`、`SKIP` などの文脈キーワードを含む）、組み込み関数の名前、組み込みの型の名前を、大文字にそろえる。
-* コメントと、文の終わりの `;` を除く。字句の間の空白を 1 つにする。
+* キーワード（`OPTIONAL`、`SWITCH`、`ROW`、`ERROR`、`SKIP`、ならびに Milestone 57 の `LET`、`FOREIGN`、`KEY`、`REFERENCES` などの文脈キーワードを含む）、組み込み関数の名前、組み込みの型の名前を、大文字にそろえる。
+* コメントと、文の終わりの `;` を除く。字句（[`@<table><key>`](expressions.ja.md#候補キー参照関数tablekey)・`|>`・`{(...) -> ...}` の各トークンを含む）の間の空白を 1 つにする。
 
 正規化した文は、次のように列に入れる。
 

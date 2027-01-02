@@ -90,10 +90,10 @@ CREATE TABLE plans (
 
 | 指針 | 内容 |
 | --- | --- |
-| `SCHEMA` = 1 つのサービス | その `SCHEMA` のテーブルを読み書きするのはそのサービスのロールだけに絞り、他サービスとは Stream・Queue と `EMIT ASYNC INTO` だけでつなぐ。テナント型や ID の名目型はサービス間で共有する語彙として使う |
+| `SCHEMA` = 1 つのサービス | その `SCHEMA` のテーブルを読み書きするのはそのサービスのロールだけに絞り、他サービスとは送信元シャードの Stream・Queue とワーカー（[シャードを跨ぐ仕事](tasks.ja.md#シャードを跨ぐ仕事)）だけでつなぐ。テナント型や ID の名目型はサービス間で共有する語彙として使う |
 | `TENANT KEY` = 分割軸 | テーブル・Stream・Queue ごとに「1 トランザクションで整合を確かめたい単位」で決める。1 つのサービス（`SCHEMA`）が複数のテナント型のオブジェクトを持ってよい |
 | 関係の行の持ち主 | 競合や枠の制約を持つ側が持つ（たとえば予約は店舗の枠制約にかかわるので店舗のテナント `TENANT KEY (shop)` が持つ） |
-| 他軸の状態の写しと配布先一覧 | 版番号（`version`）付きのイベントで受け取り、新しい版だけを冪等に反映する（初回にイベントで作りうる写しは `ON CONFLICT ... DO UPDATE`、行の存在を関係の開始で決める写しは `UPDATE` と版条件で更新し、その写しでは削除済みテナントへ遅れて届いたイベントで行を作り直さない）。配布先一覧は送り元のテナント型で分割したテーブルに持ち、初回接続時に写しの現在値を送り返し、離脱時は同じ Queue と順序キーで通知して `PURGE TENANT` の前に出し終える |
+| 他軸の状態の写しと配布先一覧 | 版番号（`version`）付きのイベントで受け取り、新しい版だけを冪等に反映する（初回にイベントで作りうる写しは `ON CONFLICT ... DO UPDATE`、行の存在を関係の開始で決める写しは `UPDATE` と版条件で更新し、その写しでは削除済みテナントへ遅れて届いたイベントで行を作り直さない）。配布先一覧は送り元のテナント型で分割したテーブルに `last_seq` と `closed` を持って記録し、初回接続時に写しの現在値を送り返し、離脱時は同じ Queue と順序キーで通知して `closed = TRUE` を書き、`PURGE TENANT` の前に出し終える |
 
 ```sql
 CREATE SCHEMA account;
@@ -136,12 +136,11 @@ CREATE TABLE shop.reservations (
   LINK card (customer) TO shop.customers ENFORCED,
   INDEX (customer)
 ) TENANT KEY (shop);
-CREATE QUEUE shop.card_refresh (
+CREATE QUEUE shop.card_events (
   shop     shop.shop_id,
   customer account.customer_id,
-  name     STRING,
-  phone    STRING,
-  version  INT64
+  kind     STRING,
+  CHECK (kind IN ('OPENED', 'CLOSED'))
 ) TENANT KEY (shop);
 
 -- shop：店舗のサービス（顧客のテナント軸で分割した写しと配布先一覧）
@@ -155,13 +154,16 @@ CREATE TABLE shop.customer_directory (
 CREATE TABLE shop.card_holders (
   customer account.customer_id,
   shop     shop.shop_id,
+  last_seq UINT64,
+  closed   BOOL DEFAULT FALSE,
   PRIMARY KEY (shop)
 ) TENANT KEY (customer);
-CREATE QUEUE shop.card_events (
+CREATE QUEUE shop.card_refresh (
   customer account.customer_id,
   shop     shop.shop_id,
-  kind     STRING,
-  CHECK (kind IN ('OPENED', 'CLOSED'))
+  name     STRING,
+  phone    STRING,
+  version  INT64
 ) TENANT KEY (customer);
 
 CREATE CONSUMER shop.profile_listener ON account.profile_changed;
@@ -172,55 +174,87 @@ CREATE CONSUMER shop.profile_listener ON account.profile_changed;
 UPDATE account.profiles SET name = $name, phone = $phone, version = $version WHERE id = $customer;
 EMIT INTO account.profile_changed (name, phone, version) VALUES ($name, $phone, $version);
 
--- (2) 写しを更新し、カードを持つ全店舗の Queue へ非同期に配る（shop.profile_listener、顧客のテナント）
+-- (2) 写しを更新し、closed = FALSE の店舗だけを顧客軸の Queue へ同期発行する（shop.profile_listener、顧客のテナント）
+--     書き込み先がすべて顧客シャードに閉じるため、ACK と 1 トランザクションで確定する
 INSERT INTO shop.customer_directory (name, phone, version)
   VALUES ($name, $phone, $version)
   ON CONFLICT (customer) DO UPDATE
   SET name = excluded.name, phone = excluded.phone, version = excluded.version
   WHERE customer_directory.version < excluded.version;
-EMIT ASYNC INTO shop.card_refresh (shop, customer, name, phone, version)
-  VALUES (h.shop, h.customer, $name, $phone, $version)
-  FROM shop.card_holders AS h;
+EMIT INTO shop.card_refresh (shop, name, phone, version)
+  VALUES (h.shop, $name, $phone, $version)
+  FROM shop.card_holders AS h
+  WHERE h.closed = FALSE;
 ACK ON shop.profile_listener $receipt;
 
--- (3) 店舗で初めての予約を受け、カード開設を顧客軸の Queue へ知らせる（shop、店舗のテナント）
+-- (3) 店舗で初めての予約を受け、カード開設を店舗軸の Queue へ知らせる（shop、店舗のテナント）
 INSERT INTO shop.customers (customer) VALUES ($customer) ON CONFLICT (customer) DO NOTHING;
 INSERT INTO shop.reservations (customer, starts_at) VALUES ($customer, $starts_at);
-EMIT ASYNC INTO shop.card_events (customer, shop, kind)
-  VALUES ($customer, $shop, 'OPENED')
-  ORDERING KEY CAST(CAST(CAST($shop AS shop.shop_id) AS UUID) AS STRING);
+EMIT INTO shop.card_events (customer, kind)
+  VALUES ($customer, 'OPENED')
+  ORDERING KEY CAST(CAST(CAST($customer AS account.customer_id) AS UUID) AS STRING);
 
--- (4) 開設通知を受け、配布先一覧に加え、写しの現在値を店舗へ送り返す（shop.card_events Queue、kind = 'OPENED' のとき、顧客のテナント）
-INSERT INTO shop.card_holders (shop) VALUES ($shop) ON CONFLICT (shop) DO NOTHING;
-EMIT ASYNC INTO shop.card_refresh (shop, customer, name, phone, version)
-  VALUES ($shop, d.customer, d.name, d.phone, d.version)
-  FROM shop.customer_directory AS d;
+-- (4) 開設通知を受ける（shop.card_events Queue、kind = 'OPENED' のとき。$seq は配信の _seq）
+--     QUEUE の配信には stamp が付かないため、先に送信元（店舗）シャードへ Query を送って stamp を得る
+SELECT customer FROM shop.customers WHERE customer = $customer;
+
+--     次に顧客シャードへ after_stamp（上の Query の stamp）付きで書き、応答の stamp を控える
+--     closed = FALSE のときだけ shop.card_refresh へ現在値を積む
+INSERT INTO shop.card_holders (shop, last_seq, closed)
+  VALUES ($shop, $seq, FALSE)
+  ON CONFLICT (shop) DO UPDATE
+  SET last_seq = excluded.last_seq, closed = excluded.closed
+  WHERE card_holders.last_seq < excluded.last_seq;
+EMIT INTO shop.card_refresh (shop, name, phone, version)
+  VALUES ($shop, d.name, d.phone, d.version)
+  FROM shop.customer_directory AS d
+  WHERE EXISTS (SELECT 1 FROM shop.card_holders AS h WHERE h.shop = $shop AND h.closed = FALSE);
+
+--     最後に送信元（店舗）シャードへ after_stamp（顧客シャード応答の stamp）付きで ACK する
 ACK ON shop.card_events $receipt;
 
--- (5) 店舗の顧客カードを新しい版のときだけ更新する（shop.card_refresh Queue、店舗のテナント）
+-- (5) 店舗の顧客カードを新しい版のときだけ更新する（shop.card_refresh Queue）
+--     先に送信元（顧客）シャードへ Query を送って stamp を得る
+SELECT customer FROM shop.customer_directory WHERE customer = $customer;
+
+--     次に店舗シャードへ after_stamp（上の Query の stamp）付きで書き、応答の stamp を控える
 UPDATE shop.customers
   SET name = $name, phone = $phone, version = $version
   WHERE customer = $customer AND version < $version;
+
+--     最後に送信元（顧客）シャードへ after_stamp（店舗シャード応答の stamp）付きで ACK する
 ACK ON shop.card_refresh $receipt;
 
--- (6) アプリ側で新しい予約の受付（(3)）を止め、実行中の (3) の完了を待ったうえで、全顧客へカード解約を非同期に知らせる（shop、店舗のテナント）
-EMIT ASYNC INTO shop.card_events (customer, shop, kind)
-  VALUES (c.customer, c.shop, 'CLOSED')
-  ORDERING KEY CAST(CAST(c.shop AS UUID) AS STRING)
+-- (6) アプリ側で新しい予約の受付（(3)）を止め、実行中の (3) の完了を待ったうえで、全顧客へカード解約を店舗軸の Queue へ知らせる（shop、店舗のテナント）
+EMIT INTO shop.card_events (customer, kind)
+  VALUES (c.customer, 'CLOSED')
+  ORDERING KEY CAST(CAST(c.customer AS UUID) AS STRING)
   FROM shop.customers AS c;
 
--- (7) (6) の確定後（分割した場合は全区間の確定後）に別トランザクションで、未完了イベントと送信 Outbox が空になった時点で店舗を削除する（shop、店舗のテナント）
+-- (7) (6) の確定後（分割した場合は全区間の確定後）に別トランザクションで、店舗の未完了イベントと DLQ が空になった時点で店舗を削除する（shop、店舗のテナント）
 PURGE TENANT;
 
--- (8) 解約通知を受け、配布先一覧から退店した店舗を除く（shop.card_events Queue、kind = 'CLOSED' のとき、顧客のテナント）
-DELETE FROM shop.card_holders WHERE shop = $shop;
+-- (8) 解約通知を受け、配布先一覧に closed = TRUE を記録する（shop.card_events Queue、kind = 'CLOSED' のとき。$seq は配信の _seq）
+--     先に送信元（店舗）シャードへ Query を送って stamp を得る
+SELECT customer FROM shop.customers WHERE customer = $customer;
+
+--     次に顧客シャードへ after_stamp（上の Query の stamp）付きで書き、応答の stamp を控える
+--     OPENED が DLQ にあって行が未作成の場合でも後の REDRIVE で復活させないよう、DELETE や通常の UPDATE ではなく ON CONFLICT ... DO UPDATE で closed = TRUE を書く
+INSERT INTO shop.card_holders (shop, last_seq, closed)
+  VALUES ($shop, $seq, TRUE)
+  ON CONFLICT (shop) DO UPDATE
+  SET last_seq = excluded.last_seq, closed = excluded.closed
+  WHERE card_holders.last_seq < excluded.last_seq;
+
+--     最後に送信元（店舗）シャードへ after_stamp（顧客シャード応答の stamp）付きで ACK する
 ACK ON shop.card_events $receipt;
 ```
 
-* (3) の受付停止と実行中の (3) の完了待ちは、SQL の外でアプリが行う前提である（(3) と (6) はどちらも退店フラグを確認しない）。(6) から (7) の間に (3) が実行されると、後続の `CLOSED` がない `OPENED` が送られ、退店済みの店舗が `shop.card_holders` に残る（(5) により `shop.customers` に個人データは入らない）。
-* 顧客数が多い店舗では、1 回の (6) がトランザクションの書き込みなどの上限（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）を超えうる（超過時は `TX_TOO_LARGE`、送信 Outbox の上限超過時は `TENANT_QUOTA_EXCEEDED`）。その場合は、主キーの `customer` の重複しない範囲条件（例：`WHERE c.customer >= $from AND c.customer < $to ORDER BY c.customer`、末尾の範囲は `< $to` を外す）で別トランザクションに分けて (6) を繰り返し、全区間の確定と配送完了を待って (7) を実行する。
-* 開設通知と解約通知は同じ Queue（`shop.card_events`）と店舗ごとの順序キーで送る。DLQ への移行がない通常の配信では、送信元のコミット順のまま格納・直列配信されるため、解約通知が先に処理されて退店済みの店舗が `shop.card_holders` に残ることはない（[パーティションをまたぐ非同期発行（`EMIT ASYNC INTO`）](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into)、[順序キーによる直列配信](consumers.ja.md#順序キーによる直列配信)）。一方、`OPENED` が DLQ に移ると後続の `CLOSED` が先に配信・処理される。その `OPENED` を後から `REDRIVE` すると退店済みの店舗が `shop.card_holders` に再び入るため、すでに退店した店舗の `OPENED` は `REDRIVE` せず、該当する顧客のテナントごとに `DELETE FROM dead_letters(shop.card_events) WHERE shop = $shop AND kind = 'OPENED'` で消す（[削除](consumers.ja.md#削除)）。
-* (7) では `FORCE` を付けない `PURGE TENANT` を使い、(6) で発行した解約通知を含む送信 Outbox と自店舗の未完了イベントが空であることを確かめてから削除する（[`TRUNCATE` と `PURGE`](#truncate-と-purge)）。解約通知を送り切る前に `PURGE TENANT FORCE` を実行すると、未配送の通知が失われて `shop.card_holders` に退店済みの店舗が残り続ける。
+* (2) は書き込み先が顧客シャードだけに閉じるため、`EMIT INTO shop.card_refresh` と `ACK ON shop.profile_listener` を 1 トランザクションで確定する。一方、シャードを跨ぐ (4)・(5)・(8) では、`QUEUE` の配信に `stamp` が付かないため、ワーカーが先に送信元シャードへ `Query` を送って `stamp` を取得し、その `stamp` を `after_stamp` に付けて宛先シャードへ書き、宛先シャード応答の `stamp` を `after_stamp` に付けて送信元シャードで `ACK` を確定する（[`stamp` と `after_stamp`](transactions.ja.md#シャードを跨ぐ順序stamp-と-after_stamp)）。
+* (3) の受付停止と実行中の (3) の完了待ちは、SQL の外でアプリが行う前提である（(3) と (6) はどちらも退店フラグを確認しない）。(6) から (7) の間に (3) が実行されると、後続の `CLOSED` がない `OPENED` が送られ、退店済みの店舗が `shop.card_holders` に `closed = FALSE` で残る（(5) により `shop.customers` に個人データは入らない）。
+* 顧客数が多い店舗では、1 回の (6) がトランザクションの書き込みや Queue の容量の上限（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）を超えうる（超過時は `TX_TOO_LARGE`、`BUFFER_FULL`、または `TENANT_QUOTA_EXCEEDED`）。その場合は、主キーの `customer` の重複しない範囲条件（例：`WHERE c.customer >= $from AND c.customer < $to ORDER BY c.customer`、末尾の範囲は `< $to` を外す）で別トランザクションに分けて (6) を繰り返し、全区間の確定と配送完了を待って (7) を実行する。
+* 開設通知と解約通知は同じ店舗軸の Queue（`shop.card_events`）と顧客ごとの順序キーで送り、その配信の `_seq` を `seq` として `shop.card_holders.last_seq` と比べる（[順序キーによる直列配信](consumers.ja.md#順序キーによる直列配信)）。(8) が `DELETE` や通常の `UPDATE` ではなく `ON CONFLICT (shop) DO UPDATE ... WHERE card_holders.last_seq < excluded.last_seq` で `closed = TRUE` を書くため、`OPENED` が DLQ にあって行がまだ作られていなくても `CLOSED` が `last_seq` と `closed = TRUE` を先に記録する。`REDRIVE` は `_seq` を保つので、後からその `OPENED` を `REDRIVE` しても `last_seq < excluded.last_seq` を満たさず 0 行更新になり（`closed = FALSE` も満たさないため `shop.card_refresh` も出ない）、退店済みの店舗が復活しない。また `shop.card_events` の DLQ は店舗のテナント側にあるため、未処理または DLQ の項目が残る間は手順 (7) の `PURGE TENANT` が `TENANT_NOT_DRAINED` で止まり、`REDRIVE` または `DELETE FROM dead_letters(shop.card_events)` で片付けるまで退店は完了しない。
+* (7) では `FORCE` を付けない `PURGE TENANT` を使い、店舗の `shop.card_events` を含む未完了イベントと DLQ が空であることを確かめてから削除する（[`TRUNCATE` と `PURGE`](#truncate-と-purge)）。解約通知を送り切る前に `PURGE TENANT FORCE` を実行すると、未配送の通知が失われて `shop.card_holders` に退店済みの店舗が `closed = FALSE` のまま残り続ける。
 * (7) の後も、(2) や (4) から発行された `shop.card_refresh` のイベントが遅れて届く場合がある。(5) は `INSERT` ではなく `UPDATE` なので 0 行に一致して `ACK` するだけで済み、削除済みの店舗の `shop.customers` に行が作り直されることはない（[`TRUNCATE` と `PURGE`](#truncate-と-purge)）。
 * この例が扱うのは店舗の退店（`shop.customers` と `shop.card_holders`）である。(4) は顧客の存在を確認せずに `shop.card_holders` へ `INSERT` する（`OPENED` は最初のプロフィールイベントより先に届くことがあるため、`shop.customer_directory` の有無だけでは捨てられない）。そのため顧客自身のテナントを `PURGE TENANT` した後に遅れた `OPENED` が届くと、削除済みの顧客テナントの `shop.card_holders` に行が作られる。顧客の退会も扱うアプリでは、顧客の退会時に (3) と (4) を含め顧客側への書き込みを止めるか、アプリ側で退会済みを判定して防ぐ（[`TRUNCATE` と `PURGE`](#truncate-と-purge)）。
 
@@ -230,7 +264,7 @@ ACK ON shop.card_events $receipt;
 
 * テナントは、リクエストの `tenant` だけで決まる。認証情報からは、補わない。
 * 認証情報と権限は、リクエストを通すか、断るかだけを決める。文が成功したとき、その対象と結果は、リクエストと DB の状態だけで決まり、認証情報によって変わらない（システムビューの読み取りを含む。対象を黙って絞ることはしない）。
-* 1 つのトランザクションの**書き込み先**は、常に 1 つのシャード（単一テナントの Tenant Shard、または全非テナントデータを合意する単一の Global Shard）に閉じる（[シャードとテナント配置](high-availability.ja.md#シャードとテナント配置)）。2 相コミット（2PC）および分離レベルの例外を作らないため、異なるテナント（異なるテナント型または異なるテナント ID）にまたがる直接の書き込みトランザクションと、テナント指定トランザクションからの Global Shard への直接書き込みは禁止する。パーティションをまたぐ連携は、送信元シャードの Outbox に原子的に記録してコミット後に配送する [`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) で行う。テナント指定トランザクションが `SHARED` テーブルを `SELECT` したときの読み取り一貫性と競合検証の規則は、[読み取りの一貫性](transactions.ja.md#読み取りの一貫性)と[競合の条件](transactions.ja.md#競合の条件)にある。
+* 1 つのトランザクションの**書き込み先**は、常に 1 つのシャード（単一テナントの Tenant Shard、または全非テナントデータを合意する単一の Global Shard）に閉じる（[シャードとテナント配置](high-availability.ja.md#シャードとテナント配置)）。2 相コミット（2PC）および分離レベルの例外を作らないため、異なるテナント（異なるテナント型または異なるテナント ID）にまたがる直接の書き込みトランザクションと、テナント指定トランザクションからの Global Shard への直接書き込みは禁止する。パーティションをまたぐ連携は、送信元シャードの Queue や [`TASK`](tasks.ja.md) に仕事を入れてワーカーが相手シャードへ書きに行って戻る形で行う（[シャードを跨ぐ仕事](tasks.ja.md#シャードを跨ぐ仕事)）。テナント指定トランザクションが `SHARED` テーブルを `SELECT` したときの読み取り一貫性と競合検証の規則は、[読み取りの一貫性](transactions.ja.md#読み取りの一貫性)と[競合の条件](transactions.ja.md#競合の条件)にある。
 
 ### テナント ID を指定できる認証情報
 
@@ -409,7 +443,7 @@ PURGE TENANT FORCE;
   * テナントを指定していないトランザクション（Global Shard）では、`TENANT KEY` を宣言していない非テナントテーブル（`GLOBAL` および `SHARED`）の行、およびグローバル Stream・グローバル Queue のイベントだけを消す（`TENANT KEY` を宣言したオブジェクトへの実行は `INVALID_REQUEST`）。
 * `TRUNCATE TABLE` は、採番のカウンタを戻さない。
 * `TRUNCATE TABLE` と `PURGE TENANT [FORCE]` は、行を 1 つずつ読まずに範囲を一括で消す。そのため、解約したテナントの消去で、テーブルを列挙して先に `DELETE` する必要はない。
-  * 外部ストレージの実体（S3 のオブジェクトなど）を持つアプリでは、テナントの解約時に `PURGE TENANT` と同じトランザクションで外部実体の削除を依頼し、`--backup-retention` 以上待ってから物理削除する。具体的な手順は[行の TTL](tables.ja.md#行の-ttl)の外部ストレージの例を参照する。
+  * 外部ストレージの実体（S3 のオブジェクトなど）を持つアプリでは、グローバルな解約用 Queue のワーカーがテナントシャードで `PURGE TENANT;` を確定してその `stamp` を受け取り、続けて Global Shard で `after_stamp` 付きでグローバルな遅延削除 Queue への `EMIT INTO ... VISIBLE AFTER` と `ACK` を 1 トランザクションで確定し、`--backup-retention` 以上待ってから物理削除する。具体的な手順は[外部ストレージの実体を持つ行の扱い](tables.ja.md#外部ストレージの実体を持つ行の扱い)を参照する。
 * 他のテーブルの[**外部キー制約（`FOREIGN KEY`）**](tables.ja.md#外部キー制約foreign-key)または**強制リンク**（`LINK ... ENFORCED`、Milestone 58 で廃止）が指すテーブルの `TRUNCATE TABLE` は、エラー（`DEPENDENTS_EXIST`）とする（[`@<table><key>`](expressions.ja.md#候補キー参照関数tablekey) や既定の非強制 `LINK` は `TRUNCATE TABLE` を止めない）。`metadata` は、行の削除と同じく、`FOREIGN KEY` では `objectType = "CONSTRAINT"`・`objectName = "<子スキーマ>.<子テーブル>.<制約名>"`、旧強制リンクではその強制リンクを示す（[外部キー制約（`FOREIGN KEY`）](tables.ja.md#外部キー制約foreign-key)、[リンクの検査](tables.ja.md#リンクの検査)）。ただし、同じトランザクションが、`FOREIGN KEY`（および強制リンク）で指している子テーブルのそれぞれを先に `TRUNCATE TABLE` していれば、成功する。その `TRUNCATE TABLE` の範囲は、このテーブルの範囲を含み、その後に、その子テーブルへ行を書いていてはならない。
   * 例：テストのためにデータを空にする場合は、子のテーブルを先に、親のテーブルを後に `TRUNCATE TABLE` する。
 * `TRUNCATE STREAM` はまだ見えていないイベントとその Stream の Consumer の DLQ にあるイベントも消し、`TRUNCATE QUEUE` は待機・処理中の可視イベント、まだ見えていないイベント、および DLQ イベントを一括で消して有効だった `receipt` を失効させる（他シャードや自シャードの送信 Outbox に残っている未配送の `EMIT ASYNC INTO` イベントまでは消さない）。

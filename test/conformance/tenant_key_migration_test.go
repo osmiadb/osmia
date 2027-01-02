@@ -666,11 +666,15 @@ func queryMigrationNoteRows(t *testing.T, cl *client, sql string) map[string]mig
 			t.Fatalf("query %q row width = %d, want 3", sql, len(v))
 		}
 		id := v[0].GetUuidValue()
-		out[id] = migrationNoteRow{
+		row := migrationNoteRow{
 			id:          id,
 			workspaceID: v[1].GetStringValue(),
 			body:        v[2].GetStringValue(),
 		}
+		if prev, dup := out[id]; dup {
+			t.Fatalf("query %q: duplicate active note id %s: %+v and %+v", sql, id, prev, row)
+		}
+		out[id] = row
 	}
 	return out
 }

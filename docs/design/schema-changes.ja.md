@@ -276,7 +276,7 @@ INSERT INTO notes_move_state (id, moved) VALUES (1, FALSE);
 * **権限（`GRANT` / `REVOKE` の `TO` / `FROM` の後には `ROLE` を書かない）：**
   * 移行ワーカー（`notes_migrator`）には上の 4 つの `GRANT` がすべて必須である。任意の宛先テナントを指定して書き込むには `ANY TENANT ON TENANT TYPE workspace_id` が要り、`ON CONFLICT (id) DO UPDATE ... WHERE notes_new.sync_version < excluded.sync_version` が既存の `notes_new.sync_version` を読むため、`notes_new` には `INSERT, UPDATE` だけでなく `SELECT` も要る。
   * アプリケーションのロールにも、手順 2 を始める前に `SELECT ON TABLE notes_move_state` と `EMIT ON QUEUE notes_sync` を付与する。手順 5 で切り替える前に、`notes` と同じ権限を `notes_new` に付与し、1 つのテナントに縛られない認証情報であれば `ANY TENANT ON TENANT TYPE workspace_id` も付与する（旧 `notes` に対する権限は `DROP TABLE notes` で終わる）。
-* **`notes_new` の `UNIQUE` 制約：** 論理削除行（`deleted = TRUE`）が残る間、`UNIQUE` 制約を持つ列の値が生きている別行と衝突しうる。移行中は `deleted = TRUE` を書くときに `UNIQUE` 制約の対象列を `NULL` にするか、手順 5-2 で `deleted = TRUE` の行を物理削除してから `START JOB ALTER TABLE notes_new ADD UNIQUE (...)` で制約を足す。
+* **`notes_new` の `UNIQUE` 制約：** 論理削除行（`deleted = TRUE`）が残る間、`UNIQUE` 制約を持つ列の値が生きている別行と衝突しうる。移行中は `deleted = TRUE` を書くときに `UNIQUE` 制約の対象列を `NULL` にするか、手順 5(b) で `deleted = TRUE` の行を物理削除してから `START JOB ALTER TABLE notes_new ADD UNIQUE (...)` で制約を足す。
 * **次の手順へ進む条件：** この時点ではバックフィルも `notes_sync` ワーカーも起動しない。
 
 2. 古いテーブル `notes` へのすべての書き込み（挿入・更新・削除）を、同じ送信元シャードのトランザクション内で `notes_move_state` の検査（[`assert`](sql.ja.md#assert) で `matched_count = 1`）、`sync_version` の更新、および `EMIT INTO notes_sync` を同時に行う二重記録に切り替える。
@@ -334,8 +334,8 @@ EMIT INTO notes_sync (workspace_id, id, sync_version)
 `notes_sync` の配信には `stamp` が付かない。ワーカーはすべての配信で次の 3 段階を実行する。
 
 1. 送信元シャードへ `Query` RPC を送って現在行を読み、その応答の `stamp` を控える。
-2. 行が存在し、その `workspace_id` が配信の `workspace_id` と一致すれば `(body, current_sync_version, deleted = FALSE)` を、行がないか別の `workspace_id` へ移っていれば `('', delivery.sync_version, deleted = TRUE)` を、配信の `workspace_id` テナントへ `after_stamp`（手順 1 の `stamp`）付きで書き、応答の `stamp` を控える。
-3. 書き込みが確定したら、手順 2 の `stamp` を `after_stamp` に付けて送信元シャードで `ACK ON notes_sync $receipt;` を確定する（宛先テナントが `TENANT_FENCED` であれば `DEFER ON notes_sync $receipt DELAY 30s;` を確定する）。
+2. 行が存在し、その `workspace_id` が配信の `workspace_id` と一致すれば `(body, current_sync_version, deleted = FALSE)` を、行がないか別の `workspace_id` へ移っていれば `('', delivery.sync_version, deleted = TRUE)` を、配信の `workspace_id` テナントへ `after_stamp`（ワーカー手順 1 の `stamp`）付きで書き、応答の `stamp` を控える。
+3. 書き込みが確定したら、ワーカー手順 2 の `stamp` を `after_stamp` に付けて送信元シャードで `ACK ON notes_sync $receipt;` を確定する（宛先テナントが `TENANT_FENCED` であれば `DEFER ON notes_sync $receipt DELAY 30s;` を確定する）。
 
 ```sql
 -- ワーカー手順 1：送信元シャードで現在行を読む（Query RPC、tenant 未指定。応答の stamp を控える）
@@ -343,7 +343,7 @@ SELECT workspace_id, body, sync_version FROM notes WHERE id = $id;
 ```
 
 ```sql
--- ワーカー手順 2：宛先テナントシャードへ条件付き upsert（ExecuteTx、tenant = ('workspace_id', $workspace_id)、after_stamp = 手順 1 の stamp）
+-- ワーカー手順 2：宛先テナントシャードへ条件付き upsert（ExecuteTx、tenant = ('workspace_id', $workspace_id)、after_stamp = ワーカー手順 1 の stamp）
 INSERT INTO notes_new (workspace_id, id, body, sync_version, deleted)
   VALUES ($workspace_id, $id, $body, $sync_version, $deleted)
   ON CONFLICT (id) DO UPDATE
@@ -354,7 +354,7 @@ INSERT INTO notes_new (workspace_id, id, body, sync_version, deleted)
 ```
 
 ```sql
--- ワーカー手順 3：送信元シャードで決着する（ExecuteTx、tenant 未指定、after_stamp = 手順 2 の stamp）
+-- ワーカー手順 3：送信元シャードで決着する（ExecuteTx、tenant 未指定、after_stamp = ワーカー手順 2 の stamp）
 ACK ON notes_sync $receipt;
 ```
 

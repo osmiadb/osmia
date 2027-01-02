@@ -415,8 +415,9 @@ func (b *BatchRun) eventLogLookup(name string) (catalog.ObjectID, *catalog.Event
 	if b.ddl.EventLogDropped(name) {
 		return 0, nil, false
 	}
-	if id, ok := b.ddl.RenamedEventLogs()[name]; ok {
-		if id == 0 {
+	if target, ok := b.ddl.RenamedEventLogs()[name]; ok {
+		id, present := target.Get()
+		if !present {
 			return 0, nil, false
 		}
 		ev := b.model.eventLogDefs[id]

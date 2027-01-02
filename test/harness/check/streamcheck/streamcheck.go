@@ -432,15 +432,15 @@ func (t truncation) covers(name string, e logentry.StreamEvent) bool {
 // (commitStatements). It returns an error that sqlmodel.NotRun reports for
 // an EMIT of a form that the load does not send.
 func (sc *Checker) batchEvents(env Env, i int) ([]wantEvent, []truncation, error) {
-	want, cuts, _, err := sc.batchEventsWithUnmodeled(env, i)
+	want, cuts, _, err := sc.batchEventsWithSteps(env, i)
 	return want, cuts, err
 }
 
-func (sc *Checker) batchEventsWithUnmodeled(env Env, i int) ([]wantEvent, []truncation, map[string]bool, error) {
+func (sc *Checker) batchEventsWithSteps(env Env, i int) ([]wantEvent, []truncation, map[int]eventStepSpec, error) {
 	op := env.History.Ops[i]
 	var out []wantEvent
 	var cuts []truncation
-	var unmodeled map[string]bool
+	var evSteps map[int]eventStepSpec
 	steps, stmts, err := env.Hooks.CommitStatements(i)
 	if err != nil {
 		return nil, nil, nil, err
@@ -466,11 +466,11 @@ func (sc *Checker) batchEventsWithUnmodeled(env Env, i int) ([]wantEvent, []trun
 			case sc.isEventLogName(w.Stream):
 				var skip bool
 				ws, skip, err = sc.loadEventLogEmits(env, i, j, w, s, params)
-				if skip {
-					if unmodeled == nil {
-						unmodeled = map[string]bool{}
+				if err == nil {
+					if evSteps == nil {
+						evSteps = map[int]eventStepSpec{}
 					}
-					unmodeled[w.Stream] = true
+					evSteps[j] = eventStepSpec{stream: w.Stream, unmodeled: skip}
 				}
 			default:
 				ws, err = sc.LoadEmits(env, i, j, w, s, params)
@@ -522,7 +522,7 @@ func (sc *Checker) batchEventsWithUnmodeled(env Env, i int) ([]wantEvent, []trun
 			out = append(out, w)
 		}
 	}
-	return out, cuts, unmodeled, nil
+	return out, cuts, evSteps, nil
 }
 
 // loadEmits returns the events of the EMIT s of a Stream or a Queue of the
@@ -1162,7 +1162,7 @@ func (sc *Checker) checkBatchEvents(env Env, lsn logentry.LSN, i int, shard ids.
 	add := func(invariant, format string, args ...any) {
 		env.Findings.AddViolation(invariant, "the committed entry at LSN %d of the transaction of operation %d %s", lsn, op.ID, fmt.Sprintf(format, args...))
 	}
-	want, cuts, unmodeled, err := sc.batchEventsWithUnmodeled(env, i)
+	want, cuts, evSteps, err := sc.batchEventsWithSteps(env, i)
 	if err != nil {
 		return err
 	}
@@ -1188,6 +1188,7 @@ func (sc *Checker) checkBatchEvents(env Env, lsn logentry.LSN, i int, shard ids.
 	// byStep holds the events of each EMIT of the batch, and vis the
 	// visibility of each event that the batch appended.
 	byStep := map[int][]*committedEvent{}
+	matched := map[*committedEvent]bool{}
 	vis := map[*committedEvent]wantVis{}
 	for _, w := range want {
 		key := w.Content()
@@ -1200,6 +1201,7 @@ func (sc *Checker) checkBatchEvents(env Env, lsn logentry.LSN, i int, shard ids.
 		}
 		ce := got[key][0]
 		got[key] = got[key][1:]
+		matched[ce] = true
 		if res := env.Idem.EntryResults(env.History.Ops, env.History.Statements, i); w.Vis.Skips && w.Step < len(res) && slices.ContainsFunc(res[w.Step].RowErrors, func(re history.RowError) bool { return int(re.RowIndex) == w.Vis.Row }) {
 			add("TX-2", "appends the event %s of the input row %d of its statement %d, which the answer of the statement skips", ce.tag(), w.Vis.Row, w.Step)
 		}
@@ -1209,12 +1211,44 @@ func (sc *Checker) checkBatchEvents(env Env, lsn logentry.LSN, i int, shard ids.
 		vis[ce] = w.Vis
 		ce.dlqOf = w.DLQTarget
 	}
+	unmatchedByEvent := map[string][]*committedEvent{}
+	for _, ce := range evAppended {
+		if !matched[ce] {
+			name := nameOfStream(ce.stream)
+			unmatchedByEvent[name] = append(unmatchedByEvent[name], ce)
+		}
+	}
+	hasUnmodeled := map[string]bool{}
+	for _, sp := range evSteps {
+		if sp.unmodeled {
+			hasUnmodeled[sp.stream] = true
+		}
+	}
 	for _, w := range slices.SortedFunc(maps.Keys(got), func(a, b wantEvent) int { return strings.Compare(a.Payload, b.Payload) }) {
-		if unmodeled[w.Stream] {
+		if hasUnmodeled[w.Stream] {
 			continue
 		}
 		for _, ce := range got[w] {
 			add("TX-2", "appends the event %s to the Stream %s, which no statement and no EmitMutation of its batch emits", ce.tag(), w.Stream)
+		}
+	}
+	if len(evSteps) > 0 {
+		steps := make(map[int]eventStepCapture, len(evSteps))
+		for _, step := range slices.Sorted(maps.Keys(evSteps)) {
+			sp := evSteps[step]
+			cs := eventStepCapture{
+				eventName: sp.stream,
+				table:     sc.ev.tables[sp.stream],
+				unmodeled: sp.unmodeled,
+			}
+			if !sp.unmodeled {
+				cs.emitted = slices.Clone(byStep[step])
+			}
+			steps[step] = cs
+		}
+		sc.ev.applied[lsn] = &eventBatchCapture{
+			steps:     steps,
+			unmatched: unmatchedByEvent,
 		}
 	}
 	exemptByTrunc := map[*committedEvent]bool{}
@@ -1225,6 +1259,17 @@ func (sc *Checker) checkBatchEvents(env Env, lsn logentry.LSN, i int, shard ids.
 			}
 			for _, ce := range byStep[step] {
 				if sc.isEventLogID(ce.stream) && t.covers(nameOfStream(ce.stream), ce.event) {
+					exemptByTrunc[ce] = true
+				}
+			}
+		}
+		for _, step := range slices.Sorted(maps.Keys(evSteps)) {
+			sp := evSteps[step]
+			if !sp.unmodeled || step >= t.step {
+				continue
+			}
+			for _, ce := range unmatchedByEvent[sp.stream] {
+				if t.covers(sp.stream, ce.event) {
 					exemptByTrunc[ce] = true
 				}
 			}
@@ -1426,35 +1471,44 @@ func (sc *Checker) checkReturnedReceipts(env Env, done []int) {
 // single candidate commit at lsn, reporting any violation through add.
 func (sc *Checker) checkReturnedReceiptsAt(env Env, i int, lsn logentry.LSN, res []history.StepResult, add func(invariant, format string, args ...any)) {
 	op := env.History.Ops[i]
-	want, _, unmodeled, err := sc.batchEventsWithUnmodeled(env, i)
-	if err != nil {
-		return
-	}
-	nameOfStream := func(id logentry.StreamID) string {
-		if n, ok := sc.ev.names[id]; ok {
-			return n
-		}
-		return sc.names[id]
-	}
-	got := map[wantEvent][]*committedEvent{}
-	for _, ce := range sc.appended[lsn] {
-		name := nameOfStream(ce.stream)
-		w := sc.eventContent(name, ce.event)
-		if checkcore.IsAlterEventsName(w.Stream) {
-			w = env.Hooks.AlterEventContent(lsn, streamEventView(ce), ce.event.Payload.Bytes(), w)
-		}
-		got[w] = append(got[w], ce)
-	}
-	byStep := map[int][]*committedEvent{}
-	for _, w := range want {
-		key := w.Content()
-		if len(got[key]) == 0 {
+	evCap := sc.ev.applied[lsn]
+	needLegacy := false
+	for j, s := range env.History.Statements[i] {
+		e, ok := s.(*syntax.Emit)
+		if !ok || len(e.Returning) == 0 {
 			continue
 		}
-		ce := got[key][0]
-		got[key] = got[key][1:]
-		if w.Step >= 0 {
-			byStep[w.Step] = append(byStep[w.Step], ce)
+		if evCap != nil {
+			if _, isEv := evCap.steps[j]; isEv {
+				continue
+			}
+		}
+		needLegacy = true
+		break
+	}
+	var want []wantEvent
+	if needLegacy {
+		var err error
+		want, _, _, err = sc.batchEventsWithSteps(env, i)
+		if err != nil {
+			return
+		}
+	}
+	unmodeledCount := map[string]int{}
+	unmodeledReturnedCount := map[string]int{}
+	unmodeledReturnedRows := map[string]int{}
+	usedUnmatched := map[*committedEvent]bool{}
+	if evCap != nil {
+		for step, cs := range evCap.steps {
+			if !cs.unmodeled {
+				continue
+			}
+			unmodeledCount[cs.eventName]++
+			if step < len(env.History.Statements[i]) {
+				if e, ok := env.History.Statements[i][step].(*syntax.Emit); ok && len(e.Returning) > 0 {
+					unmodeledReturnedCount[cs.eventName]++
+				}
+			}
 		}
 	}
 	for j, s := range env.History.Statements[i] {
@@ -1462,9 +1516,18 @@ func (sc *Checker) checkReturnedReceiptsAt(env Env, i int, lsn logentry.LSN, res
 		if !ok || len(e.Returning) == 0 {
 			continue
 		}
-		if sc.isEventLogName(e.Stream.Name.Name) {
-			sc.checkEventReturning(env, i, j, e, lsn, res[j], byStep[j], unmodeled[e.Stream.Name.Name], add)
-			continue
+		if evCap != nil {
+			if stepCap, isEv := evCap.steps[j]; isEv {
+				used := map[*committedEvent]bool{}
+				if stepCap.unmodeled {
+					used = usedUnmatched
+				}
+				sc.checkEventReturning(env, i, j, lsn, res[j], stepCap, evCap.unmatched[stepCap.eventName], unmodeledCount[stepCap.eventName] == 1, used, add)
+				if stepCap.unmodeled {
+					unmodeledReturnedRows[stepCap.eventName] += len(res[j].Rows)
+				}
+				continue
+			}
 		}
 		// The load returns the columns of an EMIT of one event.
 		k := slices.IndexFunc(want, func(w wantEvent) bool { return w.Step == j })
@@ -1496,6 +1559,11 @@ func (sc *Checker) checkReturnedReceiptsAt(env Env, i int, lsn logentry.LSN, res
 				receipt = *v
 			}
 			sc.checkGivenReceiptTo(env, i, ce, w, receipt, add)
+		}
+	}
+	for _, evName := range slices.Sorted(maps.Keys(unmodeledCount)) {
+		if unmodeledCount[evName] > 1 && unmodeledReturnedCount[evName] == unmodeledCount[evName] && unmodeledReturnedRows[evName] != len(evCap.unmatched[evName]) {
+			add("EV-1", "operation %d returns %d rows across %d unmodeled EMIT statements for EVENT %s, committed entry at LSN %d emitted %d", op.ID, unmodeledReturnedRows[evName], unmodeledCount[evName], evName, lsn, len(evCap.unmatched[evName]))
 		}
 	}
 }

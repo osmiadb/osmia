@@ -53,6 +53,23 @@ type evByEmittedEntry struct {
 	emittedAt ids.EpochMicros
 }
 
+type eventStepSpec struct {
+	stream    string
+	unmodeled bool
+}
+
+type eventStepCapture struct {
+	eventName string
+	table     *catalog.Table
+	unmodeled bool
+	emitted   []*committedEvent
+}
+
+type eventBatchCapture struct {
+	steps     map[int]eventStepCapture
+	unmatched map[string][]*committedEvent
+}
+
 type eventState struct {
 	names         map[logentry.StreamID]string
 	ids           map[string]logentry.StreamID
@@ -68,6 +85,7 @@ type eventState struct {
 	shardStats    map[ids.ShardID]map[ids.ObjectID]eventkey.EventShardStats
 	diffPending   map[ids.ShardID]map[ids.ObjectID]bool
 	pendingRetire map[ids.ShardID]map[ids.ObjectID]map[ids.StreamPos]bool
+	applied       map[logentry.LSN]*eventBatchCapture
 }
 
 func newEventState() *eventState {
@@ -86,6 +104,7 @@ func newEventState() *eventState {
 		shardStats:    map[ids.ShardID]map[ids.ObjectID]eventkey.EventShardStats{},
 		diffPending:   map[ids.ShardID]map[ids.ObjectID]bool{},
 		pendingRetire: map[ids.ShardID]map[ids.ObjectID]map[ids.StreamPos]bool{},
+		applied:       map[logentry.LSN]*eventBatchCapture{},
 	}
 }
 
@@ -496,43 +515,39 @@ func (sc *Checker) applyEventEntries(
 func (sc *Checker) checkEventReturning(
 	env Env,
 	i, j int,
-	e *syntax.Emit,
 	lsn logentry.LSN,
 	res history.StepResult,
-	expected []*committedEvent,
-	unmodeled bool,
+	stepCap eventStepCapture,
+	unmatched []*committedEvent,
+	singleUnmodeled bool,
+	used map[*committedEvent]bool,
 	add func(invariant, format string, args ...any),
 ) {
 	op := env.History.Ops[i]
-	evName := e.Stream.Name.Name
+	evName := stepCap.eventName
+	candidates := stepCap.emitted
+	if stepCap.unmodeled {
+		candidates = unmatched
+	}
 	idSet := map[string]*committedEvent{}
 	seqSet := map[uint64]*committedEvent{}
-	var candidates []*committedEvent
-	pool := expected
-	if unmodeled {
-		pool = sc.appended[lsn]
-	}
-	for _, ce := range pool {
-		if sc.ev.names[ce.stream] != evName {
-			continue
-		}
+	for _, ce := range candidates {
 		idSet[checkcore.EventIDText(ce.event.EventID)] = ce
 		seqSet[uint64(ce.event.Seq)] = ce
-		candidates = append(candidates, ce)
 	}
-	if !unmodeled && len(res.Rows) != len(expected) {
-		add("EV-1", "statement %d of operation %d returns %d rows for EVENT %s, committed entry at LSN %d emitted %d", j, op.ID, len(res.Rows), evName, lsn, len(expected))
+	if !stepCap.unmodeled && len(res.Rows) != len(candidates) {
+		add("EV-1", "statement %d of operation %d returns %d rows for EVENT %s, committed entry at LSN %d emitted %d", j, op.ID, len(res.Rows), evName, lsn, len(candidates))
 		return
 	}
-	if unmodeled && len(res.Rows) == 0 && len(candidates) > 0 {
-		add("EV-1", "statement %d of operation %d returns 0 rows for EVENT %s, committed entry at LSN %d emitted %d", j, op.ID, evName, lsn, len(candidates))
+	if stepCap.unmodeled && singleUnmodeled && len(res.Rows) != len(candidates) {
+		add("EV-1", "statement %d of operation %d returns %d rows for EVENT %s, committed entry at LSN %d emitted %d", j, op.ID, len(res.Rows), evName, lsn, len(candidates))
 		return
 	}
 	colIdx := func(name string) int {
 		return slices.IndexFunc(res.Columns, func(c history.Column) bool { return c.Name == name })
 	}
 	idCol, seqCol := colIdx("_event_id"), colIdx("_seq")
-	tbl := sc.ev.tables[evName]
+	tbl := stepCap.table
 	for rIdx, row := range res.Rows {
 		var ce *committedEvent
 		if idCol >= 0 && idCol < len(row) && row[idCol].UUID != nil {
@@ -541,24 +556,39 @@ func (sc *Checker) checkEventReturning(
 				add("EV-1", "statement %d of operation %d returns invalid _event_id %q", j, op.ID, *row[idCol].UUID)
 				continue
 			}
-			ce = idSet[checkcore.EventIDText(id)]
+			idText := checkcore.EventIDText(id)
+			ce = idSet[idText]
 			if ce == nil {
-				add("EV-1", "statement %d of operation %d returns _event_id %s absent from commit LSN %d", j, op.ID, checkcore.EventIDText(id), lsn)
+				add("EV-1", "statement %d of operation %d returns _event_id %s absent from commit LSN %d", j, op.ID, idText, lsn)
+				continue
+			}
+			if used[ce] {
+				add("EV-1", "statement %d of operation %d returns duplicate _event_id %s for EVENT %s at commit LSN %d", j, op.ID, idText, evName, lsn)
 				continue
 			}
 		} else if seqCol >= 0 && seqCol < len(row) && row[seqCol].Uint64 != nil {
-			ce = seqSet[*row[seqCol].Uint64]
+			seq := *row[seqCol].Uint64
+			ce = seqSet[seq]
 			if ce == nil {
-				add("EV-1", "statement %d of operation %d returns _seq %d absent from commit LSN %d", j, op.ID, *row[seqCol].Uint64, lsn)
+				add("EV-1", "statement %d of operation %d returns _seq %d absent from commit LSN %d", j, op.ID, seq, lsn)
 				continue
 			}
-		} else if !unmodeled && rIdx < len(expected) {
-			ce = expected[rIdx]
+			if used[ce] {
+				add("EV-1", "statement %d of operation %d returns duplicate _seq %d for EVENT %s at commit LSN %d", j, op.ID, seq, evName, lsn)
+				continue
+			}
+		} else if !stepCap.unmodeled && rIdx < len(candidates) {
+			ce = candidates[rIdx]
+			if used[ce] {
+				add("EV-1", "statement %d of operation %d returns row %d duplicating EVENT record %s at commit LSN %d", j, op.ID, rIdx, ce.tag(), lsn)
+				continue
+			}
 		}
 		if ce == nil {
 			add("EV-1", "statement %d of operation %d returns row %d for EVENT %s matching no event of commit LSN %d", j, op.ID, rIdx, evName, lsn)
 			continue
 		}
+		used[ce] = true
 		var userVals []history.Value
 		if tbl != nil {
 			var derr error
@@ -613,6 +643,10 @@ func (sc *Checker) checkEventReturning(
 				gotHdr, err := checkcore.MapHeaders(*gotVal.Map)
 				if err != nil || gotHdr != wantHeaders {
 					add("EV-1", "statement %d of operation %d returns _headers %q for EVENT record %s, committed entry at LSN %d gives %q", j, op.ID, gotHdr, ce.tag(), lsn, wantHeaders)
+				}
+			case "_caused_by":
+				if gotVal.Array == nil || len(*gotVal.Array) != 0 {
+					add("EV-1", "statement %d of operation %d returns _caused_by %s for EVENT record %s, want empty array", j, op.ID, history.RowText([]history.Value{gotVal}), ce.tag())
 				}
 			default:
 				if tbl == nil {

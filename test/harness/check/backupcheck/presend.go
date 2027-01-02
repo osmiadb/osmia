@@ -291,6 +291,11 @@ type evPosKey struct {
 	pos    logentry.StreamPos
 }
 
+type evLocalPosKey struct {
+	stream logentry.StreamID
+	pos    logentry.StreamPos
+}
+
 type evBySeqRef struct {
 	eventID ids.ObjectID
 	tenant  keyspace.Tenant
@@ -402,7 +407,12 @@ func (o *observedBackupState) ingestMutations(cat *preSendCatalog, layout sqlmod
 		}
 	}
 	for _, ref := range newEvBySeq {
-		if err := o.resolveEventEmit(cat, layout, shard, o.evPayloads, ref); err != nil {
+		o.work++
+		raw, ok := o.evPayloads[evPosKey{shard: shard, stream: logentry.StreamID(ref.eventID), pos: logentry.StreamPos(ref.pos)}]
+		if !ok {
+			continue
+		}
+		if err := o.resolveEventEmit(cat, layout, ref, raw); err != nil {
 			return err
 		}
 	}
@@ -421,7 +431,7 @@ func (o *observedBackupState) ingestMutations(cat *preSendCatalog, layout sqlmod
 func (o *observedBackupState) ingestMachine(cat *preSendCatalog, layout sqlmodel.TenantLayout, m *statemachine.Machine) error {
 	tables, streams := m.Layers()
 	evBySeq := map[string]evBySeqRef{}
-	evPayloads := map[evPosKey][]byte{}
+	evPayloads := map[evLocalPosKey][]byte{}
 	if err := tables.Scan(nil, nil, func(k, v []byte) error {
 		if bytes.HasPrefix(k, keys.EventEntry.Tag()) {
 			o.recordEventBySeq(cat, evBySeq, k, v)
@@ -442,7 +452,7 @@ func (o *observedBackupState) ingestMachine(cat *preSendCatalog, layout sqlmodel
 		if err := streams.Scan(sid, func(pos logentry.StreamPos, raw []byte) error {
 			if isEv {
 				o.work++
-				evPayloads[evPosKey{stream: sid, pos: pos}] = bytes.Clone(raw)
+				evPayloads[evLocalPosKey{stream: sid, pos: pos}] = bytes.Clone(raw)
 				return nil
 			}
 			_, err := o.ingestStreamEvent(cat, layout, sid, raw)
@@ -452,7 +462,13 @@ func (o *observedBackupState) ingestMachine(cat *preSendCatalog, layout sqlmodel
 		}
 	}
 	for _, k := range slices.Sorted(maps.Keys(evBySeq)) {
-		if err := o.resolveEventEmit(cat, layout, "", evPayloads, evBySeq[k]); err != nil {
+		ref := evBySeq[k]
+		o.work++
+		raw, ok := evPayloads[evLocalPosKey{stream: logentry.StreamID(ref.eventID), pos: logentry.StreamPos(ref.pos)}]
+		if !ok {
+			continue
+		}
+		if err := o.resolveEventEmit(cat, layout, ref, raw); err != nil {
 			return err
 		}
 	}
@@ -620,14 +636,9 @@ func (o *observedBackupState) recordEventBySeq(cat *preSendCatalog, target map[s
 	return ref, true
 }
 
-func (o *observedBackupState) resolveEventEmit(cat *preSendCatalog, layout sqlmodel.TenantLayout, shard ids.ShardID, payloads map[evPosKey][]byte, ref evBySeqRef) error {
-	o.work++
+func (o *observedBackupState) resolveEventEmit(cat *preSendCatalog, layout sqlmodel.TenantLayout, ref evBySeqRef, raw []byte) error {
 	def := cat.eventByID[ref.eventID]
 	if def == nil {
-		return nil
-	}
-	raw, ok := payloads[evPosKey{shard: shard, stream: logentry.StreamID(ref.eventID), pos: logentry.StreamPos(ref.pos)}]
-	if !ok {
 		return nil
 	}
 	ev, err := logentry.DecodeStreamEvent(raw)

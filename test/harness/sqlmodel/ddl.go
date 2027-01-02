@@ -49,7 +49,7 @@ type DDLBatch struct {
 	createdEventLogs map[string]*syntax.CreateEvent
 	droppedEventLogs map[string]bool
 	alteredEventLogs map[catalog.ObjectID]*AlteredEvents
-	eventLogNames    map[string]catalog.ObjectID
+	eventLogNames    map[string]opt.Val[catalog.ObjectID]
 	altered          map[catalog.ObjectID]*AlteredTable
 	renamed          map[string]catalog.ObjectID
 	events           *EventBatch
@@ -72,7 +72,7 @@ func NewDDLBatch(base *Catalog) *DDLBatch {
 		createdEventLogs: map[string]*syntax.CreateEvent{},
 		droppedEventLogs: map[string]bool{},
 		alteredEventLogs: map[catalog.ObjectID]*AlteredEvents{},
-		eventLogNames:    map[string]catalog.ObjectID{},
+		eventLogNames:    map[string]opt.Val[catalog.ObjectID]{},
 		altered:          map[catalog.ObjectID]*AlteredTable{},
 		renamed:          map[string]catalog.ObjectID{},
 		events:           NewEventBatch(),
@@ -119,8 +119,8 @@ func (b *DDLBatch) DroppedEventLogs() map[string]bool { return b.droppedEventLog
 func (b *DDLBatch) AlteredEventLogs() map[catalog.ObjectID]*AlteredEvents { return b.alteredEventLogs }
 
 // RenamedEventLogs returns the name changes recorded by ALTER EVENT ... RENAME TO
-// in b (0 for removed names). The caller does not change the map.
-func (b *DDLBatch) RenamedEventLogs() map[string]catalog.ObjectID { return b.eventLogNames }
+// in b (none for removed names). The caller does not change the map.
+func (b *DDLBatch) RenamedEventLogs() map[string]opt.Val[catalog.ObjectID] { return b.eventLogNames }
 
 // EventLogDropped reports whether b dropped the EVENT named name.
 func (b *DDLBatch) EventLogDropped(name string) bool { return b.droppedEventLogs[name] }
@@ -162,7 +162,7 @@ func (b *DDLBatch) AlterEventLog(
 	}
 	return applyAlterEventsAction(a, s.Alter, name, id,
 		func(oldN, newN string, oid catalog.ObjectID) {
-			b.eventLogNames[oldN], b.eventLogNames[newN] = 0, oid
+			b.eventLogNames[oldN], b.eventLogNames[newN] = opt.None[catalog.ObjectID](), opt.Some(oid)
 		},
 		func(candidate string) bool {
 			_, _, taken := lookup(candidate)
@@ -190,6 +190,10 @@ func (b *DDLBatch) DropEventLog(s *syntax.DropEvent, lookup func(string) (catalo
 		return 0, false, NotRunForm("a DROP EVENT of an EVENT that the batch creates")
 	}
 	b.droppedEventLogs[name] = true
+	delete(b.alteredEventLogs, id)
+	maps.DeleteFunc(b.eventLogNames, func(_ string, target opt.Val[catalog.ObjectID]) bool {
+		return target == opt.Some(id)
+	})
 	return id, false, nil
 }
 

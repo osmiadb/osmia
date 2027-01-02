@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
@@ -518,5 +519,64 @@ func TestEmitQueryBindUnparseAndRowInputs(t *testing.T) {
 	}
 	if n, ok := sqlmodel.RowInputs(synthetic, nil); ok || n != 0 {
 		t.Fatalf("RowInputs(synthetic Query+Values) = (%d, %v), want (0, false)", n, ok)
+	}
+}
+
+func TestDDLBatchAlterAndDropEventLog(t *testing.T) {
+	ev := catalog.NewEvent(77)
+	ev.Columns = []catalog.Column{
+		{ID: 1, Name: "type", Type: types.Of(types.String)},
+		{ID: 2, Name: "payload", Type: types.Of(types.Bytes)},
+	}
+	ev.MaxColumnID = 2
+	names := map[string]catalog.ObjectID{"el_tmp": 77}
+	lookupDef := func(name string) (catalog.ObjectID, *catalog.Event, bool) {
+		id, ok := names[name]
+		if !ok {
+			return 0, nil, false
+		}
+		return id, ev, true
+	}
+	lookupID := func(name string) (catalog.ObjectID, bool) {
+		id, ok := names[name]
+		return id, ok
+	}
+	b := sqlmodel.NewDDLBatch(sqlmodel.NewCatalog(sqlmodel.DefaultTenantLayout()))
+	pRen, perr := syntax.Parse("ALTER EVENT el_tmp RENAME TO el_new")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	oldN, newN, renamed, err := b.AlterEventLog(pRen.Statement.(*syntax.AlterEvent), lookupDef, func(catalog.Column) (sqlmodel.Value, error) { return history.NullValue(), nil }, nil)
+	if err != nil || !renamed || oldN != "el_tmp" || newN != "el_new" {
+		t.Fatalf("AlterEventLog rename = (%q, %q, %v, %v), want (el_tmp, el_new, true, nil)", oldN, newN, renamed, err)
+	}
+	gotRen := b.RenamedEventLogs()
+	if v, ok := gotRen["el_tmp"]; !ok || v.IsSome() {
+		t.Fatalf("RenamedEventLogs[el_tmp] = (%v, %v), want (none, true)", v, ok)
+	}
+	if v, ok := gotRen["el_new"]; !ok || v != opt.Some[catalog.ObjectID](77) {
+		t.Fatalf("RenamedEventLogs[el_new] = (%v, %v), want (Some(77), true)", v, ok)
+	}
+	pDrop, perr := syntax.Parse("DROP EVENT el_new")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	dropID, skip, err := b.DropEventLog(pDrop.Statement.(*syntax.DropEvent), func(name string) (catalog.ObjectID, bool) {
+		if target, ok := b.RenamedEventLogs()[name]; ok {
+			return target.Get()
+		}
+		return lookupID(name)
+	})
+	if err != nil || skip || dropID != 77 {
+		t.Fatalf("DropEventLog = (%d, %v, %v), want (77, false, nil)", dropID, skip, err)
+	}
+	if _, stillAltered := b.AlteredEventLogs()[77]; stillAltered {
+		t.Fatalf("AlteredEventLogs still contains dropped event 77: %+v", b.AlteredEventLogs())
+	}
+	if v, ok := b.RenamedEventLogs()["el_new"]; ok {
+		t.Fatalf("RenamedEventLogs still contains dropped name el_new: %v", v)
+	}
+	if v, ok := b.RenamedEventLogs()["el_tmp"]; !ok || v.IsSome() {
+		t.Fatalf("RenamedEventLogs[el_tmp] after drop = (%v, %v), want (none, true)", v, ok)
 	}
 }

@@ -393,7 +393,7 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *txmodel.EntryChang
 	explainedEventLogs := map[catalog.ObjectID]bool{}
 	for _, name := range slices.Sorted(maps.Keys(ch.EventLogNames)) {
 		id := ch.EventLogNames[name]
-		if renamedEventLogs[name] == id && id != 0 {
+		if target, ok := renamedEventLogs[name]; ok && target == opt.Some(id) {
 			explainedEventLogs[id] = true
 			continue
 		}

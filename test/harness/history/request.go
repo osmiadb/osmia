@@ -125,6 +125,9 @@ type ExecuteTxRequest struct {
 	// DryRun says that the batch has dry_run: it runs its statements and
 	// commits nothing.
 	DryRun bool
+	// AfterStamp is the optional after_stamp ordering token sent with the
+	// ExecuteTx request, or None.
+	AfterStamp opt.Val[string]
 	// Steps are the statements of the batch.
 	Steps []Step
 	// Emits are the events of the batch that the harness emits with an EMIT
@@ -173,6 +176,9 @@ type TransactionRequest struct {
 	// ReadOnly says that the Transaction is read_only: it reads one
 	// snapshot, records no read, and writes nothing.
 	ReadOnly bool
+	// AfterStamp is the optional after_stamp ordering token sent with
+	// CommitTx, or None.
+	AfterStamp opt.Val[string]
 	// FenceRace is the kind of a Transaction whose client sends a change
 	// of the fence of its tenant after its first statements, or None.
 	FenceRace opt.Val[string]
@@ -407,6 +413,7 @@ type executeTxRequestWire struct {
 	Probe             opt.Val[ExecuteTxProbe] `json:"probe,omitzero"`
 	ReadOnly          bool                    `json:"read_only,omitzero"`
 	DryRun            bool                    `json:"dry_run,omitzero"`
+	AfterStamp        opt.Val[string]         `json:"after_stamp,omitzero"`
 	Steps             []Step                  `json:"steps,omitempty"`
 	Emits             []Emit                  `json:"emits,omitempty"`
 	Settlements       []Settlement            `json:"settlements,omitempty"`
@@ -428,6 +435,7 @@ type transactionRequestWire struct {
 	Fingerprint       opt.Val[string]           `json:"fingerprint,omitzero"`
 	Probe             opt.Val[TransactionProbe] `json:"probe,omitzero"`
 	ReadOnly          bool                      `json:"read_only,omitzero"`
+	AfterStamp        opt.Val[string]           `json:"after_stamp,omitzero"`
 	FenceRace         opt.Val[string]           `json:"fence_race,omitzero"`
 	Forced            opt.Val[string]           `json:"forced,omitzero"`
 	Straddle          opt.Val[string]           `json:"straddle,omitzero"`
@@ -493,6 +501,7 @@ func (r Request) MarshalJSON() ([]byte, error) {
 					Probe:             b.Probe,
 					ReadOnly:          b.ReadOnly,
 					DryRun:            b.DryRun,
+					AfterStamp:        b.AfterStamp,
 					Steps:             b.Steps,
 					Emits:             b.Emits,
 					Settlements:       b.Settlements,
@@ -520,6 +529,7 @@ func (r Request) MarshalJSON() ([]byte, error) {
 					Fingerprint:       b.Fingerprint,
 					Probe:             b.Probe,
 					ReadOnly:          b.ReadOnly,
+					AfterStamp:        b.AfterStamp,
 					FenceRace:         b.FenceRace,
 					Forced:            b.Forced,
 					Straddle:          b.Straddle,
@@ -562,6 +572,7 @@ func (r *Request) UnmarshalJSON(data []byte) error {
 			Probe:             w.Probe,
 			ReadOnly:          w.ReadOnly,
 			DryRun:            w.DryRun,
+			AfterStamp:        w.AfterStamp,
 			Steps:             w.Steps,
 			Emits:             w.Emits,
 			Settlements:       w.Settlements,
@@ -591,6 +602,7 @@ func (r *Request) UnmarshalJSON(data []byte) error {
 			Fingerprint:       w.Fingerprint,
 			Probe:             w.Probe,
 			ReadOnly:          w.ReadOnly,
+			AfterStamp:        w.AfterStamp,
 			FenceRace:         w.FenceRace,
 			Forced:            w.Forced,
 			Straddle:          w.Straddle,
@@ -959,6 +971,9 @@ type Response struct {
 	// CatalogVersion holds the x-osmia-catalog-version response header
 	// returned by a committed DDL request, or "".
 	CatalogVersion string `json:"catalog_version,omitempty"`
+	// Stamp holds the signed stamp ordering token returned by Query,
+	// Transaction, or non-catalog ExecuteTx, or None.
+	Stamp opt.Val[string] `json:"stamp,omitzero"`
 	// Emits holds what the server gave the Emits of a batch, in their
 	// order.
 	Emits []EmitResult `json:"emits,omitempty"`

@@ -110,3 +110,30 @@ func unadvancedReceiverStamp(ops []commitrequest.StreamOp, last opt.Val[ids.Stam
 	}
 	return stamp
 }
+
+// unadvancedAfterStamp returns et with stamp set to minCommit and date clamped
+// to at most minCommit.EpochMicros(), with defectAfterStampSkipsHLCAdvance,
+// when the commit is non-catalog, carries no OutboxDeliver, and minCommit is
+// strictly after last (the stamp of the shard's previous entry). Keeping
+// prev < floor and date <= stamp keeps the shard's own log monotonic while
+// breaking TX-7 (entry.LeaderTime == after_stamp).
+func unadvancedAfterStamp(minCommit opt.Val[ids.Stamp], catalogChange bool, streamOps []commitrequest.StreamOp, last opt.Val[ids.Stamp], et entryTime) entryTime {
+	if catalogChange {
+		return et
+	}
+	floor, ok := minCommit.Get()
+	if !ok {
+		return et
+	}
+	for _, op := range streamOps {
+		if _, isOutbox := op.(commitrequest.OutboxDeliver); isOutbox {
+			return et
+		}
+	}
+	if prev, hasPrev := last.Get(); hasPrev && floor <= prev {
+		return et
+	}
+	et.stamp = floor
+	et.date = min(et.date, floor.EpochMicros())
+	return et
+}

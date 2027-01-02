@@ -358,6 +358,7 @@ func (c *serverClient) send(ctx context.Context, req *history.Request) (*history
 				tenant:            tenant,
 				fenceToken:        fenceToken,
 				minCatalogVersion: minCat,
+				afterStamp:        valOrZero(b.AfterStamp),
 				body: txDirectRun{
 					mode:        mode,
 					steps:       b.Steps,
@@ -373,7 +374,7 @@ func (c *serverClient) send(ctx context.Context, req *history.Request) (*history
 			if run.err != nil {
 				return sendResult{err: run.err}
 			}
-			return sendResult{res: &history.Response{Results: run.results, Replayed: run.replayed}}
+			return sendResult{res: &history.Response{Results: run.results, Replayed: run.replayed, Stamp: optString(run.stamp)}}
 		},
 		ExecuteTx: func(b history.ExecuteTxRequest) sendResult {
 			settlements, err := settlementSteps(b.Settlements)
@@ -387,6 +388,7 @@ func (c *serverClient) send(ctx context.Context, req *history.Request) (*history
 				IdempotencyTtl: protoTTL(valOrZero(b.TTLSeconds)),
 				ReadOnly:       b.ReadOnly,
 				DryRun:         b.DryRun,
+				AfterStamp:     valOrZero(b.AfterStamp),
 			}
 			for _, s := range b.Steps {
 				step, err := protoStep(s)
@@ -404,7 +406,7 @@ func (c *serverClient) send(ctx context.Context, req *history.Request) (*history
 			if err != nil {
 				return sendResult{err: err}
 			}
-			res := &history.Response{Replayed: out.GetReplayed()}
+			res := &history.Response{Replayed: out.GetReplayed(), Stamp: optString(out.GetStamp())}
 			if vals := info.ResponseHeader().Values("x-osmia-catalog-version"); len(vals) > 0 {
 				res.CatalogVersion = vals[0]
 			}
@@ -449,7 +451,7 @@ func (c *serverClient) send(ctx context.Context, req *history.Request) (*history
 			}
 			var cols []*osmiav1.Column
 			var rows []*osmiav1.Row
-			var nextTok, prevTok string
+			var nextTok, prevTok, stamp string
 			for first := true; ; first = false {
 				part, err := stream.Receive()
 				if errors.Is(err, io.EOF) {
@@ -464,6 +466,7 @@ func (c *serverClient) send(ctx context.Context, req *history.Request) (*history
 				rows = append(rows, part.GetRows()...)
 				nextTok = part.GetNextPageToken()
 				prevTok = part.GetPrevPageToken()
+				stamp = part.GetStamp()
 			}
 			if err := stream.Close(); err != nil {
 				return sendResult{err: err}
@@ -474,7 +477,7 @@ func (c *serverClient) send(ctx context.Context, req *history.Request) (*history
 			}
 			sr.NextPageToken = nextTok
 			sr.PrevPageToken = prevTok
-			return sendResult{res: &history.Response{Results: []history.StepResult{sr}}}
+			return sendResult{res: &history.Response{Results: []history.StepResult{sr}, Stamp: optString(stamp)}}
 		},
 		Control: func(b history.ControlRequest) sendResult {
 			return sendResult{err: fmt.Errorf("txload does not dispatch Control request %q", b.SQL)}
@@ -722,7 +725,7 @@ func sendAll(ctx context.Context, addr, entry string, auth authIdentity, life, w
 			c.close()
 		}
 	}()
-	var lastCatalogVersion string
+	var lastCatalogVersion, lastStamp string
 	receipts := receiptKeeper{}
 	for _, p := range ops {
 		e := entry
@@ -740,22 +743,34 @@ func sendAll(ctx context.Context, addr, entry string, auth authIdentity, life, w
 		if p.MinLatestCatalog {
 			minCat = lastCatalogVersion
 		}
+		afterStamp := ""
+		if p.AfterLastStamp {
+			afterStamp = lastStamp
+		}
 		if handled, ver, err := c.trySendPageWalk(ctx, life, w, p, minCat, rec); err != nil {
 			return err
 		} else if handled {
+			if p.AfterLastStamp {
+				return fmt.Errorf("worker %d: AfterLastStamp is not supported on page walks", w)
+			}
 			if ver != "" {
 				lastCatalogVersion = ver
 			}
 			continue
 		}
 		p = receipts.fill(p)
-		o, ver, res, err := c.sendOp(ctx, life, w, p, minCat, rec)
+		o, ver, res, err := c.sendOpWithStamp(ctx, life, w, p, minCat, afterStamp, rec)
 		if err != nil {
 			return err
 		}
 		receipts.keep(p, res)
 		if ver != "" {
 			lastCatalogVersion = ver
+		}
+		if o == history.OK && res != nil {
+			if st, ok := res.Stamp.Get(); ok && st != "" {
+				lastStamp = st
+			}
 		}
 		again := clearOpCutAndWait(p)
 		key := p.IdempotencyKey()
@@ -765,11 +780,17 @@ func sendAll(ctx context.Context, addr, entry string, auth authIdentity, life, w
 				rm = lastCatalogVersion
 			}
 			var rver string
-			if o, rver, _, err = c.sendOp(ctx, life, w, again, rm, rec); err != nil {
+			var rres *history.Response
+			if o, rver, rres, err = c.sendOpWithStamp(ctx, life, w, again, rm, afterStamp, rec); err != nil {
 				return err
 			}
 			if rver != "" {
 				lastCatalogVersion = rver
+			}
+			if o == history.OK && rres != nil {
+				if st, ok := rres.Stamp.Get(); ok && st != "" {
+					lastStamp = st
+				}
 			}
 		}
 	}
@@ -811,11 +832,20 @@ func (c *serverClient) sendOp(ctx context.Context, life, w int, p workload.TxOp,
 	return c.sendOpCausal(ctx, life, w, p, minCatalogVersion, rec, nil)
 }
 
+func (c *serverClient) sendOpWithStamp(ctx context.Context, life, w int, p workload.TxOp, minCatalogVersion, afterStamp string, rec *recorder) (history.Outcome, string, *history.Response, error) {
+	end, ver, err := c.sendOpEndCausal(ctx, life, w, p, minCatalogVersion, afterStamp, rec, nil)
+	var res *history.Response
+	if r, ok := end.Response.Get(); ok {
+		res = &r
+	}
+	return end.Outcome, ver, res, err
+}
+
 // sendOpCausal sends p as sendOp does and records causal as pre-send
 // CausalSettlements on the ExecuteTx request or the first recorded step of a
 // Transaction.
 func (c *serverClient) sendOpCausal(ctx context.Context, life, w int, p workload.TxOp, minCatalogVersion string, rec *recorder, causal []history.CausalSettlement) (history.Outcome, string, *history.Response, error) {
-	end, ver, err := c.sendOpEndCausal(ctx, life, w, p, minCatalogVersion, rec, causal)
+	end, ver, err := c.sendOpEndCausal(ctx, life, w, p, minCatalogVersion, "", rec, causal)
 	var res *history.Response
 	if r, ok := end.Response.Get(); ok {
 		res = &r
@@ -827,10 +857,37 @@ func (c *serverClient) sendOpCausal(ctx context.Context, life, w int, p workload
 // request that it records, with the reason of its error, and the catalog
 // version header.
 func (c *serverClient) sendOpEnd(ctx context.Context, life, w int, p workload.TxOp, minCatalogVersion string, rec *recorder) (history.EndRequestEvent, string, error) {
-	return c.sendOpEndCausal(ctx, life, w, p, minCatalogVersion, rec, nil)
+	return c.sendOpEndCausal(ctx, life, w, p, minCatalogVersion, "", rec, nil)
 }
 
-func (c *serverClient) sendOpEndCausal(ctx context.Context, life, w int, p workload.TxOp, minCatalogVersion string, rec *recorder, causal []history.CausalSettlement) (history.EndRequestEvent, string, error) {
+func applyAfterStamp(req *history.Request, afterStamp string) error {
+	var err error
+	req.Body = req.Match(history.RequestBodyCases[history.RequestBody]{
+		ExecuteTx: func(b history.ExecuteTxRequest) history.RequestBody {
+			if afterStamp != "" {
+				b.AfterStamp = opt.Some(afterStamp)
+			}
+			return b
+		},
+		Transaction: func(b history.TransactionRequest) history.RequestBody {
+			if afterStamp != "" {
+				b.AfterStamp = opt.Some(afterStamp)
+			}
+			return b
+		},
+		Query: func(b history.QueryRequest) history.RequestBody {
+			err = errors.New("AfterLastStamp cannot be set on a Query request")
+			return b
+		},
+		Control: func(b history.ControlRequest) history.RequestBody {
+			err = errors.New("AfterLastStamp cannot be set on a Control request")
+			return b
+		},
+	})
+	return err
+}
+
+func (c *serverClient) sendOpEndCausal(ctx context.Context, life, w int, p workload.TxOp, minCatalogVersion, afterStamp string, rec *recorder, causal []history.CausalSettlement) (history.EndRequestEvent, string, error) {
 	req, err := requestOfTxOp(c.entry, life, p, minCatalogVersion)
 	if err != nil {
 		return history.EndRequestEvent{}, "", fmt.Errorf("worker %d: build request: %w", w, err)
@@ -839,6 +896,11 @@ func (c *serverClient) sendOpEndCausal(ctx context.Context, life, w int, p workl
 		if ex, ok := req.ExecuteTx(); ok {
 			ex.CausalSettlements = slices.Clone(causal)
 			req.Body = ex
+		}
+	}
+	if p.AfterLastStamp {
+		if err := applyAfterStamp(&req, afterStamp); err != nil {
+			return history.EndRequestEvent{}, "", fmt.Errorf("worker %d: %w", w, err)
 		}
 	}
 	c.auth.applyRequest(&req)
@@ -859,6 +921,9 @@ func (c *serverClient) sendOpEndCausal(ctx context.Context, life, w int, p workl
 	}
 	runTx := func(spec txRunSpec, btw opt.Val[workload.TxBetween]) sendOut {
 		spec.stepCausal = causal
+		if txReq, ok := req.Transaction(); ok {
+			spec.afterStamp = valOrZero(txReq.AfterStamp)
+		}
 		var ver string
 		skipped := btw
 		between := func() error { return nil }

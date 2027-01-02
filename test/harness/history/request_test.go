@@ -169,3 +169,77 @@ func TestJWTCredentialConsumeRecordRoundTrip(t *testing.T) {
 		t.Fatalf("ConsumeSubscribeIntent round-trip mismatch:\ngot:  %+v\nwant: %+v", gotIntent, intent)
 	}
 }
+
+func TestAfterStampAndResponseStampRoundTripAndCrashPrefix(t *testing.T) {
+	const (
+		afterTok = "s1.after-token"
+		respTok  = "s1.resp-token"
+	)
+	execReq := Request{
+		EntryPoint: EntryGRPC,
+		Life:       0,
+		Tenant:     opt.Some("tenant-1"),
+		Body: ExecuteTxRequest{
+			AfterStamp: opt.Some(afterTok),
+			Steps:      []Step{{SQL: "INSERT INTO t VALUES (1)"}},
+		},
+	}
+	txReq := Request{
+		EntryPoint: EntryGRPC,
+		Life:       0,
+		Tenant:     opt.Some("tenant-1"),
+		Body: TransactionRequest{
+			AfterStamp: opt.Some(afterTok),
+		},
+	}
+	prefix := []Event{
+		{Index: 0, Op: 0, Worker: 0, Kind: InvokeRequestEvent{Request: execReq}},
+		{Index: 1, Op: 0, Worker: 0, Kind: EndRequestEvent{
+			Outcome:  OK,
+			Response: opt.Some(Response{Stamp: opt.Some(respTok)}),
+		}},
+		{Index: 2, Op: 1, Worker: 0, Kind: InvokeRequestEvent{Request: txReq}},
+		{Index: 3, Op: 1, Worker: 0, Kind: StepEvent{Step: Step{SQL: "SELECT 1"}}},
+	}
+	var buf bytes.Buffer
+	if err := WriteHistory(&buf, prefix); err != nil {
+		t.Fatalf("WriteHistory: %v", err)
+	}
+	decoded, err := ReadHistory(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatalf("ReadHistory: %v", err)
+	}
+	ops, err := Ops(decoded)
+	if err != nil {
+		t.Fatalf("Ops: %v", err)
+	}
+	if len(ops) != 2 {
+		t.Fatalf("len(ops) = %d, want 2", len(ops))
+	}
+	ex, ok := ops[0].Request.ExecuteTx()
+	if !ok || ex.AfterStamp != opt.Some(afterTok) {
+		t.Fatalf("exec AfterStamp = (%v, %t), want Some(%q)", ex.AfterStamp, ok, afterTok)
+	}
+	if ops[0].Response == nil || ops[0].Response.Stamp != opt.Some(respTok) {
+		t.Fatalf("exec Response.Stamp = %+v, want Some(%q)", ops[0].Response, respTok)
+	}
+	tx, ok := ops[1].Request.Transaction()
+	if !ok || tx.AfterStamp != opt.Some(afterTok) || ops[1].Outcome != Unknown || ops[1].Ended != -1 {
+		t.Fatalf("crash-truncated tx = (after=%v ok=%t outcome=%s ended=%d), want Some(%q), true, unknown, -1", tx.AfterStamp, ok, ops[1].Outcome, ops[1].Ended, afterTok)
+	}
+
+	noneBytes, err := json.Marshal(Request{EntryPoint: EntryGRPC, Body: ExecuteTxRequest{}}, json.Deterministic(true))
+	if err != nil {
+		t.Fatalf("Marshal None AfterStamp: %v", err)
+	}
+	if strings.Contains(string(noneBytes), "after_stamp") {
+		t.Fatalf("None AfterStamp unexpectedly present in JSON: %s", noneBytes)
+	}
+	noneRespBytes, err := json.Marshal(Response{}, json.Deterministic(true))
+	if err != nil {
+		t.Fatalf("Marshal None Response.Stamp: %v", err)
+	}
+	if strings.Contains(string(noneRespBytes), `"stamp"`) {
+		t.Fatalf("None Response.Stamp unexpectedly present in JSON: %s", noneRespBytes)
+	}
+}

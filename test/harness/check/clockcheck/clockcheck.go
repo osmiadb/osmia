@@ -11,7 +11,11 @@
 //     never after stamp; entry date matches a harness-set wall clock (or real
 //     clock before the first move) plus elapsed time when lives are provided;
 //     the raw protobuf date_micros field is present only when it differs from
-//     leader_time.
+//     leader_time; when Meta commits hold a 0x2d signing key, OK responses from
+//     Query, Transaction, and non-catalog ExecuteTx carry a valid signed stamp
+//     (matching LeaderTime on uniquely attributed non-replayed commits) and
+//     every committed entry whose candidate sends all carry verified
+//     after_stamp tokens has LeaderTime strictly greater than their minimum.
 //   - Bounded age deletion: every age-based deletion (table TTL via
 //     TTLDeletions, Stream max_age, DLQ dead_letter_max_age, and idempotency
 //     record deletion or second execution)
@@ -34,6 +38,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/format/stamp"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
@@ -148,6 +153,15 @@ func CanSnapshotExpireRecorded(lives []workload.LifeClock, events []workload.Eve
 // Check runs all three clock rule families over in and returns the collected
 // violations (or appends them to in.Findings when non-nil).
 func Check(in Input) ([]history.Violation, error) {
+	return checkWithVerifier(in, nil)
+}
+
+func checkWithVerifier(in Input, verify stampVerifier) ([]history.Violation, error) {
+	if verify == nil {
+		verify = func(id stamp.Identity, p stamp.Parsed) (ids.Stamp, error) {
+			return id.Verify(p)
+		}
+	}
 	f := in.Findings
 	if f == nil {
 		f = checkcore.NewFindings(nil, nil)
@@ -204,6 +218,9 @@ func Check(in Input) ([]history.Violation, error) {
 		}
 		decoded[sid] = entries
 		checkStampAndDate(m, sid, entries, in.Ops, f)
+	}
+	if metaIdent, ok := extractMetaIdentity(decoded[shardmap.MetaID], f).Get(); ok {
+		checkSignedStamps(shardIDs, decoded, in.Ops, metaIdent, verify, f)
 	}
 
 	del := newDeletionChecker(sm, layout, m, in.Ops, f)

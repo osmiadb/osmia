@@ -40,3 +40,7 @@ func (*receiverStamps) last() opt.Val[ids.Stamp] { return opt.None[ids.Stamp]() 
 func unadvancedReceiverStamp(_ []commitrequest.StreamOp, _ opt.Val[ids.Stamp], stamp ids.Stamp) ids.Stamp {
 	return stamp
 }
+
+func unadvancedAfterStamp(_ opt.Val[ids.Stamp], _ bool, _ []commitrequest.StreamOp, _ opt.Val[ids.Stamp], et entryTime) entryTime {
+	return et
+}

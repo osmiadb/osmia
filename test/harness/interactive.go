@@ -49,6 +49,7 @@ type txRunSpec struct {
 	tenant            string
 	fenceToken        string
 	minCatalogVersion string
+	afterStamp        string
 	stepCausal        []history.CausalSettlement
 	body              txRunBody
 }
@@ -155,6 +156,8 @@ type txRun struct {
 	// replayed says that the server answered BeginTx with the committed
 	// answer of the idempotency key, in place of begun.
 	replayed bool
+	// stamp holds CommitTxResult.GetStamp() on commit or BeginTx replay.
+	stamp string
 	// err is the error that ended the transaction: of the server, of the
 	// connection, or errClientCut.
 	err error
@@ -178,6 +181,7 @@ const (
 type txSetup struct {
 	tenant      string
 	fenceToken  string
+	afterStamp  string
 	access      txAccess
 	end         txEnd
 	steps       []history.Step
@@ -218,6 +222,7 @@ func resolveTxSetup(p txRunSpec) (txSetup, error) {
 			return resolved{setup: txSetup{
 				tenant:      p.tenant,
 				fenceToken:  p.fenceToken,
+				afterStamp:  p.afterStamp,
 				access:      access,
 				end:         end,
 				steps:       slices.Clone(d.steps),
@@ -258,6 +263,7 @@ func resolveTxSetup(p txRunSpec) (txSetup, error) {
 			return resolved{setup: txSetup{
 				tenant:      p.tenant,
 				fenceToken:  p.fenceToken,
+				afterStamp:  p.afterStamp,
 				access:      fin.access,
 				end:         end,
 				steps:       []history.Step{step},
@@ -343,6 +349,7 @@ func (c *serverClient) runTxStream(
 		// The key has a valid record: the stream ends after committed with no
 		// step results on replay.
 		run.replayed = true
+		run.stamp = res.GetCommitted().GetStamp()
 		res, end, err = t.answer()
 		if err == nil && !end {
 			return run, false, outOfOrder("BeginTx", "the end of the stream after committed", res)
@@ -505,7 +512,7 @@ func (c *serverClient) runTxStream(
 		}
 	}
 	run.finish = history.FinishCommit
-	if err := t.send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Commit{Commit: &osmiav1.CommitTx{}}}); err != nil {
+	if err := t.send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Commit{Commit: &osmiav1.CommitTx{AfterStamp: setup.afterStamp}}}); err != nil {
 		run.err = err
 		return run, false, nil
 	}
@@ -542,6 +549,7 @@ func (c *serverClient) runTxStream(
 	case end || res.GetCommitted() == nil:
 		return run, false, outOfOrder("CommitTx", "committed", res)
 	}
+	run.stamp = res.GetCommitted().GetStamp()
 	// The answer committed says that the transaction committed. An error of
 	// the stream after it, as when a kill ends the server, does not change
 	// that.
@@ -641,7 +649,7 @@ func (c *serverClient) sendTransaction(ctx context.Context, op, w int, p txRunSp
 	}
 	end := history.EndRequestEvent{
 		Outcome:  o,
-		Response: optResponse(&history.Response{Results: run.results, Replayed: run.replayed}),
+		Response: optResponse(&history.Response{Results: run.results, Replayed: run.replayed, Stamp: optString(run.stamp)}),
 		Code:     optString(code),
 		Reason:   optString(info.reason),
 		Finish:   optString(run.finish),

@@ -329,6 +329,7 @@ func TestEventJSONRoundTripAllVariants(t *testing.T) {
 					Results:        []history.StepResult{{MatchedCount: 1, ChangedCount: 1, Rows: [][]history.Value{{history.Int64Value(1)}}}},
 					Replayed:       true,
 					CatalogVersion: "5",
+					Stamp:          opt.Some("s1.tok"),
 					Emits:          []history.EmitResult{{EventID: "id-1", Seq: 2, Receipt: "rcpt"}},
 				}),
 				Finish: opt.Some(history.FinishCommit),

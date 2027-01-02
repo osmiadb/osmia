@@ -484,6 +484,7 @@ func newBaseTxLoad(seed uint64, layout sqlmodel.TenantLayout, includeTTL bool) (
 	// Append after AddKeys so idempotency-twin injection never reorders or
 	// deletes cells_t rows before DROP COLUMN completes.
 	l.Workers = append(l.Workers, TxWorker{Entry: history.EntryGRPC, Ops: CellPlan(p)})
+	l.Workers = append(l.Workers, TxWorker{Entry: history.EntryGRPC, Ops: AfterStampPlan(p)})
 	if includeTTL {
 		l.Workers = append(l.Workers, TxWorker{Entry: history.EntryGRPC, Ops: TTLPlan(p)})
 	}

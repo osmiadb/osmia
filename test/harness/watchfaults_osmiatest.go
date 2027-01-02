@@ -446,7 +446,7 @@ func sendWatchCrashTx(ctx context.Context, cl *serverClient, worker int, req his
 			rec.answer(opID, worker, endOfM33Err(cerr))
 			return "", cerr
 		}
-		res, serr := buildM33TxResponse(resp.GetReplayed(), resp.GetResults())
+		res, serr := buildM33TxResponse(resp.GetReplayed(), "", resp.GetResults())
 		if serr != nil {
 			rec.answer(opID, worker, endOfM33Err(serr))
 			return "", serr
@@ -465,7 +465,7 @@ func sendWatchCrashTx(ctx context.Context, cl *serverClient, worker int, req his
 		rec.answer(opID, worker, endOfM33Err(terr))
 		return "", terr
 	}
-	res, serr := buildM33TxResponse(resp.GetReplayed(), resp.GetResults())
+	res, serr := buildM33TxResponse(resp.GetReplayed(), resp.GetStamp(), resp.GetResults())
 	if serr != nil {
 		rec.answer(opID, worker, endOfM33Err(serr))
 		return "", serr

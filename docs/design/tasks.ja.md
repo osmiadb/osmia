@@ -17,18 +17,18 @@
 
 ```sql
 CREATE TASK [IF NOT EXISTS] <task>
-  [ ( { <列の定義> | <制約> | <既定の LINK> | INDEX (<列>) }, ... ) [ TENANT KEY (<列>) ] ]
+  [ ( { <列の定義> | <制約> | INDEX (<列>) }, ... ) [ TENANT KEY (<列>) ] ]
   [ ON EVENT <event> [ START AT { LATEST | EARLIEST | TIMESTAMP <リテラル> } ]
   | ON TABLE <table> SCHEDULE (<列>)
   | ON SCHEDULE ]
   [ DELIVER AT (<列>) ]
   [ ORDERING KEY { (<列>, ...) | ALL } ]
   [ DELIVERING KEY (<列>, ...) ]
-  [ CANCEL IF ABSENT (<リンク名>, ...) ]
+  [ CANCEL IF ABSENT (@[<schema>.]<table><<pk_cols>>(<列>, ...), ...) ]
   [ SET <項目> = <値>, ... ];
 ```
 
-DDL は 3 層の構造に従う（[DDL の設定項目の書き方](schema-changes.ja.md#ddl-の設定項目の書き方)）。`(...)` の中に列・制約・リンク・索引を書き、閉じ括弧の後ろにスコープ・上流対象・配り方を並べ、最後に括弧のない `SET` を書く。`SET` の項目は [`system.tasks`](system-views.ja.md#systemtasks) の設定列と 1 対 1 に対応し、すべて `ALTER TASK <task> SET <項目> = <値>, ...` で変更できる。中間の句と主キーは作成後に変更できない。
+DDL は 3 層の構造に従う（[DDL の設定項目の書き方](schema-changes.ja.md#ddl-の設定項目の書き方)）。`(...)` の中に列・制約・索引を書き、閉じ括弧の後ろにスコープ・上流対象・配り方を並べ、最後に括弧のない `SET` を書く。`SET` の項目は [`system.tasks`](system-views.ja.md#systemtasks) の設定列と 1 対 1 に対応し、すべて `ALTER TASK <task> SET <項目> = <値>, ...` で変更できる。中間の句と主キーは作成後に変更できない。
 
 | 投入経路 | 句 | 列と主キー | 行が入るきっかけ |
 | --- | --- | --- | --- |
@@ -59,10 +59,9 @@ CREATE TASK billing.charge_order (
   order_id     INT64,
   amount       DECIMAL(12, 2),
   note         Nullable(STRING),
-  PRIMARY KEY (order_id),
-  LINK ord (order_id) TO billing.orders
+  PRIMARY KEY (order_id)
 ) TENANT KEY (workspace_id)
-  CANCEL IF ABSENT (ord)
+  CANCEL IF ABSENT (@billing.orders<order_id>(order_id))
   SET max_deliver = 8, max_compensate = 20;
 
 -- 直接投入（未来の時刻に動かす）
@@ -107,18 +106,20 @@ CREATE TASK billing.fetch_rates
   SET schedule = cron('0 * * * *', 'UTC');
 ```
 
-* **列・制約・索引・リンクの規則：**
-  * 直接投入の `TASK` は、`TABLE` と同じ列（[`NULL`](types.ja.md#null) の非 `Nullable` コレクション不変条件を含む）・制約（`PRIMARY KEY`・`UNIQUE`・`CHECK`）・`AUTO_INCREMENT`・既定の非強制 [`LINK`](tables.ja.md#リンク)・単一列索引（`INDEX (<列>)`）を持てる。ただし、行の `TTL`、`SHARED`、および強制リンク `LINK ... ENFORCED` は持てない（`INVALID_REQUEST`）。
+* **列・制約・索引の規則：**
+  * 直接投入の `TASK` は、`TABLE` と同じ列（[`NULL`](types.ja.md#null) の非 `Nullable` コレクション不変条件を含む）・制約（`PRIMARY KEY`・`UNIQUE`・`CHECK`）・`AUTO_INCREMENT`・単一列索引（`INDEX (<列>)`）を持てる。ただし、行の `TTL`、`SHARED`、および[外部キー制約（`FOREIGN KEY`）](tables.ja.md#外部キー制約foreign-key)は持てない（`INVALID_REQUEST`）。
   * イベント（`ON EVENT`）および定期（行ごと：`ON TABLE ... SCHEDULE`）の `TASK` は、上流の [`EVENT`](events.ja.md) または親の `TABLE` と**同じ名前・同じ型**の列だけを並べ、DB が値を写す（上流に名前がなければ `OBJECT_NOT_FOUND`、型が異なれば `TYPE_MISMATCH`）。
     * `TENANT KEY` 付き対象では `TENANT KEY` の列を、行ごとの定期では親テーブルの主キーの列をすべて含めなければならない（`INVALID_REQUEST`）。
-    * `PRIMARY KEY`、`DEFAULT`、生成列、`CHECK`、`UNIQUE`、`AUTO_INCREMENT` は書けない（`INVALID_REQUEST`。計算列が必要な場合は上流に生成列を置く）。
-    * 既定の非強制 `LINK` は書ける。単一列索引 `INDEX (<列>)` は、固定長の型（`BOOL`、数値型、`UUID`、`TIMESTAMP`、`DATE`、`INTERVAL`、およびそれらを基底とする[名目型](types.ja.md#名目型)）の列にだけ張れる（`ALTER TASK ... ADD INDEX` も同じ。長い文字列等が索引キー上限 `4 KiB` を超えて写しや発火が止まるのを防ぐためである）。
+    * `PRIMARY KEY`、`DEFAULT`、生成列、`CHECK`、`UNIQUE`、`FOREIGN KEY`、`AUTO_INCREMENT` は書けない（`INVALID_REQUEST`。計算列が必要な場合は上流に生成列を置く）。
+    * 単一列索引 `INDEX (<列>)` は、固定長の型（`BOOL`、数値型、`UUID`、`TIMESTAMP`、`DATE`、`INTERVAL`、およびそれらを基底とする[名目型](types.ja.md#名目型)）の列にだけ張れる（`ALTER TASK ... ADD INDEX` も同じ。長い文字列等が索引キー上限 `4 KiB` を超えて写しや発火が止まるのを防ぐためである）。
   * 上流（`EVENT` または親 `TABLE`）と `TASK` は同じ種類の区画（同じテナント型の `TENANT KEY` どうし、またはどちらも Global Shard）に置く。異なるテナント型どうし、またはテナント付きと Global の組み合わせは `INVALID_REQUEST` とする（区画を跨ぐ購読は持たない）。`CREATE TASK ... ON EVENT` の上流には `EVENT` のみを指定でき、Stream 等を指定した場合は `INVALID_REQUEST` とする。
   * 1 行の大きさは、定義列と `_headers` の符号化値の合計で `1 MiB` までとする（超過時は `SIZE_LIMIT_EXCEEDED`。ワーカーが先読みして保持するメモリを抑えるためである。[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。保持容量の数え方は、定義列と `_headers` の合計バイト数と `64` バイトのうち大きい方とする。
   * 主キー、`ORDERING KEY`、`DELIVERING KEY` の列、およびそれらを参照する生成列の元になる列は、`UPDATE` でも `ON CONFLICT ... DO UPDATE` でも変更できない（`INVALID_REQUEST`）。
 * **変更と依存保護：**
-  * 列・索引・制約・リンクの変更は `TABLE` と同じ規則（[変更できるもの](schema-changes.ja.md#変更できるもの)）に従う。既存の行の走査・バックフィルを要する変更は `StartJob` RPC の `START JOB ALTER TASK <task> <操作>` で実行し、[`system.jobs`](system-views.ja.md#systemjobs) の `object_type` は `'TASK'` となる。イベント購読と定期の `TASK` で後から写す列を `ADD COLUMN` した場合は、既存の行には `NULL`（または上流の追加時既定値）が入る。
-  * `ON TABLE ... SCHEDULE` の親テーブル、その `SCHEDULE` 列と `TASK` が写している列、ならびに `CANCEL IF ABSENT` が参照するリンクとその参照先テーブルは、その `TASK` が存在する間は削除できず、対象列の改名と型の変更もできない（`DEPENDENTS_EXIST`）。`ON EVENT` が購読する `EVENT` と写している列の保護は[変更、削除、権限、観測](events.ja.md#変更削除権限観測)にある。
+  * 列・索引・制約の変更は `TABLE` と同じ規則（[変更できるもの](schema-changes.ja.md#変更できるもの)）に従う。既存の行の走査・バックフィルを要する変更は `StartJob` RPC の `START JOB ALTER TASK <task> <操作>` で実行し、[`system.jobs`](system-views.ja.md#systemjobs) の `object_type` は `'TASK'` となる。イベント購読と定期の `TASK` で後から写す列を `ADD COLUMN` した場合は、既存の行には `NULL`（または上流の追加時既定値）が入る。
+  * `ON TABLE ... SCHEDULE` の親テーブル、その `SCHEDULE` 列、および `TASK` が写している列は、その `TASK` が存在する間は削除（`DROP TABLE`、`DROP COLUMN`）できず、親テーブルの改名（`RENAME TO`）、列の改名（`RENAME COLUMN`）、および型の変更（どの型への `ALTER COLUMN ... SET DATA TYPE` も含む）もできない。
+  * [`CANCEL IF ABSENT`](#親がないときcancel-if-absent) が参照する親テーブルとその `PRIMARY KEY` の列は、その `TASK` が存在する間は削除（`DROP TABLE`、`DROP COLUMN`）できず、親テーブルの改名（`RENAME TO`）、対象列の改名（`RENAME COLUMN`）、および基底型が一致しなくなる型の変更（`ALTER COLUMN ... SET DATA TYPE`）もできない。`CANCEL IF ABSENT` の引数にした `TASK` 自身の列も、削除（`DROP COLUMN`）ができない。親の `PRIMARY KEY` の列と引数の列の型の一致は、単発 DDL ではその文の時点、`ExecuteCatalogTx` ではコミットの時点で検査する。そのため、引数の列を写していない `TASK` では、名目型とその基底スカラー型の間の切り替えを、両方の列を 1 つの `ExecuteCatalogTx` で揃えれば、`TASK` を削除せずに行える。
+  * 上の 2 項の拒否は `DEPENDENTS_EXIST`（`objectType = "TASK"`、`objectName = "<task_schema>.<task>"`）とする。同じ `DROP SCHEMA ... CASCADE` で `TASK` も同時に削除される場合の削除は拒否しない。`ON EVENT` が購読する `EVENT` と写している列の保護は[変更、削除、権限、観測](events.ja.md#変更削除権限観測)にある。
 
 ## システム列
 
@@ -247,6 +248,7 @@ INSERT INTO billing.build_report (report_id, format, _scheduled_at)
 * **`DO NOTHING` の重複防止範囲：** `DO NOTHING` はその主キーの行が `TASK` に残っている間だけ重複を防ぐ。`settled_max_age` や `settled_max_bytes` で終結行が消えた後は再び挿入されるため、永久に 1 回だけ実行する不変条件は同じトランザクションで業務 `TABLE` の状態列を更新し [`assert`](sql.ja.md#assert) で守る。
 * **`CANCEL`・`REDRIVE`・`DISMISS` と `START JOB`：** 専用の 3 文は `UPDATE` と同じ節構成（`WHERE`・`ORDER BY`・`LIMIT`・`RETURNING`）と件数（`matched_count`・`changed_count`）を持つ。特定 1 行の遷移を必須とする場合は `assert`（`matched_eq = 1`）を添える。大量行に対する一括処理には `START JOB [CROSS TENANT] { UPDATE | DELETE | CANCEL TASK | REDRIVE TASK | DISMISS TASK | INSERT INTO <task> ... SELECT }` を使え、DML ジョブの塊が稼働枠満杯（`BUFFER_FULL`・`TENANT_QUOTA_EXCEEDED`）や貸出中拒否（`DISMISS` / `DELETE` の `INVALID_STATE`）に当たったときは、その塊を適用せずにジョブを `'FAILED'` で止め、原因解消後に `RESUME JOB` で再開する（[ジョブ](jobs.ja.md)）。
   * `REDRIVE TASK` は止まった向きのまま再開する（本処理で `'DEAD'` になった行は `'PENDING'`、補償で `'DEAD'` になった行は `'FAILED'` に戻し、`_task_id` は保ったまま配信・先送り・補償の回数を `0` に戻す。補償で止まった行を本処理へ戻すことはできない）。
+  * `CANCEL TASK`・`REDRIVE TASK`・`DISMISS TASK`（ならびに `TASK` に対する `UPDATE` および `INSERT ... ON CONFLICT DO UPDATE`）では、変更前の行を見る `WHERE`・`SET`・`ORDER BY` と変更後の節目の値を見る `RETURNING` は異なる行状態スコープとし、両者をまたぐ [`@<table><key>`](expressions.ja.md#候補キー参照関数tablekey) のメモ化共有や [`EXPLAIN`](sql.ja.md#explain) 行の統合は行わない（[索引の選び方](sql.ja.md#索引の選び方)）。また、`INSERT`・`UPDATE`・`DELETE`・`CANCEL TASK`・`REDRIVE TASK`・`DISMISS TASK` の `RETURNING` 句において、コミット時に値が定まる節目の列（またはそれに依存する式）を `@<table><key>(...)` のキー引数に渡すことはできない（`INVALID_REQUEST`）。
   * `DISMISS TASK` は一度渡した行でも未完の補償を飛ばして `'DISMISSED'` に閉じる操作である（次の依頼が待っていればその次世代を始める）。通常の停止には `CANCEL TASK` を使う。
 * **1 トランザクション内の適用順と対話型 2 回検査：**
   * 同一トランザクション内の依頼（`INSERT` / `DO UPDATE`）、専用 3 文、`DELETE`、`TRUNCATE TASK`、`PURGE TENANT` は、コミットの直列化点における最新の貸出状態に対して**書いた順に 1 文ずつ**適用する。1 文でも拒否されればトランザクション全体が取り消され、各ステップの件数・`assert`・`PURGE TENANT` の未完了検査もこの順の中間状態で決まる。一括の `ExecuteTx` は確定時点で判定するため、並行する貸出遷移とは競合しない。
@@ -254,7 +256,7 @@ INSERT INTO billing.build_report (report_id, format, _scheduled_at)
   * **同一トランザクション内の後続文からの節目列参照：** 依頼または専用 3 文を実行した後、同じトランザクションの後続文がその対象行の節目の列を読むと、古い仮値を黙って返さないため `INVALID_STATE` とする。ただし、定義列と、新しく `INSERT` した行のうちその文の時点で確定している節目の列（`_state = 'PENDING'`・`_gen = 1`・`_rerequested = FALSE`・`_task_id`・`_source`・`_headers`・`_seq` 等）は後続文から読める（コミット時刻に依存する `_created_at` と `_caused_by` の参照、および対話型でのコミット時確定節目列の `RETURNING` は `INVALID_REQUEST`）。なお、`RETURNING` にコミット時点で決まる節目の列を書けるのは一括の `ExecuteTx`（`dry_run = false`）だけであり、その文を適用した直後の値を返す。
 * **手動投入（`ON EVENT`・定期 `TASK`）：** どの投入経路の `TASK` にも `INSERT` 権限があれば手動で行を挿入できる。`_seq` は `AUTO_INCREMENT` と同じ規則で区画ごとに自動採番し、`ON EVENT` では上流の番号を `_event_seq`（手動行では `NULL`）に分けて持つため上流の写しと主キーが衝突しない。手動 `INSERT` で `_seq` や `_event_seq` を指定すること、および `_seq` 主キーの `TASK` に `ON CONFLICT` を書くことはできない（`INVALID_REQUEST`）。
 * **権限・一時停止・削除・`DISK_FULL`：**
-  * `TASK` のオブジェクト権限は、`TABLE` と同じ `SELECT`・`INSERT`・`UPDATE`・`DELETE`・`TRUNCATE`・`JOB` に加え、`CONSUME`（`Pull`・`Consume`・`Renew`・決着・`guards`）、`CANCEL`（`CANCEL TASK`）、`REDRIVE`（`REDRIVE TASK`）、`DISMISS`（`DISMISS TASK`）、`PAUSE`（`PAUSE TASK` / `RESUME TASK`）の 11 種である（[権限](security.ja.md#権限)）。`CREATE TASK` には、名前空間の `CREATE`（リンクを張る場合は参照先テーブルの名前空間の `ALTER`）に加え、`ON EVENT` では上流 `EVENT` の `SUBSCRIBE`、`ON TABLE ... SCHEDULE` では親テーブルの `SELECT` 権限が要る。
+  * `TASK` のオブジェクト権限は、`TABLE` と同じ `SELECT`・`INSERT`・`UPDATE`・`DELETE`・`TRUNCATE`・`JOB` に加え、`CONSUME`（`Pull`・`Consume`・`Renew`・決着・`guards`）、`CANCEL`（`CANCEL TASK`）、`REDRIVE`（`REDRIVE TASK`）、`DISMISS`（`DISMISS TASK`）、`PAUSE`（`PAUSE TASK` / `RESUME TASK`）の 11 種である（[権限](security.ja.md#権限)）。`CREATE TASK` には、作成先名前空間の `CREATE` に加え、`ON EVENT` では上流 `EVENT` の `SUBSCRIBE`、`ON TABLE ... SCHEDULE` では親テーブルの `SELECT`、[`CANCEL IF ABSENT`](#親がないときcancel-if-absent) を指定する場合は参照するすべての親テーブルの `SELECT` 権限が要る（行を挿入する利用者やワーカーには親テーブルの権限を求めない）。
   * `{ PAUSE | RESUME } TASK <task>`（`Control` RPC）は新規の貸出と定期の自動発火を止める（進行中の貸出の決着・`Renew`、手動 `INSERT`、および `ON EVENT` の背景写しは続く）。`DROP TASK` は未終結の行も含めてすべて削除する。
   * 担当シャードが [`DISK_FULL`](operations.ja.md#ディスクの空きと書き込みの失敗) の間は、256 MiB の復旧余白を守り業務テーブル書き込み失敗による誤補償や `'DEAD'` 落下を防ぐため、**新規の貸出（本処理・補償とも）・`ON EVENT` の写し・定期の自動発火・および進行中貸出の `ack_wait` 期限切れ遷移をすべて止める**（[公式 SDK](sdk.ja.md) のワーカーランタイムも、`DISK_FULL` 応答時に自動 `NAK` を送らない）。`DISK_FULL` 中に受け付ける `TASK` のデータ・決着操作は、業務テーブルへの書き込みを含まない単独の決着・`Renew`・`CANCEL TASK`・`DISMISS TASK`・`TRUNCATE TASK [FORCE]`・`PURGE TENANT [FORCE]` と、期限到来済みの年齢削除（`dead_max_age`・`settled_max_age`）であり、`DROP TASK` と `PAUSE TASK`（`RESUME TASK` は拒否）は [`DISK_FULL` の一般規則](operations.ja.md#ディスクの空きと書き込みの失敗)に従って受け付ける。
 
@@ -292,10 +294,22 @@ INSERT INTO billing.build_report (report_id, format, _scheduled_at)
 
 ### 親がないとき（`CANCEL IF ABSENT`）
 
-* `CANCEL IF ABSENT (<リンク名>, ...)` は、本処理の行をワーカーへ貸し出す直前に、指定した各リンクが指す親テーブルの行が実在するかを主キー 1 点読み取りで確かめる。1 つでも不在であれば貸し出さずに打ち切り規則を適用する（まだ一度も渡していなかった行は `'DISMISSED'` になり、`_last_error` に `'parent absent: <リンク名>'` を記録する）。
+* `CANCEL IF ABSENT (@[<schema>.]<table><<pk_cols>>(<列>, ...), ...)` は、本処理（`WORK`）の行をワーカーへ貸し出す直前（再試行を含む）に、各エントリが指す親テーブルの行が実在するかを主キー 1 点読み取りで確かめる。1 つでも不在であれば、貸し出さずに打ち切り規則（[状態と打ち切りの規則](#状態と打ち切りの規則)）を適用する（まだ一度も渡していなかった行は `'DISMISSED'` になる）。
+  * **再試行時に確かめる値：** 再試行の貸出では、**その試行でワーカーへ渡す値（`max_compensate > 0` で初回配信時の[値の控え](#最初に渡すときに決まること)がある行では控えの値、控えがない行では現在の行の値）**を使って親行の存在を確かめる。
+  * **引数の制限（自 `TASK` の通常列のみ）：** `(<列>, ...)` に書けるのは、その `TASK` 自身に定義された通常の列名の並びだけとする（[`docs/non-goals.ja.md`](../non-goals.ja.md) の「式は評価せず」を厳守する）。`_` 始まりのシステム列、`STORED` 生成列、定数リテラル、演算式・関数呼び出し、1 つの `@<table><<pk_cols>>(...)` 内での同一列名の重複指定、および `CANCEL IF ABSENT (...)` 内での正規化後 `@<schema>.<table><<k1>, ...>(<col1>, ...)` が一致する重複エントリは、すべて `CREATE TASK` 時に `INVALID_REQUEST` とする。
+  * **参照先とスコープ・型・権限・上限：**
+    * 参照先に指定できるのは同じデータベース内の通常の **`TABLE` の `PRIMARY KEY` のみ**とする（`UNIQUE` 制約・`EVENT`・`TASK`・Stream・Queue は `INVALID_REQUEST`）。`<<pk_cols>>` には親テーブルの `PRIMARY KEY` の宣言列集合を過不足なく書く（並び順は問わず、第 `i` 引数 `<列_i>` が第 `i` キー列 `<pk_col_i>` に対応する。親の `PRIMARY KEY` 宣言に含まれない `TENANT KEY` 列は書かない）。正規形では `<<pk_cols>>` を親の `PRIMARY KEY` の宣言順に並べ、引数 `<列>` も同じ順に入れ替える。重複エントリの判定、`_last_error`、および `system.tasks.cancel_if_absent` はこの正規形を使う。
+    * `TENANT KEY` 付き `TASK` からは、同じテナント型の `TENANT` テーブル（先頭のテナントキーは暗黙に共有される）および `SHARED` テーブルを参照できる。グローバル `TASK`（Global Shard）からは、非テナントの `GLOBAL` テーブルおよび `SHARED` テーブルを参照できる。異なるテナント型の `TENANT` テーブル、`TENANT KEY` 付き `TASK` からの非 `SHARED` の `GLOBAL` テーブル、およびグローバル `TASK` からの `TENANT` テーブルへの参照は、すべて `INVALID_REQUEST` とする。
+    * 各引数 `<列>` の基底型（`Nullable` を剥がした型）が対応する親 `PRIMARY KEY` 列の基底型と完全一致することを `CREATE TASK` 時に検査する（不一致は `TYPE_MISMATCH`）。
+    * `CREATE TASK` 時に参照先テーブルすべての `SELECT` 権限を要求する（行を挿入する利用者やワーカーには要求しない）。
+    * 1 つのテーブルを `CANCEL IF ABSENT` で参照する `TASK` の数には、上限を設けない（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
+    * 1 つの `TASK` に指定できるエントリ数は **`64` 件**までとし、`65` 件以上は `INVALID_VALUE` とする（親テーブル側の被参照 `FOREIGN KEY` 数上限 `64` とは独立した枠とする。[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
+  * **`NULL` 引数のスキップ・記述順評価・`_last_error` の正規形：**
+    * 引数の列値に **1 つでも `NULL` が含まれるエントリ**は親存在確認をスキップし、打ち切らない。
+    * 複数のエントリが同時に不在である場合は、`CANCEL IF ABSENT (...)` に書いた順に評価し、**最初に不在を検出したエントリ**で打ち切り規則（[状態と打ち切りの規則](#状態と打ち切りの規則)）を適用する。
+    * 打ち切り時に `_last_error` へ記録する文字列は、[エラーとログに書かないもの](errors-and-logs.ja.md#エラーとログに書かないもの)（EL-1）に準拠した正規化文字列 **`'parent absent: @<schema>.<table><<k1>, ...>(<col1>, ...)'`** とする（`CREATE TASK` 時にスキーマ名を省略していても解決済みの `<schema>.<table>` を常に書き、区切りは `', '`、`TENANT → TENANT` で暗黙共有される非宣言 `TENANT KEY` 列は含めない。例：`'parent absent: @billing.orders<order_id>(order_id)'`、`'parent absent: @public.orders<id>(order_id)'`）。この文字列の `@<schema>.<table><<k1>, ...>(<col1>, ...)` 部分は [`system.tasks.cancel_if_absent`](system-views.ja.md#systemtasks) と単一の共通フォーマッタで生成する。
 * 一度渡した後の補償（`'FAILED'`）は親行が消えても止めず、補償の貸出時には親確認を行わない。補償が業務の行を読む場合は、その行を `DELETE` せず、状態の列で閉じる。
-* 指定できるリンクは、同じシャード内のテーブルの主キーを指す既定の `LINK` に限る（`TENANT KEY` 付き `TASK` から `SHARED` テーブルへのリンクや、ユニーク制約を指すリンクは `INVALID_REQUEST`）。リンク元の構成列に `NULL` が含まれる行ではそのリンクの親確認を行わない。
-* 親行が `DELETE` されても、その仕事の貸出順が回ってくるまでは `SELECT` 上 `_state = 'PENDING'` のまま見える（親が不在の行は `WHERE t.ord.order_id IS NULL` で検索できる。親を消して同じ主キーで作り直した場合は新しい親が存在するため仕事も渡される）。
+* 親行が `DELETE` されても、その仕事の貸出順が回ってくるまでは `SELECT` 上 `_state = 'PENDING'` のまま見える（親が不在の行は `WHERE @billing.orders<order_id>(t.order_id) IS NULL` で検索できる。親を消して同じ主キーで作り直した場合は新しい親が存在するため仕事も渡される）。
 
 ## `ON EVENT` の写し方と定期の自動発火
 
@@ -594,10 +608,9 @@ CREATE TASK shop.sync_card (
   customer_id account.customer_id,
   shop_id     shop.shop_id,
   version     INT64,
-  PRIMARY KEY (shop_id),
-  LINK holder (shop_id) TO shop.card_holders
+  PRIMARY KEY (shop_id)
 ) TENANT KEY (customer_id)
-  CANCEL IF ABSENT (holder)
+  CANCEL IF ABSENT (@shop.card_holders<shop_id>(shop_id))
   SET max_defer = 1000;
 
 CREATE TABLE shop.customers (

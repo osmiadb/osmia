@@ -141,7 +141,15 @@ func (c *client) sendInteractiveHeld(ctx context.Context, req *osmiav1.ExecuteTx
 	if between != nil {
 		between()
 	}
-	answer, err = exchange(stream, commitMessage)
+	commitMsg := commitMessage
+	if raw := req.GetAfterStamp(); raw != "" {
+		commitMsg = &osmiav1.TransactionRequest{
+			Action: &osmiav1.TransactionRequest_Commit{
+				Commit: &osmiav1.CommitTx{AfterStamp: raw},
+			},
+		}
+	}
+	answer, err = exchange(stream, commitMsg)
 	if err != nil {
 		return nil, err
 	}

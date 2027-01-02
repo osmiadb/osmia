@@ -132,6 +132,9 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 	if err := refuseUncommitted(executeTxCommitMode(req), req.GetIdempotencyKey() != "" || req.GetIdempotencyTtl() != nil, "ExecuteTxRequest"); err != nil {
 		return nil, err
 	}
+	if err := refuseAfterStamp(executeTxCommitMode(req), req.GetAfterStamp() != "", "ExecuteTxRequest"); err != nil {
+		return nil, err
+	}
 	var res *osmiav1.ExecuteTxResponse
 	key, err := idempotency.Batch(req, fence, &res)
 	if err != nil {
@@ -188,6 +191,7 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 		DryRun:        req.GetDryRun(),
 		Fence:         fence,
 		MinWatermark:  req.GetMinWatermark(),
+		AfterStamp:    req.GetAfterStamp(),
 		SetWatermark:  func(w string) { wm = w },
 		Auth:          queryprocessor.DataBatch(dc),
 	})
@@ -309,6 +313,26 @@ func refuseUncommitted(commit txCommitMode, keyed bool, message dberr.ConstMsg) 
 		return refuseKeyed(keyed, "read_only", message)
 	case txCommitDryRun:
 		return refuseKeyed(keyed, "dry_run", message)
+	}
+	return nil
+}
+
+// refuseAfterStamp returns INVALID_REQUEST when a request of message sets
+// after_stamp together with read_only or dry_run.
+func refuseAfterStamp(commit txCommitMode, hasAfterStamp bool, message dberr.ConstMsg) error {
+	if !hasAfterStamp {
+		return nil
+	}
+	msg := dberr.Const(message)
+	switch commit {
+	case txCommitWrite:
+		return nil
+	case txCommitReadOnlyDryRun:
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the fields read_only and dry_run of %s are both set; a read-only transaction commits nothing already, so set one of them", msg))
+	case txCommitReadOnly:
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the field read_only of %s is set with after_stamp; a read-only transaction commits nothing, so leave out after_stamp", msg))
+	case txCommitDryRun:
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the field dry_run of %s is set with after_stamp; a dry-run transaction commits nothing, so leave out after_stamp", msg))
 	}
 	return nil
 }

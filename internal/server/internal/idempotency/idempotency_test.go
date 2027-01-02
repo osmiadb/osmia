@@ -116,6 +116,8 @@ func TestTheHashComparesEveryFieldButTheTag(t *testing.T) {
 		{"no tag", func(r *osmiav1.ExecuteTxRequest) { r.Tag = "" }, true},
 		{"another min_watermark", func(r *osmiav1.ExecuteTxRequest) { r.MinWatermark = "wm-other" }, true},
 		{"no min_watermark", func(r *osmiav1.ExecuteTxRequest) { r.MinWatermark = "" }, true},
+		{"another after_stamp", func(r *osmiav1.ExecuteTxRequest) { r.AfterStamp = "s1.other" }, true},
+		{"no after_stamp", func(r *osmiav1.ExecuteTxRequest) { r.AfterStamp = "" }, true},
 		{"the map built in another order", func(r *osmiav1.ExecuteTxRequest) {
 			p := map[string]*osmiav1.Value{}
 			for _, k := range []string{"c", "a", "b"} {

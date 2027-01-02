@@ -174,6 +174,9 @@ func (p *Processor) interactiveDeps(h *inflight.Handle, targetShard ids.ShardID,
 			wb, err := enforceMinWatermark(ctx, p, targetShard, p.journal, tn, raw)
 			return wb.minLSN, wb.minCatVer, wb.refLSN, err
 		},
+		CheckAfterStamp: func(raw string) (ids.Stamp, error) {
+			return decodeAfterStampForRequest(p, raw)
+		},
 		OnCommitWatermark: func(commitPos opt.Val[commitrequest.CommitPos], sLSN, ansLSN logentry.LSN, sharedLSN opt.Val[logentry.LSN], catVer logentry.LSN, sLeaderTime, sharedLeaderTime opt.Val[ids.Stamp]) error {
 			wm, err := encodeCommittedOrSnapshotWatermark(p.router, tn, commitPos, sLSN, ansLSN, sharedLSN, catVer)
 			if err != nil {

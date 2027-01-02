@@ -247,7 +247,7 @@ func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
 		NotLeader:                  journal.ErrNotLeader,
 		EntryLost:                  journal.ErrEntryLost,
 		Clock:                      n.o.Clock,
-		LeaderClock:                n.termClock.Raise(views.LeaderTime()),
+		LeaderClock:                n.termClock.ForShard(sh.id, views.LeaderTime()),
 		LeaderTime:                 views.LeaderTime(),
 		Floor:                      st.ReadyLSN,
 		Term:                       st.Term,

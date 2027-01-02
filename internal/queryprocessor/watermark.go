@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/format/stamp"
 	"github.com/osmiadb/osmia/internal/format/watermark"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
@@ -81,19 +82,24 @@ func signStamp(r ShardRouter, st ids.Stamp) (string, error) {
 	return tok, nil
 }
 
-func maxLeaderTime(a, b opt.Val[ids.Stamp]) ids.Stamp {
+func maxOptStamp(a, b opt.Val[ids.Stamp]) opt.Val[ids.Stamp] {
 	va, hasA := a.Get()
 	vb, hasB := b.Get()
 	switch {
 	case hasA && hasB:
-		return max(va, vb)
+		return opt.Some(max(va, vb))
 	case hasA:
-		return va
+		return a
 	case hasB:
-		return vb
+		return b
 	default:
-		return 0
+		return opt.None[ids.Stamp]()
 	}
+}
+
+func maxLeaderTime(a, b opt.Val[ids.Stamp]) ids.Stamp {
+	v, _ := maxOptStamp(a, b).Get()
+	return v
 }
 
 func sharedHandleLeaderTime(shared *snapshots.Handle) opt.Val[ids.Stamp] {
@@ -282,6 +288,55 @@ func compareHistory(token, server ids.DatabaseHistory) historyRelation {
 	}
 }
 
+func checkHistoryRelation(rel historyRelation, subject, serverNewerAdvice dberr.ConstMsg) error {
+	switch rel.(type) {
+	case historySame:
+		return nil
+	case historyDifferentDatabase:
+		return dberr.NewMsg(
+			reasons.WatermarkInvalid,
+			dberr.Sprintf("the field %s belongs to a different database or history", dberr.Const(subject)),
+			dberr.Field(reasons.MetadataWatermarkCause, "different_database"),
+		)
+	case historyServerNewer:
+		return dberr.NewMsg(
+			reasons.WatermarkInvalid,
+			dberr.Sprintf("the field %s belongs to an older history of this database; %s", dberr.Const(subject), dberr.Const(serverNewerAdvice)),
+			dberr.Field(reasons.MetadataWatermarkCause, "server_newer"),
+		)
+	case historyServerOlder:
+		return dberr.NewMsg(
+			reasons.WatermarkInvalid,
+			dberr.Sprintf("the field %s belongs to a newer history of this database", dberr.Const(subject)),
+			dberr.Field(reasons.MetadataWatermarkCause, "server_older"),
+		)
+	default:
+		return dberr.Internal(errors.New("unknown database history comparison outcome"))
+	}
+}
+
+func decodeAfterStampForRequest(p *Processor, raw string) (ids.Stamp, error) {
+	currentHistory, err := requireDatabaseID(p.router)
+	if err != nil {
+		return 0, err
+	}
+	parsed, err := stamp.Parse(raw)
+	if err != nil {
+		return 0, dberr.New(reasons.InvalidValue, "the field after_stamp is not a valid stamp token")
+	}
+	if err := checkHistoryRelation(compareHistory(parsed.DatabaseHistory(), currentHistory), "after_stamp", "drop the old stamp and send the request without it"); err != nil {
+		return 0, err
+	}
+	st, err := p.router.VerifyStamp(parsed)
+	if err != nil {
+		return 0, err
+	}
+	if err := stamp.CheckAfterStampRange(st); err != nil {
+		return 0, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field after_stamp timestamp %d is outside the supported range [%d, %d]", int64(st), int64(stamp.MinStamp), int64(stamp.MaxAfterStamp)))
+	}
+	return st, nil
+}
+
 func decodeWatermarkForRequest(p *Processor, tn tenant.Key, raw string, subject dberr.ConstMsg) (watermark.Token, error) {
 	currentHistory, err := requireDatabaseID(p.router)
 	if err != nil {
@@ -294,28 +349,8 @@ func decodeWatermarkForRequest(p *Processor, tn tenant.Key, raw string, subject 
 	// Compare identity before partition: a tenant type's internal ID only has
 	// meaning inside its own history, so a cross-history token for the same
 	// tenant must fail with WATERMARK_INVALID rather than INVALID_VALUE.
-	switch compareHistory(tok.DatabaseHistory, currentHistory).(type) {
-	case historySame:
-	case historyDifferentDatabase:
-		return watermark.Token{}, dberr.NewMsg(
-			reasons.WatermarkInvalid,
-			dberr.Sprintf("the field %s belongs to a different database or history", dberr.Const(subject)),
-			dberr.Field(reasons.MetadataWatermarkCause, "different_database"),
-		)
-	case historyServerNewer:
-		return watermark.Token{}, dberr.NewMsg(
-			reasons.WatermarkInvalid,
-			dberr.Sprintf("the field %s belongs to an older history of this database; read again without the watermark", dberr.Const(subject)),
-			dberr.Field(reasons.MetadataWatermarkCause, "server_newer"),
-		)
-	case historyServerOlder:
-		return watermark.Token{}, dberr.NewMsg(
-			reasons.WatermarkInvalid,
-			dberr.Sprintf("the field %s belongs to a newer history of this database", dberr.Const(subject)),
-			dberr.Field(reasons.MetadataWatermarkCause, "server_older"),
-		)
-	default:
-		return watermark.Token{}, dberr.Internal(errors.New("unknown database history comparison outcome"))
+	if err := checkHistoryRelation(compareHistory(tok.DatabaseHistory, currentHistory), subject, "read again without the watermark"); err != nil {
+		return watermark.Token{}, err
 	}
 	if tok.Partition != sharedrefs.RefTenant(tn) {
 		return watermark.Token{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field %s does not match the partition of the request", dberr.Const(subject)))

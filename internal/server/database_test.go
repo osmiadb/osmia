@@ -146,6 +146,37 @@ func TestRefuseUncommittedModes(t *testing.T) {
 	}
 }
 
+func TestRefuseAfterStamp(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		commit        txCommitMode
+		hasAfterStamp bool
+		wantMsg       string
+	}{
+		{"write without after_stamp", txCommitWrite, false, ""},
+		{"write with after_stamp", txCommitWrite, true, ""},
+		{"read_only without after_stamp", txCommitReadOnly, false, ""},
+		{"dry_run without after_stamp", txCommitDryRun, false, ""},
+		{"read_only with after_stamp", txCommitReadOnly, true, "the field read_only of ExecuteTxRequest is set with after_stamp; a read-only transaction commits nothing, so leave out after_stamp"},
+		{"dry_run with after_stamp", txCommitDryRun, true, "the field dry_run of ExecuteTxRequest is set with after_stamp; a dry-run transaction commits nothing, so leave out after_stamp"},
+		{"read_only and dry_run with after_stamp", txCommitReadOnlyDryRun, true, "the fields read_only and dry_run of ExecuteTxRequest are both set; a read-only transaction commits nothing already, so set one of them"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := refuseAfterStamp(tc.commit, tc.hasAfterStamp, "ExecuteTxRequest")
+			if tc.wantMsg == "" {
+				if err != nil {
+					t.Fatalf("refuseAfterStamp = %v, want nil", err)
+				}
+				return
+			}
+			dbErr, ok := errors.AsType[*dberr.Error](err)
+			if !ok || dbErr.Reason() != reasons.InvalidRequest || dbErr.Error() != tc.wantMsg {
+				t.Fatalf("refuseAfterStamp = %v, want INVALID_REQUEST %q", err, tc.wantMsg)
+			}
+		})
+	}
+}
+
 func TestParseRequestTag(t *testing.T) {
 	if got, err := parseRequestTag("", "QueryRequest"); err != nil || got.IsSome() {
 		t.Fatalf("parseRequestTag(\"\") = (%v, %v), want (None, nil)", got, err)

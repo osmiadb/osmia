@@ -310,6 +310,7 @@ func TestSessionMapsErrorsViaCallbackNotContextCause(t *testing.T) {
 				CheckMinWatermark: func(context.Context, tenant.Key, string) (logentry.LSN, logentry.LSN, opt.Val[logentry.LSN], error) {
 					return 0, 0, opt.None[logentry.LSN](), nil
 				},
+				CheckAfterStamp: func(string) (ids.Stamp, error) { return 0, nil },
 				OnCommitWatermark: func(opt.Val[commitrequest.CommitPos], logentry.LSN, logentry.LSN, opt.Val[logentry.LSN], logentry.LSN, opt.Val[ids.Stamp], opt.Val[ids.Stamp]) error {
 					return nil
 				},
@@ -537,6 +538,7 @@ func testInteractiveDeps(t *testing.T, views []*mapView, checkDB func() error, o
 		CheckMinWatermark: func(context.Context, tenant.Key, string) (logentry.LSN, logentry.LSN, opt.Val[logentry.LSN], error) {
 			return views[len(views)-1].lsn, views[len(views)-1].catVer, opt.None[logentry.LSN](), nil
 		},
+		CheckAfterStamp:   func(string) (ids.Stamp, error) { return 0, nil },
 		OnCommitWatermark: onCommit,
 		OnReplayWatermark: onReplay,
 		PeekReplayAuth: func(context.Context, authz.Principal, tenant.Key, logentry.LSN, idempotency.Record) (admission.ReplayAuthOutcome, error) {
@@ -958,4 +960,154 @@ func TestNeedReopenRefreshesLocalLeaderTime(t *testing.T) {
 	if !called || gotLocalLT != opt.Some(ids.Stamp(250)) {
 		t.Fatalf("OnCommitWatermark = (called=%t localLT=%v), want (true, Some(250))", called, gotLocalLT)
 	}
+}
+
+func TestAfterStampCommitValidationAndMinCommitTime(t *testing.T) {
+	noopCheckDB := func() error { return nil }
+	noopCommit := func(opt.Val[commitrequest.CommitPos], logentry.LSN, logentry.LSN, opt.Val[logentry.LSN], logentry.LSN, opt.Val[ids.Stamp], opt.Val[ids.Stamp]) error {
+		return nil
+	}
+
+	t.Run("read_only_rejects_after_stamp", func(t *testing.T) {
+		snap := &mapView{lsn: 1, catVer: 1, kv: map[string][]byte{}}
+		deps := testInteractiveDeps(t, []*mapView{snap}, noopCheckDB, noopCommit, nil)
+		err := Run(t.Context(), deps, Begin{
+			Tenant:       tenant.Key{},
+			Key:          nil,
+			ReadOnly:     true,
+			Fence:        fencetoken.Digest{},
+			MinWatermark: "",
+			Tag:          opt.None[ids.Tag](),
+			TraceID:      "",
+			TargetShard:  "",
+			Cap:          testDataTxCap(t, tenant.Key{}),
+		}, func(it *Session[struct{}]) (End, error) {
+			return Rollback, it.SetAfterStamp("any")
+		})
+		de, ok := errors.AsType[*dberr.Error](err)
+		if !ok || de.Reason() != reasons.InvalidRequest {
+			t.Fatalf("SetAfterStamp on read_only = %v, want INVALID_REQUEST", err)
+		}
+	})
+
+	t.Run("rejected_after_stamp_skips_record_and_commit", func(t *testing.T) {
+		snap := &mapView{lsn: 1, catVer: 1, kv: map[string][]byte{}}
+		deps := testInteractiveDeps(t, []*mapView{snap}, noopCheckDB, noopCommit, nil)
+		commitCalls := 0
+		deps.CheckAfterStamp = func(string) (ids.Stamp, error) {
+			return 0, dberr.New(reasons.InvalidValue, "bad after_stamp")
+		}
+		deps.CommitTx = func(context.Context, *txn.Tx, commitrequest.DiskFullPolicy, CommitAuth, opt.Val[ids.Stamp]) (opt.Val[commitrequest.CommitPos], logentry.LSN, error) {
+			commitCalls++
+			return opt.None[commitrequest.CommitPos](), 1, nil
+		}
+		var sawWroteNothing bool
+		err := Run(t.Context(), deps, Begin{
+			Tenant:       tenant.Key{},
+			ReadOnly:     false,
+			Fence:        fencetoken.Digest{},
+			MinWatermark: "",
+			Tag:          opt.None[ids.Tag](),
+			TraceID:      "",
+			TargetShard:  "",
+			Cap:          testDataTxCap(t, tenant.Key{}),
+			Key: &Key{
+				Key:      "k-bad-as",
+				TTL:      time.Hour,
+				Hash:     sha256.Sum256([]byte("bad-as")),
+				Response: func() ([]byte, error) { return nil, nil },
+				Replay:   func([]byte, logentry.LSN) error { return nil },
+			},
+		}, func(it *Session[struct{}]) (End, error) {
+			sawWroteNothing = it.tx.WroteNothing()
+			return Commit, it.SetAfterStamp("bad")
+		})
+		de, ok := errors.AsType[*dberr.Error](err)
+		if !ok || de.Reason() != reasons.InvalidValue {
+			t.Fatalf("Run = %v, want INVALID_VALUE", err)
+		}
+		if !sawWroteNothing || commitCalls != 0 {
+			t.Fatalf("sawWroteNothing=%t commitCalls=%d, want true and 0", sawWroteNothing, commitCalls)
+		}
+	})
+
+	t.Run("nil_callback_fails_closed", func(t *testing.T) {
+		snap := &mapView{lsn: 1, catVer: 1, kv: map[string][]byte{}}
+		deps := testInteractiveDeps(t, []*mapView{snap}, noopCheckDB, noopCommit, nil)
+		deps.CheckAfterStamp = nil
+		err := Run(t.Context(), deps, Begin{
+			Tenant:       tenant.Key{},
+			Key:          nil,
+			ReadOnly:     false,
+			Fence:        fencetoken.Digest{},
+			MinWatermark: "",
+			Tag:          opt.None[ids.Tag](),
+			TraceID:      "",
+			TargetShard:  "",
+			Cap:          testDataTxCap(t, tenant.Key{}),
+		}, func(it *Session[struct{}]) (End, error) {
+			return Commit, it.SetAfterStamp("tok")
+		})
+		de, ok := errors.AsType[*dberr.Error](err)
+		if !ok || de.Reason() != reasons.Internal {
+			t.Fatalf("nil CheckAfterStamp = %v, want INTERNAL", err)
+		}
+	})
+
+	t.Run("min_commit_time_is_max_of_after_stamp_and_shared", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			after    opt.Val[ids.Stamp]
+			sharedLT opt.Val[ids.Stamp]
+			want     opt.Val[ids.Stamp]
+		}{
+			{"after_only", opt.Some(ids.Stamp(300)), opt.None[ids.Stamp](), opt.Some(ids.Stamp(300))},
+			{"shared_only", opt.None[ids.Stamp](), opt.Some(ids.Stamp(500)), opt.Some(ids.Stamp(500))},
+			{"after_greater", opt.Some(ids.Stamp(700)), opt.Some(ids.Stamp(500)), opt.Some(ids.Stamp(700))},
+			{"shared_greater", opt.Some(ids.Stamp(300)), opt.Some(ids.Stamp(500)), opt.Some(ids.Stamp(500))},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				snap := &mapView{lsn: 1, catVer: 1, kv: map[string][]byte{}}
+				deps := testInteractiveDeps(t, []*mapView{snap}, noopCheckDB, noopCommit, nil)
+				deps.CheckAfterStamp = func(string) (ids.Stamp, error) {
+					v, _ := tc.after.Get()
+					return v, nil
+				}
+				var got opt.Val[ids.Stamp]
+				deps.CommitTx = func(_ context.Context, _ *txn.Tx, _ commitrequest.DiskFullPolicy, _ CommitAuth, minCommitTime opt.Val[ids.Stamp]) (opt.Val[commitrequest.CommitPos], logentry.LSN, error) {
+					got = minCommitTime
+					return opt.None[commitrequest.CommitPos](), 1, nil
+				}
+				err := Run(t.Context(), deps, Begin{
+					Tenant:       tenant.Key{},
+					Key:          nil,
+					ReadOnly:     false,
+					Fence:        fencetoken.Digest{},
+					MinWatermark: "",
+					Tag:          opt.None[ids.Tag](),
+					TraceID:      "",
+					TargetShard:  "",
+					Cap:          testDataTxCap(t, tenant.Key{}),
+				}, func(it *Session[struct{}]) (End, error) {
+					if tc.sharedLT.IsSome() {
+						sh := snapshots.OpenHandle(&mapView{lsn: 1, catVer: 1, lt: tc.sharedLT, kv: map[string][]byte{}}, deps.Snapshots, time.Unix(100, 0), clock.MonoFromElapsed(0), catalog.NewVersions())
+						t.Cleanup(func() { _ = sh.Close() })
+						it.shared = &lazyShared{pinned: sh}
+					}
+					if tc.after.IsSome() {
+						if err := it.SetAfterStamp("tok"); err != nil {
+							return Rollback, err
+						}
+					}
+					return Commit, nil
+				})
+				if err != nil {
+					t.Fatalf("Run: %v", err)
+				}
+				if got != tc.want {
+					t.Fatalf("minCommitTime = %v, want %v", got, tc.want)
+				}
+			})
+		}
+	})
 }

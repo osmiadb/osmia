@@ -15,6 +15,9 @@
 //     "OSMW" + unix nanoseconds (1..math.MaxInt64) + CRC-32C.
 //     DecodeWatermarkFloor rejects any wrong length, magic, checksum, or
 //     timestamp bound.
+//   - OpenWithShardClocks is test-only and does not preserve node-wide deadline
+//     promises: Clock(), ReserveClosedCut, AdvanceWatermarkFloor, and Now
+//     remain on the primary clock.
 package termclock
 
 import (
@@ -23,6 +26,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io/fs"
+	"maps"
 	"math"
 	"path/filepath"
 	"sync"
@@ -59,6 +63,8 @@ type Clock struct {
 
 	mu             sync.Mutex
 	clock          *adjudicator.LeaderClock
+	shardBases     map[ids.ShardID]clock.Clock
+	shardClocks    map[ids.ShardID]*adjudicator.LeaderClock
 	watermarkFloor opt.Val[ids.Stamp]
 }
 
@@ -66,11 +72,26 @@ type Clock struct {
 // <dir>/watermark-floor if present and returns diskerr.ErrDataCorrupted when
 // the file cannot be read or fails validation.
 func Open(fsys vfs.FS, dir string, base clock.Clock, inMemory bool) (*Clock, error) {
+	return OpenWithShardClocks(fsys, dir, base, inMemory, nil)
+}
+
+// OpenWithShardClocks creates a Clock backed by base with independent
+// per-shard clocks for the entries in shards.
+//
+// This constructor is test-only and does not preserve node-wide deadline
+// promises: Clock(), ReserveClosedCut, AdvanceWatermarkFloor, and Now remain
+// on the primary clock.
+func OpenWithShardClocks(fsys vfs.FS, dir string, base clock.Clock, inMemory bool, shards map[ids.ShardID]clock.Clock) (*Clock, error) {
 	if base == nil {
 		return nil, errors.New("open term clock: clock is nil")
 	}
 	if !inMemory && fsys == nil {
 		return nil, errors.New("open term clock: filesystem is nil")
+	}
+	for id, sc := range shards {
+		if sc == nil {
+			return nil, fmt.Errorf("open term clock: clock for shard %q is nil", id)
+		}
 	}
 	var floor opt.Val[ids.Stamp]
 	if !inMemory {
@@ -80,11 +101,16 @@ func Open(fsys vfs.FS, dir string, base clock.Clock, inMemory bool) (*Clock, err
 			return nil, err
 		}
 	}
+	var shardBases map[ids.ShardID]clock.Clock
+	if len(shards) > 0 {
+		shardBases = maps.Clone(shards)
+	}
 	return &Clock{
 		fs:             fsys,
 		dir:            dir,
 		base:           base,
 		inMemory:       inMemory,
+		shardBases:     shardBases,
 		watermarkFloor: floor,
 	}, nil
 }
@@ -174,18 +200,51 @@ func (c *Clock) Raise(floor opt.Val[ids.Stamp]) *adjudicator.LeaderClock {
 	return c.raiseLocked(floor)
 }
 
+// ForShard returns the LeaderClock for shard id, creating or advancing it to
+// at least floor (and strictly past watermarkFloor when set). When no
+// per-shard clocks were configured with OpenWithShardClocks, ForShard returns
+// the single node-wide LeaderClock via Raise(floor).
+func (c *Clock) ForShard(id ids.ShardID, floor opt.Val[ids.Stamp]) *adjudicator.LeaderClock {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.shardBases == nil {
+		return c.raiseLocked(floor)
+	}
+	sb, ok := c.shardBases[id]
+	if !ok {
+		return c.raiseLocked(floor)
+	}
+	floor = c.clampToWatermarkFloor(floor)
+	if c.shardClocks == nil {
+		c.shardClocks = make(map[ids.ShardID]*adjudicator.LeaderClock, len(c.shardBases))
+	}
+	lc := c.shardClocks[id]
+	if lc == nil {
+		lc = adjudicator.NewLeaderClock(sb, floor)
+		c.shardClocks[id] = lc
+	} else if f, has := floor.Get(); has {
+		lc.Advance(f)
+	}
+	return lc
+}
+
 // Clock returns the shared LeaderClock, initializing it strictly past
 // watermarkFloor if it has not been created yet.
 func (c *Clock) Clock() *adjudicator.LeaderClock {
 	return c.Raise(opt.None[ids.Stamp]())
 }
 
-func (c *Clock) raiseLocked(floor opt.Val[ids.Stamp]) *adjudicator.LeaderClock {
+func (c *Clock) clampToWatermarkFloor(floor opt.Val[ids.Stamp]) opt.Val[ids.Stamp] {
 	if wf, ok := c.watermarkFloor.Get(); ok {
 		if f, has := floor.Get(); !has || f <= wf {
-			floor = opt.Some(wf.Next())
+			return opt.Some(wf.Next())
 		}
 	}
+	return floor
+}
+
+func (c *Clock) raiseLocked(floor opt.Val[ids.Stamp]) *adjudicator.LeaderClock {
+	floor = c.clampToWatermarkFloor(floor)
 	if c.clock == nil {
 		c.clock = adjudicator.NewLeaderClock(c.base, floor)
 	} else if f, ok := floor.Get(); ok {

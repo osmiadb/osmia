@@ -287,8 +287,8 @@ func authKillReplayRun(seed Seed, defects []string) serverRun {
 // runAuthRun runs a deterministic multi-role authload scenario against a real
 // bootstrapped server process, exercising all six auth scenes, ENFORCED LINK
 // PK-shortcut queries, Mode 3 system views, concurrent revocations, token
-// rotation/expiry, DROP OUTBOX audit verification, and (on odd runIndex)
-// pre-SIGKILL scene snapshot transport plus WAL replay.
+// rotation/expiry, DROP OUTBOX and PAUSE/RESUME BACKGROUND audit verification,
+// and (on odd runIndex) pre-SIGKILL scene snapshot transport plus WAL replay.
 func runAuthRun(ctx context.Context, root string, seed Seed, runIndex int, defects []string) (*Result, error) {
 	res, _, err := runAuthLoadRun(ctx, root, seed, runIndex, defects)
 	return res, err
@@ -454,6 +454,39 @@ func checkDropOutboxAuditLines(lines []check.LogLine) bool {
 		}
 	}
 	return false
+}
+
+func checkControlBackgroundAuditLines(lines []check.LogLine) bool {
+	var pauseCount, resumeCount int
+	for _, l := range lines {
+		if l.Event != "audit" {
+			continue
+		}
+		var doc struct {
+			Event     string   `json:"event"`
+			Statement string   `json:"statement"`
+			RoleNames []string `json:"role_names"`
+			TraceID   string   `json:"trace_id"`
+		}
+		if json.Unmarshal([]byte(l.Text), &doc) != nil {
+			continue
+		}
+		if doc.Event != "audit" {
+			continue
+		}
+		switch doc.Statement {
+		case workload.ActionPause + " " + workload.KindBackground:
+			pauseCount++
+		case workload.ActionResume + " " + workload.KindBackground:
+			resumeCount++
+		default:
+			continue
+		}
+		if !slices.Equal(doc.RoleNames, []string{authAdminRoleName}) || doc.TraceID == "" {
+			return false
+		}
+	}
+	return pauseCount == 1 && resumeCount == 1
 }
 
 func runAuthDiskFullHeldStreamRevoke(ctx context.Context, p0 *serverProcess, newClient func(authIdentity) (*serverClient, error), adminClient *serverClient, diskID authIdentity, rec *recorder) error {
@@ -847,7 +880,9 @@ func runAuthLoadRun(ctx context.Context, root string, seed Seed, runIndex int, d
 			return wErr
 		}
 
-		// Phase 2: virtual-clock token expiry eviction and DROP OUTBOX audit.
+		// Phase 2: virtual-clock token expiry eviction, DROP OUTBOX audit, and
+		// PAUSE/RESUME BACKGROUND audit (including idempotent no-op repeats)
+		// before Phase 3 starts so audit lines flush to stdout before SIGKILL.
 		if testport.Enabled && p0.control != nil {
 			expClient, err := newClient(ids[workload.AuthTokExpiry])
 			if err != nil {
@@ -883,6 +918,25 @@ func runAuthLoadRun(ctx context.Context, root string, seed Seed, runIndex int, d
 		}
 		if _, err := sendControlSQL(ctx, adminClient.db, rec, 0, 0, check.ActionResumeOutbox, workload.KindOutbox, "", "RESUME OUTBOX"); err != nil {
 			return err
+		}
+		for _, step := range []struct {
+			action      string
+			wantChanged bool
+		}{
+			{workload.ActionPause, true},
+			{workload.ActionPause, false},
+			{workload.ActionResume, true},
+			{workload.ActionResume, false},
+		} {
+			stmt := step.action + " " + workload.KindBackground
+			ctrlRec, err := sendControlSQL(ctx, adminClient.db, rec, 0, 0, step.action, workload.KindBackground, "", stmt)
+			if err != nil {
+				return err
+			}
+			if ctrlRec.Outcome != history.OK || ctrlRec.Count != 0 || ctrlRec.Changed != step.wantChanged {
+				return fmt.Errorf("%s (wantChanged=%t) got outcome=%s count=%d changed=%t, want OK count=0 changed=%t",
+					stmt, step.wantChanged, ctrlRec.Outcome, ctrlRec.Count, ctrlRec.Changed, step.wantChanged)
+			}
 		}
 
 		// Phase 3: seed-driven unplanned multi-role concurrent phase.
@@ -1035,6 +1089,15 @@ func runAuthLoadRun(ctx context.Context, root string, seed Seed, runIndex int, d
 			Check:     history.CheckNameHistory,
 			Invariant: "AU-1",
 			Message:   "DROP OUTBOX did not emit the expected structured audit event",
+		})
+	}
+	if checkControlBackgroundAuditLines(logLines) {
+		res.Scenes[authcheck.SceneControlBackgroundAudited] = 1
+	} else {
+		res.Violations = append(res.Violations, history.Violation{
+			Check:     history.CheckNameHistory,
+			Invariant: "AU-1",
+			Message:   "PAUSE BACKGROUND and RESUME BACKGROUND did not emit the expected structured audit events",
 		})
 	}
 	if err := checkServerRun(ctx, dir, dataDir, res, clean, false, ends, logLines, opt.Some(uint64(seed)), adminAuth, sqlmodel.AuthTenantLayout()); err != nil {

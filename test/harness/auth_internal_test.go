@@ -127,10 +127,114 @@ func TestAuthKillLife0PreservesAllSixScenes(t *testing.T) {
 			t.Errorf("killed runIndex=1 missing scene %s (scenes=%v)", sc, res.Scenes)
 		}
 	}
-	for _, sc := range []string{authcheck.SceneLinkPKShortcutReadOK, authcheck.SceneMode3SysviewReadOK} {
+	if res.Scenes[authcheck.SceneLinkPKShortcutReadOK] == 0 {
+		t.Errorf("killed runIndex=1 missing oracle scene %s (scenes=%v)", authcheck.SceneLinkPKShortcutReadOK, res.Scenes)
+	}
+	for _, sc := range authcheck.OracleSceneNames {
 		if res.Scenes[sc] == 0 {
 			t.Errorf("killed runIndex=1 missing oracle scene %s (scenes=%v)", sc, res.Scenes)
 		}
+	}
+}
+
+func TestControlBackgroundAuditLinesCheck(t *testing.T) {
+	auditLine := func(event, stmt, roles, trace string) check.LogLine {
+		return check.LogLine{
+			Level: "info",
+			Event: event,
+			Text:  `{"level":"info","category":"audit","event":"` + event + `","statement":"` + stmt + `","role_names":` + roles + `,"trace_id":"` + trace + `"}`,
+		}
+	}
+	pauseOK := auditLine("audit", "PAUSE BACKGROUND", `["admin"]`, "0123456789abcdef0123456789abcdef")
+	resumeOK := auditLine("audit", "RESUME BACKGROUND", `["admin"]`, "fedcba9876543210fedcba9876543210")
+
+	cases := []struct {
+		name  string
+		lines []check.LogLine
+		want  bool
+	}{
+		{
+			name:  "valid_pair_with_unrelated_lines",
+			lines: []check.LogLine{{Level: "info", Event: "server_started", Text: `{"event":"server_started"}`}, pauseOK, auditLine("audit", "DROP OUTBOX", `["admin"]`, "11111111111111111111111111111111"), resumeOK},
+			want:  true,
+		},
+		{
+			name:  "missing_pause",
+			lines: []check.LogLine{resumeOK},
+			want:  false,
+		},
+		{
+			name:  "missing_resume",
+			lines: []check.LogLine{pauseOK},
+			want:  false,
+		},
+		{
+			name:  "duplicate_pause",
+			lines: []check.LogLine{pauseOK, pauseOK, resumeOK},
+			want:  false,
+		},
+		{
+			name:  "duplicate_resume",
+			lines: []check.LogLine{pauseOK, resumeOK, resumeOK},
+			want:  false,
+		},
+		{
+			name:  "wrong_role_names_pause",
+			lines: []check.LogLine{auditLine("audit", "PAUSE BACKGROUND", `["reader"]`, "0123456789abcdef0123456789abcdef"), resumeOK},
+			want:  false,
+		},
+		{
+			name:  "extra_role_names_resume",
+			lines: []check.LogLine{pauseOK, auditLine("audit", "RESUME BACKGROUND", `["admin","reader"]`, "fedcba9876543210fedcba9876543210")},
+			want:  false,
+		},
+		{
+			name:  "empty_role_names_pause",
+			lines: []check.LogLine{auditLine("audit", "PAUSE BACKGROUND", `[]`, "0123456789abcdef0123456789abcdef"), resumeOK},
+			want:  false,
+		},
+		{
+			name:  "empty_trace_id_pause",
+			lines: []check.LogLine{auditLine("audit", "PAUSE BACKGROUND", `["admin"]`, ""), resumeOK},
+			want:  false,
+		},
+		{
+			name:  "empty_trace_id_resume",
+			lines: []check.LogLine{pauseOK, auditLine("audit", "RESUME BACKGROUND", `["admin"]`, "")},
+			want:  false,
+		},
+		{
+			name:  "missing_trace_id_field",
+			lines: []check.LogLine{pauseOK, {Level: "info", Event: "audit", Text: `{"event":"audit","statement":"RESUME BACKGROUND","role_names":["admin"]}`}},
+			want:  false,
+		},
+		{
+			name:  "wrong_log_event",
+			lines: []check.LogLine{auditLine("info", "PAUSE BACKGROUND", `["admin"]`, "0123456789abcdef0123456789abcdef"), resumeOK},
+			want:  false,
+		},
+		{
+			name:  "mismatched_json_event",
+			lines: []check.LogLine{{Level: "info", Event: "audit", Text: `{"event":"other","statement":"PAUSE BACKGROUND","role_names":["admin"],"trace_id":"0123456789abcdef0123456789abcdef"}`}, resumeOK},
+			want:  false,
+		},
+		{
+			name:  "malformed_json",
+			lines: []check.LogLine{{Level: "info", Event: "audit", Text: `{not-json`}, resumeOK},
+			want:  false,
+		},
+		{
+			name:  "valid_pair_plus_invalid_extra_pause",
+			lines: []check.LogLine{pauseOK, resumeOK, auditLine("audit", "PAUSE BACKGROUND", `["reader"]`, "")},
+			want:  false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := checkControlBackgroundAuditLines(tc.lines); got != tc.want {
+				t.Fatalf("checkControlBackgroundAuditLines(%s) = %t, want %t", tc.name, got, tc.want)
+			}
+		})
 	}
 }
 

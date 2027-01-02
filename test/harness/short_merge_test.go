@@ -69,6 +69,7 @@ func fullShortScenes() (servers, total check.Scenes, faults *harness.FaultReport
 		check.OutboxSceneNames,
 		harness.OutboxRefusalSceneNames,
 		authcheck.SceneNames,
+		authcheck.OracleSceneNames,
 		check.DMLJobSceneNames(),
 	)
 	return servers, total, faults
@@ -320,6 +321,13 @@ func TestShortRunMergeReports(t *testing.T) {
 				}
 			}
 		}
+		for _, sc := range authcheck.OracleSceneNames {
+			mZero := baseMerged()
+			mZero.faults.Scenes[sc] = 0
+			if probs := shortRunMergedProblems(harness.ShortSize(), mZero); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), sc) {
+				t.Errorf("short merge zero auth oracle scene %s: probs=%v", sc, probs)
+			}
+		}
 
 		if harness.ShortSize().DiskFulls > 0 {
 			m5 := baseMerged()
@@ -454,6 +462,7 @@ func TestCompletionOutcomeRejectsZeroDiskFullOrScenes(t *testing.T) {
 			harness.OutboxRefusalSceneNames,
 			diskfullcheck.SceneNames,
 			authcheck.SceneNames,
+			authcheck.OracleSceneNames,
 			harness.BackupFaultSceneNames,
 			check.BackupCompletionSceneNames(),
 			check.QuiesceSceneNames(),
@@ -500,6 +509,13 @@ func TestCompletionOutcomeRejectsZeroDiskFullOrScenes(t *testing.T) {
 	zeroAuth.AuthRunsCompleted = 0
 	if probs := completionOutcomeProblems(harness.CompletionSize, zeroAuth); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), "auth runs") {
 		t.Errorf("zero AuthRunsCompleted: probs=%v", probs)
+	}
+	for _, sc := range authcheck.OracleSceneNames {
+		r := baseReport()
+		r.Scenes[sc] = 0
+		if probs := completionOutcomeProblems(harness.CompletionSize, r); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), sc) {
+			t.Errorf("completion outcome zero auth oracle scene %s: probs=%v", sc, probs)
+		}
 	}
 	if testport.Enabled {
 		for _, sc := range authcheck.SceneNames {

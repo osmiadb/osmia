@@ -15,7 +15,7 @@
 
 * `Nullable` でないすべての型 `T`（`Array(T)`、`Map(K, V)`、`Struct(...)`、`JSON`、および[名目型](#名目型)を含む）は、`Nullable(T)` で包んで値がないこと（`NULL`）を表せる（実装する Milestone で [`defs/sqltypes.txtpb`](../../defs/sqltypes.txtpb) に反映する）。
 * `Nullable(Nullable(T))`、`Array(Nullable(T))`、`Map(K, Nullable(V))` は作れない。これらの型を書いた文は、エラー（`SQL_SYNTAX`）とする。DB が持たない型であり、文法にないためである（[エラー](api.ja.md#エラー)）。
-* **保存スキーマにおける非 `Nullable` コレクション不変条件：** テーブル、Stream、Queue、[`EVENT`](events.ja.md)、および `TASK` の列の型、ならびに列の型の内部に現れるすべての `Struct` のフィールドの型には、`Nullable(Array(T))` と `Nullable(Map(K, V))` を使えない（宣言または変更した文はエラー `INVALID_REQUEST` とする）。実在する行・イベント・`Struct` の上で要素が 0 個であることは、常に空の配列 `ARRAY[]` または空の `Map` `MAP[]` の 1 通りだけで表し、`NULL` と空コレクションの二重状態を保存データに持ち込まないためである（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)、[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。これに対し、式の評価結果・パラメータ・`CAST` では、親の `Struct` や[`LINK`](tables.ja.md#リンク)先の行・スカラーサブクエリの行・`Map` のキー自体が存在しないことと、存在したうえで要素が 0 個であることを混同しないよう、`Nullable(Array(T))` と `Nullable(Map(K, V))` をそのまま扱う（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。
+* **保存スキーマにおける非 `Nullable` コレクション不変条件：** テーブル、Stream、Queue、[`EVENT`](events.ja.md)、および `TASK` の列の型、ならびに列の型の内部に現れるすべての `Struct` のフィールドの型には、`Nullable(Array(T))` と `Nullable(Map(K, V))` を使えない（宣言または変更した文はエラー `INVALID_REQUEST` とする）。実在する行・イベント・`Struct` の上で要素が 0 個であることは、常に空の配列 `ARRAY[]` または空の `Map` `MAP[]` の 1 通りだけで表し、`NULL` と空コレクションの二重状態を保存データに持ち込まないためである（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)、[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。これに対し、式の評価結果・パラメータ・`CAST` では、親の `Struct` や[`@<table><key>`](expressions.ja.md#候補キー参照関数tablekey)・[`LINK`](tables.ja.md#リンク)の参照先の行・スカラーサブクエリの行・`Map` のキー自体が存在しないことと、存在したうえで要素が 0 個であることを混同しないよう、`Nullable(Array(T))` と `Nullable(Map(K, V))` をそのまま扱う（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。
 * 列は既定で `NULL` を許さない。`NULL` を許す列は、`Nullable(STRING)` のように型を包んで宣言する。`NULL` を許さない列に `NULL` を入れようとした場合は、エラー（`NOT_NULL_VIOLATION`）とする。
 
 `NULL` が関わる操作は、次の規則に従う。
@@ -305,7 +305,7 @@ CREATE TABLE billing.report_settings (
 * `Struct(<名前> T, ...)` は、名前の付いたフィールドを、書いた順に持つ。フィールドは 1 つ以上である。例：`Struct(id INT64, name Nullable(STRING))`。
 * フィールドの型には、すべての型を使える。`Nullable(T)`、`Array(T)`、`Map(K, V)`、`Struct(...)`、`JSON` も使える。ただし、テーブル・Stream・Queue の列の型の中に現れる `Struct` のフィールドには、`Nullable(Array(T))` と `Nullable(Map(K, V))` は使えない（[`NULL`](#null)）。
 * フィールドの名前に使える文字と長さは、[名前の規則](limits.ja.md#名前の規則)にある。1 つの `Struct` の中で、同じ名前を 2 回使った場合は、エラー（`INVALID_REQUEST`）とする。
-* フィールドの数と入れ子の深さの上限は、[型の上限](limits.ja.md#型の上限)にある。
+* フィールドの数と入れ子の深さの上限は、[型の上限](limits.ja.md#型の上限)にある。`@<table><key>` の行値をこの上限で検査する境界は、[候補キー参照関数](expressions.ja.md#候補キー参照関数tablekey)にある。
 * 2 つの `Struct` の型は、フィールドの名前、順、型がすべて同じときだけ、同じ型である。違う型の `Struct` への代入は、エラー（`TYPE_MISMATCH`）とする。
 * ただし、比較は、フィールドの名前と順が同じで、同じ位置のフィールドどうしを比べられれば、できる。フィールドの型の `Nullable` と、`DECIMAL` の引数の違いは問わない。`Array` の要素と `Map` のキーと値も、同じである。たとえば、`STRUCT(CAST(NULL AS INT64) AS a) = STRUCT(1 AS a)` は比べられる。
   * 理由：`Nullable(INT64)` と `INT64`、`DECIMAL(10, 2)` と `DECIMAL(5, 2)` は、`Struct` の外では比べられる。比べられるかどうかの規則を、`Struct` の中と外で同じにするためである。
@@ -398,4 +398,5 @@ CREATE TYPE        plan_id      AS STRING;
 * **基底に指定できる型：** `STRING`、`UUID`、`INT64`、`UINT64` の 4 型に限る。それ以外の型を指定した場合はエラー（`INVALID_REQUEST`）とする。
 * **不変性と上限：** 名目型がテナント型であるかどうか（[`system.types.is_tenant`](system-views.ja.md#systemtypes)）は作成時に決まり、後から通常の `TYPE` と `TENANT TYPE` の間で変更する操作は持たない。1 インスタンスあたりに定義できるテナント型の数には上限がある（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
 * **`STRING` を基底とするテナント型の値域：** 基底型が `STRING` のテナント型は、その型のすべての値（テーブル・Stream・Queue の列、`Nullable`・`Array`・`Struct`・`Map` の要素、定数リテラル、パラメータ、`CAST`、`JSON` からの変換、およびリクエストの `tenant.id`）について、[テナント ID に使える文字と長さ](limits.ja.md#名前の規則)（ASCII の英数字と `.`、`_`、`:`、`-` のみ、1〜128 バイト）を満たすことを強制し、違反する値はエラー（`INVALID_VALUE`）とする。これにより、別テーブルやイベントの列に保存したテナント型の値を `EMIT ASYNC INTO` やリクエストの `tenant` にそのまま渡したときに文字種エラーになる不整合を構造的に防ぐ（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
-* テナント型も名目型の 1 種であり、`TENANT KEY` だけでなく通常列、主キー、[`LINK`](tables.ja.md#リンク)、索引、`Nullable`、`Array`、`Struct`、`Map`、`SHARED` テーブルの列など、通常の `CREATE TYPE` と同じすべての位置に使える。
+* テナント型も名目型の 1 種であり、`TENANT KEY` だけでなく通常列、主キー、`FOREIGN KEY`（[制約](tables.ja.md#制約)）、[`@<table><key>`](expressions.ja.md#候補キー参照関数tablekey)、[`LINK`](tables.ja.md#リンク)、索引、`Nullable`、`Array`、`Struct`、`Map`、`SHARED` テーブルの列など、通常の `CREATE TYPE` と同じすべての位置に使える。
+* **コンパイル時インライン式専用型 `Func`（Milestone 57）：** [`@<table><key>`](expressions.ja.md#候補キー参照関数tablekey) およびラムダ `{(<param>, ...) -> <expr>}` が持つ [`Func((T1, ..., Tm) -> R)`](expressions.ja.md#func-型とパイプラインとラムダ)（`m >= 1`）は、式のバインド・インライン展開中にのみ存在する内部的な式専用型であり、[`defs/sqltypes.txtpb`](../../defs/sqltypes.txtpb) の保存・ワイヤ型には含めない。SQL の `<型>` 構文にキーワードを持たず（列型・パラメータ型・`CAST` に書くと `SQL_SYNTAX`）、列・コレクション要素・結果セット・Protobuf `Value` に格納または出力することはできない。

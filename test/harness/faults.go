@@ -299,6 +299,7 @@ func faultVariants(fault string) []faultVariant {
 		vs = []faultVariant{
 			{"a simulated disk-full window across mixed writes, reclaim, recovery, and SIGKILL on a server", []string{check.SceneDiskFullRejected, check.SceneDiskFullReclaimAdmitted, check.SceneDiskFullResumed}, ignoreOcc(diskFullFaultRun(diskFullMidLoadVariant))},
 			{"a simulated disk-full window blocking a Schedule until free space recovers on a server", []string{check.SceneDiskFullResumed, check.SceneScheduleBlockedDiskFull}, ignoreOcc(diskFullFaultRun(diskFullScheduleVariant))},
+			{"a simulated disk-full window followed by query-cancellation, slot-bypass, and statistics overflow/flush scenes on a server", slices.Concat([]string{check.SceneDiskFullResumed}, check.M33SceneNames()), ignoreOcc(diskFullFaultRun(diskFullStatsVariant))},
 			{"a simulated disk-full window verifying KILL WATCH admission and causal recovery", watchDiskFullScenes(), ignoreOcc(watchDiskFullFaultRun)},
 			{"a simulated disk-full window rejecting StartJob until free space recovers", jobDiskFullScenes(), ignoreOcc(jobDiskFullFaultRun)},
 		}

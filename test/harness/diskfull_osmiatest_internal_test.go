@@ -284,7 +284,7 @@ func TestDiskFullRealProcessSceneTransportAndConsumerWindow(t *testing.T) {
 	})
 
 	t.Run("clean_exit_counts_scenes_once", func(t *testing.T) {
-		res, _, err := runServerFault(Context(t), t.TempDir(), scheduleRun(Seed(1), scheduleDiskFull, false, 0, nil))
+		res, _, err := runServerFault(Context(t), t.TempDir(), planDiskFullStats(Seed(1), nil))
 		if err != nil {
 			t.Fatalf("runServerFault: %v", err)
 		}
@@ -297,17 +297,19 @@ func TestDiskFullRealProcessSceneTransportAndConsumerWindow(t *testing.T) {
 		if got := res.Scenes[check.SceneDiskFullResumed]; got != 1 {
 			t.Errorf("res.Scenes[%s] = %d, want exactly 1", check.SceneDiskFullResumed, got)
 		}
-		// scheduleRun creates both sc_run (* * * * *) and sc_alt (*/2 * * * *),
-		// so advancing 3 minutes inside DISK_FULL blocks both schedules once (2).
-		// Double-counting on clean exit would report 4 (and disk_full_resumed = 2).
-		if got := res.Scenes[check.SceneScheduleBlockedDiskFull]; got != 2 {
-			t.Errorf("res.Scenes[%s] = %d, want exactly 2", check.SceneScheduleBlockedDiskFull, got)
+		if got := res.Scenes[check.SceneDiskFullRejected]; got < 1 {
+			t.Errorf("res.Scenes[%s] = %d, want >= 1", check.SceneDiskFullRejected, got)
+		}
+		for _, sc := range check.M33SceneNames() {
+			if got := res.Scenes[sc]; got < 1 {
+				t.Errorf("res.Scenes[%s] = %d, want >= 1", sc, got)
+			}
 		}
 	})
 
 	t.Run("clean_exit_deduplicates_control_snapshot_and_file", func(t *testing.T) {
 		dir := t.TempDir()
-		run := scheduleRun(Seed(1), scheduleDiskFull, false, 0, nil)
+		run := planDiskFullStats(Seed(1), nil)
 		l, err := newServerLives(run, dir)
 		if err != nil {
 			t.Fatal(err)
@@ -345,8 +347,31 @@ func TestDiskFullRealProcessSceneTransportAndConsumerWindow(t *testing.T) {
 		if got := merged[check.SceneDiskFullResumed]; got != 1 {
 			t.Errorf("merged %s after control snapshot + clean-exit file = %d, want exactly 1", check.SceneDiskFullResumed, got)
 		}
-		if got := merged[check.SceneScheduleBlockedDiskFull]; got != 2 {
-			t.Errorf("merged %s after control snapshot + clean-exit file = %d, want exactly 2", check.SceneScheduleBlockedDiskFull, got)
+		if got := merged[check.SceneDiskFullRejected]; got < 1 {
+			t.Errorf("merged %s after control snapshot + clean-exit file = %d, want >= 1", check.SceneDiskFullRejected, got)
+		}
+	})
+
+	t.Run("defect_preserves_window_and_skips_m33_suite", func(t *testing.T) {
+		res, injected, err := diskFullFaultRun(diskFullStatsVariant)(Context(t), t.TempDir(), Seed(1), []string{testport.DiskFullAllowsWrites})
+		if err != nil {
+			t.Fatalf("diskFullFaultRun(diskFullStatsVariant): %v", err)
+		}
+		if injected != 1 || !hasConfirmedFullWindow(res.SpaceWindows) {
+			t.Fatalf("injected=%d hasConfirmedFullWindow=%t, want 1 and true", injected, hasConfirmedFullWindow(res.SpaceWindows))
+		}
+		if !slices.ContainsFunc(res.Violations, func(v history.Violation) bool {
+			return v.Invariant == "OP-2" && v.Message != ""
+		}) {
+			t.Fatalf("expected OP-2 violation under %s, got %+v", testport.DiskFullAllowsWrites, res.Violations)
+		}
+		if got := res.Scenes[check.SceneDiskFullResumed]; got != 1 {
+			t.Errorf("res.Scenes[%s] = %d, want 1", check.SceneDiskFullResumed, got)
+		}
+		for _, sc := range []string{testport.QueryKilled, testport.QuerySlotBypassed} {
+			if got := res.Scenes[sc]; got != 0 {
+				t.Errorf("res.Scenes[%s] = %d under defect run, want 0", sc, got)
+			}
 		}
 	})
 }

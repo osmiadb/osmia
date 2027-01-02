@@ -80,12 +80,13 @@ func checkPreSendWithWork(in PreSendInput) (uint64, error) {
 }
 
 type preSendVerifier struct {
-	layout     sqlmodel.TenantLayout
-	cutTime    opt.Val[backupfmt.UnixNanos]
-	cat        *preSendCatalog
-	archObs    *observedBackupState
-	restObs    *observedBackupState
-	verifyWork uint64
+	layout             sqlmodel.TenantLayout
+	cutTime            opt.Val[backupfmt.UnixNanos]
+	cat                *preSendCatalog
+	archObs            *observedBackupState
+	restObs            *observedBackupState
+	sawCausalPairSplit bool
+	verifyWork         uint64
 }
 
 func newPreSendVerifier(layout sqlmodel.TenantLayout, cutTime opt.Val[backupfmt.UnixNanos]) *preSendVerifier {
@@ -141,6 +142,70 @@ func (v *preSendVerifier) ingestRestored(m *statemachine.Machine) error {
 
 func (v *preSendVerifier) verify(prefix history.BackupPrefix, findings *checkcore.Findings) {
 	v.verifyWork = verifyPreSend(prefix, v.cutTime, v.cat, v.archObs, v.restObs, findings)
+	split, pairWork := verifyCausalPairs(prefix.CausalPairs, v.cat, v.archObs, v.restObs, findings)
+	v.sawCausalPairSplit = split
+	v.verifyWork += pairWork
+}
+
+func verifyCausalPairs(
+	pairs []history.BackupCausalPairRecord,
+	cat *preSendCatalog,
+	archObs *observedBackupState,
+	restObs *observedBackupState,
+	findings *checkcore.Findings,
+) (sawSplit bool, work uint64) {
+	checkSide := func(side string, obs *observedBackupState, firstIncomplete *opt.Val[int], i int, pair history.BackupCausalPairRecord) (hasFirst, anySecond bool) {
+		firstWant := tableWriteObs{tenant: pair.First.Tenant, table: pair.First.Table, key: pair.First.Key, value: pair.First.Value}
+		firstMkWant := markerObs{tenant: pair.First.Tenant, marker: pair.FirstMarker}
+		secondWant := tableWriteObs{tenant: pair.Second.Tenant, table: pair.Second.Table, key: pair.Second.Key, value: pair.Second.Value}
+		secondMkWant := markerObs{tenant: pair.Second.Tenant, marker: pair.SecondMarker}
+
+		firstRow := obs.tableWrites[firstWant]
+		firstMk := obs.markers[firstMkWant]
+		if firstRow != firstMk {
+			findings.AddViolation("OP-2", "causal pair %d first write (%s key=%d value=%q) and marker %d disagree in %s (row=%t marker=%t)", i, pair.First.Table, pair.First.Key, pair.First.Value, pair.FirstMarker, side, firstRow, firstMk)
+		}
+		secondRow := obs.tableWrites[secondWant]
+		secondMk := obs.markers[secondMkWant]
+		if secondRow != secondMk {
+			findings.AddViolation("OP-2", "causal pair %d second write (%s key=%d value=%q) and marker %d disagree in %s (row=%t marker=%t)", i, pair.Second.Table, pair.Second.Key, pair.Second.Value, pair.SecondMarker, side, secondRow, secondMk)
+		}
+		hasFirst = firstRow && firstMk
+		hasSecond := secondRow && secondMk
+		anyFirst := firstRow || firstMk
+		anySecond = secondRow || secondMk
+		if anySecond && !hasFirst {
+			findings.AddViolation("OP-2", "causal pair %d second write (%s key=%d) present without first write (%s key=%d) in %s", i, pair.Second.Table, pair.Second.Key, pair.First.Table, pair.First.Key, side)
+		}
+		earlier, hasEarlier := firstIncomplete.Get()
+		if hasEarlier && (anyFirst || anySecond) {
+			findings.AddViolation("OP-2", "causal pair %d present in %s while earlier pair %d is incomplete", i, side, earlier)
+		}
+		if !hasEarlier && (!hasFirst || !hasSecond) {
+			*firstIncomplete = opt.Some(i)
+		}
+		return hasFirst, anySecond
+	}
+	var archIncomplete, restIncomplete opt.Val[int]
+	for i, pair := range pairs {
+		work++
+		if err := pair.Validate(); err != nil {
+			findings.AddViolation("OP-2", "causal pair %d invalid: %v", i, err)
+			return sawSplit, work
+		}
+		if cat.tableByName[pair.First.Table] == nil || cat.tableByName[pair.Second.Table] == nil {
+			findings.AddViolation("OP-2", "causal pair %d references unknown table %q or %q", i, pair.First.Table, pair.Second.Table)
+			return sawSplit, work
+		}
+		checkSide("backup archive", archObs, &archIncomplete, i, pair)
+		if restObs == nil {
+			continue
+		}
+		if hasFirst, anySecond := checkSide("restored database", restObs, &restIncomplete, i, pair); hasFirst && !anySecond {
+			sawSplit = true
+		}
+	}
+	return sawSplit, work
 }
 
 type preSendCatalog struct {

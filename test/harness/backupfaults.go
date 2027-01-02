@@ -42,7 +42,7 @@ import (
 )
 
 // Parent-observed scene names owned exclusively by the backup destination
-// fault drivers. Restore scenes (SceneRestorePITR, SceneRestoreRefLSNAndOutbox)
+// fault drivers. Restore scenes (SceneRestorePITR, SceneRestoreRefLSN)
 // belong solely to check/backupcheck, and quiesce scenes belong solely to
 // check/quiescecheck.
 const (
@@ -417,6 +417,11 @@ func (sw *backupSidecarWriter) record(eventIndex int, plan workload.BackupPreSen
 	return history.WriteBackupSidecarFile(sw.path, sw.sidecar)
 }
 
+func (sw *backupSidecarWriter) recordCausalPair(pair history.BackupCausalPairRecord) error {
+	sw.sidecar.CausalPairs = append(sw.sidecar.CausalPairs, pair)
+	return history.WriteBackupSidecarFile(sw.path, sw.sidecar)
+}
+
 func initExistingBackupDataDir(
 	ctx context.Context,
 	dir string,
@@ -570,6 +575,7 @@ func verifyBackupPITRRestore(
 	lookupEnv func(string) (string, bool),
 	objs map[string][]byte,
 	target time.Time,
+	expectedCut backupfmt.UnixNanos,
 	layout sqlmodel.TenantLayout,
 	res *Result,
 	sw *backupSidecarWriter,
@@ -647,7 +653,7 @@ func verifyBackupPITRRestore(
 		ArchiveObjects: objs,
 		RestoredFS:     vfs.OS{},
 		RestoredDir:    restoredDir,
-		Target:         targetNanos,
+		Target:         opt.Some(expectedCut),
 		NewHistory:     restoreRes.DatabaseHistory,
 		Mode:           backupcheck.ModeRestore{PausedAt: restoreRes.PausedAt},
 		Prefix:         opt.Some(prefix),
@@ -680,6 +686,7 @@ func logHasEvent(stdout, eventName string) bool {
 type archivedWALTime struct {
 	lsn  logentry.LSN
 	time backupfmt.UnixNanos
+	date backupfmt.UnixNanos
 }
 
 type markerCommitKey struct {
@@ -690,6 +697,20 @@ type markerCommitKey struct {
 type archivedWALLog struct {
 	times       map[ids.ShardID][]archivedWALTime
 	markerTimes map[markerCommitKey]backupfmt.UnixNanos
+}
+
+func (l archivedWALLog) expectedCutStamp(targetDate backupfmt.UnixNanos) (backupfmt.UnixNanos, bool) {
+	var best opt.Val[backupfmt.UnixNanos]
+	for _, entries := range l.times {
+		for _, e := range entries {
+			if e.date <= targetDate {
+				if cur, ok := best.Get(); !ok || e.time > cur {
+					best = opt.Some(e.time)
+				}
+			}
+		}
+	}
+	return best.Get()
 }
 
 type archivedStepRef struct {
@@ -831,11 +852,15 @@ func archivedWALCommitTimes(dest archive.Destination) (archivedWALLog, error) {
 		entries := make([]archivedWALTime, 0, len(lsns))
 		for _, lsn := range lsns {
 			fr := m[lsn]
-			entries = append(entries, archivedWALTime{lsn: lsn, time: fr.Meta.Time})
 			entry, err := logentry.DecodeEntry(fr.Meta.LSN, fr.Entry)
 			if err != nil {
 				return archivedWALLog{}, fmt.Errorf("decode WAL entry shard %q LSN %d: %w", sid, fr.Meta.LSN, err)
 			}
+			entries = append(entries, archivedWALTime{
+				lsn:  lsn,
+				time: fr.Meta.Time,
+				date: backupfmt.UnixNanos(entry.EntryDate().Time().UnixNano()),
+			})
 			for _, mut := range entry.Mutations {
 				put, isPut := mut.(logentry.TablePut)
 				if !isPut || !bytes.HasPrefix(put.Key, keys.TableRow.Tag()) {

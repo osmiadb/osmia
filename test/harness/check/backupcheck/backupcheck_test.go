@@ -33,6 +33,7 @@ import (
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/storage/stream"
@@ -40,6 +41,8 @@ import (
 	"github.com/osmiadb/osmia/test/harness/archive/archivetest"
 	"github.com/osmiadb/osmia/test/harness/check/backupcheck"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
 func testHistoryFromDBID(t testing.TB, dbID ids.DatabaseID, num ids.HistoryNumber) ids.DatabaseHistory {
@@ -633,7 +636,7 @@ func TestCheckRestoreOutboxCausalAndOver64Shards(t *testing.T) {
 			}
 		}
 
-		// A corrupted restored shard must not record SceneRestorePITR or SceneRestoreRefLSNAndOutbox.
+		// A corrupted restored shard must not record SceneRestorePITR or SceneRestoreRefLSN.
 		badFS, badDir := materializeRestored(t, refObjs, sm, newID, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, nil, 0)
 		bf := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
@@ -648,6 +651,55 @@ func TestCheckRestoreOutboxCausalAndOver64Shards(t *testing.T) {
 			if bf.Scenes()[forbidden] != 0 {
 				t.Errorf("scene %q recorded despite OP-2 violation: %+v", forbidden, bf.Scenes())
 			}
+		}
+	})
+
+	t.Run("ref_lsn_without_outbox_records_restore_ref_lsn", func(t *testing.T) {
+		refOnlyExtra := map[ids.ShardID][]struct {
+			meta  backupfmt.WalEntryMeta
+			entry logentry.Entry
+		}{
+			shardmap.GlobalID: {{
+				meta: backupfmt.WalEntryMeta{LSN: 1, Time: t1, ShardMapEpoch: 1},
+				entry: logentry.Entry{
+					LSN: 1, LeaderTime: ids.StampOf(time.Unix(0, int64(t1)).UTC()), ShardMapEpoch: 1,
+					Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte("g"), Value: []byte("v")}},
+				},
+			}},
+			shardmap.DataShardID(1): {{
+				meta: backupfmt.WalEntryMeta{LSN: 1, Time: t1, ShardMapEpoch: 1, RefLSN: opt.Some(logentry.LSN(1))},
+				entry: logentry.Entry{
+					LSN: 1, LeaderTime: ids.StampOf(time.Unix(0, int64(t1)).UTC()), ShardMapEpoch: 1, RefLSN: opt.Some(logentry.LSN(1)),
+					Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte("d"), Value: []byte("v")}},
+				},
+			}},
+		}
+		refObjs := buildSynthArchive(t, oldID, sm, refOnlyExtra, tBase, tSafe)
+		refFS, refDir := materializeRestored(t, refObjs, sm, newID, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
+			if sid == shardmap.GlobalID || sid == shardmap.DataShardID(1) {
+				enc, err := logentry.EncodeEntry(refOnlyExtra[sid][0].entry)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := m.Apply(1, enc); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}, 0)
+		cf := checkcore.NewFindings(nil, nil)
+		if err := backupcheck.CheckRestore(backupcheck.Input{
+			ArchiveObjects: refObjs, RestoredFS: refFS, RestoredDir: refDir, Target: opt.Some(tCut), NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, Findings: cf,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if vs := cf.Violations(); len(vs) != 0 {
+			t.Fatalf("unexpected violations: %+v", vs)
+		}
+		if cf.Scenes()[backupcheck.SceneRestoreRefLSN] == 0 {
+			t.Fatalf("expected %s recorded without outbox, got %+v", backupcheck.SceneRestoreRefLSN, cf.Scenes())
+		}
+		if cf.Scenes()[backupcheck.SceneRestoreOutboxCausal] != 0 {
+			t.Fatalf("unexpected %s recorded without outbox, got %+v", backupcheck.SceneRestoreOutboxCausal, cf.Scenes())
 		}
 	})
 
@@ -729,6 +781,174 @@ func mutateMetaKey(t *testing.T, mut logentry.Mutation) func(vfs.FS, string, ids
 			t.Fatal(eerr)
 		}
 	}
+}
+
+func TestCheckRestoreCausalPairs(t *testing.T) {
+	fx := newPreSendFixture(t)
+	sm := shardmap.Default()
+	oldID := testDBID(t, "019512ef-0000-7000-8000-000000000201")
+	newID := testDBID(t, "019512ef-0000-7000-8000-000000000202")
+	tBase := backupfmt.UnixNanos(fx.t0.UnixNano())
+	tSafe := backupfmt.UnixNanos(fx.t0.Add(time.Minute).UnixNano())
+
+	pair0 := history.BackupCausalPairRecord{
+		First: history.BackupTableWrite{
+			Tenant: opt.Some(fx.src), Table: workload.BackupTenantOutTable, Key: 11, Value: "cp-t0",
+		},
+		FirstMarker: 6001,
+		Second: history.BackupTableWrite{
+			Table: workload.BackupSharedTable, Key: 11, Value: "cp-g0",
+		},
+		SecondMarker: 6002,
+	}
+	pair1 := history.BackupCausalPairRecord{
+		First: history.BackupTableWrite{
+			Tenant: opt.Some(fx.src), Table: workload.BackupTenantOutTable, Key: 12, Value: "cp-t1",
+		},
+		FirstMarker: 6003,
+		Second: history.BackupTableWrite{
+			Table: workload.BackupSharedTable, Key: 12, Value: "cp-g1",
+		},
+		SecondMarker: 6004,
+	}
+	prefix := history.BackupPrefix{CausalPairs: []history.BackupCausalPairRecord{pair0, pair1}}
+
+	// written selects which halves of one causal-pair write reach the archive.
+	type written struct{ row, marker bool }
+	var (
+		absent     = written{}
+		both       = written{row: true, marker: true}
+		rowOnly    = written{row: true}
+		markerOnly = written{marker: true}
+	)
+
+	runCase := func(t *testing.T, prefix history.BackupPrefix, p0First, p0Second, p1First, p1Second written) *checkcore.Findings {
+		t.Helper()
+		var globalMuts, srcMuts []logentry.Mutation
+		addPair := func(p history.BackupCausalPairRecord, first, second written, v int64) {
+			if first.row {
+				srcMuts = append(srcMuts, mustRowPut(t, fx.outTbl, []types.Value{types.StringValue(fx.src), types.Int64Value(p.First.Key), types.Int64Value(0), types.Int64Value(0), types.StringValue(p.First.Value)}))
+			}
+			if first.marker {
+				srcMuts = append(srcMuts, mustRowPut(t, fx.tnMarkerTbl, []types.Value{types.StringValue(fx.src), types.Int64Value(p.FirstMarker)}))
+			}
+			if second.row {
+				globalMuts = append(globalMuts, mustRowPut(t, fx.cfgTbl, []types.Value{types.Int64Value(p.Second.Key), types.Int64Value(v), types.StringValue(p.Second.Value)}))
+			}
+			if second.marker {
+				globalMuts = append(globalMuts, mustRowPut(t, fx.markerTbl, []types.Value{types.Int64Value(p.SecondMarker)}))
+			}
+		}
+		addPair(pair0, p0First, p0Second, 100)
+		addPair(pair1, p1First, p1Second, 101)
+		baseMut := map[ids.ShardID][]logentry.Mutation{
+			shardmap.MetaID:   fx.catalogMuts,
+			shardmap.GlobalID: globalMuts,
+			fx.srcShard:       srcMuts,
+		}
+		objs := buildSynthArchiveWith(t, oldID, sm, baseMut, nil, nil, tBase, tSafe)
+		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, nil, 0)
+		f := checkcore.NewFindings(nil, nil)
+		if err := backupcheck.CheckRestore(backupcheck.Input{
+			ArchiveObjects: objs,
+			RestoredFS:     fsys,
+			RestoredDir:    dir,
+			NewHistory:     testHistoryFromDBID(t, newID, 1),
+			Mode:           backupcheck.ModeRestore{PausedAt: testRestorePausedAt},
+			Prefix:         opt.Some(prefix),
+			Layout:         fx.layout,
+			Findings:       f,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+
+	t.Run("complete_pairs_clean_no_split_scene", func(t *testing.T) {
+		f := runCase(t, prefix, both, both, both, both)
+		if vs := f.Violations(); len(vs) != 0 {
+			t.Fatalf("unexpected violations: %+v", vs)
+		}
+		if f.Scenes()[backupcheck.SceneRestoreCausalPairSplit] != 0 {
+			t.Fatalf("unexpected %s on complete pairs: %+v", backupcheck.SceneRestoreCausalPairSplit, f.Scenes())
+		}
+	})
+
+	t.Run("split_pair_records_scene", func(t *testing.T) {
+		f := runCase(t, prefix, both, both, both, absent)
+		if vs := f.Violations(); len(vs) != 0 {
+			t.Fatalf("unexpected violations: %+v", vs)
+		}
+		if f.Scenes()[backupcheck.SceneRestoreCausalPairSplit] == 0 {
+			t.Fatalf("expected %s recorded on split pair, got %+v", backupcheck.SceneRestoreCausalPairSplit, f.Scenes())
+		}
+	})
+
+	t.Run("second_without_first_reports_OP2", func(t *testing.T) {
+		f := runCase(t, prefix, absent, both, absent, absent)
+		if !slices.ContainsFunc(f.Violations(), func(v history.Violation) bool {
+			return v.Invariant == "OP-2" && strings.Contains(v.Message, "restored database") && strings.Contains(v.Message, "second write")
+		}) {
+			t.Fatalf("violations = %+v, want OP-2 for second write without first in restored database", f.Violations())
+		}
+		if f.Scenes()[backupcheck.SceneRestoreCausalPairSplit] != 0 {
+			t.Fatalf("unexpected %s on violated restore: %+v", backupcheck.SceneRestoreCausalPairSplit, f.Scenes())
+		}
+	})
+
+	t.Run("later_pair_while_earlier_incomplete_reports_OP2", func(t *testing.T) {
+		f := runCase(t, prefix, both, absent, both, both)
+		if !slices.ContainsFunc(f.Violations(), func(v history.Violation) bool {
+			return v.Invariant == "OP-2" && strings.Contains(v.Message, "restored database") && strings.Contains(v.Message, "earlier pair")
+		}) {
+			t.Fatalf("violations = %+v, want OP-2 for later pair while earlier pair incomplete in restored database", f.Violations())
+		}
+		if f.Scenes()[backupcheck.SceneRestoreCausalPairSplit] != 0 {
+			t.Fatalf("unexpected %s on violated restore: %+v", backupcheck.SceneRestoreCausalPairSplit, f.Scenes())
+		}
+	})
+
+	wantOP2 := func(t *testing.T, f *checkcore.Findings, parts ...string) {
+		t.Helper()
+		if !slices.ContainsFunc(f.Violations(), func(v history.Violation) bool {
+			return v.Invariant == "OP-2" && !slices.ContainsFunc(parts, func(p string) bool {
+				return !strings.Contains(v.Message, p)
+			})
+		}) {
+			t.Fatalf("violations = %+v, want OP-2 containing %q", f.Violations(), parts)
+		}
+		if f.Scenes()[backupcheck.SceneRestoreCausalPairSplit] != 0 {
+			t.Fatalf("unexpected %s on violated restore: %+v", backupcheck.SceneRestoreCausalPairSplit, f.Scenes())
+		}
+	}
+
+	for _, tc := range []struct {
+		name          string
+		first, second written
+		write         string
+	}{
+		{"first_row_without_marker_reports_OP2", rowOnly, absent, "first write"},
+		{"first_marker_without_row_reports_OP2", markerOnly, absent, "first write"},
+		{"second_row_without_marker_reports_OP2", both, rowOnly, "second write"},
+		{"second_marker_without_row_reports_OP2", both, markerOnly, "second write"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := runCase(t, prefix, tc.first, tc.second, absent, absent)
+			wantOP2(t, f, tc.write, "disagree in restored database")
+		})
+	}
+
+	t.Run("violation_in_backup_archive_reports_OP2", func(t *testing.T) {
+		f := runCase(t, prefix, absent, both, absent, absent)
+		wantOP2(t, f, "second write", "in backup archive")
+	})
+
+	t.Run("unknown_table_reports_OP2", func(t *testing.T) {
+		unknown := pair0
+		unknown.First.Table = "bk.no_such_table"
+		f := runCase(t, history.BackupPrefix{CausalPairs: []history.BackupCausalPairRecord{unknown}}, both, both, absent, absent)
+		wantOP2(t, f, "unknown table", "bk.no_such_table")
+	})
 }
 
 func TestCheckRestoreModesAndMediaDigests(t *testing.T) {

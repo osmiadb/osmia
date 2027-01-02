@@ -104,7 +104,7 @@ func backupUnreachableFaultRun(ctx context.Context, dir string, s Seed, defects 
 	midLoadPhase.Store(true)
 	preHeal := workload.BackupBuildWorkload(uint64(s), sqlmodel.DefaultTenantLayout(), workload.BackupMarkerBase)
 	preHealOps := []workload.TxOp{
-		preHeal.Steps[0].Op,
+		preHeal.PreHealGlobalStep().Op,
 		workload.BackupDependentTenantWriteOp(preHeal.SrcTenant, 99, 1, "preheal", workload.BackupMarkerBase+50),
 		workload.BackupOutboxEmitOp(preHeal.SrcTenant, preHeal.DstTenant, "bk.preheal", []byte("preheal-ob"), workload.BackupMarkerBase+51),
 	}
@@ -142,7 +142,8 @@ func backupUnreachableFaultRun(ctx context.Context, dir string, s Seed, defects 
 	}
 
 	// Spread the post-heal burst across two distinct clock steps so the random
-	// PITR cut lands strictly inside the burst (after Steps[:4], before Steps[4:]).
+	// PITR cut lands strictly inside the burst (after UnreachableEarlySteps,
+	// before UnreachableLateSteps).
 	earlyBurstAt := t0.Add(6 * time.Second)
 	if err := advanceOSClock(p.control, time.Second); err != nil {
 		_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
@@ -150,7 +151,7 @@ func backupUnreachableFaultRun(ctx context.Context, dir string, s Seed, defects 
 	}
 	layout := sqlmodel.DefaultTenantLayout()
 	plan := workload.BackupBuildWorkload(uint64(s), layout, workload.BackupMarkerBase+100)
-	for _, step := range plan.Steps[:4] {
+	for _, step := range plan.UnreachableEarlySteps() {
 		if err := sendBackupStep(ctx, client, 0, step, earlyBurstAt, rec, sw); err != nil {
 			_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
 			return 0, errors.Join(err, serr)
@@ -162,7 +163,7 @@ func backupUnreachableFaultRun(ctx context.Context, dir string, s Seed, defects 
 		_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
 		return 0, errors.Join(err, serr)
 	}
-	for _, step := range plan.Steps[4:] {
+	for _, step := range plan.UnreachableLateSteps() {
 		if err := sendBackupStep(ctx, client, 0, step, lateBurstAt, rec, sw); err != nil {
 			_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
 			return 0, errors.Join(err, serr)
@@ -217,28 +218,29 @@ func backupUnreachableFaultRun(ctx context.Context, dir string, s Seed, defects 
 		res.Scenes[SceneBackupUnreachableRecovered] = 1
 	}
 
-	earlyMk, ok := plan.Steps[3].PreSend.Marker.Get()
+	earlyMk, ok := plan.RefLSNWrite.PreSend.Marker.Get()
 	if !ok {
-		return 0, errors.New("early burst step plan.Steps[3] missing marker")
+		return 0, errors.New("early burst step plan.RefLSNWrite missing marker")
 	}
-	lateMk, ok := plan.Steps[4].PreSend.Marker.Get()
+	lateMk, ok := plan.ColumnarSeal.PreSend.Marker.Get()
 	if !ok {
-		return 0, errors.New("late burst step plan.Steps[4] missing marker")
+		return 0, errors.New("late burst step plan.ColumnarSeal missing marker")
 	}
 	rng := s.Rand(StreamFaults)
 	target, err := pickPITRTarget(rng, tMin, tSafe, backupfmt.UnixNanos(earlyBurstAt.Add(time.Second).UnixNano()), backupfmt.UnixNanos(lateBurstAt.Add(-time.Second).UnixNano()))
 	if err != nil {
 		return 0, err
 	}
+	targetNanos := backupfmt.UnixNanos(target.UnixNano())
 	if err := checkWALMonotonicAndSplit(
 		walLog,
-		archivedStepRef{label: "plan.Steps[3]", table: workload.TenantMarkerTable, marker: earlyMk},
-		archivedStepRef{label: "plan.Steps[4]", table: workload.TenantMarkerTable, marker: lateMk},
-		backupfmt.UnixNanos(target.UnixNano()),
+		archivedStepRef{label: "plan.RefLSNWrite", table: workload.TenantMarkerTable, marker: earlyMk},
+		archivedStepRef{label: "plan.ColumnarSeal", table: workload.TenantMarkerTable, marker: lateMk},
+		targetNanos,
 	); err != nil {
 		return 0, err
 	}
-	if err := verifyBackupPITRRestore(ctx, backupURL, filepath.Join(dir, "restored"), mapLookupEnv(env), objs, target, layout, res, sw); err != nil {
+	if err := verifyBackupPITRRestore(ctx, backupURL, filepath.Join(dir, "restored"), mapLookupEnv(env), objs, target, targetNanos, layout, res, sw); err != nil {
 		return 0, err
 	}
 	if witnessed {
@@ -415,7 +417,7 @@ func runBackupKillInBaseUpload(ctx context.Context, dir string, s Seed, defects 
 	}
 	layout := sqlmodel.DefaultTenantLayout()
 	plan := workload.BackupBuildWorkload(uint64(s), layout, workload.BackupMarkerBase)
-	for _, step := range plan.Steps {
+	for _, step := range plan.AllSteps() {
 		if err := sendBackupStep(ctx, cl1, 1, step, burstAt, rec, sw); err != nil {
 			_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
 			return 0, errors.Join(err, serr)
@@ -645,7 +647,7 @@ func runBackupKillInBaseUpload(ctx context.Context, dir string, s Seed, defects 
 	if err != nil {
 		return 0, err
 	}
-	if err := verifyBackupPITRRestore(ctx, backupURL, filepath.Join(dir, "restored"), mapLookupEnv(env), objs, target, layout, res, sw); err != nil {
+	if err := verifyBackupPITRRestore(ctx, backupURL, filepath.Join(dir, "restored"), mapLookupEnv(env), objs, target, backupfmt.UnixNanos(target.UnixNano()), layout, res, sw); err != nil {
 		return 0, err
 	}
 	if killWitnessed && gcWitnessed {
@@ -717,7 +719,7 @@ func backupTornUploadAndContentionFaultRun(ctx context.Context, dir string, s Se
 	}
 	layout := sqlmodel.DefaultTenantLayout()
 	plan := workload.BackupBuildWorkload(uint64(s), layout, workload.BackupMarkerBase)
-	for _, step := range plan.Steps {
+	for _, step := range plan.AllSteps() {
 		if err := sendBackupStep(ctx, cl1, 0, step, t0.Add(time.Second), rec, nil); err != nil {
 			_, _, serr := endServer(p1, dir, 0, syscall.SIGTERM)
 			return 0, errors.Join(err, serr)
@@ -946,7 +948,7 @@ func backupClockSkewRefLSNPITRFaultRun(ctx context.Context, dir string, s Seed, 
 	effectiveAt := earlyAt
 	layout := sqlmodel.DefaultTenantLayout()
 	plan := workload.BackupBuildWorkload(uint64(s), layout, workload.BackupMarkerBase)
-	for _, step := range plan.Steps[:2] {
+	for _, step := range plan.EarlyGlobal {
 		if err := sendBackupStep(ctx, cl, 0, step, effectiveAt, rec, sw); err != nil {
 			_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
 			return 0, errors.Join(err, serr)
@@ -961,7 +963,7 @@ func backupClockSkewRefLSNPITRFaultRun(ctx context.Context, dir string, s Seed, 
 	clockSkewed := gotBack.Before(earlyAt)
 	// Record SentAt at the monotonic effective time rather than the regressed
 	// OS clock so pre-send checks stay aligned with HLC commit ordering.
-	if err := sendBackupStep(ctx, cl, 0, plan.Steps[2], effectiveAt, rec, sw); err != nil {
+	if err := sendBackupStep(ctx, cl, 0, plan.SkewGlobal, effectiveAt, rec, sw); err != nil {
 		_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
 		return 0, errors.Join(err, serr)
 	}
@@ -972,14 +974,62 @@ func backupClockSkewRefLSNPITRFaultRun(ctx context.Context, dir string, s Seed, 
 		return 0, errors.Join(err, serr)
 	}
 	effectiveAt = midAt
-	for _, step := range plan.Steps[3:8] {
+	for _, step := range plan.MidBurstSteps() {
 		if err := sendBackupStep(ctx, cl, 0, step, effectiveAt, rec, sw); err != nil {
 			_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
 			return 0, errors.Join(err, serr)
 		}
 	}
-	for _, step := range plan.Steps[9:] {
-		if err := sendBackupStep(ctx, cl, 0, step, effectiveAt, rec, sw); err != nil {
+
+	curClock := midAt
+	midNanos := backupfmt.UnixNanos(midAt.UTC().UnixNano())
+	tenantDates := make([]time.Time, len(plan.CausalPairs))
+	for r, pair := range plan.CausalPairs {
+		if r == 2 {
+			curClock = curClock.Add(-5 * time.Second)
+			backClock, err := setOSClock(p.control, curClock)
+			if err != nil {
+				_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
+				return 0, errors.Join(err, serr)
+			}
+			curClock = backClock
+			backNanos := backupfmt.UnixNanos(backClock.UTC().UnixNano())
+			if !waitForArchiveCondition(backupShipTimeout, func() bool {
+				dest, _, ok := readArchive(srv, backupPrefix)
+				if !ok {
+					return false
+				}
+				for _, ci := range dest.OpenCommits() {
+					if d, has := ci.Commit.CutDate.Get(); has && d >= backNanos && d < midNanos {
+						return true
+					}
+				}
+				return false
+			}) {
+				_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
+				return 0, errors.Join(fmt.Errorf("backup archive did not record CutDate in [%s, %s) before causal pair round %d", backClock, midAt, r), serr)
+			}
+		}
+		if err := sw.recordCausalPair(pair.Record); err != nil {
+			_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
+			return 0, errors.Join(err, serr)
+		}
+		if err := advanceOSClock(p.control, 500*time.Millisecond); err != nil {
+			_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
+			return 0, errors.Join(err, serr)
+		}
+		curClock = curClock.Add(500 * time.Millisecond)
+		tenantDates[r] = curClock
+		if err := sendCheckedOp(ctx, cl, 0, pair.TenantStep.Op, rec, sw); err != nil {
+			_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
+			return 0, errors.Join(err, serr)
+		}
+		if err := advanceOSClock(p.control, 500*time.Millisecond); err != nil {
+			_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
+			return 0, errors.Join(err, serr)
+		}
+		curClock = curClock.Add(500 * time.Millisecond)
+		if err := sendCheckedOp(ctx, cl, 0, pair.GlobalStep.Op, rec, sw); err != nil {
 			_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
 			return 0, errors.Join(err, serr)
 		}
@@ -993,7 +1043,6 @@ func backupClockSkewRefLSNPITRFaultRun(ctx context.Context, dir string, s Seed, 
 	effectiveAt = lateAt
 	postMark := workload.BackupMarkerBase + 500
 	postCutSteps := []workload.BackupStep{
-		plan.Steps[8],
 		{
 			Op: workload.BackupSharedWriteOp(1, 9999, "post-cut-cfg", postMark),
 			PreSend: workload.BackupPreSendPlan{
@@ -1022,6 +1071,9 @@ func backupClockSkewRefLSNPITRFaultRun(ctx context.Context, dir string, s Seed, 
 				Marker: opt.Some(postMark + 2),
 			},
 		},
+	}
+	if sc, ok := plan.ScheduleStep.Get(); ok {
+		postCutSteps = append(postCutSteps, sc)
 	}
 	for _, step := range postCutSteps {
 		if err := sendBackupStep(ctx, cl, 0, step, effectiveAt, rec, sw); err != nil {
@@ -1081,32 +1133,45 @@ func backupClockSkewRefLSNPITRFaultRun(ctx context.Context, dir string, s Seed, 
 	}
 	res.Violations = append(res.Violations, lifeViolations(0, check.CheckStop(stop, nil))...)
 
-	earlyMk, ok := plan.Steps[7].PreSend.Marker.Get()
+	earlyMk, ok := plan.LastPreCutTenantStep().PreSend.Marker.Get()
 	if !ok {
-		return 0, errors.New("early burst step plan.Steps[7] missing marker")
+		return 0, errors.New("early burst step plan.LastPreCutTenantStep() missing marker")
 	}
 	lateMk, ok := postCutSteps[0].PreSend.Marker.Get()
 	if !ok {
 		return 0, errors.New("late burst step postCutSteps[0] missing marker")
 	}
-	// Pick a random PITR cut strictly after midAt (including ref_lsn and Outbox
-	// commits) and strictly before lateAt (excluding post-cut commits).
-	rng := s.Rand(StreamFaults)
-	target, err := pickPITRTarget(rng, tMin, tSafe, backupfmt.UnixNanos(midAt.Add(time.Second).UnixNano()), backupfmt.UnixNanos(lateAt.Add(-time.Second).UnixNano()))
-	if err != nil {
-		return 0, err
+	for r, pair := range plan.CausalPairs {
+		if _, ok := walLog.markerTimes[markerCommitKey{table: workload.TenantMarkerTable, marker: pair.Record.FirstMarker}]; !ok {
+			return 0, fmt.Errorf("archived WAL missing causal pair %d tenant marker %d", r, pair.Record.FirstMarker)
+		}
+		if _, ok := walLog.markerTimes[markerCommitKey{table: workload.MarkerTable, marker: pair.Record.SecondMarker}]; !ok {
+			return 0, fmt.Errorf("archived WAL missing causal pair %d global marker %d", r, pair.Record.SecondMarker)
+		}
 	}
-	targetNanos := backupfmt.UnixNanos(target.UnixNano())
+	// Restore at the date of a causal-pair tenant write from rounds 2..3 (after
+	// the backward clock step and post-jump CutDate commit). Compute the
+	// expected cut stamp from archived entry dates rather than restore output.
+	rng := s.Rand(StreamFaults)
+	splitIdx := 2 + rng.IntN(len(plan.CausalPairs)-2)
+	target := tenantDates[splitIdx]
+	targetNanos := backupfmt.UnixNanos(target.UTC().UnixNano())
+	expectedCut, ok := walLog.expectedCutStamp(targetNanos)
+	if !ok {
+		return 0, fmt.Errorf("archived WAL has no entry dated at or before %s (causal pair %d)", target, splitIdx)
+	}
+	if expectedCut < tMin || expectedCut > tSafe {
+		return 0, fmt.Errorf("expected cut stamp %d for causal pair %d date %s outside [%d, %d]", expectedCut, splitIdx, target, tMin, tSafe)
+	}
 	if err := checkWALMonotonicAndSplit(
 		walLog,
-		archivedStepRef{label: "plan.Steps[7]", table: workload.TenantMarkerTable, marker: earlyMk},
+		archivedStepRef{label: "plan.LastPreCutTenantStep()", table: workload.TenantMarkerTable, marker: earlyMk},
 		archivedStepRef{label: "postCutSteps[0]", table: workload.MarkerTable, marker: lateMk},
-		targetNanos,
+		expectedCut,
 	); err != nil {
 		return 0, err
 	}
 	earlyNanos := backupfmt.UnixNanos(earlyAt.UnixNano())
-	midNanos := backupfmt.UnixNanos(midAt.UnixNano())
 	lateNanos := backupfmt.UnixNanos(lateAt.UnixNano())
 	var globalEarly, globalLate int
 	var sawMid bool
@@ -1120,7 +1185,7 @@ func backupClockSkewRefLSNPITRFaultRun(ctx context.Context, dir string, s Seed, 
 	}
 	for _, entries := range walLog.times {
 		for _, e := range entries {
-			if e.time >= midNanos && e.time < targetNanos {
+			if e.time >= midNanos && e.time < expectedCut {
 				sawMid = true
 			}
 		}
@@ -1128,7 +1193,7 @@ func backupClockSkewRefLSNPITRFaultRun(ctx context.Context, dir string, s Seed, 
 	if globalEarly < 3 || globalLate < 1 || !sawMid {
 		return 0, fmt.Errorf("archived WAL commit times did not witness clock skew phases (globalEarly=%d globalLate=%d sawMid=%t)", globalEarly, globalLate, sawMid)
 	}
-	if err := verifyBackupPITRRestore(ctx, backupURL, filepath.Join(dir, "restored"), mapLookupEnv(env), objs, target, layout, res, sw); err != nil {
+	if err := verifyBackupPITRRestore(ctx, backupURL, filepath.Join(dir, "restored"), mapLookupEnv(env), objs, target, expectedCut, layout, res, sw); err != nil {
 		return 0, err
 	}
 	if stallHits.Load() > 0 && clockSkewed {

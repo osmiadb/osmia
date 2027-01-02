@@ -129,7 +129,7 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 	if err != nil {
 		return nil, err
 	}
-	if err := refuseUncommitted(executeTxCommitMode(req), req.GetIdempotencyKey() != "" || req.GetIdempotencyTtl() != nil, "ExecuteTxRequest"); err != nil {
+	if err := refuseUncommitted(executeTxCommitMode(req), req.GetIdempotencyKey() != "" || req.GetIdempotencyTtl() != nil, req.GetAfterStamp() != "", "ExecuteTxRequest"); err != nil {
 		return nil, err
 	}
 	var res *osmiav1.ExecuteTxResponse
@@ -188,6 +188,7 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 		DryRun:        req.GetDryRun(),
 		Fence:         fence,
 		MinWatermark:  req.GetMinWatermark(),
+		AfterStamp:    req.GetAfterStamp(),
 		SetWatermark:  func(w string) { wm = w },
 		Auth:          queryprocessor.DataBatch(dc),
 	})
@@ -294,21 +295,36 @@ func refuseKeyed(keyed bool, field, message dberr.ConstMsg) error {
 	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the field %s of %s is set with an idempotency key or TTL; a transaction that commits nothing has no record to replay, so leave out idempotency_key and idempotency_ttl", dberr.Const(field), dberr.Const(message)))
 }
 
+// refuseCommitFields returns INVALID_REQUEST when a request of message, whose
+// field makes the transaction commit nothing, also sets a field that only a
+// commit uses: an idempotency key or TTL, or after_stamp. kind names the
+// transaction that field asks for.
+func refuseCommitFields(keyed, hasAfterStamp bool, field, kind, message dberr.ConstMsg) error {
+	if err := refuseKeyed(keyed, field, message); err != nil {
+		return err
+	}
+	if !hasAfterStamp {
+		return nil
+	}
+	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the field %s of %s is set with after_stamp; a %s transaction commits nothing, so leave out after_stamp", dberr.Const(field), dberr.Const(message), dberr.Const(kind)))
+}
+
 // refuseUncommitted returns INVALID_REQUEST when a request of the message
 // message, such as ExecuteTxRequest, combines modes that do not go together:
-// read_only with dry_run, and read_only or dry_run with an idempotency key or
-// TTL. A request with read_only or dry_run commits nothing, so a record of a
-// key would replay nothing.
-func refuseUncommitted(commit txCommitMode, keyed bool, message dberr.ConstMsg) error {
+// read_only with dry_run, and read_only or dry_run with an idempotency key,
+// a TTL, or after_stamp. A request with read_only or dry_run commits nothing,
+// so a record of a key would replay nothing, and there is no commit to order
+// after a stamp.
+func refuseUncommitted(commit txCommitMode, keyed, hasAfterStamp bool, message dberr.ConstMsg) error {
 	switch commit {
 	case txCommitWrite:
 		return nil
 	case txCommitReadOnlyDryRun:
 		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the fields read_only and dry_run of %s are both set; a read-only transaction commits nothing already, so set one of them", dberr.Const(message)))
 	case txCommitReadOnly:
-		return refuseKeyed(keyed, "read_only", message)
+		return refuseCommitFields(keyed, hasAfterStamp, "read_only", "read-only", message)
 	case txCommitDryRun:
-		return refuseKeyed(keyed, "dry_run", message)
+		return refuseCommitFields(keyed, hasAfterStamp, "dry_run", "dry-run", message)
 	}
 	return nil
 }
@@ -327,7 +343,7 @@ func (s *databaseService) ExecuteCatalogTx(ctx context.Context, req *osmiav1.Exe
 	if err != nil {
 		return nil, err
 	}
-	if err := refuseUncommitted(executeCatalogTxCommitMode(req), req.GetIdempotencyKey() != "" || req.GetIdempotencyTtl() != nil, "ExecuteCatalogTxRequest"); err != nil {
+	if err := refuseUncommitted(executeCatalogTxCommitMode(req), req.GetIdempotencyKey() != "" || req.GetIdempotencyTtl() != nil, false, "ExecuteCatalogTxRequest"); err != nil {
 		return nil, err
 	}
 	var res *osmiav1.ExecuteCatalogTxResponse

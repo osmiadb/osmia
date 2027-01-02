@@ -231,6 +231,9 @@ func (s *databaseService) runSteps(ctx context.Context, ts *conns.Stream, stream
 			if cause := ts.EvictErr(); cause != nil {
 				return queryprocessor.Rollback, cause
 			}
+			if err := tx.SetAfterStamp(a.Commit.GetAfterStamp()); err != nil {
+				return queryprocessor.Rollback, err
+			}
 			return queryprocessor.Commit, nil
 		case *osmiav1.TransactionRequest_Rollback:
 			return queryprocessor.Rollback, nil

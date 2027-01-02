@@ -192,9 +192,10 @@ type Deps[S any] struct {
 	CatchUpCatalog    func(ctx context.Context, target logentry.LSN, shardIDs ...ids.ShardID) error
 	NewTx             func(s, shared *snapshots.Handle, req *account.Request) *txn.Tx
 	NewTxCustomShared func(s *snapshots.Handle, shared txn.Snapshot, req *account.Request) *txn.Tx
-	CommitTx          func(ctx context.Context, tx *txn.Tx, policy commitrequest.DiskFullPolicy, ca CommitAuth, minCommitTime opt.Val[ids.Stamp]) (opt.Val[commitrequest.CommitPos], logentry.LSN, error)
+	CommitTx          func(ctx context.Context, tx *txn.Tx, policy commitrequest.DiskFullPolicy, ca CommitAuth, afterStamp, sharedLeaderTime opt.Val[ids.Stamp]) (opt.Val[commitrequest.CommitPos], logentry.LSN, error)
 	CheckDatabaseID   func() error
 	CheckMinWatermark func(ctx context.Context, tn tenant.Key, raw string) (minLSN, minCatVer logentry.LSN, refLSN opt.Val[logentry.LSN], err error)
+	CheckAfterStamp   func(raw string) (ids.Stamp, error)
 	OnCommitWatermark func(commitPos opt.Val[commitrequest.CommitPos], sLSN, ansLSN logentry.LSN, sharedLSN opt.Val[logentry.LSN], catVer logentry.LSN, sLeaderTime, sharedLeaderTime opt.Val[ids.Stamp]) error
 	OnReplayWatermark func(commitPos opt.Val[commitrequest.CommitPos]) error
 	PeekReplayAuth    func(ctx context.Context, principal authz.Principal, tn tenant.Key, minCatalog logentry.LSN, rec idempotency.Record) (admission.ReplayAuthOutcome, error)
@@ -460,6 +461,7 @@ type Session[S any] struct {
 	steps           int
 	key             *keyOfInteractive
 	readOnly        bool
+	afterStamp      string
 	catalog         logentry.LSN
 	localLeaderTime opt.Val[ids.Stamp]
 	admission       admissionState
@@ -474,6 +476,22 @@ type Session[S any] struct {
 
 // CatalogVersion returns the catalog version of the snapshot of the session.
 func (it *Session[S]) CatalogVersion() logentry.LSN { return it.catalog }
+
+// SetAfterStamp records the raw after_stamp token from CommitTx to validate
+// and enforce at commit. A non-empty token on a read-only session fails with
+// INVALID_REQUEST.
+func (it *Session[S]) SetAfterStamp(raw string) error {
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	if it.tx == nil {
+		return it.err
+	}
+	if it.readOnly && raw != "" {
+		return dberr.New(reasons.InvalidRequest, "the field read_only of BeginTx is set with after_stamp on CommitTx; a read-only transaction commits nothing, so leave out after_stamp")
+	}
+	it.afterStamp = raw
+	return nil
+}
 
 // Execute runs step s in the session and saves any newly allocated
 // AUTO_INCREMENT numbers before returning the result.
@@ -659,6 +677,19 @@ func (it *Session[S]) commit(ctx context.Context) error {
 		it.end(verr)
 		return it.err
 	}
+	var afterStamp opt.Val[ids.Stamp]
+	if it.afterStamp != "" {
+		if it.deps.CheckAfterStamp == nil {
+			it.end(dberr.Internal(errors.New("interactive CheckAfterStamp callback is missing")))
+			return it.err
+		}
+		st, serr := it.deps.CheckAfterStamp(it.afterStamp)
+		if serr != nil {
+			it.end(serr)
+			return it.err
+		}
+		afterStamp = opt.Some(st)
+	}
 	privBytes, eerr := idempotency.EncodePrivileges(it.privs)
 	if eerr != nil {
 		it.end(eerr)
@@ -704,7 +735,7 @@ func (it *Session[S]) commit(ctx context.Context) error {
 		ansLSN    logentry.LSN
 	)
 	if err == nil {
-		commitPos, ansLSN, err = it.deps.CommitTx(ctx, tx, policy, ca, sharedLT)
+		commitPos, ansLSN, err = it.deps.CommitTx(ctx, tx, policy, ca, afterStamp, sharedLT)
 	}
 	if err == nil {
 		err = it.deps.OnCommitWatermark(commitPos, sLSN, ansLSN, sharedLSN, catVer, it.localLeaderTime, sharedLT)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -717,6 +718,580 @@ func TestResponseStampAndReplayWorkScaling(t *testing.T) {
 					runOp(t, op, n, warm[n])
 				}
 				workmeter.Check(t, op+" warm SignStamp calls", sizes, workmeter.Flat{Slack: 0}, func(n int) uint64 {
+					return runOp(t, op, n, warm[n])
+				})
+			})
+		})
+	}
+}
+
+func flipHexAt(s string, idx int) string {
+	b := []byte(s)
+	if b[idx] == '0' {
+		b[idx] = '1'
+	} else {
+		b[idx] = '0'
+	}
+	return string(b)
+}
+
+func TestAfterStampValidationOrderAndBounds(t *testing.T) {
+	e := newEnv(t, true)
+	l := e.start(t, &fixedClock{t0})
+	batch(t, l, step("CREATE TABLE items (id INT64, v STRING, PRIMARY KEY (id))"))
+	batch(t, l, step("INSERT INTO items (id, v) VALUES (1, 'seed')"))
+
+	dbA, err := ids.ParseDatabaseID("019512ef-0000-7000-8000-00000000a001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbB, err := ids.ParseDatabaseID("019512ef-0000-7000-8000-00000000b002")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h1, err := ids.ParseHistoryID("11111111111111111111111111111111")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2, err := ids.ParseHistoryID("22222222222222222222222222222222")
+	if err != nil {
+		t.Fatal(err)
+	}
+	curHist, err := ids.NewDatabaseHistory(dbA, 2, h2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherDBHist, err := ids.NewDatabaseHistory(dbB, 2, h2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	olderHist, err := ids.NewDatabaseHistory(dbA, 1, h1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newerHist, err := ids.NewDatabaseHistory(dbA, 3, h1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sameNumOtherHist, err := ids.NewDatabaseHistory(dbA, 2, h1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	origRouter := l.router
+	curRouter := newMutableDBRouter(origRouter, opt.Some(curHist), origRouter.ShardMapEpoch())
+	l.router = curRouter
+	defer func() { l.router = origRouter }()
+
+	signWith := func(dh ids.DatabaseHistory, st ids.Stamp) string {
+		t.Helper()
+		id, err := randomStampIdentity(dh)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tok, err := id.Sign(st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+
+	validTok, err := curRouter.SignStamp(ids.StampOf(t0.Add(time.Minute)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	maxStampTok, err := curRouter.SignStamp(stamp.MaxStamp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	belowMinTok, err := curRouter.SignStamp(stamp.MinStamp - 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	maxAfterTok, err := curRouter.SignStamp(stamp.MaxAfterStamp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	minStampTok, err := curRouter.SignStamp(stamp.MinStamp)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Valid boundary values pass decodeAfterStampForRequest.
+	if got, err := decodeAfterStampForRequest(l, maxAfterTok); err != nil || got != stamp.MaxAfterStamp {
+		t.Fatalf("MaxAfterStamp = (%v, %v), want (%v, nil)", got, err, stamp.MaxAfterStamp)
+	}
+	if got, err := decodeAfterStampForRequest(l, minStampTok); err != nil || got != stamp.MinStamp {
+		t.Fatalf("MinStamp = (%v, %v), want (%v, nil)", got, err, stamp.MinStamp)
+	}
+
+	// Step 1: bad format beats wrong history and never echoes raw bytes.
+	const badSecret = "BAD_STAMP_SECRET_999"
+	for _, raw := range []string{
+		"not-a-stamp-" + badSecret,
+		"s2." + validTok[3:],
+		strings.ToUpper(signWith(otherDBHist, ids.StampOf(t0))),
+	} {
+		_, _, err := l.ExecuteBatch(t.Context(), Batch{
+			Steps:      []Step{step("INSERT INTO items (id, v) VALUES (99, 'nope')")},
+			AfterStamp: raw,
+			Auth:       DataBatch(internalcap.MintLoopbackDataTx()),
+		})
+		wantReason(t, "bad format", err, reasons.InvalidValue)
+		if strings.Contains(err.Error(), raw) || strings.Contains(err.Error(), badSecret) {
+			t.Fatalf("error leaked raw after_stamp: %q", err.Error())
+		}
+	}
+
+	// Step 2: history mismatch beats bad HMAC and carries exact watermarkCause.
+	for _, tc := range []struct {
+		name      string
+		raw       string
+		wantCause string
+		wantSub   string
+	}{
+		{"different_db", flipHexAt(signWith(otherDBHist, ids.StampOf(t0)), stamp.EncodedLen-1), "different_database", ""},
+		{"same_num_diff_hist", flipHexAt(signWith(sameNumOtherHist, ids.StampOf(t0)), stamp.EncodedLen-1), "different_database", ""},
+		{"server_newer", flipHexAt(signWith(olderHist, ids.StampOf(t0)), stamp.EncodedLen-1), "server_newer", "drop the old stamp and send the request without it"},
+		{"server_older", flipHexAt(signWith(newerHist, ids.StampOf(t0)), stamp.EncodedLen-1), "server_older", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := l.ExecuteBatch(t.Context(), Batch{
+				Steps:      []Step{step("INSERT INTO items (id, v) VALUES (99, 'nope')")},
+				AfterStamp: tc.raw,
+				Auth:       DataBatch(internalcap.MintLoopbackDataTx()),
+			})
+			wantWatermarkInvalidCause(t, tc.name, err, tc.wantCause, tc.raw)
+			if tc.wantSub != "" && !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("message %q missing %q", err.Error(), tc.wantSub)
+			}
+		})
+	}
+
+	// Step 3: current history with 1-bit flipped payload or MAC -> INVALID_VALUE.
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"flipped_payload", flipHexAt(validTok, stamp.PrefixLen+2)},
+		{"flipped_mac", flipHexAt(validTok, stamp.EncodedLen-1)},
+	} {
+		_, _, err := l.ExecuteBatch(t.Context(), Batch{
+			Steps:      []Step{step("INSERT INTO items (id, v) VALUES (99, 'nope')")},
+			AfterStamp: tc.raw,
+			Auth:       DataBatch(internalcap.MintLoopbackDataTx()),
+		})
+		wantReason(t, tc.name, err, reasons.InvalidValue)
+		if strings.Contains(err.Error(), tc.raw) {
+			t.Fatalf("%s leaked raw token: %q", tc.name, err.Error())
+		}
+	}
+
+	// Step 4: authentically signed MaxStamp and MinStamp-1 -> INVALID_VALUE.
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"max_stamp", maxStampTok},
+		{"below_min_stamp", belowMinTok},
+	} {
+		_, _, err := l.ExecuteBatch(t.Context(), Batch{
+			Steps:      []Step{step("INSERT INTO items (id, v) VALUES (99, 'nope')")},
+			AfterStamp: tc.raw,
+			Auth:       DataBatch(internalcap.MintLoopbackDataTx()),
+		})
+		wantReason(t, tc.name, err, reasons.InvalidValue)
+	}
+
+	// Value-receiver sumtype fail-closed default check for typed-nil and nil.
+	for _, bad := range []historyRelation{(*historySame)(nil), (*historyDifferentDatabase)(nil), nil} {
+		err := checkHistoryRelation(bad, "after_stamp", "drop the old stamp and send the request without it")
+		wantReason(t, "bad historyRelation", err, reasons.Internal)
+	}
+
+	// ExecuteBatch rejects a catalog batch with after_stamp.
+	_, _, err = l.ExecuteBatch(t.Context(), Batch{
+		Steps:      []Step{step("CREATE TABLE x (id INT64, PRIMARY KEY (id))")},
+		AfterStamp: validTok,
+		Auth:       CatalogBatch(internalcap.MintLoopbackCatalogTx()),
+	})
+	wantReason(t, "catalog", err, reasons.InvalidRequest)
+
+	// 0-row write without idempotency_key still validates after_stamp and fails
+	// before SQL execution; with valid after_stamp it writes nothing and returns snapshot stamp.
+	_, _, err = l.ExecuteBatch(t.Context(), Batch{
+		Steps:      []Step{step("UPDATE items SET v = 'x' WHERE id = 999")},
+		AfterStamp: maxStampTok,
+		Auth:       DataBatch(internalcap.MintLoopbackDataTx()),
+	})
+	wantReason(t, "0-row write bad after_stamp", err, reasons.InvalidValue)
+
+	var errStepsCalled bool
+	_, _, err = l.ExecuteBatch(t.Context(), Batch{
+		Steps:      []Step{step("INSERT INTO items (id, v) VALUES (99, 'x')")},
+		Fit:        func([]exec.Result) error { errStepsCalled = true; return nil },
+		AfterStamp: maxStampTok,
+		Auth:       DataBatch(internalcap.MintLoopbackDataTx()),
+	})
+	wantReason(t, "invalid after_stamp before fit", err, reasons.InvalidValue)
+	if errStepsCalled {
+		t.Fatal("SQL steps ran despite invalid after_stamp")
+	}
+
+	snapView, err := l.storage.View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapLT, ok := snapView.LeaderTime().Get()
+	_ = snapView.Close()
+	if !ok {
+		t.Fatal("missing snapshot LeaderTime")
+	}
+	_, zMeta, err := l.ExecuteBatch(t.Context(), Batch{
+		Steps:      []Step{step("UPDATE items SET v = 'x' WHERE id = 999")},
+		AfterStamp: validTok,
+		Auth:       DataBatch(internalcap.MintLoopbackDataTx()),
+	})
+	if err != nil {
+		t.Fatalf("0-row write valid after_stamp: %v", err)
+	}
+	if got := verifyStampToken(t, curRouter, zMeta.Stamp); got != snapLT {
+		t.Fatalf("0-row write stamp = %v, want snapshot %v (must not advance)", got, snapLT)
+	}
+
+	// Recorded replay ignores old-history / malformed after_stamp and re-signs original stamp.
+	var bKeyReplayed bool
+	bKey := &Idempotency{
+		Key:      "k-after-stamp-replay",
+		TTL:      time.Hour,
+		Hash:     [sha256.Size]byte{0x55},
+		Response: func() ([]byte, error) { return []byte("ok"), nil },
+		Replay:   func([]byte) error { bKeyReplayed = true; return nil },
+	}
+	_, seedMeta, err := l.ExecuteBatch(t.Context(), Batch{
+		Steps: []Step{step("INSERT INTO items (id, v) VALUES (2, 'two')")},
+		Key:   bKey,
+		Auth:  DataBatch(internalcap.MintLoopbackDataTx()),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, repMeta, err := l.ExecuteBatch(t.Context(), Batch{
+		Steps:      []Step{step("INSERT INTO items (id, v) VALUES (2, 'two')")},
+		Key:        bKey,
+		AfterStamp: signWith(olderHist, ids.StampOf(t0)),
+		Auth:       DataBatch(internalcap.MintLoopbackDataTx()),
+	})
+	if err != nil || !bKeyReplayed || repMeta.Stamp != seedMeta.Stamp {
+		t.Fatalf("replay with old after_stamp = (replayed=%t, stamp=%q, err=%v), want %q", bKeyReplayed, repMeta.Stamp, err, seedMeta.Stamp)
+	}
+}
+
+func TestAfterStampRunAloneBatchMinCommitTime(t *testing.T) {
+	advanceGlobal := func(t *testing.T, gProc *Processor, offset time.Duration) ids.Stamp {
+		t.Helper()
+		gv, err := gProc.storage.View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		gLSN, gCat := gv.LSN(), gv.CatalogVersion()
+		_ = gv.Close()
+		future := ids.StampOf(t0.Add(offset))
+		ans, err := gProc.adj.Commit(t.Context(), commitrequest.Request{
+			Snapshot:           gLSN,
+			BaseCatalogVersion: ids.CatalogVersion(gCat),
+			Marks:              []commitrequest.Mark{{Key: []byte("global_alone_bump"), Value: commitrequest.LeaderTime}},
+			MinCommitTime:      opt.Some(future),
+		})
+		if err != nil || ans.Kind != commitrequest.Committed {
+			t.Fatalf("advance global = (%+v, %v)", ans, err)
+		}
+		if err := gProc.waitApplied(t.Context(), ans.LSN); err != nil {
+			t.Fatalf("waitApplied global: %v", err)
+		}
+		return ans.CommitStamp
+	}
+
+	t.Run("after_stamp_gt_shared", func(t *testing.T) {
+		var rec *recordMinCommitTimeAdj
+		gProc, tProc, router := startTwoShardHarness(t, func(raw *adjudicator.Adjudicator) Adjudicator {
+			rec = &recordMinCommitTimeAdj{Adjudicator: &testAdjudicator{Adjudicator: raw}, raw: raw}
+			return rec
+		})
+		globalStamp := advanceGlobal(t, gProc, 12*time.Hour)
+		afterStamp := globalStamp + 5_000_000
+		tok, err := router.SignStamp(afterStamp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec.forceAlone.Store(concurrentRuns)
+		tn, err := tkString(tProc, "acme")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, meta, err := tProc.ExecuteBatch(t.Context(), Batch{
+			Tenant:     tn,
+			Steps:      []Step{step("INSERT INTO items (id, v) VALUES (501, 1)")},
+			AfterStamp: tok,
+			Auth:       DataBatch(internalcap.MintLoopbackDataTx()),
+		})
+		if err != nil {
+			t.Fatalf("ExecuteBatch(runAloneBatch after_stamp): %v", err)
+		}
+		rec.mu.Lock()
+		aloneReqs := append([]commitrequest.Request(nil), rec.aloneReqs...)
+		rec.mu.Unlock()
+		if len(aloneReqs) != 1 {
+			t.Fatalf("alone commit requests = %d, want 1", len(aloneReqs))
+		}
+		if got := aloneReqs[0].MinCommitTime; got != opt.Some(afterStamp) {
+			t.Fatalf("runAloneBatch Request.MinCommitTime = %v, want Some(%v)", got, afterStamp)
+		}
+		if got := verifyStampToken(t, router, meta.Stamp); got != afterStamp.Next() {
+			t.Fatalf("runAloneBatch stamp = %v, want %v", got, afterStamp.Next())
+		}
+	})
+
+	t.Run("zero_row_shared_idempotency_after_lt_shared", func(t *testing.T) {
+		var rec *recordMinCommitTimeAdj
+		gProc, tProc, router := startTwoShardHarness(t, func(raw *adjudicator.Adjudicator) Adjudicator {
+			rec = &recordMinCommitTimeAdj{Adjudicator: &testAdjudicator{Adjudicator: raw}, raw: raw}
+			return rec
+		})
+		globalStamp := advanceGlobal(t, gProc, 12*time.Hour)
+		afterStamp := globalStamp - 1_000_000
+		tok, err := router.SignStamp(afterStamp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec.forceAlone.Store(concurrentRuns)
+		tn, err := tkString(tProc, "acme")
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := &Idempotency{
+			Key:      "k-alone-after-lt-shared",
+			TTL:      time.Hour,
+			Hash:     [sha256.Size]byte{0x31},
+			Response: func() ([]byte, error) { return []byte("ok"), nil },
+			Replay:   func([]byte) error { return nil },
+		}
+		_, meta, err := tProc.ExecuteBatch(t.Context(), Batch{
+			Tenant:     tn,
+			Steps:      []Step{step("UPDATE items SET v = 1 WHERE id = 999 AND EXISTS (SELECT 1 FROM plans WHERE id = 1)")},
+			Key:        key,
+			AfterStamp: tok,
+			Auth:       DataBatch(internalcap.MintLoopbackDataTx()),
+		})
+		if err != nil {
+			t.Fatalf("ExecuteBatch(runAloneBatch zero-row): %v", err)
+		}
+		rec.mu.Lock()
+		aloneReqs := append([]commitrequest.Request(nil), rec.aloneReqs...)
+		rec.mu.Unlock()
+		if len(aloneReqs) != 1 {
+			t.Fatalf("alone commit requests = %d, want 1", len(aloneReqs))
+		}
+		if got := aloneReqs[0].MinCommitTime; got != opt.Some(globalStamp) {
+			t.Fatalf("runAloneBatch Request.MinCommitTime = %v, want Some(%v)", got, globalStamp)
+		}
+		if got := verifyStampToken(t, router, meta.Stamp); got != globalStamp.Next() {
+			t.Fatalf("runAloneBatch stamp = %v, want %v", got, globalStamp.Next())
+		}
+	})
+
+	t.Run("zero_row_shared_idempotency_after_gt_shared", func(t *testing.T) {
+		var rec *recordMinCommitTimeAdj
+		gProc, tProc, router := startTwoShardHarness(t, func(raw *adjudicator.Adjudicator) Adjudicator {
+			rec = &recordMinCommitTimeAdj{Adjudicator: &testAdjudicator{Adjudicator: raw}, raw: raw}
+			return rec
+		})
+		globalStamp := advanceGlobal(t, gProc, 12*time.Hour)
+		afterStamp := globalStamp + 5_000_000
+		tok, err := router.SignStamp(afterStamp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec.forceAlone.Store(concurrentRuns)
+		tn, err := tkString(tProc, "acme")
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := &Idempotency{
+			Key:      "k-alone-after-gt-shared",
+			TTL:      time.Hour,
+			Hash:     [sha256.Size]byte{0x32},
+			Response: func() ([]byte, error) { return []byte("ok"), nil },
+			Replay:   func([]byte) error { return nil },
+		}
+		_, meta, err := tProc.ExecuteBatch(t.Context(), Batch{
+			Tenant:     tn,
+			Steps:      []Step{step("UPDATE items SET v = 1 WHERE id = 999 AND EXISTS (SELECT 1 FROM plans WHERE id = 1)")},
+			Key:        key,
+			AfterStamp: tok,
+			Auth:       DataBatch(internalcap.MintLoopbackDataTx()),
+		})
+		if err != nil {
+			t.Fatalf("ExecuteBatch(runAloneBatch zero-row after>shared): %v", err)
+		}
+		rec.mu.Lock()
+		aloneReqs := append([]commitrequest.Request(nil), rec.aloneReqs...)
+		rec.mu.Unlock()
+		if len(aloneReqs) != 1 {
+			t.Fatalf("alone commit requests = %d, want 1", len(aloneReqs))
+		}
+		if got := aloneReqs[0].MinCommitTime; got != opt.Some(afterStamp) {
+			t.Fatalf("runAloneBatch Request.MinCommitTime = %v, want Some(%v)", got, afterStamp)
+		}
+		if got := verifyStampToken(t, router, meta.Stamp); got != afterStamp.Next() {
+			t.Fatalf("runAloneBatch stamp = %v, want %v", got, afterStamp.Next())
+		}
+	})
+}
+
+type countingVerifyRouter struct {
+	ShardRouter
+	verifies atomic.Uint64
+}
+
+func (r *countingVerifyRouter) VerifyStamp(p stamp.Parsed) (ids.Stamp, error) {
+	r.verifies.Add(1)
+	return r.ShardRouter.VerifyStamp(p)
+}
+
+func TestAfterStampRouterVerifyWorkScaling(t *testing.T) {
+	sizes := workmeter.Sizes{Small: 16, Large: 256}
+	otherDB, err := ids.ParseDatabaseID("019512ef-0000-7000-8000-00000000c003")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherHistID, err := ids.ParseHistoryID("33333333333333333333333333333333")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherHist, err := ids.NewDatabaseHistory(otherDB, 1, otherHistID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherID, err := randomStampIdentity(otherHist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badHistTok, err := otherID.Sign(ids.StampOf(t0.Add(time.Minute)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type warmCase struct {
+		l        *Processor
+		vr       *countingVerifyRouter
+		validTok string
+		bKey     *Idempotency
+		replayed bool
+		seq      int
+	}
+	setup := func(t *testing.T, op string, n int) *warmCase {
+		t.Helper()
+		e := newEnv(t, true)
+		l := e.start(t, &fixedClock{t0})
+		batch(t, l, step("CREATE TABLE items (id INT64, v STRING, PRIMARY KEY (id))"))
+		for i := range n {
+			batch(t, l, step(fmt.Sprintf("INSERT INTO items (id, v) VALUES (%d, 'row-%d')", i, i)))
+		}
+		validTok, err := l.router.SignStamp(ids.StampOf(t0.Add(time.Minute)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		vr := &countingVerifyRouter{ShardRouter: l.router}
+		l.router = vr
+		wc := &warmCase{l: l, vr: vr, validTok: validTok}
+		wc.bKey = &Idempotency{
+			Key:      "scale-after-stamp-replay",
+			TTL:      time.Hour,
+			Hash:     [sha256.Size]byte{0x44},
+			Response: func() ([]byte, error) { return []byte("ok"), nil },
+			Replay:   func([]byte) error { wc.replayed = true; return nil },
+		}
+		if op == "recorded_replay" {
+			if _, _, err := l.ExecuteBatch(t.Context(), Batch{
+				Steps: []Step{step("INSERT INTO items (id, v) VALUES (99999, 'seed')")},
+				Key:   wc.bKey,
+				Auth:  DataBatch(internalcap.MintLoopbackDataTx()),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		vr.verifies.Store(0)
+		return wc
+	}
+	runOp := func(t *testing.T, op string, n int, wc *warmCase) uint64 {
+		t.Helper()
+		wc.seq++
+		wc.vr.verifies.Store(0)
+		switch op {
+		case "valid_write":
+			_, meta, err := wc.l.ExecuteBatch(t.Context(), Batch{
+				Steps:      []Step{step(fmt.Sprintf("UPDATE items SET v = 'w-%d' WHERE id = 0", wc.seq))},
+				AfterStamp: wc.validTok,
+				Auth:       DataBatch(internalcap.MintLoopbackDataTx()),
+			})
+			if err != nil || meta.Stamp == "" {
+				t.Fatalf("valid_write(n=%d) = (%q, %v)", n, meta.Stamp, err)
+			}
+		case "recorded_replay":
+			wc.replayed = false
+			_, meta, err := wc.l.ExecuteBatch(t.Context(), Batch{
+				Steps:      []Step{step("INSERT INTO items (id, v) VALUES (99999, 'seed')")},
+				Key:        wc.bKey,
+				AfterStamp: wc.validTok,
+				Auth:       DataBatch(internalcap.MintLoopbackDataTx()),
+			})
+			if err != nil || !wc.replayed || meta.Stamp == "" {
+				t.Fatalf("recorded_replay(n=%d) = (replayed=%t, stamp=%q, err=%v)", n, wc.replayed, meta.Stamp, err)
+			}
+		case "bad_format":
+			_, _, err := wc.l.ExecuteBatch(t.Context(), Batch{
+				Steps:      []Step{step("UPDATE items SET v = 'bad' WHERE id = 0")},
+				AfterStamp: "bad-format",
+				Auth:       DataBatch(internalcap.MintLoopbackDataTx()),
+			})
+			wantReason(t, "bad_format", err, reasons.InvalidValue)
+		case "bad_history":
+			_, _, err := wc.l.ExecuteBatch(t.Context(), Batch{
+				Steps:      []Step{step("UPDATE items SET v = 'bad' WHERE id = 0")},
+				AfterStamp: badHistTok,
+				Auth:       DataBatch(internalcap.MintLoopbackDataTx()),
+			})
+			wantReason(t, "bad_history", err, reasons.WatermarkInvalid)
+		}
+		calls := wc.vr.verifies.Load()
+		want := uint64(0)
+		if op == "valid_write" {
+			want = 1
+		}
+		if calls != want {
+			t.Fatalf("%s(n=%d): VerifyStamp calls = %d, want %d", op, n, calls, want)
+		}
+		return calls
+	}
+
+	for _, op := range []string{"valid_write", "recorded_replay", "bad_format", "bad_history"} {
+		t.Run(op, func(t *testing.T) {
+			t.Run("cold", func(t *testing.T) {
+				workmeter.Check(t, op+" cold VerifyStamp calls", sizes, workmeter.Flat{Slack: 0}, func(n int) uint64 {
+					wc := setup(t, op, n)
+					return runOp(t, op, n, wc)
+				})
+			})
+			t.Run("warm", func(t *testing.T) {
+				warm := map[int]*warmCase{
+					sizes.Small: setup(t, op, sizes.Small),
+					sizes.Large: setup(t, op, sizes.Large),
+				}
+				for _, n := range []int{sizes.Small, sizes.Large} {
+					runOp(t, op, n, warm[n])
+				}
+				workmeter.Check(t, op+" warm VerifyStamp calls", sizes, workmeter.Flat{Slack: 0}, func(n int) uint64 {
 					return runOp(t, op, n, warm[n])
 				})
 			})

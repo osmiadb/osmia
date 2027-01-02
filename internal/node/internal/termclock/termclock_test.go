@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 	"github.com/osmiadb/osmia/internal/testkit/vfstest"
@@ -197,5 +198,84 @@ func TestClockPersistenceFloorAndRaise(t *testing.T) {
 	}
 	if _, err := Open(fsys, "data", fixedClock{now: base}, false); !errors.Is(err, diskerr.ErrDataCorrupted) {
 		t.Fatalf("Open with truncated file = %v, want ErrDataCorrupted", err)
+	}
+}
+
+func TestOpenWithShardClocksAndForShard(t *testing.T) {
+	t0 := time.Date(2026, 12, 23, 18, 0, 0, 0, time.UTC)
+	s0 := ids.StampOf(t0)
+
+	if _, err := OpenWithShardClocks(vfs.NewMem(), "data", fixedClock{now: t0}, true, map[ids.ShardID]clock.Clock{
+		shardmap.GlobalID: nil,
+	}); err == nil {
+		t.Fatal("OpenWithShardClocks with nil shard clock returned nil error")
+	}
+
+	// Empty shard map keeps ForShard on the single shared primary clock.
+	shared, err := OpenWithShardClocks(vfs.NewMem(), "data", fixedClock{now: t0}, true, map[ids.ShardID]clock.Clock{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a, b := shared.ForShard(shardmap.GlobalID, opt.None[ids.Stamp]()), shared.ForShard("shard_1", opt.None[ids.Stamp]()); a != b || a != shared.Clock() {
+		t.Fatal("empty OpenWithShardClocks did not return shared primary LeaderClock")
+	}
+
+	// Independent per-shard clocks do not advance each other, and mutating the
+	// caller's map after open has no effect.
+	override := map[ids.ShardID]clock.Clock{
+		shardmap.GlobalID: fixedClock{now: t0.Add(20 * time.Second)},
+		"shard_1":         fixedClock{now: t0.Add(10 * time.Second)},
+		"shard_2":         fixedClock{now: t0},
+	}
+	tc, err := OpenWithShardClocks(vfs.NewMem(), "data", fixedClock{now: t0}, true, override)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(override, "shard_2")
+	override["shard_3"] = fixedClock{now: t0.Add(time.Hour)}
+
+	lcG := tc.ForShard(shardmap.GlobalID, opt.None[ids.Stamp]())
+	lc1 := tc.ForShard("shard_1", opt.None[ids.Stamp]())
+	lc2 := tc.ForShard("shard_2", opt.None[ids.Stamp]())
+	lc3 := tc.ForShard("shard_3", opt.None[ids.Stamp]())
+	if lcG == lc1 || lc1 == lc2 || lcG == lc2 {
+		t.Fatal("overridden shards shared a LeaderClock instance")
+	}
+	if lc3 != tc.Clock() {
+		t.Fatal("non-overridden shard added after open did not use primary clock")
+	}
+	if gotG, got1, got2 := lcG.StampNow(), lc1.StampNow(), lc2.StampNow(); gotG < s0.Add(ids.DurationMicrosOf(20*time.Second)) || got1 < s0.Add(ids.DurationMicrosOf(10*time.Second)) || got2 != s0 {
+		t.Fatalf("initial shard stamps = (G=%v, s1=%v, s2=%v), base=%v", gotG, got1, got2, s0)
+	}
+	// Re-fetching the same shard returns the same instance and advances only it.
+	bump := s0.Add(ids.DurationMicrosOf(30 * time.Second))
+	if got := tc.ForShard("shard_1", opt.Some(bump)); got != lc1 {
+		t.Fatal("ForShard replaced existing shard LeaderClock")
+	}
+	if lc1.StampNow() < bump || lc2.StampNow() != s0 {
+		t.Fatalf("advancing shard_1 affected shard_2: s1=%v s2=%v bump=%v", lc1.StampNow(), lc2.StampNow(), bump)
+	}
+
+	// Persistent watermarkFloor still clamps newly created shard clocks.
+	fsys := vfs.NewMem()
+	if err := fsys.Mkdir("data"); err != nil {
+		t.Fatal(err)
+	}
+	cBase, err := Open(fsys, "data", fixedClock{now: t0}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wf := s0.Add(ids.DurationMicrosOf(time.Minute))
+	if err := cBase.AdvanceWatermarkFloor(wf); err != nil {
+		t.Fatal(err)
+	}
+	cReopen, err := OpenWithShardClocks(fsys, "data", fixedClock{now: t0}, false, map[ids.ShardID]clock.Clock{
+		"shard_2": fixedClock{now: t0},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cReopen.ForShard("shard_2", opt.Some(s0)).StampNow(); got <= wf {
+		t.Fatalf("shard_2 stamp %v did not honor persisted watermarkFloor %v", got, wf)
 	}
 }

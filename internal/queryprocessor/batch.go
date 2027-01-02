@@ -181,6 +181,9 @@ type Batch struct {
 	// MinWatermark is the optional raw min_watermark token validated after
 	// scope, fence, and idempotency replay checks.
 	MinWatermark string
+	// AfterStamp is the optional raw after_stamp token validated after scope,
+	// fence, and idempotency replay checks, raising the commit's MinCommitTime.
+	AfterStamp string
 	// SetWatermark, when non-nil, receives the candidate or final encoded
 	// watermark before Fit runs.
 	SetWatermark func(string)
@@ -199,6 +202,9 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 		return nil, TxMeta{}, err
 	}
 	hasDDL := b.Auth.isCatalog()
+	if hasDDL && b.AfterStamp != "" {
+		return nil, TxMeta{}, dberr.New(reasons.InvalidRequest, "after_stamp is not supported for catalog transactions")
+	}
 	tn, steps, fit, key := b.Tenant, b.Steps, b.Fit, b.Key
 	rpc := statements.RpcExecuteTx
 	if hasDDL {
@@ -260,7 +266,7 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 	br := &batchRun{
 		parsed: parsed, pages: pages, steps: steps, fit: fit, preCommitOnce: b.PreCommitOnce, hasDDL: hasDDL,
 		readOnly: b.ReadOnly, dryRun: b.DryRun, fence: b.Fence, fenceCaller: fenceCaller,
-		minWatermark: b.MinWatermark, setWatermark: b.SetWatermark,
+		minWatermark: b.MinWatermark, afterStamp: b.AfterStamp, setWatermark: b.SetWatermark,
 		auth: b.Auth,
 	}
 	if target != nil {
@@ -402,6 +408,8 @@ type batchRun struct {
 	fence                fencetoken.Digest
 	fenceCaller          func() (keyspace.FenceCaller, error)
 	minWatermark         string
+	afterStamp           string
+	afterStampVal        opt.Val[ids.Stamp]
 	setWatermark         func(string)
 	watermark            string
 	stamp                string
@@ -583,6 +591,13 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun, targetShard 
 				continue
 			}
 		}
+		if b.afterStamp != "" && !b.afterStampVal.IsSome() {
+			st, serr := decodeAfterStampForRequest(p, b.afterStamp)
+			if serr != nil {
+				return nil, abort(tx, serr)
+			}
+			b.afterStampVal = opt.Some(st)
+		}
 		if b.runs > 0 {
 			if err := p.again(s, b); err != nil {
 				return nil, abort(tx, err)
@@ -637,7 +652,7 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun, targetShard 
 			nonLifecycle: b.nonLifecycle,
 			audits:       audits,
 		}
-		cr, err := p.commitCatalog(ctx, tx, p.adj.Commit, batchDiskFullPolicy(b), ca, commitEffects{events: commitEvents, minCommitTime: sharedLT})
+		cr, err := p.commitCatalog(ctx, tx, p.adj.Commit, batchDiskFullPolicy(b), ca, commitEffects{events: commitEvents, minCommitTime: maxOptStamp(b.afterStampVal, sharedLT)})
 		if err != nil {
 			if c, ok := errors.AsType[conflictError](err); ok {
 				b.conflicted = tx.Preconditions()
@@ -829,7 +844,7 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 			nonLifecycle: b.nonLifecycle,
 			audits:       audits,
 		}
-		cr, err := p.commitCatalog(ctx, tx, send, batchDiskFullPolicy(b), ca, commitEffects{events: commitEvents, minCommitTime: sharedLT})
+		cr, err := p.commitCatalog(ctx, tx, send, batchDiskFullPolicy(b), ca, commitEffects{events: commitEvents, minCommitTime: maxOptStamp(b.afterStampVal, sharedLT)})
 		if err != nil {
 			if c, ok := errors.AsType[conflictError](err); ok {
 				b.conflicted = tx.Preconditions()

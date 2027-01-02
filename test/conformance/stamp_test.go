@@ -2,12 +2,15 @@ package conformance
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"connectrpc.com/connect/v2"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -440,6 +443,38 @@ func TestStampReplayAcrossRestoreCloneAndTakeover(t *testing.T) {
 	clk.step(time.Minute + time.Second)
 	waitRestorablePast(t, cl, t0.Add(time.Second))
 
+	// verifyOldAfterStamp checks that srv, which is on another history than
+	// the one that signed oldBatchStamp, refuses it on an unrecorded
+	// ExecuteTx with cause, even when the HMAC is also corrupted, and replays
+	// the recorded key that carries it.
+	verifyOldAfterStamp := func(t *testing.T, srv *osmiaServer, label, cause string) {
+		t.Helper()
+		ecl := newClient(t, srv, entryGRPC)
+		want := map[string]string{"watermarkCause": cause}
+		for _, tc := range []struct {
+			name string
+			tok  string
+		}{
+			{"after_stamp", oldBatchStamp},
+			{"after_stamp_bad_hmac", flipConformanceHex(oldBatchStamp, len(oldBatchStamp)-1)},
+		} {
+			got, _ := ecl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{
+				AfterStamp: tc.tok,
+				Steps:      sqlSteps("INSERT INTO items (id, v) VALUES (901, 'nope')"),
+			})
+			wantError(t, label+" old "+tc.name, got, connect.CodeFailedPrecondition, "WATERMARK_INVALID", want)
+		}
+		got, res := ecl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{
+			IdempotencyKey: batchReq.GetIdempotencyKey(),
+			IdempotencyTtl: batchReq.GetIdempotencyTtl(),
+			AfterStamp:     oldBatchStamp,
+			Steps:          batchReq.GetSteps(),
+		})
+		if got.code != 0 || !res.GetReplayed() || res.GetStamp()[:stampPrefixLen] == oldBatchStamp[:stampPrefixLen] {
+			t.Fatalf("%s replay with old after_stamp = (%v, replayed=%v, stamp=%q)", label, got, res.GetReplayed(), res.GetStamp())
+		}
+	}
+
 	verifyReplayed := func(t *testing.T, srv *osmiaServer, label string) {
 		t.Helper()
 		for _, ep := range entryPoints {
@@ -486,6 +521,7 @@ func TestStampReplayAcrossRestoreCloneAndTakeover(t *testing.T) {
 		// Starts cleanly without RESUME BACKGROUND.
 		rs, _ := startBackupServer(t, rdir, "file://"+t.TempDir(), nil, nil, false)
 		verifyReplayed(t, rs, "restore")
+		verifyOldAfterStamp(t, rs, "restore", "different_database")
 		if code := rs.stop(t); code != 0 {
 			t.Fatalf("restored stop exit = %d, want 0", code)
 		}
@@ -499,6 +535,7 @@ func TestStampReplayAcrossRestoreCloneAndTakeover(t *testing.T) {
 		}
 		cs := awaitServer(t, startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", cloneDir}, nil))
 		verifyReplayed(t, cs, "clone")
+		verifyOldAfterStamp(t, cs, "clone", "different_database")
 		if code := cs.stop(t); code != 0 {
 			t.Fatalf("clone stop exit = %d, want 0", code)
 		}
@@ -516,8 +553,273 @@ func TestStampReplayAcrossRestoreCloneAndTakeover(t *testing.T) {
 		}
 		ts, _ := startBackupServer(t, tkDir, "file://"+bdir, nil, nil, false)
 		verifyReplayed(t, ts, "takeover")
+		verifyOldAfterStamp(t, ts, "takeover", "server_newer")
 		if code := ts.stop(t); code != 0 {
 			t.Fatalf("takeover stop exit = %d, want 0", code)
 		}
 	})
+}
+
+func flipConformanceHex(s string, idx int) string {
+	b := []byte(s)
+	if b[idx] == '0' {
+		b[idx] = '1'
+	} else {
+		b[idx] = '0'
+	}
+	return string(b)
+}
+
+func bumpConformanceHistoryHex(t *testing.T, s string, delta uint64) string {
+	t.Helper()
+	// s1. (3) + dbID (32) + historyNumber (16) + historyID (32) + stamp (16) + mac (64)
+	n, err := strconv.ParseUint(s[35:51], 16, 64)
+	if err != nil {
+		t.Fatalf("parse history number in %q: %v", s, err)
+	}
+	return s[:35] + fmt.Sprintf("%016x", n+delta) + s[51:]
+}
+
+func TestAfterStampChainingPrecedenceAndIdempotency(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("tests ExecuteTx after_stamp, precedence, read_only/dry_run, and idempotency identically across gRPC and HTTP/JSON; interactive CommitTx is tested in TestAfterStampInteractive"),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t,
+				sqlStep("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+				sqlStep("CREATE TABLE plans (id INT64, lim INT64, PRIMARY KEY (id)) SHARED"),
+				sqlStep("CREATE TABLE t_items (tenant_id tk_string, id INT64, v STRING, PRIMARY KEY (id)) TENANT KEY (tenant_id)"),
+			)
+
+			// Causal chaining across tenants/shards:
+			// Query -> ExecuteTx -> ExecuteTx -> SHARED read -> ExecuteTx.
+			gSeedOut, gSeedRes := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{
+				Steps: sqlSteps("INSERT INTO plans (id, lim) VALUES (1, 100)"),
+			})
+			if gSeedOut.code != 0 {
+				t.Fatalf("seed SHARED plan: %v", gSeedOut)
+			}
+			checkStampFormat(t, "global plan seed", gSeedRes.GetStamp())
+
+			wAOut, wARes := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{
+				Tenant: tenantKey("chain-a"),
+				Steps:  sqlSteps("INSERT INTO t_items (id, v) VALUES (1, 'a')"),
+			})
+			if wAOut.code != 0 {
+				t.Fatalf("write A: %v", wAOut)
+			}
+			qAOut, qARes := cl.query(t, &osmiav1.QueryRequest{Tenant: tenantKey("chain-a"), Sql: "SELECT v FROM t_items WHERE id = 1"})
+			if qAOut.code != 0 {
+				t.Fatalf("query A: %v", qAOut)
+			}
+			sA := qARes.GetStamp()
+			checkStampPrefix(t, "wA vs qA", wARes.GetStamp(), sA)
+
+			wBOut, wBRes := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{
+				Tenant:     tenantKey("chain-b"),
+				AfterStamp: sA,
+				Steps:      sqlSteps("INSERT INTO t_items (id, v) VALUES (1, 'b')"),
+			})
+			if wBOut.code != 0 {
+				t.Fatalf("write B after qA: %v", wBOut)
+			}
+			sB := wBRes.GetStamp()
+			checkStampPrefix(t, "sA vs sB", sA, sB)
+			if sB <= sA {
+				t.Fatalf("sB %q <= sA %q", sB, sA)
+			}
+
+			wCOut, wCRes := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{
+				Tenant:     tenantKey("chain-c"),
+				AfterStamp: sB,
+				Steps:      sqlSteps("INSERT INTO t_items (id, v) VALUES (1, 'c')"),
+			})
+			if wCOut.code != 0 {
+				t.Fatalf("write C after sB: %v", wCOut)
+			}
+			sC := wCRes.GetStamp()
+			checkStampPrefix(t, "sB vs sC", sB, sC)
+			if sC <= sB {
+				t.Fatalf("sC %q <= sB %q", sC, sB)
+			}
+
+			sqOut, sqRes := cl.query(t, &osmiav1.QueryRequest{Tenant: tenantKey("chain-e"), Sql: "SELECT lim FROM plans WHERE id = 1"})
+			if sqOut.code != 0 {
+				t.Fatalf("SHARED read: %v", sqOut)
+			}
+			sharedS := sqRes.GetStamp()
+			wEOut, wERes := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{
+				Tenant:     tenantKey("chain-e"),
+				AfterStamp: sharedS,
+				Steps:      sqlSteps("INSERT INTO t_items (id, v) VALUES (1, 'e')"),
+			})
+			if wEOut.code != 0 {
+				t.Fatalf("write E after SHARED read: %v", wEOut)
+			}
+			checkStampPrefix(t, "sharedS vs wE", sharedS, wERes.GetStamp())
+			if wERes.GetStamp() <= sharedS {
+				t.Fatalf("wE %q <= sharedS %q", wERes.GetStamp(), sharedS)
+			}
+
+			// Multi-fault validation precedence matrix:
+			wrongDBBadMAC := flipConformanceHex(flipConformanceHex(sC, 5), len(sC)-1)
+			newerHistBadMAC := flipConformanceHex(bumpConformanceHistoryHex(t, sC, 1), len(sC)-1)
+			badFmtWrongHist := "s2." + wrongDBBadMAC[3:]
+			flippedPayload := flipConformanceHex(sC, stampPrefixLen+2)
+			flippedMAC := flipConformanceHex(sC, len(sC)-1)
+
+			for _, tc := range []struct {
+				name       string
+				tok        string
+				wantCode   connect.Code
+				wantReason string
+				wantMeta   map[string]string
+			}{
+				{"bad_format_and_wrong_history", badFmtWrongHist, connect.CodeInvalidArgument, "INVALID_VALUE", map[string]string{}},
+				{"wrong_db_and_bad_hmac", wrongDBBadMAC, connect.CodeFailedPrecondition, "WATERMARK_INVALID", map[string]string{"watermarkCause": "different_database"}},
+				{"future_history_and_bad_hmac", newerHistBadMAC, connect.CodeFailedPrecondition, "WATERMARK_INVALID", map[string]string{"watermarkCause": "server_older"}},
+				{"current_history_flipped_payload", flippedPayload, connect.CodeInvalidArgument, "INVALID_VALUE", map[string]string{}},
+				{"current_history_flipped_mac", flippedMAC, connect.CodeInvalidArgument, "INVALID_VALUE", map[string]string{}},
+			} {
+				got, _ := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{
+					Tenant:     tenantKey("chain-b"),
+					AfterStamp: tc.tok,
+					Steps:      sqlSteps("INSERT INTO t_items (id, v) VALUES (99, 'nope')"),
+				})
+				wantError(t, tc.name, got, tc.wantCode, tc.wantReason, tc.wantMeta)
+			}
+
+			// INVALID_REQUEST on ExecuteTx read_only/dry_run with non-empty after_stamp.
+			roGot, _ := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{
+				Tenant:     tenantKey("chain-b"),
+				ReadOnly:   true,
+				AfterStamp: sC,
+				Steps:      sqlSteps("SELECT v FROM t_items WHERE id = 1"),
+			})
+			wantError(t, "ExecuteTx read_only with after_stamp", roGot, connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{})
+
+			dryGot, _ := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{
+				Tenant:     tenantKey("chain-b"),
+				DryRun:     true,
+				AfterStamp: sC,
+				Steps:      sqlSteps("INSERT INTO t_items (id, v) VALUES (99, 'd')"),
+			})
+			wantError(t, "ExecuteTx dry_run with after_stamp", dryGot, connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{})
+
+			// Idempotency hash exclusion: retrying the same ExecuteTx key with a
+			// different (or wrong-history) after_stamp returns replayed=true with
+			// the original stamp rather than IDEMPOTENCY_KEY_REUSED or WATERMARK_INVALID.
+			idemReq := &osmiav1.ExecuteTxRequest{
+				Tenant:         tenantKey("chain-b"),
+				IdempotencyKey: "after-stamp-idem",
+				AfterStamp:     sA,
+				Steps:          sqlSteps("INSERT INTO t_items (id, v) VALUES (20, 'idem')"),
+			}
+			firstGot, firstRes := cl.executeTxResponse(t, idemReq)
+			if firstGot.code != 0 {
+				t.Fatalf("idempotent seed: %v", firstGot)
+			}
+			for _, tc := range []struct {
+				name string
+				tok  string
+			}{
+				{"different_valid_after_stamp", sC},
+				{"wrong_db_after_stamp", wrongDBBadMAC},
+			} {
+				retryReq := &osmiav1.ExecuteTxRequest{
+					Tenant:         idemReq.GetTenant(),
+					IdempotencyKey: idemReq.GetIdempotencyKey(),
+					AfterStamp:     tc.tok,
+					Steps:          idemReq.GetSteps(),
+				}
+				rg, rr := cl.executeTxResponse(t, retryReq)
+				if rg.code != 0 || !rr.GetReplayed() || rr.GetStamp() != firstRes.GetStamp() {
+					t.Fatalf("%s: retry = (%v, replayed=%v, stamp=%q), want %q", tc.name, rg, rr.GetReplayed(), rr.GetStamp(), firstRes.GetStamp())
+				}
+			}
+		},
+	})
+}
+
+func TestAfterStampInteractive(t *testing.T) {
+	parallel(t)
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
+		s := startIn(t, c.configuration)
+		cl := newClient(t, s, c.entryPoint)
+		cl.execDDL(t,
+			sqlStep("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+			sqlStep("CREATE TABLE plans (id INT64, lim INT64, PRIMARY KEY (id)) SHARED"),
+			sqlStep("CREATE TABLE t_items (tenant_id tk_string, id INT64, v STRING, PRIMARY KEY (id)) TENANT KEY (tenant_id)"),
+		)
+
+		gSeedOut, gSeedRes := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{
+			Steps: sqlSteps("INSERT INTO plans (id, lim) VALUES (1, 100)"),
+		})
+		if gSeedOut.code != 0 {
+			t.Fatalf("seed SHARED plan: %v", gSeedOut)
+		}
+		checkStampFormat(t, "global plan seed", gSeedRes.GetStamp())
+
+		wAOut, wARes := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{
+			Tenant: tenantKey("it-chain-a"),
+			Steps:  sqlSteps("INSERT INTO t_items (id, v) VALUES (1, 'a')"),
+		})
+		if wAOut.code != 0 {
+			t.Fatalf("write A: %v", wAOut)
+		}
+		sA := wARes.GetStamp()
+		checkStampFormat(t, "write A", sA)
+
+		// ExecuteTx -> CommitTx via sendInteractiveHeld.
+		wBRes, derr := cl.sendInteractiveHeld(t.Context(), &osmiav1.ExecuteTxRequest{
+			Tenant:     tenantKey("it-chain-b"),
+			AfterStamp: sA,
+			Steps:      sqlSteps("INSERT INTO t_items (id, v) VALUES (1, 'b')"),
+		}, nil)
+		if derr != nil {
+			t.Fatalf("interactive CommitTx after sA: %v", derr)
+		}
+		sB := wBRes.GetStamp()
+		checkStampPrefix(t, "sA vs sB", sA, sB)
+		if sB <= sA {
+			t.Fatalf("sB %q <= sA %q", sB, sA)
+		}
+
+		// BeginTx.read_only = true rejects non-empty CommitTx.after_stamp with INVALID_REQUEST.
+		roTx := cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey("it-chain-b"), ReadOnly: true})
+		roTx.run(t, sqlStep("SELECT v FROM t_items WHERE id = 1"))
+		rcGot, _ := roTx.call(t, "CommitTx", &osmiav1.TransactionRequest{
+			Action: &osmiav1.TransactionRequest_Commit{Commit: &osmiav1.CommitTx{AfterStamp: sB}},
+		})
+		checkFailure(t, "interactive read_only CommitTx with after_stamp", rcGot, failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{}})
+
+		// A writable transaction with a bad CommitTx.after_stamp fails and
+		// commits none of its writes.
+		for i, tc := range []struct {
+			name   string
+			tok    string
+			code   connect.Code
+			reason string
+			meta   map[string]string
+		}{
+			{"flipped_mac", flipConformanceHex(sB, len(sB)-1), connect.CodeInvalidArgument, "INVALID_VALUE", map[string]string{}},
+			{"wrong_database", flipConformanceHex(sB, 5), connect.CodeFailedPrecondition, "WATERMARK_INVALID", map[string]string{"watermarkCause": "different_database"}},
+		} {
+			id := 10 + i
+			tx := cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey("it-chain-b")})
+			tx.run(t, sqlStep(fmt.Sprintf("INSERT INTO t_items (id, v) VALUES (%d, 'bad')", id)))
+			got, _ := tx.call(t, "CommitTx", &osmiav1.TransactionRequest{
+				Action: &osmiav1.TransactionRequest_Commit{Commit: &osmiav1.CommitTx{AfterStamp: tc.tok}},
+			})
+			checkFailure(t, "interactive CommitTx with "+tc.name, got, failure{tc.code, tc.reason, tc.meta})
+			qGot, qRes := cl.query(t, &osmiav1.QueryRequest{Tenant: tenantKey("it-chain-b"), Sql: fmt.Sprintf("SELECT v FROM t_items WHERE id = %d", id)})
+			if qGot.code != 0 || len(qRes.GetRows()) != 0 {
+				t.Fatalf("row after rejected %s = (%v, %v), want no row", tc.name, qGot, qRes.GetRows())
+			}
+		}
+	}))
 }

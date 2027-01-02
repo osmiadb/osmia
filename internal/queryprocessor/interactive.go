@@ -149,7 +149,7 @@ func (p *Processor) interactiveDeps(h *inflight.Handle, targetShard ids.ShardID,
 			ta.beginUnadmitted(s.LSN(), s.Taken())
 			return txn.NewInteractiveWithShared(s, shared, p.txLeader(nil), req)
 		},
-		CommitTx: func(ctx context.Context, tx *txn.Tx, policy commitrequest.DiskFullPolicy, ca interactive.CommitAuth, minCommitTime opt.Val[ids.Stamp]) (opt.Val[commitrequest.CommitPos], logentry.LSN, error) {
+		CommitTx: func(ctx context.Context, tx *txn.Tx, policy commitrequest.DiskFullPolicy, ca interactive.CommitAuth, afterStamp, sharedLeaderTime opt.Val[ids.Stamp]) (opt.Val[commitrequest.CommitPos], logentry.LSN, error) {
 			cr, err := p.commitCatalog(ctx, tx, p.adj.Commit, policy, &commitAuth{
 				principal:    ca.Principal,
 				tenant:       ca.Tenant,
@@ -157,7 +157,7 @@ func (p *Processor) interactiveDeps(h *inflight.Handle, targetShard ids.ShardID,
 				privileges:   ca.Privileges,
 				nonLifecycle: ca.NonLifecycle,
 				audits:       ca.Audits,
-			}, commitEffects{minCommitTime: minCommitTime})
+			}, commitEffects{minCommitTime: maxOptStamp(afterStamp, sharedLeaderTime)})
 			if c, ok := errors.AsType[conflictError](err); ok {
 				return opt.None[commitrequest.CommitPos](), 0, p.conflicted(ctx, tx.Preconditions(), c, ta)
 			}
@@ -173,6 +173,9 @@ func (p *Processor) interactiveDeps(h *inflight.Handle, targetShard ids.ShardID,
 		CheckMinWatermark: func(ctx context.Context, tn tenant.Key, raw string) (logentry.LSN, logentry.LSN, opt.Val[logentry.LSN], error) {
 			wb, err := enforceMinWatermark(ctx, p, targetShard, p.journal, tn, raw)
 			return wb.minLSN, wb.minCatVer, wb.refLSN, err
+		},
+		CheckAfterStamp: func(raw string) (ids.Stamp, error) {
+			return decodeAfterStampForRequest(p, raw)
 		},
 		OnCommitWatermark: func(commitPos opt.Val[commitrequest.CommitPos], sLSN, ansLSN logentry.LSN, sharedLSN opt.Val[logentry.LSN], catVer logentry.LSN, sLeaderTime, sharedLeaderTime opt.Val[ids.Stamp]) error {
 			wm, err := encodeCommittedOrSnapshotWatermark(p.router, tn, commitPos, sLSN, ansLSN, sharedLSN, catVer)

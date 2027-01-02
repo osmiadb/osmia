@@ -39,9 +39,7 @@ type streamVisEvent struct {
 
 type eventVisEntry struct {
 	eventID   ids.ObjectID
-	tenant    keyspace.Tenant
 	emittedAt ids.EpochMicros
-	size      uint64
 }
 
 type eventConfig struct {
@@ -432,7 +430,7 @@ func (d *deletionChecker) checkPointDelete(
 
 	case bytes.HasPrefix(key, keys.EventEntry.Tag()):
 		ev, ok := st.eventBySeq[string(key)]
-		if !ok || !hasDL || st.dropped[ev.eventID] || droppedNow[ev.eventID] {
+		if !ok || st.dropped[ev.eventID] || droppedNow[ev.eventID] {
 			return
 		}
 		cfg, hasCfg := st.events[ev.eventID]
@@ -444,6 +442,10 @@ func (d *deletionChecker) checkPointDelete(
 		}
 		maxAge, hasAge := cfg.maxAge.Get()
 		if !hasAge || maxAge <= 0 {
+			d.findings.AddViolation("EV-9", "shard %q entry at LSN %d deletes event of EVENT %d (emitted_at %d) whose definition has no max_age", sid, lsn, ev.eventID, ev.emittedAt)
+			return
+		}
+		if !hasDL {
 			return
 		}
 		d.findings.RecordScene(SceneEventMaxAgeChecked, 1)
@@ -573,7 +575,7 @@ func (d *deletionChecker) applyPut(
 			st.streamTenBytes[streamTenantKey{stream: sidObj, tenant: tn}] += sz
 		}
 	case bytes.HasPrefix(key, keys.EventEntry.Tag()):
-		evID, tn, _, err := eventkey.DecodeEventBySeqKey(key)
+		evID, _, _, err := eventkey.DecodeEventBySeqKey(key)
 		if err != nil {
 			return
 		}
@@ -583,9 +585,7 @@ func (d *deletionChecker) applyPut(
 		}
 		st.eventBySeq[ks] = eventVisEntry{
 			eventID:   evID,
-			tenant:    tn,
 			emittedAt: v.EmittedAt,
-			size:      uint64(v.Size),
 		}
 	case bytes.HasPrefix(key, keys.ConsumerState.Tag()):
 		if cid, tn, deadAt, evID, err := consumerkey.DecodeConsumerDLQKey(key); err == nil {

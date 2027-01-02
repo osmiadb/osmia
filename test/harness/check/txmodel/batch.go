@@ -405,11 +405,29 @@ func (b *BatchRun) ResolveType(name string) (*catalog.NominalType, bool) {
 
 // eventLog returns the EVENT object ID of name on the state of the batch.
 func (b *BatchRun) eventLog(name string) (catalog.ObjectID, bool) {
+	id, _, ok := b.eventLogLookup(name)
+	return id, ok
+}
+
+// eventLogLookup returns the EVENT object ID and pre-batch descriptor of name
+// on the state of the batch, honoring same-batch drops and renames.
+func (b *BatchRun) eventLogLookup(name string) (catalog.ObjectID, *catalog.Event, bool) {
 	if b.ddl.EventLogDropped(name) {
-		return 0, false
+		return 0, nil, false
+	}
+	if id, ok := b.ddl.RenamedEventLogs()[name]; ok {
+		if id == 0 {
+			return 0, nil, false
+		}
+		ev := b.model.eventLogDefs[id]
+		return id, ev, ev != nil
 	}
 	id, ok := b.model.eventLogNames[name]
-	return id, ok
+	if !ok {
+		return 0, nil, false
+	}
+	ev := b.model.eventLogDefs[id]
+	return id, ev, ev != nil
 }
 
 // stream returns the Stream of the name on the state of the batch.
@@ -503,7 +521,7 @@ func (b *BatchRun) eventNames(name string, s syntax.Statement, params []history.
 	}
 	if _, isEv := b.eventLog(name); isEv {
 		if em, ok := s.(*syntax.Emit); ok {
-			if stripped, idx := checkcore.StripEmitHeaders(em); idx >= 0 {
+			if stripped, idx := checkcore.StripEmitHeaders(em); idx.IsSome() {
 				s = stripped
 			}
 		}
@@ -783,12 +801,7 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		b.auth.expectObjectGrantDelete(catalog.GrantTargetEvent, schemaOf(s.Name), s.Name.Name.Name)
 		return nil, nil
 	case *syntax.AlterEvent:
-		name := s.Name.Name.Name
-		if _, ok := b.eventLog(name); !ok {
-			return nil, fmt.Errorf("no EVENT has the name %s", name)
-		}
-		b.ddl.RecordAlterEventLog()
-		return nil, nil
+		return nil, b.alterEventLog(s)
 	case *syntax.TruncateEvent:
 		return nil, nil
 	case *syntax.TruncateStream, *syntax.TruncateQueue:
@@ -941,6 +954,20 @@ func (b *BatchRun) checkEventPurgeSpans(tn string) error {
 		if !found {
 			b.wrong = append(b.wrong, fmt.Sprintf("PURGE TENANT does not delete EVENT 0x2e span [%x, %x)", want.Start, want.End))
 		}
+	}
+	return nil
+}
+
+// alterEventLog runs the ALTER EVENT statement s.
+func (b *BatchRun) alterEventLog(s *syntax.AlterEvent) error {
+	oldName, newName, renamed, err := b.ddl.AlterEventLog(s, b.eventLogLookup, checkcore.OriginValue, b.table)
+	if err != nil {
+		return err
+	}
+	if renamed {
+		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, oldName))] = true
+		delete(b.keyDeletes, string(catalog.NameKey(catalog.PublicID, newName)))
+		b.auth.expectGrantRename(catalog.GrantTargetEvent, schemaOf(s.Name), oldName, newName)
 	}
 	return nil
 }

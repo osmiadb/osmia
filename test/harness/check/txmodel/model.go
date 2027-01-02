@@ -288,18 +288,6 @@ func (m *Model) TypeNamesOf(id catalog.ObjectID) iter.Seq[string] {
 // HasStreamName reports whether name is mapped to a non-zero stream or queue ID.
 func (m *Model) HasStreamName(name string) bool { return m.streams[name] != 0 }
 
-// EventLogID returns the object ID of EVENT name, if present.
-func (m *Model) EventLogID(name string) (catalog.ObjectID, bool) {
-	id, ok := m.eventLogNames[name]
-	return id, ok && id != 0
-}
-
-// EventLogDef returns the current definition of EVENT id, if present.
-func (m *Model) EventLogDef(id catalog.ObjectID) (*catalog.Event, bool) {
-	ev := m.eventLogDefs[id]
-	return ev, ev != nil
-}
-
 // HasEventEntryKeysForTenant reports whether any live 0x2e event_entry key in m
 // belongs to tenant ref tn under m.layout.
 func (m *Model) HasEventEntryKeysForTenant(tn string) bool {

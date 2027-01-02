@@ -48,7 +48,8 @@ type DDLBatch struct {
 	droppedStreams   map[string]bool
 	createdEventLogs map[string]*syntax.CreateEvent
 	droppedEventLogs map[string]bool
-	alteredEventLogs bool
+	alteredEventLogs map[catalog.ObjectID]*AlteredEvents
+	eventLogNames    map[string]catalog.ObjectID
 	altered          map[catalog.ObjectID]*AlteredTable
 	renamed          map[string]catalog.ObjectID
 	events           *EventBatch
@@ -70,6 +71,8 @@ func NewDDLBatch(base *Catalog) *DDLBatch {
 		droppedStreams:   map[string]bool{},
 		createdEventLogs: map[string]*syntax.CreateEvent{},
 		droppedEventLogs: map[string]bool{},
+		alteredEventLogs: map[catalog.ObjectID]*AlteredEvents{},
+		eventLogNames:    map[string]catalog.ObjectID{},
 		altered:          map[catalog.ObjectID]*AlteredTable{},
 		renamed:          map[string]catalog.ObjectID{},
 		events:           NewEventBatch(),
@@ -111,8 +114,13 @@ func (b *DDLBatch) CreatedEventLogs() map[string]*syntax.CreateEvent { return b.
 // The caller does not change the map.
 func (b *DDLBatch) DroppedEventLogs() map[string]bool { return b.droppedEventLogs }
 
-// AlteredEventLogs reports whether b executed an ALTER EVENT statement.
-func (b *DDLBatch) AlteredEventLogs() bool { return b.alteredEventLogs }
+// AlteredEventLogs returns the EVENT objects changed by ALTER EVENT statements of b.
+// The caller does not change the map.
+func (b *DDLBatch) AlteredEventLogs() map[catalog.ObjectID]*AlteredEvents { return b.alteredEventLogs }
+
+// RenamedEventLogs returns the name changes recorded by ALTER EVENT ... RENAME TO
+// in b (0 for removed names). The caller does not change the map.
+func (b *DDLBatch) RenamedEventLogs() map[string]catalog.ObjectID { return b.eventLogNames }
 
 // EventLogDropped reports whether b dropped the EVENT named name.
 func (b *DDLBatch) EventLogDropped(name string) bool { return b.droppedEventLogs[name] }
@@ -122,9 +130,46 @@ func (b *DDLBatch) RecordCreateEventLog(s *syntax.CreateEvent) {
 	b.createdEventLogs[s.Name.Name.Name] = s
 }
 
-// RecordAlterEventLog records that b altered an EVENT.
-func (b *DDLBatch) RecordAlterEventLog() {
-	b.alteredEventLogs = true
+// AlterEventLog executes ALTER EVENT s against b using lookup for the pre-batch
+// EVENT definitions. For RENAME TO it returns renamed=true along with oldName
+// and newName.
+func (b *DDLBatch) AlterEventLog(
+	s *syntax.AlterEvent,
+	lookup func(string) (catalog.ObjectID, *catalog.Event, bool),
+	origin func(catalog.Column) (Value, error),
+	resolveTable func(string) (*catalog.Table, error),
+) (oldName, newName string, renamed bool, err error) {
+	name := s.Name.Name.Name
+	if _, created := b.createdEventLogs[name]; created {
+		return "", "", false, NotRunForm("ALTER of an EVENT that the batch creates")
+	}
+	id, ev, ok := lookup(name)
+	if !ok || ev == nil {
+		return "", "", false, fmt.Errorf("no EVENT has the name %s", name)
+	}
+	a := b.alteredEventLogs[id]
+	if a == nil {
+		def := NewEventLogEventDef(ev)
+		shape, serr := ShapeOf(EventTable(id, def.Schema()), origin)
+		if serr != nil {
+			return "", "", false, serr
+		}
+		a = &AlteredEvents{Before: def, From: name, To: name, Shape: shape, Settings: def.Clone()}
+		b.alteredEventLogs[id] = a
+	}
+	if s.Alter == nil {
+		return "", "", false, ApplyEventSettings(a.Settings, s.Settings)
+	}
+	return applyAlterEventsAction(a, s.Alter, name, id,
+		func(oldN, newN string, oid catalog.ObjectID) {
+			b.eventLogNames[oldN], b.eventLogNames[newN] = 0, oid
+		},
+		func(candidate string) bool {
+			_, _, taken := lookup(candidate)
+			return taken
+		},
+		b.ResolveType, resolveTable,
+	)
 }
 
 // DropEventLog executes DROP EVENT s against b using lookup for the pre-batch

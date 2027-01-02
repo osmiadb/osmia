@@ -2,6 +2,7 @@ package streamcheck
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/eventkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/uuidvalue"
@@ -23,29 +25,28 @@ import (
 )
 
 type evIndexTuple struct {
-	eventID ids.ObjectID
-	tenant  string
-	hasTen  bool
-	seq     ids.StreamSeq
-	pos     ids.StreamPos
-	size    uint32
-}
-
-type evBySeqEntry struct {
 	eventID   ids.ObjectID
-	tenant    string
-	hasTenant bool
+	tenant    opt.Val[string]
 	seq       ids.StreamSeq
 	pos       ids.StreamPos
 	size      uint32
 	emittedAt ids.EpochMicros
-	ce        *committedEvent
+}
+
+type evBySeqEntry struct {
+	eventID     ids.ObjectID
+	tenant      opt.Val[string]
+	seq         ids.StreamSeq
+	pos         ids.StreamPos
+	size        uint32
+	countedSize uint64
+	emittedAt   ids.EpochMicros
+	ce          *committedEvent
 }
 
 type evByEmittedEntry struct {
 	eventID   ids.ObjectID
-	tenant    string
-	hasTenant bool
+	tenant    opt.Val[string]
 	seq       ids.StreamSeq
 	pos       ids.StreamPos
 	size      uint32
@@ -113,24 +114,12 @@ func (sc *Checker) EventLogID(name string) (logentry.StreamID, bool) {
 	return id, ok
 }
 
-// EventLogTable returns a cloned event-table shape for EVENT name, if present.
-func (sc *Checker) EventLogTable(name string) (catalog.Table, bool) {
-	if sc.ev == nil {
-		return catalog.Table{}, false
-	}
-	t := sc.ev.tables[name]
-	if t == nil {
-		return catalog.Table{}, false
-	}
-	return *t.Clone(), true
-}
-
-func (sc *Checker) eventTenantRef(env Env, tn keyspace.Tenant) (ref string, has bool) {
+func (sc *Checker) eventTenantRef(env Env, tn keyspace.Tenant) opt.Val[string] {
 	id, ok := tn.ID()
 	if !ok {
-		return "", false
+		return opt.None[string]()
 	}
-	return env.History.TenantLayout.Ref(tn.TypeID(), id), true
+	return opt.Some(env.History.TenantLayout.Ref(tn.TypeID(), id))
 }
 
 func (sc *Checker) applyEventCatalog(ch ApplyChanges) {
@@ -147,10 +136,15 @@ func (sc *Checker) applyEventCatalog(ch ApplyChanges) {
 	}
 	for _, name := range slices.Sorted(maps.Keys(ch.EventLogNames)) {
 		id := ch.EventLogNames[name]
-		ev.names[logentry.StreamID(id)] = name
-		ev.ids[name] = logentry.StreamID(id)
-		delete(ev.dropped, logentry.StreamID(id))
-		if d := ev.defs[logentry.StreamID(id)]; d != nil {
+		sid := logentry.StreamID(id)
+		if old := ev.names[sid]; old != "" && old != name && ev.ids[old] == sid {
+			delete(ev.ids, old)
+			delete(ev.tables, old)
+		}
+		ev.names[sid] = name
+		ev.ids[name] = sid
+		delete(ev.dropped, sid)
+		if d := ev.defs[sid]; d != nil {
 			ev.tables[name] = sqlmodel.EventTable(id, sqlmodel.EventLogSchema(d))
 		}
 	}
@@ -218,27 +212,28 @@ func compareEventPlace(a, b eventPlace) int {
 	return 0
 }
 
-func (sc *Checker) addEventBytes(shard ids.ShardID, eventID ids.ObjectID, hasTenant bool, tenant string, size uint64, touched map[heldScope]bool) {
+func (sc *Checker) addEventBytes(shard ids.ShardID, eventID ids.ObjectID, tenant opt.Val[string], size uint64, added map[heldScope]bool) {
 	ev := sc.ev
 	sid := logentry.StreamID(eventID)
+	tn, hasTenant := tenant.Get()
 	for _, s := range []heldScope{
 		{shard: shard, stream: sid},
-		{shard: shard, stream: sid, tenant: true, hasTenant: hasTenant, id: tenant},
+		{shard: shard, stream: sid, tenant: true, hasTenant: hasTenant, id: tn},
 	} {
 		ev.bytes[s] += size
-		touched[s] = true
+		added[s] = true
 	}
 }
 
-func (sc *Checker) subEventBytes(shard ids.ShardID, eventID ids.ObjectID, hasTenant bool, tenant string, size uint64, touched map[heldScope]bool) {
+func (sc *Checker) subEventBytes(shard ids.ShardID, eventID ids.ObjectID, tenant opt.Val[string], size uint64) {
 	ev := sc.ev
 	sid := logentry.StreamID(eventID)
+	tn, hasTenant := tenant.Get()
 	for _, s := range []heldScope{
 		{shard: shard, stream: sid},
-		{shard: shard, stream: sid, tenant: true, hasTenant: hasTenant, id: tenant},
+		{shard: shard, stream: sid, tenant: true, hasTenant: hasTenant, id: tn},
 	} {
 		ev.bytes[s] -= size
-		touched[s] = true
 	}
 }
 
@@ -264,7 +259,7 @@ func (sc *Checker) applyEventEntries(
 	eventMuts []logentry.Mutation,
 ) error {
 	ev := sc.ev
-	touchedBytes := map[heldScope]bool{}
+	addedBytes := map[heldScope]bool{}
 	touchedEvents := map[ids.ObjectID]bool{}
 	rangeDelEvents := map[ids.ObjectID]bool{}
 	dpDeletedEvents := map[ids.ObjectID]bool{}
@@ -303,7 +298,7 @@ func (sc *Checker) applyEventEntries(
 					continue
 				}
 				e := ev.bySeq[shard][k]
-				sc.subEventBytes(shard, e.eventID, e.hasTenant, e.tenant, uint64(e.size), touchedBytes)
+				sc.subEventBytes(shard, e.eventID, e.tenant, e.countedSize)
 				sc.removeEventBySeq(shard, k, e, i)
 				if ev.pendingRetire[shard] == nil {
 					ev.pendingRetire[shard] = map[ids.ObjectID]map[ids.StreamPos]bool{}
@@ -333,7 +328,7 @@ func (sc *Checker) applyEventEntries(
 			}
 
 		case logentry.TablePut:
-			sc.applyEventPut(env, lsn, shard, m, touchedBytes, touchedEvents, shardStatsPut, putSeq, putEmit)
+			sc.applyEventPut(env, lsn, shard, m, addedBytes, touchedEvents, shardStatsPut, putSeq, putEmit)
 
 		case logentry.TableDelete:
 			ks := string(m.Key)
@@ -345,15 +340,15 @@ func (sc *Checker) applyEventEntries(
 			switch {
 			case bytes.HasPrefix(m.Key, keys.EventEntry.Tag()):
 				if e := ev.bySeq[shard][ks]; e != nil {
-					sc.subEventBytes(shard, e.eventID, e.hasTenant, e.tenant, uint64(e.size), touchedBytes)
+					sc.subEventBytes(shard, e.eventID, e.tenant, e.countedSize)
 					sc.removeEventBySeq(shard, ks, e, i)
 					pointDelBySeq[e.eventID] = append(pointDelBySeq[e.eventID], e.pos)
-					delSeq[evIndexTuple{eventID: e.eventID, tenant: e.tenant, hasTen: e.hasTenant, seq: e.seq, pos: e.pos, size: e.size}] = true
+					delSeq[evIndexTuple{eventID: e.eventID, tenant: e.tenant, seq: e.seq, pos: e.pos, size: e.size, emittedAt: e.emittedAt}] = true
 					touchedEvents[e.eventID] = true
 				} else if e := ev.byEmitted[shard][ks]; e != nil {
 					delete(ev.byEmitted[shard], ks)
 					delete(ev.byEmitPlace, eventPlace{shard: shard, stream: logentry.StreamID(e.eventID), pos: uint64(e.pos)})
-					delEmit[evIndexTuple{eventID: e.eventID, tenant: e.tenant, hasTen: e.hasTenant, seq: e.seq, pos: e.pos, size: e.size}] = true
+					delEmit[evIndexTuple{eventID: e.eventID, tenant: e.tenant, seq: e.seq, pos: e.pos, size: e.size, emittedAt: e.emittedAt}] = true
 					touchedEvents[e.eventID] = true
 				}
 			case bytes.HasPrefix(m.Key, keys.EventMeta.Tag()):
@@ -492,38 +487,53 @@ func (sc *Checker) applyEventEntries(
 		}
 	}
 
-	// Check EV-9 byte limits for EVENT objects touched in this entry.
-	sc.checkEventLogLimits(env, lsn, touchedBytes)
-
-	// Check TX-2 parity between emitted EVENT records and their EventBySeq puts.
-	for _, ce := range evAppended {
-		p := eventPlace{shard: shard, stream: ce.stream, pos: ce.pos}
-		if ce.heldAt == 0 && !rangeDelEvents[ids.ObjectID(ce.stream)] && ev.bySeqPlace[p] == "" && !ev.dropped[ce.stream] && len(seenRanges) == 0 {
-			env.Findings.AddViolation("TX-2", "the committed entry at LSN %d appends EVENT record %s without writing EventBySeq", lsn, ce.tag())
-		}
-	}
+	// Check EV-9 byte limits only for scopes to which this entry added bytes;
+	// lowering max_bytes/max_bytes_per_tenant may leave older events until expiry.
+	sc.checkEventLogLimits(env, lsn, addedBytes)
 	return nil
 }
 
-func (sc *Checker) checkEventReturning(env Env, i, j int, e *syntax.Emit, lsn logentry.LSN, res history.StepResult, add func(invariant, format string, args ...any)) {
+func (sc *Checker) checkEventReturning(
+	env Env,
+	i, j int,
+	e *syntax.Emit,
+	lsn logentry.LSN,
+	res history.StepResult,
+	expected []*committedEvent,
+	unmodeled bool,
+	add func(invariant, format string, args ...any),
+) {
 	op := env.History.Ops[i]
-	if len(res.Rows) == 0 {
-		return
-	}
+	evName := e.Stream.Name.Name
 	idSet := map[string]*committedEvent{}
 	seqSet := map[uint64]*committedEvent{}
-	for _, ce := range sc.appended[lsn] {
-		if sc.ev.names[ce.stream] != e.Stream.Name.Name {
+	var candidates []*committedEvent
+	pool := expected
+	if unmodeled {
+		pool = sc.appended[lsn]
+	}
+	for _, ce := range pool {
+		if sc.ev.names[ce.stream] != evName {
 			continue
 		}
 		idSet[checkcore.EventIDText(ce.event.EventID)] = ce
 		seqSet[uint64(ce.event.Seq)] = ce
+		candidates = append(candidates, ce)
+	}
+	if !unmodeled && len(res.Rows) != len(expected) {
+		add("EV-1", "statement %d of operation %d returns %d rows for EVENT %s, committed entry at LSN %d emitted %d", j, op.ID, len(res.Rows), evName, lsn, len(expected))
+		return
+	}
+	if unmodeled && len(res.Rows) == 0 && len(candidates) > 0 {
+		add("EV-1", "statement %d of operation %d returns 0 rows for EVENT %s, committed entry at LSN %d emitted %d", j, op.ID, evName, lsn, len(candidates))
+		return
 	}
 	colIdx := func(name string) int {
 		return slices.IndexFunc(res.Columns, func(c history.Column) bool { return c.Name == name })
 	}
-	idCol, seqCol, emitCol := colIdx("_event_id"), colIdx("_seq"), colIdx("_emitted_at")
-	for _, row := range res.Rows {
+	idCol, seqCol := colIdx("_event_id"), colIdx("_seq")
+	tbl := sc.ev.tables[evName]
+	for rIdx, row := range res.Rows {
 		var ce *committedEvent
 		if idCol >= 0 && idCol < len(row) && row[idCol].UUID != nil {
 			id, err := uuidvalue.Parse(*row[idCol].UUID)
@@ -542,19 +552,107 @@ func (sc *Checker) checkEventReturning(env Env, i, j int, e *syntax.Emit, lsn lo
 				add("EV-1", "statement %d of operation %d returns _seq %d absent from commit LSN %d", j, op.ID, *row[seqCol].Uint64, lsn)
 				continue
 			}
+		} else if !unmodeled && rIdx < len(expected) {
+			ce = expected[rIdx]
 		}
 		if ce == nil {
+			add("EV-1", "statement %d of operation %d returns row %d for EVENT %s matching no event of commit LSN %d", j, op.ID, rIdx, evName, lsn)
 			continue
 		}
-		if seqCol >= 0 && seqCol < len(row) && row[seqCol].Uint64 != nil && *row[seqCol].Uint64 != uint64(ce.event.Seq) {
-			add("EV-1", "statement %d of operation %d returns _seq %d for EVENT record %s, committed entry at LSN %d gives %d", j, op.ID, *row[seqCol].Uint64, ce.tag(), lsn, ce.event.Seq)
-		}
-		if emitCol >= 0 && emitCol < len(row) && row[emitCol].Timestamp != nil {
-			tm, err := history.ParseTimestamp(*row[emitCol].Timestamp)
-			if err != nil || ids.EpochMicrosOf(tm) != ce.event.EmittedAt {
-				add("EV-1", "statement %d of operation %d returns _emitted_at %q for EVENT record %s, committed entry at LSN %d gives %d", j, op.ID, *row[emitCol].Timestamp, ce.tag(), lsn, ce.event.EmittedAt)
+		var userVals []history.Value
+		if tbl != nil {
+			var derr error
+			if userVals, derr = checkcore.DecodeEventValues(tbl.Columns, ce.event.Payload.Bytes()); derr != nil {
+				add("EV-1", "statement %d of operation %d commits EVENT record %s whose columns do not decode: %v", j, op.ID, ce.tag(), derr)
+				continue
+			}
+			if gPos, ok := tbl.ColumnIndexByName("g"); ok && ce.event.HasTenant && int(gPos) < len(userVals) {
+				userVals[gPos] = history.StringValue(rawTenant(ce.event.Tenant))
 			}
 		}
+		headers := map[string]string{}
+		for _, h := range ce.event.Headers {
+			headers[h.Name] = h.Value.Raw()
+		}
+		wantHeaders := checkcore.HeadersText(headers)
+		for cIdx, col := range res.Columns {
+			if cIdx >= len(row) {
+				add("EV-1", "statement %d of operation %d row %d omits column %s for EVENT record %s", j, op.ID, rIdx, col.Name, ce.tag())
+				continue
+			}
+			gotVal := row[cIdx]
+			switch col.Name {
+			case "_event_id":
+				wantID := checkcore.EventIDText(ce.event.EventID)
+				if gotVal.UUID == nil {
+					add("EV-1", "statement %d of operation %d returns non-UUID _event_id for EVENT record %s, want %s", j, op.ID, ce.tag(), wantID)
+					continue
+				}
+				id, err := uuidvalue.Parse(*gotVal.UUID)
+				if err != nil || checkcore.EventIDText(id) != wantID {
+					add("EV-1", "statement %d of operation %d returns _event_id %q for EVENT record %s, committed entry at LSN %d gives %s", j, op.ID, *gotVal.UUID, ce.tag(), lsn, wantID)
+				}
+			case "_seq":
+				if gotVal.Uint64 == nil || *gotVal.Uint64 != uint64(ce.event.Seq) {
+					add("EV-1", "statement %d of operation %d returns _seq %s for EVENT record %s, committed entry at LSN %d gives %d", j, op.ID, history.RowText([]history.Value{gotVal}), ce.tag(), lsn, ce.event.Seq)
+				}
+			case "_emitted_at":
+				if gotVal.Timestamp == nil {
+					add("EV-1", "statement %d of operation %d returns non-TIMESTAMP _emitted_at for EVENT record %s", j, op.ID, ce.tag())
+					continue
+				}
+				tm, err := history.ParseTimestamp(*gotVal.Timestamp)
+				if err != nil || ids.EpochMicrosOf(tm) != ce.event.EmittedAt {
+					add("EV-1", "statement %d of operation %d returns _emitted_at %q for EVENT record %s, committed entry at LSN %d gives %d", j, op.ID, *gotVal.Timestamp, ce.tag(), lsn, ce.event.EmittedAt)
+				}
+			case "_headers":
+				if gotVal.Map == nil {
+					add("EV-1", "statement %d of operation %d returns non-Map _headers for EVENT record %s", j, op.ID, ce.tag())
+					continue
+				}
+				gotHdr, err := checkcore.MapHeaders(*gotVal.Map)
+				if err != nil || gotHdr != wantHeaders {
+					add("EV-1", "statement %d of operation %d returns _headers %q for EVENT record %s, committed entry at LSN %d gives %q", j, op.ID, gotHdr, ce.tag(), lsn, wantHeaders)
+				}
+			default:
+				if tbl == nil {
+					continue
+				}
+				pos, ok := tbl.ColumnIndexByName(col.Name)
+				if !ok || int(pos) >= len(userVals) {
+					continue
+				}
+				gotText := history.RowText([]history.Value{gotVal})
+				wantText := history.RowText([]history.Value{userVals[pos]})
+				if gotText != wantText {
+					add("EV-1", "statement %d of operation %d returns %s=%s for EVENT record %s, committed entry at LSN %d gives %s", j, op.ID, col.Name, gotText, ce.tag(), lsn, wantText)
+				}
+			}
+		}
+	}
+}
+
+func eventRecordTenant(ce *committedEvent) opt.Val[string] {
+	if !ce.event.HasTenant {
+		return opt.None[string]()
+	}
+	return opt.Some(ce.event.Tenant)
+}
+
+func (sc *Checker) checkEventIndexRecord(env Env, lsn logentry.LSN, kind string, oid ids.ObjectID, seq ids.StreamSeq, ten opt.Val[string], emittedAt ids.EpochMicros, size uint32, ce *committedEvent) {
+	if ce.event.Seq != seq {
+		env.Findings.AddViolation("EV-1", "the committed entry at LSN %d writes %s seq %d for EVENT %d record %s with seq %d", lsn, kind, seq, oid, ce.tag(), ce.event.Seq)
+	}
+	if recTen := eventRecordTenant(ce); recTen != ten {
+		tGot, hGot := ten.Get()
+		tWant, hWant := recTen.Get()
+		env.Findings.AddViolation("TN-1", "the committed entry at LSN %d writes %s for EVENT %d record %s %s, and the record is %s", lsn, kind, oid, ce.tag(), checkcore.DescribeTenant(hGot, tGot), checkcore.DescribeTenant(hWant, tWant))
+	}
+	if emittedAt != ce.event.EmittedAt {
+		env.Findings.AddViolation("TX-2", "the committed entry at LSN %d writes %s for EVENT %d record %s with emitted_at %d, and the record has %d", lsn, kind, oid, ce.tag(), emittedAt, ce.event.EmittedAt)
+	}
+	if wantSize := checkcore.EventSize(ce.event); uint64(size) != wantSize {
+		env.Findings.AddViolation("TX-2", "the committed entry at LSN %d writes %s for EVENT %d record %s with size %d, and the record has size %d", lsn, kind, oid, ce.tag(), size, wantSize)
 	}
 }
 
@@ -563,7 +661,7 @@ func (sc *Checker) applyEventPut(
 	lsn logentry.LSN,
 	shard ids.ShardID,
 	m logentry.TablePut,
-	touchedBytes map[heldScope]bool,
+	addedBytes map[heldScope]bool,
 	touchedEvents map[ids.ObjectID]bool,
 	shardStatsPut map[ids.ObjectID]eventkey.EventShardStats,
 	putSeq map[evIndexTuple]bool,
@@ -579,29 +677,29 @@ func (sc *Checker) applyEventPut(
 				env.Findings.AddViolation("TX-2", "the committed entry at LSN %d writes EventBySeq key %x with undecodable value: %v", lsn, m.Key, verr)
 				return
 			}
-			ref, hasTn := sc.eventTenantRef(env, tn)
+			ten := sc.eventTenantRef(env, tn)
 			p := eventPlace{shard: shard, stream: logentry.StreamID(oid), pos: uint64(val.Pos)}
 			ce := ev.streamLive[p]
+			countedSize := uint64(val.Size)
 			if ce == nil {
 				env.Findings.AddViolation("TX-2", "the committed entry at LSN %d writes EventBySeq for EVENT %d seq %d pointing to non-live Stream Store position %d on shard %q", lsn, oid, seq, val.Pos, shard)
 			} else {
-				if ce.event.Seq != seq {
-					env.Findings.AddViolation("EV-1", "the committed entry at LSN %d writes EventBySeq seq %d for EVENT %d record %s with seq %d", lsn, seq, oid, ce.tag(), ce.event.Seq)
-				}
+				sc.checkEventIndexRecord(env, lsn, "EventBySeq", oid, seq, ten, val.EmittedAt, val.Size, ce)
+				countedSize = checkcore.EventSize(ce.event)
 				ce.heldAt = lsn
 			}
 			if ev.bySeq[shard] == nil {
 				ev.bySeq[shard] = map[string]*evBySeqEntry{}
 			}
 			if old := ev.bySeq[shard][ks]; old != nil {
-				sc.subEventBytes(shard, old.eventID, old.hasTenant, old.tenant, uint64(old.size), touchedBytes)
+				sc.subEventBytes(shard, old.eventID, old.tenant, old.countedSize)
 			}
 			ev.bySeq[shard][ks] = &evBySeqEntry{
-				eventID: oid, tenant: ref, hasTenant: hasTn, seq: seq, pos: val.Pos, size: val.Size, emittedAt: val.EmittedAt, ce: ce,
+				eventID: oid, tenant: ten, seq: seq, pos: val.Pos, size: val.Size, countedSize: countedSize, emittedAt: val.EmittedAt, ce: ce,
 			}
 			ev.bySeqPlace[p] = ks
-			sc.addEventBytes(shard, oid, hasTenantOrFalse(hasTn), ref, uint64(val.Size), touchedBytes)
-			putSeq[evIndexTuple{eventID: oid, tenant: ref, hasTen: hasTn, seq: seq, pos: val.Pos, size: val.Size}] = true
+			sc.addEventBytes(shard, oid, ten, countedSize, addedBytes)
+			putSeq[evIndexTuple{eventID: oid, tenant: ten, seq: seq, pos: val.Pos, size: val.Size, emittedAt: val.EmittedAt}] = true
 			touchedEvents[oid] = true
 			return
 		}
@@ -611,19 +709,22 @@ func (sc *Checker) applyEventPut(
 				env.Findings.AddViolation("TX-2", "the committed entry at LSN %d writes EventByEmittedAt key %x with undecodable value: %v", lsn, m.Key, verr)
 				return
 			}
-			ref, hasTn := sc.eventTenantRef(env, tn)
+			ten := sc.eventTenantRef(env, tn)
 			p := eventPlace{shard: shard, stream: logentry.StreamID(oid), pos: uint64(val.Pos)}
-			if ev.streamLive[p] == nil {
+			ce := ev.streamLive[p]
+			if ce == nil {
 				env.Findings.AddViolation("TX-2", "the committed entry at LSN %d writes EventByEmittedAt for EVENT %d seq %d pointing to non-live Stream Store position %d on shard %q", lsn, oid, seq, val.Pos, shard)
+			} else {
+				sc.checkEventIndexRecord(env, lsn, "EventByEmittedAt", oid, seq, ten, emittedAt, val.Size, ce)
 			}
 			if ev.byEmitted[shard] == nil {
 				ev.byEmitted[shard] = map[string]*evByEmittedEntry{}
 			}
 			ev.byEmitted[shard][ks] = &evByEmittedEntry{
-				eventID: oid, tenant: ref, hasTenant: hasTn, seq: seq, pos: val.Pos, size: val.Size, emittedAt: emittedAt,
+				eventID: oid, tenant: ten, seq: seq, pos: val.Pos, size: val.Size, emittedAt: emittedAt,
 			}
 			ev.byEmitPlace[p] = ks
-			putEmit[evIndexTuple{eventID: oid, tenant: ref, hasTen: hasTn, seq: seq, pos: val.Pos, size: val.Size}] = true
+			putEmit[evIndexTuple{eventID: oid, tenant: ten, seq: seq, pos: val.Pos, size: val.Size, emittedAt: emittedAt}] = true
 			touchedEvents[oid] = true
 		}
 
@@ -656,7 +757,17 @@ func (sc *Checker) applyEventPut(
 	}
 }
 
-func hasTenantOrFalse(v bool) bool { return v }
+func compareOptString(a, b opt.Val[string]) int {
+	av, aok := a.Get()
+	bv, bok := b.Get()
+	if aok != bok {
+		if !aok {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(av, bv)
+}
 
 func (sc *Checker) checkStreamDeleteLiveIndex(env Env, lsn logentry.LSN, shard ids.ShardID, p eventPlace) {
 	if key := sc.ev.bySeqPlace[p]; key != "" {
@@ -691,40 +802,14 @@ func (sc *Checker) checkEventLogLimits(env Env, lsn logentry.LSN, touched map[he
 }
 
 func compareEvIndexTuple(a, b evIndexTuple) int {
-	if a.eventID != b.eventID {
-		if a.eventID < b.eventID {
-			return -1
-		}
-		return 1
-	}
-	if a.hasTen != b.hasTen {
-		if !a.hasTen {
-			return -1
-		}
-		return 1
-	}
-	if a.tenant != b.tenant {
-		return strings.Compare(a.tenant, b.tenant)
-	}
-	if a.seq != b.seq {
-		if a.seq < b.seq {
-			return -1
-		}
-		return 1
-	}
-	if a.pos != b.pos {
-		if a.pos < b.pos {
-			return -1
-		}
-		return 1
-	}
-	if a.size < b.size {
-		return -1
-	}
-	if a.size > b.size {
-		return 1
-	}
-	return 0
+	return cmp.Or(
+		cmp.Compare(a.eventID, b.eventID),
+		compareOptString(a.tenant, b.tenant),
+		cmp.Compare(a.seq, b.seq),
+		cmp.Compare(a.pos, b.pos),
+		cmp.Compare(a.size, b.size),
+		cmp.Compare(a.emittedAt, b.emittedAt),
+	)
 }
 
 func (sc *Checker) eventLiveNow(ce *committedEvent) bool {
@@ -841,8 +926,9 @@ func eventLogTypePayload(t *catalog.Table, values []history.Value) (typ, payload
 }
 
 func stripEventHeaders(s *syntax.Emit, params []history.Value) (stripped *syntax.Emit, hdrText string, hasHdr bool) {
-	stripped, colIdx := checkcore.StripEmitHeaders(s)
-	if colIdx < 0 {
+	stripped, colIdxOpt := checkcore.StripEmitHeaders(s)
+	colIdx, ok := colIdxOpt.Get()
+	if !ok {
 		return s, "", false
 	}
 	if len(s.Values) > 0 && colIdx < len(s.Values[0]) {

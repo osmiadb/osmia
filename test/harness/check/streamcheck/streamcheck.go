@@ -42,6 +42,17 @@ import (
 // checks take the limits of each Stream from the load (loadStreams), and
 // check that the entry that creates the Stream gives it these limits.
 //
+// For EVENT objects, the checks also enforce three Stream Store position
+// invariants:
+//
+//   1. No live EventBySeq or EventByEmittedAt index entry references a
+//      deleted Stream Store position.
+//   2. Every EventBySeq position point-deleted by expiry is deleted from the
+//      Stream Store in the same entry.
+//   3. Every range-deleted EventBySeq position is deleted from the Stream
+//      Store by the time EventDiffPendingKey is removed, or in the same entry
+//      when EventShardStats.Count reaches 0.
+//
 //   - TX-2: the committed entry of a batch appends exactly the events of the
 //     EMIT statements, of the INSERT INTO dead_letters() statements, and of
 //     the structured EmitMutations of the batch, with their Streams, types,
@@ -582,8 +593,18 @@ func (sc *Checker) EmitFails(m checkcore.ModelView, s *syntax.Emit, params []his
 		return nil, nil
 	}
 	t := sc.tables[s.Stream.Name.Name]
+	isEv := false
+	if t == nil && sc.ev != nil {
+		t = sc.ev.tables[s.Stream.Name.Name]
+		isEv = t != nil
+	}
 	if t == nil {
 		return nil, nil
+	}
+	if isEv {
+		if stripped, idx := checkcore.StripEmitHeaders(s); idx.IsSome() {
+			s = stripped
+		}
 	}
 	if pos, ok := t.ColumnIndex(t.TenantColumn); s.Async && ok && t.HasTenant() && !slices.ContainsFunc(s.Columns, func(id *syntax.Ident) bool { return id.Name == t.Columns[pos].Name }) {
 		return nil, &sqlmodel.FailError{Fails: sqlmodel.FailInvalid, What: "an EMIT ASYNC INTO that leaves out the column of TENANT KEY"}
@@ -936,14 +957,20 @@ func (sc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 			})
 		}
 		appended = slices.DeleteFunc(slices.Clone(appended), func(ce *committedEvent) bool {
-			return checkcore.IsCronTick(streamEventView(ce).Tick) || ce.delivered || sc.isEventLogID(ce.stream)
+			return checkcore.IsCronTick(streamEventView(ce).Tick) || ce.delivered
 		})
 		if len(appended) > 0 {
 			env.Findings.AddViolation("TX-2", "the committed entry at LSN %d has no batch, and appends %d events, such as %s, which only a batch emits", lsn, len(appended), appended[0].tag())
 		}
+		for _, ce := range evAppended {
+			p := eventPlace{shard: shard, stream: ce.stream, pos: ce.pos}
+			if ce.heldAt == 0 && sc.ev.bySeqPlace[p] == "" && !sc.ev.dropped[ce.stream] {
+				env.Findings.AddViolation("TX-2", "the committed entry at LSN %d appends EVENT record %s without writing EventBySeq", lsn, ce.tag())
+			}
+		}
 		return nil
 	}
-	err = sc.checkBatchEvents(env, lsn, i, appended)
+	err = sc.checkBatchEvents(env, lsn, i, shard, appended, evAppended)
 	if env.Hooks != nil {
 		env.Hooks.CheckEventLimits(lsn, sc.AppendedAt(lsn))
 	}
@@ -1130,7 +1157,7 @@ func describeTxTenant(tn string) string {
 // lsn of operation i appended, against the statements and the EmitMutations
 // of the batch: TX-2 for the events and the truncations, and TN-1 for the
 // tenants of the events.
-func (sc *Checker) checkBatchEvents(env Env, lsn logentry.LSN, i int, appended []*committedEvent) error {
+func (sc *Checker) checkBatchEvents(env Env, lsn logentry.LSN, i int, shard ids.ShardID, appended, evAppended []*committedEvent) error {
 	op := env.History.Ops[i]
 	add := func(invariant, format string, args ...any) {
 		env.Findings.AddViolation(invariant, "the committed entry at LSN %d of the transaction of operation %d %s", lsn, op.ID, fmt.Sprintf(format, args...))
@@ -1146,20 +1173,17 @@ func (sc *Checker) checkBatchEvents(env Env, lsn logentry.LSN, i int, appended [
 		return sc.names[id]
 	}
 	got := map[wantEvent][]*committedEvent{}
+	opTn, hasTn := op.Request.Tenant.Get()
 	for _, ce := range appended {
-		name := nameOfStream(ce.stream)
-		if unmodeled[name] {
-			continue
+		if ce.event.HasTenant != hasTn || ce.event.Tenant != opTn {
+			add("TN-1", "appends the event %s %s, and the transaction has %s", ce.tag(), checkcore.DescribeTenant(ce.event.HasTenant, ce.event.Tenant), describeTxTenant(opTn))
 		}
+		name := nameOfStream(ce.stream)
 		w := sc.eventContent(name, ce.event)
 		if checkcore.IsAlterEventsName(w.Stream) {
 			w = env.Hooks.AlterEventContent(lsn, streamEventView(ce), ce.event.Payload.Bytes(), w)
 		}
 		got[w] = append(got[w], ce)
-		opTn, hasTn := op.Request.Tenant.Get()
-		if ce.event.HasTenant != hasTn || ce.event.Tenant != opTn {
-			add("TN-1", "appends the event %s %s, and the transaction has %s", ce.tag(), checkcore.DescribeTenant(ce.event.HasTenant, ce.event.Tenant), describeTxTenant(opTn))
-		}
 	}
 	// byStep holds the events of each EMIT of the batch, and vis the
 	// visibility of each event that the batch appended.
@@ -1186,8 +1210,30 @@ func (sc *Checker) checkBatchEvents(env Env, lsn logentry.LSN, i int, appended [
 		ce.dlqOf = w.DLQTarget
 	}
 	for _, w := range slices.SortedFunc(maps.Keys(got), func(a, b wantEvent) int { return strings.Compare(a.Payload, b.Payload) }) {
+		if unmodeled[w.Stream] {
+			continue
+		}
 		for _, ce := range got[w] {
 			add("TX-2", "appends the event %s to the Stream %s, which no statement and no EmitMutation of its batch emits", ce.tag(), w.Stream)
+		}
+	}
+	exemptByTrunc := map[*committedEvent]bool{}
+	for _, t := range cuts {
+		for _, step := range slices.Sorted(maps.Keys(byStep)) {
+			if step >= t.step {
+				continue
+			}
+			for _, ce := range byStep[step] {
+				if sc.isEventLogID(ce.stream) && t.covers(nameOfStream(ce.stream), ce.event) {
+					exemptByTrunc[ce] = true
+				}
+			}
+		}
+	}
+	for _, ce := range evAppended {
+		p := eventPlace{shard: shard, stream: ce.stream, pos: ce.pos}
+		if ce.heldAt == 0 && sc.ev.bySeqPlace[p] == "" && !sc.ev.dropped[ce.stream] && !exemptByTrunc[ce] {
+			env.Findings.AddViolation("TX-2", "the committed entry at LSN %d appends EVENT record %s without writing EventBySeq", lsn, ce.tag())
 		}
 	}
 	sc.checkCancels(env, lsn, i)
@@ -1380,9 +1426,36 @@ func (sc *Checker) checkReturnedReceipts(env Env, done []int) {
 // single candidate commit at lsn, reporting any violation through add.
 func (sc *Checker) checkReturnedReceiptsAt(env Env, i int, lsn logentry.LSN, res []history.StepResult, add func(invariant, format string, args ...any)) {
 	op := env.History.Ops[i]
-	want, _, err := sc.batchEvents(env, i)
+	want, _, unmodeled, err := sc.batchEventsWithUnmodeled(env, i)
 	if err != nil {
 		return
+	}
+	nameOfStream := func(id logentry.StreamID) string {
+		if n, ok := sc.ev.names[id]; ok {
+			return n
+		}
+		return sc.names[id]
+	}
+	got := map[wantEvent][]*committedEvent{}
+	for _, ce := range sc.appended[lsn] {
+		name := nameOfStream(ce.stream)
+		w := sc.eventContent(name, ce.event)
+		if checkcore.IsAlterEventsName(w.Stream) {
+			w = env.Hooks.AlterEventContent(lsn, streamEventView(ce), ce.event.Payload.Bytes(), w)
+		}
+		got[w] = append(got[w], ce)
+	}
+	byStep := map[int][]*committedEvent{}
+	for _, w := range want {
+		key := w.Content()
+		if len(got[key]) == 0 {
+			continue
+		}
+		ce := got[key][0]
+		got[key] = got[key][1:]
+		if w.Step >= 0 {
+			byStep[w.Step] = append(byStep[w.Step], ce)
+		}
 	}
 	for j, s := range env.History.Statements[i] {
 		e, ok := s.(*syntax.Emit)
@@ -1390,7 +1463,7 @@ func (sc *Checker) checkReturnedReceiptsAt(env Env, i int, lsn logentry.LSN, res
 			continue
 		}
 		if sc.isEventLogName(e.Stream.Name.Name) {
-			sc.checkEventReturning(env, i, j, e, lsn, res[j], add)
+			sc.checkEventReturning(env, i, j, e, lsn, res[j], byStep[j], unmodeled[e.Stream.Name.Name], add)
 			continue
 		}
 		// The load returns the columns of an EMIT of one event.

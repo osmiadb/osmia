@@ -265,6 +265,8 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *txmodel.EntryChang
 	droppedStreams := ddl.DroppedStreams()
 	createdEventLogs := ddl.CreatedEventLogs()
 	droppedEventLogs := ddl.DroppedEventLogs()
+	alteredEventLogs := ddl.AlteredEventLogs()
+	renamedEventLogs := ddl.RenamedEventLogs()
 	evBatch := ddl.Events()
 	for _, name := range slices.Sorted(maps.Keys(ch.Names)) {
 		id := ch.Names[name]
@@ -296,7 +298,7 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *txmodel.EntryChang
 		if slices.Contains(slices.Collect(maps.Values(ch.TypeNames)), id) {
 			continue
 		}
-		if len(created) == 0 && len(altered) == 0 && !b.HasKeyDeletes() && len(createdStreams) == 0 && len(createdQueues) == 0 && len(droppedStreams) == 0 && len(createdEventLogs) == 0 && len(droppedEventLogs) == 0 && !ddl.AlteredEventLogs() && len(evBatch.Created()) == 0 && len(evBatch.Altered()) == 0 {
+		if len(created) == 0 && len(altered) == 0 && !b.HasKeyDeletes() && len(createdStreams) == 0 && len(createdQueues) == 0 && len(droppedStreams) == 0 && len(createdEventLogs) == 0 && len(droppedEventLogs) == 0 && len(alteredEventLogs) == 0 && len(evBatch.Created()) == 0 && len(evBatch.Altered()) == 0 {
 			// Creating, altering, or dropping a table, a Stream, or a Queue that
 			// references a nominal type updates that nominal type's Users list.
 			add("TX-2", "writes the descriptor of the nominal type %d, which no statement of the batch creates or updates", id)
@@ -388,20 +390,48 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *txmodel.EntryChang
 			add("TX-2", "writes the descriptor of the Stream %d, which has no name of the entry", id)
 		}
 	}
+	explainedEventLogs := map[catalog.ObjectID]bool{}
 	for _, name := range slices.Sorted(maps.Keys(ch.EventLogNames)) {
 		id := ch.EventLogNames[name]
+		if renamedEventLogs[name] == id && id != 0 {
+			explainedEventLogs[id] = true
+			continue
+		}
 		s, ok := createdEventLogs[name]
 		if !ok {
 			add("TX-2", "changes the name of the EVENT %s, which no statement of the batch creates", name)
 			continue
 		}
+		explainedEventLogs[id] = true
 		d := ch.EventLogs[id]
 		if d == nil {
 			add("TX-2", "creates the EVENT %s with no descriptor", name)
 			continue
 		}
-		if err := sqlmodel.SameCreatedEvents(s, sqlmodel.EventDef{Event: d}); err != nil {
+		if err := sqlmodel.SameCreatedEvents(s, sqlmodel.NewEventLogEventDef(d)); err != nil {
 			add("TX-2", "creates the EVENT %s with another definition than its statement: %v", name, err)
+		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(alteredEventLogs)) {
+		a := alteredEventLogs[id]
+		explainedEventLogs[id] = true
+		d := ch.EventLogs[id]
+		if d == nil {
+			add("TX-2", "does not write the definition of the EVENT %s of its ALTER statements", a.From)
+			continue
+		}
+		got := sqlmodel.NewEventLogEventDef(d)
+		ddlcheck.CheckAlteredEventShape(commitStamp, a, id, got, add, out.AddNowOrigin)
+		if w, g := a.Settings.Settings(), got.Settings(); w != g {
+			add("TX-2", "writes the settings %s of the EVENT %s, and its ALTER statements give %s", g, a.From, w)
+		}
+		if a.To != a.From && ch.EventLogNames[a.To] != id {
+			add("TX-2", "does not give the EVENT %s the name %s of its RENAME TO", a.From, a.To)
+		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(ch.EventLogs)) {
+		if !explainedEventLogs[id] {
+			add("TX-2", "writes the descriptor of the EVENT %d, which no statement of the batch creates or changes", id)
 		}
 	}
 	if ch.Counter && !createdSchedule && !b.HasCreatedToken() && !b.HasCreatedRole() && len(created)+len(createdTypes)+len(createdStreams)+len(createdQueues)+len(createdEventLogs)+len(createdConsumers)+len(evBatch.Created()) == 0 {

@@ -202,6 +202,13 @@ func TestTheCheckOfAChangedFileComparesTheQueriesOfOneTenant(t *testing.T) {
 	if len(vs) != 0 {
 		t.Errorf("the check of a read of a Stream with max_age reported %v, want no violation", vs)
 	}
+	vs, err = checkChangedEngine(c, check.Stop{}, queryHistory("CROSS TENANT SELECT * FROM "+workload.EventLogAge, history.StringValue("a"), history.StringValue("b")), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vs) != 0 {
+		t.Errorf("the check of a read of an EVENT with max_age reported %v, want no violation", vs)
+	}
 }
 
 // A Query of the same rows at another snapshot has another Stamp. The

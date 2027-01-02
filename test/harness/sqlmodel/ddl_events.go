@@ -20,103 +20,179 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 )
 
-// EventDef is a definition of a Stream, a Queue, or an EVENT: one is set.
+// EventDefKind is the sealed set of Stream, Queue, and EVENT definitions.
+type EventDefKind interface {
+	eventDefKind()
+}
+
+// StreamEventDef wraps a *catalog.Stream variant of EventDef.
+type StreamEventDef struct{ Stream *catalog.Stream }
+
+// QueueEventDef wraps a *catalog.Queue variant of EventDef.
+type QueueEventDef struct{ Queue *catalog.Queue }
+
+// EventLogEventDef wraps a *catalog.Event variant of EventDef.
+type EventLogEventDef struct{ Event *catalog.Event }
+
+func (StreamEventDef) eventDefKind()   {}
+func (QueueEventDef) eventDefKind()    {}
+func (EventLogEventDef) eventDefKind() {}
+
+// EventDefCases holds one handler per EventDefKind variant.
+//
+//exhaustruct:enforce
+type EventDefCases[R any] struct {
+	Stream func(*catalog.Stream) R
+	Queue  func(*catalog.Queue) R
+	Event  func(*catalog.Event) R
+}
+
+// EventDef holds one sealed definition of a Stream, a Queue, or an EVENT.
+// Its zero value is invalid: Valid returns false and Kind returns 0.
 type EventDef struct {
-	Stream *catalog.Stream
-	Queue  *catalog.Queue
-	Event  *catalog.Event
+	kind EventDefKind
 }
 
-// ID returns the object ID of d.
+// NewStreamEventDef wraps s in EventDef, or returns the invalid zero EventDef if s is nil.
+func NewStreamEventDef(s *catalog.Stream) EventDef {
+	if s == nil {
+		return EventDef{}
+	}
+	return EventDef{kind: StreamEventDef{Stream: s}}
+}
+
+// NewQueueEventDef wraps q in EventDef, or returns the invalid zero EventDef if q is nil.
+func NewQueueEventDef(q *catalog.Queue) EventDef {
+	if q == nil {
+		return EventDef{}
+	}
+	return EventDef{kind: QueueEventDef{Queue: q}}
+}
+
+// NewEventLogEventDef wraps e in EventDef, or returns the invalid zero EventDef if e is nil.
+func NewEventLogEventDef(e *catalog.Event) EventDef {
+	if e == nil {
+		return EventDef{}
+	}
+	return EventDef{kind: EventLogEventDef{Event: e}}
+}
+
+// Valid reports whether d holds a Stream, Queue, or EVENT definition.
+func (d EventDef) Valid() bool { return d.kind != nil }
+
+// Match runs the handler in c matching d's variant, returning false for the
+// invalid zero EventDef.
+func (d EventDef) Match[R any](c EventDefCases[R]) (R, bool) {
+	switch k := d.kind.(type) {
+	case StreamEventDef:
+		return c.Stream(k.Stream), true
+	case QueueEventDef:
+		return c.Queue(k.Queue), true
+	case EventLogEventDef:
+		return c.Event(k.Event), true
+	default:
+		var zero R
+		return zero, false
+	}
+}
+
+// ID returns the object ID of d, or 0 for an invalid zero EventDef.
 func (d EventDef) ID() catalog.ObjectID {
-	switch {
-	case d.Stream != nil:
-		return d.Stream.ID
-	case d.Queue != nil:
-		return d.Queue.ID
-	default:
-		return d.Event.ID
-	}
+	id, _ := d.Match(EventDefCases[catalog.ObjectID]{
+		Stream: func(s *catalog.Stream) catalog.ObjectID { return s.ID },
+		Queue:  func(q *catalog.Queue) catalog.ObjectID { return q.ID },
+		Event:  func(e *catalog.Event) catalog.ObjectID { return e.ID },
+	})
+	return id
 }
 
-// Kind returns KindStream, KindQueue, or KindEvent.
+// Kind returns KindStream, KindQueue, or KindEvent, or 0 for an invalid zero EventDef.
 func (d EventDef) Kind() catalog.ObjectKind {
-	switch {
-	case d.Stream != nil:
-		return catalog.KindStream
-	case d.Queue != nil:
-		return catalog.KindQueue
-	default:
-		return catalog.KindEvent
-	}
+	kind, _ := d.Match(EventDefCases[catalog.ObjectKind]{
+		Stream: func(*catalog.Stream) catalog.ObjectKind { return catalog.KindStream },
+		Queue:  func(*catalog.Queue) catalog.ObjectKind { return catalog.KindQueue },
+		Event:  func(*catalog.Event) catalog.ObjectKind { return catalog.KindEvent },
+	})
+	return kind
 }
 
-// Schema returns the definition of the events of d.
+// Schema returns the definition of the events of d, or an empty EventSchema
+// for an invalid zero EventDef.
 func (d EventDef) Schema() catalog.EventSchema {
-	switch {
-	case d.Stream != nil:
-		return d.Stream.Schema
-	case d.Queue != nil:
-		return d.Queue.Schema
-	default:
-		return EventLogSchema(d.Event)
-	}
+	schema, _ := d.Match(EventDefCases[catalog.EventSchema]{
+		Stream: func(s *catalog.Stream) catalog.EventSchema { return s.Schema },
+		Queue:  func(q *catalog.Queue) catalog.EventSchema { return q.Schema },
+		Event:  func(e *catalog.Event) catalog.EventSchema { return EventLogSchema(e) },
+	})
+	return schema
 }
 
-// Clone returns a copy of d that a change can edit.
+// Clone returns a copy of d that a change can edit, or an invalid zero EventDef.
 func (d EventDef) Clone() EventDef {
-	switch {
-	case d.Stream != nil:
-		return EventDef{Stream: d.Stream.Clone()}
-	case d.Queue != nil:
-		return EventDef{Queue: d.Queue.Clone()}
-	default:
-		return EventDef{Event: d.Event.Clone()}
-	}
+	cloned, _ := d.Match(EventDefCases[EventDef]{
+		Stream: func(s *catalog.Stream) EventDef { return NewStreamEventDef(s.Clone()) },
+		Queue:  func(q *catalog.Queue) EventDef { return NewQueueEventDef(q.Clone()) },
+		Event:  func(e *catalog.Event) EventDef { return NewEventLogEventDef(e.Clone()) },
+	})
+	return cloned
 }
 
 // Settings returns the text of the settings of d: its definition without its
 // events and its Consumers.
 func (d EventDef) Settings() string {
-	switch {
-	case d.Stream != nil:
-		s := *d.Stream
-		s.Schema, s.Consumers = catalog.EventSchema{}, nil
-		return fmt.Sprintf("%+v", s)
-	case d.Queue != nil:
-		q := *d.Queue
-		q.Schema = catalog.EventSchema{}
-		return fmt.Sprintf("%+v", q)
-	default:
-		e := *d.Event
-		e.Columns, e.Checks, e.MaxColumnID, e.MaxConstraintID, e.TenantKey = nil, nil, 0, 0, opt.None[catalog.TenantKeySpec]()
-		return fmt.Sprintf("%+v", e)
-	}
+	text, _ := d.Match(EventDefCases[string]{
+		Stream: func(s *catalog.Stream) string {
+			cp := *s
+			cp.Schema, cp.Consumers = catalog.EventSchema{}, nil
+			return fmt.Sprintf("%+v", cp)
+		},
+		Queue: func(q *catalog.Queue) string {
+			cp := *q
+			cp.Schema = catalog.EventSchema{}
+			return fmt.Sprintf("%+v", cp)
+		},
+		Event: func(e *catalog.Event) string {
+			cp := *e
+			cp.Columns, cp.Checks, cp.MaxColumnID, cp.MaxConstraintID, cp.TenantKey = nil, nil, 0, 0, opt.None[catalog.TenantKeySpec]()
+			return fmt.Sprintf("%+v", cp)
+		},
+	})
+	return text
 }
 
 // Limits returns the max_bytes and max_bytes_per_tenant of d in bytes, or 0
 // for no limit.
 func (d EventDef) Limits() (size, perTenant uint64) {
-	switch {
-	case d.Stream != nil:
-		s, _ := d.Stream.MaxSize.Get()
-		p, _ := d.Stream.MaxSizePerTenant.Get()
-		return s, p
-	case d.Queue != nil:
-		s, _ := d.Queue.MaxSize.Get()
-		p, _ := d.Queue.MaxSizePerTenant.Get()
-		return s, p
-	default:
-		s, _ := d.Event.MaxSize.Get()
-		p, _ := d.Event.MaxSizePerTenant.Get()
-		return s, p
-	}
+	type pair struct{ s, p uint64 }
+	got, _ := d.Match(EventDefCases[pair]{
+		Stream: func(s *catalog.Stream) pair {
+			sz, _ := s.MaxSize.Get()
+			pt, _ := s.MaxSizePerTenant.Get()
+			return pair{s: sz, p: pt}
+		},
+		Queue: func(q *catalog.Queue) pair {
+			sz, _ := q.MaxSize.Get()
+			pt, _ := q.MaxSizePerTenant.Get()
+			return pair{s: sz, p: pt}
+		},
+		Event: func(e *catalog.Event) pair {
+			sz, _ := e.MaxSize.Get()
+			pt, _ := e.MaxSizePerTenant.Get()
+			return pair{s: sz, p: pt}
+		},
+	})
+	return got.s, got.p
 }
 
 // DropsOldest reports whether d deletes its oldest visible events to make
 // room for an event.
 func (d EventDef) DropsOldest() bool {
-	return d.Stream != nil && d.Stream.OnFull == catalog.OnFullDropOldest
+	drops, _ := d.Match(EventDefCases[bool]{
+		Stream: func(s *catalog.Stream) bool { return s.OnFull == catalog.OnFullDropOldest },
+		Queue:  func(*catalog.Queue) bool { return false },
+		Event:  func(*catalog.Event) bool { return false },
+	})
+	return drops
 }
 
 // EventVersion is a definition of an event object from the entry at LSN on,
@@ -258,10 +334,10 @@ func (h *EventHistory) Apply(lsn logentry.LSN, deletedKeys [][]byte, streamNames
 	}
 	defs := map[catalog.ObjectID]EventDef{}
 	for _, id := range slices.Sorted(maps.Keys(streams)) {
-		defs[id] = EventDef{Stream: streams[id]}
+		defs[id] = NewStreamEventDef(streams[id])
 	}
 	for _, id := range slices.Sorted(maps.Keys(queues)) {
-		defs[id] = EventDef{Queue: queues[id]}
+		defs[id] = NewQueueEventDef(queues[id])
 	}
 	for _, id := range slices.Sorted(maps.Keys(defs)) {
 		if _, ours := h.versions[id]; ours {
@@ -432,16 +508,39 @@ func (e *EventBatch) Alter(
 	if s.Alter == nil {
 		return "", "", false, ApplyEventSettings(a.Settings, s.Settings)
 	}
-	switch s.Alter.Action {
+	return applyAlterEventsAction(a, s.Alter, name, id,
+		func(oldName, newName string, oid catalog.ObjectID) {
+			e.names[oldName], e.names[newName] = 0, oid
+		},
+		func(candidate string) bool {
+			_, _, taken := e.Object(candidate, hist)
+			return taken
+		},
+		resolveType, resolveTable,
+	)
+}
+
+func applyAlterEventsAction(
+	a *AlteredEvents,
+	alter *syntax.SchemaAlteration,
+	name string,
+	id catalog.ObjectID,
+	setName func(oldName, newName string, oid catalog.ObjectID),
+	exists func(name string) bool,
+	resolveType TypeResolver,
+	resolveTable func(string) (*catalog.Table, error),
+) (oldName, newName string, renamed bool, err error) {
+	switch alter.Action {
 	case syntax.AlterRenameTable:
-		to := s.Alter.NewName.Name
-		if _, _, taken := e.Object(to, hist); taken {
+		to := alter.NewName.Name
+		if exists(to) {
 			return "", "", false, fmt.Errorf("an object of the changes has the name %s", to)
 		}
-		e.names[name], e.names[to], a.To = 0, id, to
+		setName(name, to, id)
+		a.To = to
 		return name, to, true, nil
 	case syntax.AlterAddConstraint:
-		return "", "", false, a.AddCheck(s.Alter.Constraint, name)
+		return "", "", false, a.AddCheck(alter.Constraint, name)
 	case syntax.AlterAddColumn, syntax.AlterDropColumn, syntax.AlterRenameColumn,
 		syntax.AlterSetDefault, syntax.AlterDropDefault, syntax.AlterSetDataType,
 		syntax.AlterDropExpression, syntax.AlterAddField, syntax.AlterRenameField,
@@ -451,11 +550,11 @@ func (e *EventBatch) Alter(
 		syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterAddLink, syntax.AlterDropLink:
 	}
 	next := a.Shape.Clone()
-	if err := next.Alter(s.Alter, AlterOrigin, resolveType, resolveTable); err != nil {
+	if err := next.Alter(alter, AlterOrigin, resolveType, resolveTable); err != nil {
 		return "", "", false, err
 	}
-	if s.Alter.Action == syntax.AlterAddColumn {
-		d := s.Alter.ColumnDef
+	if alter.Action == syntax.AlterAddColumn {
+		d := alter.ColumnDef
 		typ, err := TypeOfWith(d.Type, resolveType)
 		if err != nil {
 			return "", "", false, err
@@ -480,6 +579,9 @@ func (e *EventBatch) Alter(
 // ApplyEventSettings applies the settings of SET to d. An unsupported
 // setting fails with an error that NotRun reports.
 func ApplyEventSettings(d EventDef, settings []*syntax.Setting) error {
+	if !d.Valid() {
+		return fmt.Errorf("event definition is missing")
+	}
 	for _, st := range settings {
 		lit, ok := st.Value.(*syntax.Literal)
 		if !ok {
@@ -516,65 +618,111 @@ func ApplyEventSettings(d EventDef, settings []*syntax.Setting) error {
 			}
 			return settingCount(raw)
 		}
-		var err error
-		switch q, ev, name := d.Queue, d.Event, st.Name.Name; {
-		case ev != nil && name == "max_bytes":
-			ev.MaxSize, err = size()
-		case ev != nil && name == "max_bytes_per_tenant":
-			ev.MaxSizePerTenant, err = size()
-		case ev != nil && name == "max_age" && isNull:
-			ev.MaxAge = opt.None[ids.DurationMicros]()
-		case ev != nil && name == "max_age":
-			var age int64
-			age, err = micros()
-			if err == nil {
-				ev.MaxAge = opt.Some(ids.DurationMicros(age))
-			}
-		case name == "max_bytes" && q != nil:
-			q.MaxSize, err = size()
-		case name == "max_bytes" && q == nil:
-			d.Stream.MaxSize, err = size()
-		case name == "max_bytes_per_tenant" && q != nil:
-			q.MaxSizePerTenant, err = size()
-		case name == "max_bytes_per_tenant" && q == nil:
-			d.Stream.MaxSizePerTenant, err = size()
-		case name == "max_age" && q == nil && isNull:
-			d.Stream.MaxAge = opt.None[ids.DurationMicros]()
-		case name == "max_age" && q == nil:
-			var age int64
-			age, err = micros()
-			if err == nil {
-				d.Stream.MaxAge = opt.Some(ids.DurationMicros(age))
-			}
-		case name == "on_full" && ev == nil && q == nil && lit.Kind == syntax.LiteralString && raw == "REJECT":
-			d.Stream.OnFull = catalog.OnFullReject
-		case name == "on_full" && ev == nil && q == nil && lit.Kind == syntax.LiteralString && raw == "DROP_OLDEST":
-			d.Stream.OnFull = catalog.OnFullDropOldest
-		case name == "max_delivering" && q != nil:
-			q.MaxInflight, err = count()
-		case name == "max_delivering_per_tenant" && q != nil:
-			q.MaxInflightPerTenant, err = count()
-		case name == "max_deliver" && q != nil && lit.Kind == syntax.LiteralInt:
-			q.MaxDeliver, err = strconv.ParseUint(raw, 10, 64)
-		case name == "ack_wait" && q != nil:
-			var wait int64
-			wait, err = micros()
-			q.AckWait = ids.DurationMicros(wait)
-		case name == "retry_delay_min" && q != nil:
-			var delay int64
-			delay, err = micros()
-			q.RetryDelayMin = ids.DurationMicros(delay)
-		case name == "retry_delay_max" && q != nil:
-			var delay int64
-			delay, err = micros()
-			q.RetryDelayMax = ids.DurationMicros(delay)
-		case name == "dead_letter_max_bytes" && q != nil:
-			q.DeadLetterMaxSize, err = size()
-		default:
-			return NotRunForm("the setting %s = %s of a %s", name, raw, d.Kind())
-		}
+		name := st.Name.Name
+		err, _ := d.Match(EventDefCases[error]{
+			Event: func(ev *catalog.Event) error {
+				switch {
+				case name == "max_bytes":
+					var e error
+					ev.MaxSize, e = size()
+					return e
+				case name == "max_bytes_per_tenant":
+					var e error
+					ev.MaxSizePerTenant, e = size()
+					return e
+				case name == "max_age" && isNull:
+					ev.MaxAge = opt.None[ids.DurationMicros]()
+					return nil
+				case name == "max_age":
+					age, e := micros()
+					if e == nil {
+						ev.MaxAge = opt.Some(ids.DurationMicros(age))
+					}
+					return e
+				default:
+					return NotRunForm("the setting %s = %s of a %s", name, raw, catalog.KindEvent)
+				}
+			},
+			Stream: func(sm *catalog.Stream) error {
+				switch {
+				case name == "max_bytes":
+					var e error
+					sm.MaxSize, e = size()
+					return e
+				case name == "max_bytes_per_tenant":
+					var e error
+					sm.MaxSizePerTenant, e = size()
+					return e
+				case name == "max_age" && isNull:
+					sm.MaxAge = opt.None[ids.DurationMicros]()
+					return nil
+				case name == "max_age":
+					age, e := micros()
+					if e == nil {
+						sm.MaxAge = opt.Some(ids.DurationMicros(age))
+					}
+					return e
+				case name == "on_full" && lit.Kind == syntax.LiteralString && raw == "REJECT":
+					sm.OnFull = catalog.OnFullReject
+					return nil
+				case name == "on_full" && lit.Kind == syntax.LiteralString && raw == "DROP_OLDEST":
+					sm.OnFull = catalog.OnFullDropOldest
+					return nil
+				default:
+					return NotRunForm("the setting %s = %s of a %s", name, raw, catalog.KindStream)
+				}
+			},
+			Queue: func(q *catalog.Queue) error {
+				switch name {
+				case "max_bytes":
+					var e error
+					q.MaxSize, e = size()
+					return e
+				case "max_bytes_per_tenant":
+					var e error
+					q.MaxSizePerTenant, e = size()
+					return e
+				case "max_delivering":
+					var e error
+					q.MaxInflight, e = count()
+					return e
+				case "max_delivering_per_tenant":
+					var e error
+					q.MaxInflightPerTenant, e = count()
+					return e
+				case "max_deliver":
+					if lit.Kind != syntax.LiteralInt {
+						return NotRunForm("the setting %s = %s of a %s", name, raw, catalog.KindQueue)
+					}
+					var e error
+					q.MaxDeliver, e = strconv.ParseUint(raw, 10, 64)
+					return e
+				case "ack_wait":
+					wait, e := micros()
+					q.AckWait = ids.DurationMicros(wait)
+					return e
+				case "retry_delay_min":
+					delay, e := micros()
+					q.RetryDelayMin = ids.DurationMicros(delay)
+					return e
+				case "retry_delay_max":
+					delay, e := micros()
+					q.RetryDelayMax = ids.DurationMicros(delay)
+					return e
+				case "dead_letter_max_bytes":
+					var e error
+					q.DeadLetterMaxSize, e = size()
+					return e
+				default:
+					return NotRunForm("the setting %s = %s of a %s", name, raw, catalog.KindQueue)
+				}
+			},
+		})
 		if err != nil {
-			return fmt.Errorf("the setting %s: %w", st.Name.Name, err)
+			if NotRun(err) {
+				return err
+			}
+			return fmt.Errorf("the setting %s: %w", name, err)
 		}
 	}
 	return nil
@@ -593,6 +741,9 @@ func settingCount(text string) (opt.Val[uint64], error) {
 // CREATE STREAM, CREATE QUEUE, or CREATE EVENT statement s gives: the kind,
 // the column names in order, TENANT KEY, and the settings written in s.
 func SameCreatedEvents(s syntax.Statement, d EventDef) error {
+	if !d.Valid() {
+		return fmt.Errorf("event definition is missing")
+	}
 	var def *syntax.EventDef
 	kind := catalog.KindStream
 	switch s := s.(type) {
@@ -602,6 +753,8 @@ func SameCreatedEvents(s syntax.Statement, d EventDef) error {
 		def, kind = &s.EventDef, catalog.KindQueue
 	case *syntax.CreateEvent:
 		def, kind = &s.EventDef, catalog.KindEvent
+	default:
+		return fmt.Errorf("unsupported CREATE statement %T", s)
 	}
 	if d.Kind() != kind {
 		return fmt.Errorf("the definition is of a %s, and the statement creates a %s", d.Kind(), kind)

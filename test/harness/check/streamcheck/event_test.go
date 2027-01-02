@@ -1,7 +1,6 @@
 package streamcheck_test
 
 import (
-	"bytes"
 	"iter"
 	"slices"
 	"strings"
@@ -28,6 +27,7 @@ import (
 
 type noopHooks struct {
 	stmts map[int][]history.Step
+	cands map[int][]logentry.LSN
 }
 
 func (h noopHooks) CommitStatements(i int) ([]history.Step, []syntax.Statement, error) {
@@ -55,7 +55,9 @@ func (noopHooks) CheckEventLimits(logentry.LSN, iter.Seq[checkcore.StreamEventVi
 
 func (noopHooks) DLQInserts(int) ([]checkcore.WantEvent, error) { return nil, nil }
 
-func (noopHooks) EmitCommitCandidates(_ int, _ []int) []logentry.LSN { return nil }
+func (h noopHooks) EmitCommitCandidates(i int, _ []int) []logentry.LSN {
+	return h.cands[i]
+}
 
 func newTestEventDef(t *testing.T, id ids.ObjectID, layout sqlmodel.TenantLayout, tenanted bool, maxBytes, maxPerTenant uint64) *catalog.Event {
 	t.Helper()
@@ -143,12 +145,13 @@ func newEventEnv(t *testing.T, layout sqlmodel.TenantLayout, ops []history.Op, s
 		ShardOf:      shardOf,
 		LeaderTime:   leaderTime,
 		CommitOp:     commitOp,
+		Committed:    map[int][]logentry.LSN{},
 		LSNs:         lsns,
 		TenantLayout: layout,
 	}
 	return streamcheck.Env{
 		History:  h,
-		Idem:     &checkcore.IdempotencyIndex{},
+		Idem:     &checkcore.IdempotencyIndex{Marker: make([]int64, len(ops))},
 		Purges:   &checkcore.PurgeIndex{},
 		Model:    noopModel{layout: layout},
 		Findings: f,
@@ -200,70 +203,97 @@ func (noopModel) MatchesWithSource([]checkcore.Observation, func(string) checkco
 }
 func (noopModel) Source(logentry.LSN, string) checkcore.Source { return nil }
 
+func emitStep(name, typ, payload string) history.Step {
+	return history.Step{
+		SQL:    "EMIT INTO " + name + " (type, payload) VALUES ($p1, $p2)",
+		Params: []history.Value{history.StringValue(typ), history.BytesValue([]byte(payload))},
+	}
+}
+
+func eventIndexMuts(t *testing.T, evID ids.ObjectID, tn keyspace.Tenant, seq ids.StreamSeq, pos ids.StreamPos, size uint32, atSeq, atEmit ids.EpochMicros) []logentry.Mutation {
+	t.Helper()
+	sk, err := eventkey.EventBySeqKey(evID, tn, seq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ek, err := eventkey.EventByEmittedAtKey(evID, tn, atEmit, seq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return []logentry.Mutation{
+		logentry.TablePut{Key: sk, Value: eventkey.EncodeEventBySeqValue(eventkey.EventBySeqValue{Pos: pos, Size: size, EmittedAt: atSeq})},
+		logentry.TablePut{Key: ek, Value: eventkey.EncodeEventByEmittedAtValue(eventkey.EventByEmittedAtValue{Pos: pos, Size: size})},
+	}
+}
+
+func hasEvViolation(f *checkcore.Findings, inv, substr string) bool {
+	return slices.ContainsFunc(f.Violations(), func(v history.Violation) bool {
+		return v.Invariant == inv && strings.Contains(v.Message, substr)
+	})
+}
+
 func TestEventPositionInvariantsAndIndexParity(t *testing.T) {
 	layout := sqlmodel.DefaultTenantLayout()
 	shard := shardmap.Default().Ranges[0].ShardID
 	const evID = ids.ObjectID(901)
+	const otherEvID = ids.ObjectID(902)
 	const evName = "el_test"
+	const otherEvName = "el_other"
 	def := newTestEventDef(t, evID, layout, true, 0, 0)
+	otherDef := newTestEventDef(t, otherEvID, layout, true, 0, 0)
 	tnA := layout.Keyspace("tenant-a")
 	tnB := layout.Keyspace("tenant-b")
-	t0 := ids.EpochMicrosOf(time.Date(2026, 6, 1, 12, 0, 1, 0, time.UTC))
+	tBase := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	t0 := ids.EpochMicrosOf(tBase.Add(2 * time.Second))
+	t2 := ids.EpochMicrosOf(tBase.Add(3 * time.Second))
 
 	ev1, raw1 := encodeTestEventRecord(t, def, [16]byte{1}, 1, t0, tnA, "e.a", []byte("tag1;a"))
-	ev2, raw2 := encodeTestEventRecord(t, def, [16]byte{2}, 2, t0, tnB, "e.b", []byte("tag2;b"))
-	seqK1, err := eventkey.EventBySeqKey(evID, tnA, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	seqV1 := eventkey.EncodeEventBySeqValue(eventkey.EventBySeqValue{Pos: 0, Size: uint32(ev1.Size()), EmittedAt: t0})
-	emitK1, err := eventkey.EventByEmittedAtKey(evID, tnA, t0, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	emitV1 := eventkey.EncodeEventByEmittedAtValue(eventkey.EventByEmittedAtValue{Pos: 0, Size: uint32(ev1.Size())})
-
-	seqK2, err := eventkey.EventBySeqKey(evID, tnB, 2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	seqV2 := eventkey.EncodeEventBySeqValue(eventkey.EventBySeqValue{Pos: 1, Size: uint32(ev2.Size()), EmittedAt: t0})
-	emitK2, err := eventkey.EventByEmittedAtKey(evID, tnB, t0, 2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	emitV2 := eventkey.EncodeEventByEmittedAtValue(eventkey.EventByEmittedAtValue{Pos: 1, Size: uint32(ev2.Size())})
+	ev2, raw2 := encodeTestEventRecord(t, def, [16]byte{2}, 2, t2, tnB, "e.b", []byte("tag2;b"))
+	idx1 := eventIndexMuts(t, evID, tnA, 1, 0, uint32(ev1.Size()), t0, t0)
+	idx2 := eventIndexMuts(t, evID, tnB, 2, 1, uint32(ev2.Size()), t2, t2)
+	seqK1, emitK1 := idx1[0].(logentry.TablePut).Key, idx1[1].(logentry.TablePut).Key
 
 	seedCatalog := func(sc *streamcheck.Checker, env streamcheck.Env) {
 		if err := sc.Apply(env, 1, -1, streamcheck.ApplyChanges{
-			EventLogs:     map[catalog.ObjectID]*catalog.Event{evID: def},
-			EventLogNames: map[string]catalog.ObjectID{evName: evID},
+			EventLogs:     map[catalog.ObjectID]*catalog.Event{evID: def, otherEvID: otherDef},
+			EventLogNames: map[string]catalog.ObjectID{evName: evID, otherEvName: otherEvID},
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	hasViolation := func(f *checkcore.Findings, inv, substr string) bool {
-		return slices.ContainsFunc(f.Violations(), func(v history.Violation) bool {
-			return v.Invariant == inv && strings.Contains(v.Message, substr)
-		})
+	batchOp := func(tn string, steps ...history.Step) (history.Op, []history.Step) {
+		return history.Op{
+			ID: 0, Ended: 1, Outcome: history.OK,
+			Request: &history.Request{Tenant: opt.Some(tn), Body: history.ExecuteTxRequest{Steps: steps}},
+		}, steps
+	}
+
+	emitPairOps := func() ([]history.Op, map[int][]history.Step) {
+		op0, s0 := batchOp("tenant-a", emitStep(evName, "e.a", "tag1;a"))
+		op1, s1 := batchOp("tenant-b", emitStep(evName, "e.b", "tag2;b"))
+		op1.ID = 1
+		return []history.Op{op0, op1}, map[int][]history.Step{0: s0, 1: s1}
+	}
+
+	seedOneEmit := func(sc *streamcheck.Checker, env streamcheck.Env) {
+		if err := sc.Apply(env, 2, 0, streamcheck.ApplyChanges{
+			Events:       []logentry.Mutation{logentry.StreamAppend{Stream: logentry.StreamID(evID), Position: 0, Events: [][]byte{raw1}}},
+			EventEntries: idx1,
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	t.Run("multi-tenant truncate with pending retirement then completion passes", func(t *testing.T) {
-		env, f := newEventEnv(t, layout, nil, nil, shard, 1, 2, 3, 4)
+		ops, stmts := emitPairOps()
+		env, f := newEventEnv(t, layout, ops, stmts, shard, 1, 2, 3, 4, 5)
 		sc := streamcheck.NewChecker()
 		seedCatalog(&sc, env)
-		if err := sc.Apply(env, 2, -1, streamcheck.ApplyChanges{
-			Events: []logentry.Mutation{
-				logentry.StreamAppend{Stream: logentry.StreamID(evID), Position: 0, Events: [][]byte{raw1, raw2}},
-			},
-			EventEntries: []logentry.Mutation{
-				logentry.TablePut{Key: seqK1, Value: seqV1},
-				logentry.TablePut{Key: emitK1, Value: emitV1},
-				logentry.TablePut{Key: seqK2, Value: seqV2},
-				logentry.TablePut{Key: emitK2, Value: emitV2},
-				logentry.TablePut{Key: eventkey.EventShardStatsKey(evID), Value: eventkey.EncodeEventShardStats(eventkey.EventShardStats{NextSeq: 3, Count: 2, Bytes: ev1.Size() + ev2.Size()})},
-			},
+		seedOneEmit(&sc, env)
+		if err := sc.Apply(env, 3, 1, streamcheck.ApplyChanges{
+			Events:       []logentry.Mutation{logentry.StreamAppend{Stream: logentry.StreamID(evID), Position: 1, Events: [][]byte{raw2}}},
+			EventEntries: append(slices.Clone(idx2), logentry.TablePut{Key: eventkey.EventShardStatsKey(evID), Value: eventkey.EncodeEventShardStats(eventkey.EventShardStats{NextSeq: 3, Count: 2, Bytes: ev1.Size() + ev2.Size()})}),
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -271,7 +301,7 @@ func TestEventPositionInvariantsAndIndexParity(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := sc.Apply(env, 3, -1, streamcheck.ApplyChanges{
+		if err := sc.Apply(env, 4, -1, streamcheck.ApplyChanges{
 			EventEntries: []logentry.Mutation{
 				logentry.TableDeleteRange{Lower: spA.Start, Upper: spA.End},
 				logentry.TablePut{Key: eventkey.EventShardStatsKey(evID), Value: eventkey.EncodeEventShardStats(eventkey.EventShardStats{NextSeq: 3, Count: 1, Bytes: ev2.Size()})},
@@ -280,7 +310,7 @@ func TestEventPositionInvariantsAndIndexParity(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if err := sc.Apply(env, 4, -1, streamcheck.ApplyChanges{
+		if err := sc.Apply(env, 5, -1, streamcheck.ApplyChanges{
 			Events: []logentry.Mutation{
 				logentry.StreamDelete{Stream: logentry.StreamID(evID), Ranges: []logentry.StreamPosRange{{Start: 0, End: 1}}, Erase: true},
 			},
@@ -295,21 +325,27 @@ func TestEventPositionInvariantsAndIndexParity(t *testing.T) {
 		}
 	})
 
-	t.Run("invariant 1 catches EventBySeq pointing to deleted position", func(t *testing.T) {
-		env, f := newEventEnv(t, layout, nil, nil, shard, 1, 2, 3)
+	t.Run("autonomous EVENT StreamAppend without batch reports TX-2", func(t *testing.T) {
+		env, f := newEventEnv(t, layout, nil, nil, shard, 1, 2)
 		sc := streamcheck.NewChecker()
 		seedCatalog(&sc, env)
 		if err := sc.Apply(env, 2, -1, streamcheck.ApplyChanges{
-			Events: []logentry.Mutation{
-				logentry.StreamAppend{Stream: logentry.StreamID(evID), Position: 0, Events: [][]byte{raw1}},
-			},
-			EventEntries: []logentry.Mutation{
-				logentry.TablePut{Key: seqK1, Value: seqV1},
-				logentry.TablePut{Key: emitK1, Value: emitV1},
-			},
+			Events:       []logentry.Mutation{logentry.StreamAppend{Stream: logentry.StreamID(evID), Position: 0, Events: [][]byte{raw1}}},
+			EventEntries: idx1,
 		}); err != nil {
 			t.Fatal(err)
 		}
+		if !hasEvViolation(f, "TX-2", "has no batch, and appends") {
+			t.Fatalf("violations = %+v, want TX-2 for autonomous EVENT append", f.Violations())
+		}
+	})
+
+	t.Run("invariant 1 catches EventBySeq pointing to deleted position", func(t *testing.T) {
+		op0, s0 := batchOp("tenant-a", emitStep(evName, "e.a", "tag1;a"))
+		env, f := newEventEnv(t, layout, []history.Op{op0}, map[int][]history.Step{0: s0}, shard, 1, 2, 3)
+		sc := streamcheck.NewChecker()
+		seedCatalog(&sc, env)
+		seedOneEmit(&sc, env)
 		if err := sc.Apply(env, 3, -1, streamcheck.ApplyChanges{
 			Events: []logentry.Mutation{
 				logentry.StreamDelete{Stream: logentry.StreamID(evID), Ranges: []logentry.StreamPosRange{{Start: 0, End: 1}}, Erase: true},
@@ -317,26 +353,17 @@ func TestEventPositionInvariantsAndIndexParity(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if !hasViolation(f, "TX-2", "EventBySeq") {
+		if !hasEvViolation(f, "TX-2", "EventBySeq") {
 			t.Fatalf("violations = %+v, want TX-2 for live EventBySeq on deleted pos", f.Violations())
 		}
 	})
 
 	t.Run("invariant 2 catches EventExpire missing StreamDelete", func(t *testing.T) {
-		env, f := newEventEnv(t, layout, nil, nil, shard, 1, 2, 3)
+		op0, s0 := batchOp("tenant-a", emitStep(evName, "e.a", "tag1;a"))
+		env, f := newEventEnv(t, layout, []history.Op{op0}, map[int][]history.Step{0: s0}, shard, 1, 2, 3)
 		sc := streamcheck.NewChecker()
 		seedCatalog(&sc, env)
-		if err := sc.Apply(env, 2, -1, streamcheck.ApplyChanges{
-			Events: []logentry.Mutation{
-				logentry.StreamAppend{Stream: logentry.StreamID(evID), Position: 0, Events: [][]byte{raw1}},
-			},
-			EventEntries: []logentry.Mutation{
-				logentry.TablePut{Key: seqK1, Value: seqV1},
-				logentry.TablePut{Key: emitK1, Value: emitV1},
-			},
-		}); err != nil {
-			t.Fatal(err)
-		}
+		seedOneEmit(&sc, env)
 		if err := sc.Apply(env, 3, -1, streamcheck.ApplyChanges{
 			EventEntries: []logentry.Mutation{
 				logentry.TableDelete{Key: seqK1},
@@ -345,26 +372,20 @@ func TestEventPositionInvariantsAndIndexParity(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if !hasViolation(f, "TX-2", "without deleting it from the Stream Store in the same entry") {
+		if !hasEvViolation(f, "TX-2", "without deleting it from the Stream Store in the same entry") {
 			t.Fatalf("violations = %+v, want TX-2 for EventExpire missing StreamDelete", f.Violations())
 		}
 	})
 
 	t.Run("invariant 3 catches range-deleted pos remaining live when EventDiffPendingKey removed", func(t *testing.T) {
-		env, f := newEventEnv(t, layout, nil, nil, shard, 1, 2, 3, 4)
+		ops, stmts := emitPairOps()
+		env, f := newEventEnv(t, layout, ops, stmts, shard, 1, 2, 3, 4, 5)
 		sc := streamcheck.NewChecker()
 		seedCatalog(&sc, env)
-		if err := sc.Apply(env, 2, -1, streamcheck.ApplyChanges{
-			Events: []logentry.Mutation{
-				logentry.StreamAppend{Stream: logentry.StreamID(evID), Position: 0, Events: [][]byte{raw1, raw2}},
-			},
-			EventEntries: []logentry.Mutation{
-				logentry.TablePut{Key: seqK1, Value: seqV1},
-				logentry.TablePut{Key: emitK1, Value: emitV1},
-				logentry.TablePut{Key: seqK2, Value: seqV2},
-				logentry.TablePut{Key: emitK2, Value: emitV2},
-				logentry.TablePut{Key: eventkey.EventShardStatsKey(evID), Value: eventkey.EncodeEventShardStats(eventkey.EventShardStats{NextSeq: 3, Count: 2, Bytes: ev1.Size() + ev2.Size()})},
-			},
+		seedOneEmit(&sc, env)
+		if err := sc.Apply(env, 3, 1, streamcheck.ApplyChanges{
+			Events:       []logentry.Mutation{logentry.StreamAppend{Stream: logentry.StreamID(evID), Position: 1, Events: [][]byte{raw2}}},
+			EventEntries: append(slices.Clone(idx2), logentry.TablePut{Key: eventkey.EventShardStatsKey(evID), Value: eventkey.EncodeEventShardStats(eventkey.EventShardStats{NextSeq: 3, Count: 2, Bytes: ev1.Size() + ev2.Size()})}),
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -372,7 +393,7 @@ func TestEventPositionInvariantsAndIndexParity(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := sc.Apply(env, 3, -1, streamcheck.ApplyChanges{
+		if err := sc.Apply(env, 4, -1, streamcheck.ApplyChanges{
 			EventEntries: []logentry.Mutation{
 				logentry.TableDeleteRange{Lower: spA.Start, Upper: spA.End},
 				logentry.TablePut{Key: eventkey.EventShardStatsKey(evID), Value: eventkey.EncodeEventShardStats(eventkey.EventShardStats{NextSeq: 3, Count: 1, Bytes: ev2.Size()})},
@@ -381,67 +402,383 @@ func TestEventPositionInvariantsAndIndexParity(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if err := sc.Apply(env, 4, -1, streamcheck.ApplyChanges{
+		if err := sc.Apply(env, 5, -1, streamcheck.ApplyChanges{
 			EventEntries: []logentry.Mutation{
 				logentry.TableDelete{Key: eventkey.EventDiffPendingKey(evID)},
 			},
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if !hasViolation(f, "TX-2", "removes EventDiffPendingKey") {
+		if !hasEvViolation(f, "TX-2", "removes EventDiffPendingKey") {
 			t.Fatalf("violations = %+v, want TX-2 for unretired pos when EventDiffPendingKey removed", f.Violations())
 		}
 	})
 
-	t.Run("EventBySeq and EventByEmittedAt divergence rejected", func(t *testing.T) {
-		env, f := newEventEnv(t, layout, nil, nil, shard, 1, 2)
+	t.Run("invariant 3 catches shardStats count 0 leaving range-deleted pos live", func(t *testing.T) {
+		op0, s0 := batchOp("tenant-a", emitStep(evName, "e.a", "tag1;a"))
+		env, f := newEventEnv(t, layout, []history.Op{op0}, map[int][]history.Step{0: s0}, shard, 1, 2, 3)
 		sc := streamcheck.NewChecker()
 		seedCatalog(&sc, env)
-		if err := sc.Apply(env, 2, -1, streamcheck.ApplyChanges{
-			Events: []logentry.Mutation{
-				logentry.StreamAppend{Stream: logentry.StreamID(evID), Position: 0, Events: [][]byte{raw1}},
-			},
+		seedOneEmit(&sc, env)
+		spA, err := eventkey.EventEntrySpan(evID, tnA.Scope())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sc.Apply(env, 3, -1, streamcheck.ApplyChanges{
 			EventEntries: []logentry.Mutation{
-				logentry.TablePut{Key: seqK1, Value: seqV1},
+				logentry.TableDeleteRange{Lower: spA.Start, Upper: spA.End},
+				logentry.TablePut{Key: eventkey.EventShardStatsKey(evID), Value: eventkey.EncodeEventShardStats(eventkey.EventShardStats{NextSeq: 2, Count: 0, Bytes: 0})},
 			},
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if !hasViolation(f, "TX-2", "without matching EventByEmittedAt") {
-			t.Fatalf("violations = %+v, want TX-2 for EventBySeq/EventByEmittedAt divergence", f.Violations())
+		if !hasEvViolation(f, "TX-2", "to count 0 but leaves range-deleted position") {
+			t.Fatalf("violations = %+v, want TX-2 for count 0 leaving range-deleted pos live", f.Violations())
 		}
 	})
 
-	t.Run("max_bytes violation reported as EV-9", func(t *testing.T) {
-		smallDef := newTestEventDef(t, evID, layout, true, 10, 0)
-		env, f := newEventEnv(t, layout, nil, nil, shard, 1, 2)
+	t.Run("EventBySeq and EventByEmittedAt put and delete parity", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			put  []logentry.Mutation
+			del  []logentry.Mutation
+			want string
+		}{
+			{"EventBySeq without EventByEmittedAt", idx1[:1], nil, "without matching EventByEmittedAt"},
+			{"EventByEmittedAt without EventBySeq", idx1[1:], nil, "without matching EventBySeq"},
+			{"delete EventBySeq without EventByEmittedAt", idx1, []logentry.Mutation{logentry.TableDelete{Key: seqK1}}, "without matching EventByEmittedAt"},
+			{"delete EventByEmittedAt without EventBySeq", idx1, []logentry.Mutation{logentry.TableDelete{Key: emitK1}}, "without matching EventBySeq"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				op0, s0 := batchOp("tenant-a", emitStep(evName, "e.a", "tag1;a"))
+				env, f := newEventEnv(t, layout, []history.Op{op0}, map[int][]history.Step{0: s0}, shard, 1, 2, 3)
+				sc := streamcheck.NewChecker()
+				seedCatalog(&sc, env)
+				if err := sc.Apply(env, 2, 0, streamcheck.ApplyChanges{
+					Events:       []logentry.Mutation{logentry.StreamAppend{Stream: logentry.StreamID(evID), Position: 0, Events: [][]byte{raw1}}},
+					EventEntries: tc.put,
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if tc.del != nil {
+					if err := sc.Apply(env, 3, -1, streamcheck.ApplyChanges{
+						Events:       []logentry.Mutation{logentry.StreamDelete{Stream: logentry.StreamID(evID), Ranges: []logentry.StreamPosRange{{Start: 0, End: 1}}, Erase: true}},
+						EventEntries: tc.del,
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if !hasEvViolation(f, "TX-2", tc.want) {
+					t.Fatalf("violations = %+v, want TX-2 containing %q", f.Violations(), tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("index record parity checks tenant, emitted_at, seq, and size", func(t *testing.T) {
+		skew := ids.EpochMicros(3600 * 1_000_000)
+		for _, tc := range []struct {
+			name string
+			maxB uint64
+			muts []logentry.Mutation
+			inv  string
+			want string
+		}{
+			{"other tenant", 0, eventIndexMuts(t, evID, tnB, 1, 0, uint32(ev1.Size()), t0, t0), "TN-1", "tenant-b"},
+			{"emitted_at skew", 0, eventIndexMuts(t, evID, tnA, 1, 0, uint32(ev1.Size()), t0-skew, t0+skew), "TX-2", "emitted_at"},
+			{"seq mismatch", 0, eventIndexMuts(t, evID, tnA, 9, 0, uint32(ev1.Size()), t0, t0), "EV-1", "seq 9"},
+			{"size underreported", 10, eventIndexMuts(t, evID, tnA, 1, 0, 1, t0, t0), "EV-9", "max_bytes"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				op0, s0 := batchOp("tenant-a", emitStep(evName, "e.a", "tag1;a"))
+				env, f := newEventEnv(t, layout, []history.Op{op0}, map[int][]history.Step{0: s0}, shard, 1, 2)
+				sc := streamcheck.NewChecker()
+				evDef := newTestEventDef(t, evID, layout, true, tc.maxB, 0)
+				if err := sc.Apply(env, 1, -1, streamcheck.ApplyChanges{
+					EventLogs:     map[catalog.ObjectID]*catalog.Event{evID: evDef},
+					EventLogNames: map[string]catalog.ObjectID{evName: evID},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := sc.Apply(env, 2, 0, streamcheck.ApplyChanges{
+					Events:       []logentry.Mutation{logentry.StreamAppend{Stream: logentry.StreamID(evID), Position: 0, Events: [][]byte{raw1}}},
+					EventEntries: tc.muts,
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if !hasEvViolation(f, tc.inv, tc.want) {
+					t.Fatalf("violations = %+v, want %s containing %q", f.Violations(), tc.inv, tc.want)
+				}
+				if tc.name == "size underreported" && !hasEvViolation(f, "TX-2", "size 1") {
+					t.Fatalf("violations = %+v, also want TX-2 for underreported size", f.Violations())
+				}
+			})
+		}
+	})
+
+	t.Run("max_bytes and max_bytes_per_tenant violations reported as EV-9", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			maxB, maxPT uint64
+			want        string
+		}{
+			{"max_bytes", 10, 0, "max_bytes of 10"},
+			{"max_bytes_per_tenant", 0, 10, "max_bytes_per_tenant of 10"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				smallDef := newTestEventDef(t, evID, layout, true, tc.maxB, tc.maxPT)
+				op0, s0 := batchOp("tenant-a", emitStep(evName, "e.a", "tag1;a"))
+				env, f := newEventEnv(t, layout, []history.Op{op0}, map[int][]history.Step{0: s0}, shard, 1, 2)
+				sc := streamcheck.NewChecker()
+				if err := sc.Apply(env, 1, -1, streamcheck.ApplyChanges{
+					EventLogs:     map[catalog.ObjectID]*catalog.Event{evID: smallDef},
+					EventLogNames: map[string]catalog.ObjectID{evName: evID},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				seedOneEmit(&sc, env)
+				if !hasEvViolation(f, "EV-9", tc.want) {
+					t.Fatalf("violations = %+v, want EV-9 containing %q", f.Violations(), tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("ALTER EVENT lowering max_bytes then expire has 0 violations", func(t *testing.T) {
+		op0, s0 := batchOp("tenant-a", emitStep(evName, "e.a", "tag1;a"))
+		op1, s1 := batchOp("tenant-a", emitStep(evName, "e.a", "tag2;b"))
+		op1.ID = 1
+		e2, r2 := encodeTestEventRecord(t, def, [16]byte{42}, 2, t2, tnA, "e.a", []byte("tag2;b"))
+		env, f := newEventEnv(t, layout, []history.Op{op0, op1}, map[int][]history.Step{0: s0, 1: s1}, shard, 1, 2, 3, 4, 5)
 		sc := streamcheck.NewChecker()
+		highDef := newTestEventDef(t, evID, layout, true, 100000, 0)
 		if err := sc.Apply(env, 1, -1, streamcheck.ApplyChanges{
-			EventLogs:     map[catalog.ObjectID]*catalog.Event{evID: smallDef},
+			EventLogs:     map[catalog.ObjectID]*catalog.Event{evID: highDef},
 			EventLogNames: map[string]catalog.ObjectID{evName: evID},
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if err := sc.Apply(env, 2, -1, streamcheck.ApplyChanges{
+		seedOneEmit(&sc, env)
+		if err := sc.Apply(env, 3, 1, streamcheck.ApplyChanges{
+			Events:       []logentry.Mutation{logentry.StreamAppend{Stream: logentry.StreamID(evID), Position: 1, Events: [][]byte{r2}}},
+			EventEntries: eventIndexMuts(t, evID, tnA, 2, 1, uint32(e2.Size()), t2, t2),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		lowDef := newTestEventDef(t, evID, layout, true, 10, 0)
+		if err := sc.Apply(env, 4, -1, streamcheck.ApplyChanges{
+			EventLogs: map[catalog.ObjectID]*catalog.Event{evID: lowDef},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Expire only the first event so remaining held bytes stay above lowered max_bytes (10).
+		if err := sc.Apply(env, 5, -1, streamcheck.ApplyChanges{
 			Events: []logentry.Mutation{
-				logentry.StreamAppend{Stream: logentry.StreamID(evID), Position: 0, Events: [][]byte{raw1}},
+				logentry.StreamDelete{Stream: logentry.StreamID(evID), Ranges: []logentry.StreamPosRange{{Start: 0, End: 1}}, Erase: true},
 			},
 			EventEntries: []logentry.Mutation{
-				logentry.TablePut{Key: seqK1, Value: seqV1},
-				logentry.TablePut{Key: emitK1, Value: emitV1},
+				logentry.TableDelete{Key: seqK1},
+				logentry.TableDelete{Key: emitK1},
 			},
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if !hasViolation(f, "EV-9", "max_bytes") {
-			t.Fatalf("violations = %+v, want EV-9 for max_bytes overflow", f.Violations())
+		if vs := f.Violations(); len(vs) != 0 {
+			t.Fatalf("unexpected violations: %+v", vs)
+		}
+	})
+
+	t.Run("append without index and truncate ordering parity", func(t *testing.T) {
+		t.Run("append without index and no truncate reports TX-2", func(t *testing.T) {
+			op0, s0 := batchOp("tenant-a", emitStep(evName, "e.a", "tag1;a"))
+			env, f := newEventEnv(t, layout, []history.Op{op0}, map[int][]history.Step{0: s0}, shard, 1, 2)
+			sc := streamcheck.NewChecker()
+			seedCatalog(&sc, env)
+			if err := sc.Apply(env, 2, 0, streamcheck.ApplyChanges{
+				Events: []logentry.Mutation{logentry.StreamAppend{Stream: logentry.StreamID(evID), Position: 0, Events: [][]byte{raw1}}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if !hasEvViolation(f, "TX-2", "without writing EventBySeq") {
+				t.Fatalf("violations = %+v, want TX-2 for missing EventBySeq", f.Violations())
+			}
+		})
+
+		t.Run("TRUNCATE other then EMIT missing EventBySeq reports TX-2", func(t *testing.T) {
+			op0, s0 := batchOp("tenant-a", history.Step{SQL: "TRUNCATE EVENT " + otherEvName}, emitStep(evName, "e.a", "tag1;a"))
+			env, f := newEventEnv(t, layout, []history.Op{op0}, map[int][]history.Step{0: s0}, shard, 1, 2)
+			sc := streamcheck.NewChecker()
+			seedCatalog(&sc, env)
+			spOther, err := eventkey.EventEntrySpan(otherEvID, tnA.Scope())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := sc.Apply(env, 2, 0, streamcheck.ApplyChanges{
+				Events: []logentry.Mutation{logentry.StreamAppend{Stream: logentry.StreamID(evID), Position: 0, Events: [][]byte{raw1}}},
+				EventEntries: []logentry.Mutation{
+					logentry.TableDeleteRange{Lower: spOther.Start, Upper: spOther.End},
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if !hasEvViolation(f, "TX-2", "without writing EventBySeq") {
+				t.Fatalf("violations = %+v, want TX-2 for missing EventBySeq after TRUNCATE other", f.Violations())
+			}
+		})
+
+		t.Run("TRUNCATE same then EMIT missing EventBySeq reports TX-2", func(t *testing.T) {
+			op0, s0 := batchOp("tenant-a", emitStep(evName, "e.a", "old"))
+			op1, s1 := batchOp("tenant-a", history.Step{SQL: "TRUNCATE EVENT " + evName}, emitStep(evName, "e.a", "new"))
+			op1.ID = 1
+			_, rOld := encodeTestEventRecord(t, def, [16]byte{11}, 1, t0, tnA, "e.a", []byte("old"))
+			_, rNew := encodeTestEventRecord(t, def, [16]byte{12}, 2, t2, tnA, "e.a", []byte("new"))
+			env, f := newEventEnv(t, layout, []history.Op{op0, op1}, map[int][]history.Step{0: s0, 1: s1}, shard, 1, 2, 3)
+			sc := streamcheck.NewChecker()
+			seedCatalog(&sc, env)
+			if err := sc.Apply(env, 2, 0, streamcheck.ApplyChanges{
+				Events:       []logentry.Mutation{logentry.StreamAppend{Stream: logentry.StreamID(evID), Position: 0, Events: [][]byte{rOld}}},
+				EventEntries: eventIndexMuts(t, evID, tnA, 1, 0, uint32(ev1.Size()), t0, t0),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			sp, err := eventkey.EventEntrySpan(evID, tnA.Scope())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := sc.Apply(env, 3, 1, streamcheck.ApplyChanges{
+				Events: []logentry.Mutation{logentry.StreamAppend{Stream: logentry.StreamID(evID), Position: 1, Events: [][]byte{rNew}}},
+				EventEntries: []logentry.Mutation{
+					logentry.TableDeleteRange{Lower: sp.Start, Upper: sp.End},
+					logentry.TablePut{Key: eventkey.EventDiffPendingKey(evID), Value: eventkey.EncodeEventDiffPending(eventkey.EventDiffPending{})},
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if !hasEvViolation(f, "TX-2", "without writing EventBySeq") {
+				t.Fatalf("violations = %+v, want TX-2 for TRUNCATE->EMIT missing EventBySeq", f.Violations())
+			}
+		})
+
+		t.Run("EMIT before TRUNCATE omitting EventBySeq passes and leaving EventBySeq fails", func(t *testing.T) {
+			op0, s0 := batchOp("tenant-a", emitStep(evName, "e.a", "tag1;a"), history.Step{SQL: "TRUNCATE EVENT " + evName})
+			envOK, fOK := newEventEnv(t, layout, []history.Op{op0}, map[int][]history.Step{0: s0}, shard, 1, 2)
+			scOK := streamcheck.NewChecker()
+			seedCatalog(&scOK, envOK)
+			sp, err := eventkey.EventEntrySpan(evID, tnA.Scope())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := scOK.Apply(envOK, 2, 0, streamcheck.ApplyChanges{
+				Events:       []logentry.Mutation{logentry.StreamAppend{Stream: logentry.StreamID(evID), Position: 0, Events: [][]byte{raw1}}},
+				EventEntries: []logentry.Mutation{logentry.TableDeleteRange{Lower: sp.Start, Upper: sp.End}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if vs := fOK.Violations(); len(vs) != 0 {
+				t.Fatalf("unexpected violations on EMIT->TRUNCATE omitting EventBySeq: %+v", vs)
+			}
+
+			envBad, fBad := newEventEnv(t, layout, []history.Op{op0}, map[int][]history.Step{0: s0}, shard, 1, 2)
+			scBad := streamcheck.NewChecker()
+			seedCatalog(&scBad, envBad)
+			if err := scBad.Apply(envBad, 2, 0, streamcheck.ApplyChanges{
+				Events:       []logentry.Mutation{logentry.StreamAppend{Stream: logentry.StreamID(evID), Position: 0, Events: [][]byte{raw1}}},
+				EventEntries: idx1, // kept live after TRUNCATE
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if !hasEvViolation(fBad, "TX-2", "before the statement 1, which deletes the events") {
+				t.Fatalf("violations = %+v, want TX-2 for live event emitted before TRUNCATE", fBad.Violations())
+			}
+		})
+	})
+
+	t.Run("EMIT SELECT enforces TN-1 and preserves sibling VALUES matching", func(t *testing.T) {
+		emitSel := history.Step{SQL: "EMIT INTO " + evName + " (type, payload) SELECT 'e.a', CAST(w AS BYTES) FROM t0 WHERE k = 1"}
+		t.Run("cross-tenant EMIT SELECT triggers TN-1", func(t *testing.T) {
+			op0, s0 := batchOp("tenant-a", emitSel)
+			env, f := newEventEnv(t, layout, []history.Op{op0}, map[int][]history.Step{0: s0}, shard, 1, 2)
+			sc := streamcheck.NewChecker()
+			seedCatalog(&sc, env)
+			evB, rawB := encodeTestEventRecord(t, def, [16]byte{21}, 1, t0, tnB, "e.a", []byte("s"))
+			if err := sc.Apply(env, 2, 0, streamcheck.ApplyChanges{
+				Events:       []logentry.Mutation{logentry.StreamAppend{Stream: logentry.StreamID(evID), Position: 0, Events: [][]byte{rawB}}},
+				EventEntries: eventIndexMuts(t, evID, tnB, 1, 0, uint32(evB.Size()), t0, t0),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if !hasEvViolation(f, "TN-1", "tenant-b") {
+				t.Fatalf("violations = %+v, want TN-1 for cross-tenant EMIT SELECT", f.Violations())
+			}
+		})
+
+		t.Run("mixed VALUES and SELECT into same EVENT passes", func(t *testing.T) {
+			op0, s0 := batchOp("tenant-a", emitStep(evName, "e.a", "v"), emitSel)
+			env, f := newEventEnv(t, layout, []history.Op{op0}, map[int][]history.Step{0: s0}, shard, 1, 2)
+			sc := streamcheck.NewChecker()
+			seedCatalog(&sc, env)
+			eV, rV := encodeTestEventRecord(t, def, [16]byte{31}, 1, t0, tnA, "e.a", []byte("v"))
+			eS, rS := encodeTestEventRecord(t, def, [16]byte{32}, 2, t0, tnA, "e.a", []byte("s"))
+			if err := sc.Apply(env, 2, 0, streamcheck.ApplyChanges{
+				Events:       []logentry.Mutation{logentry.StreamAppend{Stream: logentry.StreamID(evID), Position: 0, Events: [][]byte{rV, rS}}},
+				EventEntries: append(eventIndexMuts(t, evID, tnA, 1, 0, uint32(eV.Size()), t0, t0), eventIndexMuts(t, evID, tnA, 2, 1, uint32(eS.Size()), t0, t0)...),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if vs := f.Violations(); len(vs) != 0 {
+				t.Fatalf("unexpected violations on mixed VALUES+SELECT: %+v", vs)
+			}
+		})
+	})
+
+	t.Run("RETURNING checks row count and user column values", func(t *testing.T) {
+		for name, rows := range map[string][][]history.Value{
+			"dropped row":   nil,
+			"wrong payload": {{history.BytesValue([]byte("WRONG"))}},
+		} {
+			t.Run(name, func(t *testing.T) {
+				st := emitStep(evName, "e.a", "tag1;a")
+				st.SQL += " RETURNING payload"
+				op0, s0 := batchOp("tenant-a", st)
+				op0.Response = &history.Response{Results: []history.StepResult{{Columns: []history.Column{{Name: "payload"}}, Rows: rows}}}
+				env, f := newEventEnv(t, layout, []history.Op{op0}, map[int][]history.Step{0: s0}, shard, 1, 2)
+				env.Hooks = noopHooks{stmts: map[int][]history.Step{0: s0}, cands: map[int][]logentry.LSN{0: {2}}}
+				sc := streamcheck.NewChecker()
+				seedCatalog(&sc, env)
+				seedOneEmit(&sc, env)
+				if err := sc.CheckEmitResults(env); err != nil {
+					t.Fatal(err)
+				}
+				if !hasEvViolation(f, "EV-1", "EVENT") {
+					t.Fatalf("violations = %+v, want EV-1 for RETURNING %s", f.Violations(), name)
+				}
+			})
+		}
+	})
+
+	t.Run("EmitFails produces RowOutcomes for EVENT", func(t *testing.T) {
+		op0, s0 := batchOp("tenant-a", emitStep(evName, "e.a", "tag1;a"))
+		env, _ := newEventEnv(t, layout, []history.Op{op0}, map[int][]history.Step{0: s0}, shard, 1)
+		sc := streamcheck.NewChecker()
+		seedCatalog(&sc, env)
+		p, perr := syntax.Parse(emitStep(evName, "e.a", "tag1;a").SQL)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		out, err := sc.EmitFails(env.Model, p.Statement.(*syntax.Emit), s0[0].Params, "tenant-a", t0.Time())
+		if err != nil {
+			t.Fatalf("EmitFails: %v", err)
+		}
+		if out == nil || out.N != 1 || out.ChangedCount != opt.Some[uint64](1) {
+			t.Fatalf("EmitFails outcomes = %+v, want N=1 ChangedCount=1", out)
 		}
 	})
 
 	t.Run("crash-truncated history without EndRequestEvent does not panic", func(t *testing.T) {
 		readSQL := "SELECT * FROM " + evName + " ORDER BY _seq"
-		op := history.Op{
-			ID:      0,
+		opEmit, sEmit := batchOp("tenant-a", emitStep(evName, "e.a", "tag1;a"))
+		opRead := history.Op{
+			ID:      1,
 			Invoked: 0,
 			Ended:   -1,
 			Outcome: history.Unknown,
@@ -451,20 +788,10 @@ func TestEventPositionInvariantsAndIndexParity(t *testing.T) {
 				Body:   history.QueryRequest{Step: history.Step{SQL: readSQL}},
 			},
 		}
-		env, f := newEventEnv(t, layout, []history.Op{op}, map[int][]history.Step{0: {{SQL: readSQL}}}, shard, 1, 2)
+		env, f := newEventEnv(t, layout, []history.Op{opEmit, opRead}, map[int][]history.Step{0: sEmit, 1: {{SQL: readSQL}}}, shard, 1, 2)
 		sc := streamcheck.NewChecker()
 		seedCatalog(&sc, env)
-		if err := sc.Apply(env, 2, -1, streamcheck.ApplyChanges{
-			Events: []logentry.Mutation{
-				logentry.StreamAppend{Stream: logentry.StreamID(evID), Position: 0, Events: [][]byte{raw1}},
-			},
-			EventEntries: []logentry.Mutation{
-				logentry.TablePut{Key: seqK1, Value: seqV1},
-				logentry.TablePut{Key: emitK1, Value: emitV1},
-			},
-		}); err != nil {
-			t.Fatal(err)
-		}
+		seedOneEmit(&sc, env)
 		if err := sc.CheckReads(env); err != nil {
 			t.Fatal(err)
 		}
@@ -476,30 +803,57 @@ func TestEventPositionInvariantsAndIndexParity(t *testing.T) {
 		}
 	})
 
-	t.Run("ReadLogEvents decodes EVENT result without _visible_at", func(t *testing.T) {
+	t.Run("ReadLogEvents and CheckReads verify decoded EVENT fields", func(t *testing.T) {
 		uid := [16]byte{1}
-		res := history.StepResult{
-			Columns: []history.Column{
-				{Name: "_event_id"}, {Name: "_seq"}, {Name: "_emitted_at"}, {Name: "_headers"}, {Name: "_caused_by"},
-				{Name: "g"}, {Name: "type"}, {Name: "payload"},
-			},
-			Rows: [][]history.Value{{
-				history.UUIDValue(uuid.UUID(uid).String()),
-				history.Uint64Value(1),
-				history.TimestampValue(t0.Time().Unix(), int32(t0.Time().Nanosecond())),
-				{Map: &[]history.MapEntry{}},
-				history.ArrayValue(),
-				history.StringValue("tenant-a"),
-				history.StringValue("e.a"),
-				history.BytesValue([]byte("tag1;a")),
-			}},
+		makeRes := func(payload string) history.StepResult {
+			return history.StepResult{
+				Columns: []history.Column{
+					{Name: "_event_id"}, {Name: "_seq"}, {Name: "_emitted_at"}, {Name: "_headers"}, {Name: "_caused_by"},
+					{Name: "g"}, {Name: "type"}, {Name: "payload"},
+				},
+				Rows: [][]history.Value{{
+					history.UUIDValue(uuid.UUID(uid).String()),
+					history.Uint64Value(1),
+					history.TimestampValue(t0.Time().Unix(), int32(t0.Time().Nanosecond())),
+					{Map: &[]history.MapEntry{}},
+					history.ArrayValue(),
+					history.StringValue("tenant-a"),
+					history.StringValue("e.a"),
+					history.BytesValue([]byte(payload)),
+				}},
+			}
 		}
-		evs, err := streamcheck.ReadLogEvents(res, sqlmodel.EventTable(evID, sqlmodel.EventLogSchema(def)))
+		evs, err := streamcheck.ReadLogEvents(makeRes("tag1;a"), sqlmodel.EventTable(evID, sqlmodel.EventLogSchema(def)))
 		if err != nil {
 			t.Fatalf("ReadLogEvents: %v", err)
 		}
-		if len(evs) != 1 || evs[0].Seq != 1 || !bytes.Equal([]byte("tag1;a"), []byte("tag1;a")) {
-			t.Fatalf("ReadLogEvents = %+v", evs)
+		if len(evs) != 1 || evs[0].ID != checkcore.EventIDText(uid) || evs[0].Seq != 1 || evs[0].Visible != int64(t0) {
+			t.Fatalf("ReadLogEvents = %+v, want id=%s seq=1 visible=%d", evs, checkcore.EventIDText(uid), t0)
+		}
+
+		readSQL := "SELECT * FROM " + evName + " ORDER BY _seq"
+		opEmit, sEmit := batchOp("tenant-a", emitStep(evName, "e.a", "tag1;a"))
+		opReadOK := history.Op{
+			ID: 1, Invoked: 2, Ended: 3, Outcome: history.OK,
+			Request:  &history.Request{Life: 0, Tenant: opt.Some("tenant-a"), Body: history.QueryRequest{Step: history.Step{SQL: readSQL}}},
+			Response: &history.Response{Results: []history.StepResult{makeRes("tag1;a")}},
+		}
+		opReadBad := opReadOK
+		opReadBad.ID = 2
+		opReadBad.Response = &history.Response{Results: []history.StepResult{makeRes("tampered")}}
+
+		env, f := newEventEnv(t, layout, []history.Op{opEmit, opReadOK, opReadBad}, map[int][]history.Step{0: sEmit, 1: {{SQL: readSQL}}, 2: {{SQL: readSQL}}}, shard, 1, 2)
+		sc := streamcheck.NewChecker()
+		seedCatalog(&sc, env)
+		seedOneEmit(&sc, env)
+		if err := sc.CheckReads(env); err != nil {
+			t.Fatal(err)
+		}
+		if !hasEvViolation(f, "EV-1", "operation 2") {
+			t.Fatalf("violations = %+v, want EV-1 on operation 2 tampered payload", f.Violations())
+		}
+		if slices.ContainsFunc(f.Violations(), func(v history.Violation) bool { return strings.Contains(v.Message, "operation 1") }) {
+			t.Fatalf("unexpected violation on clean read operation 1: %+v", f.Violations())
 		}
 	})
 }

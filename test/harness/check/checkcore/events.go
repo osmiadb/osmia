@@ -166,19 +166,19 @@ func SelectsAll(q *syntax.Query) bool {
 
 // StripEmitHeaders returns a shallow copy of a VALUES EMIT statement with any
 // writable _headers column and matching tuple elements removed, plus the removed
-// column index (or -1 when unchanged).
-func StripEmitHeaders(s *syntax.Emit) (stripped *syntax.Emit, colIdx int) {
+// column index when present.
+func StripEmitHeaders(s *syntax.Emit) (*syntax.Emit, opt.Val[int]) {
 	if s == nil || s.From != nil || s.Query != nil {
-		return s, -1
+		return s, opt.None[int]()
 	}
-	colIdx = slices.IndexFunc(s.Columns, func(id *syntax.Ident) bool { return id.Name == "_headers" })
+	colIdx := slices.IndexFunc(s.Columns, func(id *syntax.Ident) bool { return id.Name == "_headers" })
 	if colIdx < 0 {
-		return s, -1
+		return s, opt.None[int]()
 	}
 	vals := make([][]syntax.Expr, len(s.Values))
 	for r, tuple := range s.Values {
 		if colIdx >= len(tuple) {
-			return s, -1
+			return s, opt.None[int]()
 		}
 		row := make([]syntax.Expr, 0, len(tuple)-1)
 		row = append(row, tuple[:colIdx]...)
@@ -191,7 +191,7 @@ func StripEmitHeaders(s *syntax.Emit) (stripped *syntax.Emit, colIdx int) {
 	cols = append(cols, s.Columns[colIdx+1:]...)
 	clone.Columns = cols
 	clone.Values = vals
-	return &clone, colIdx
+	return &clone, opt.Some(colIdx)
 }
 
 // WholeRead reports whether q reads every event of its Stream in a single page.

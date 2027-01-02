@@ -3500,4 +3500,35 @@ func TestEventMaxAgeDeletionAndScene(t *testing.T) {
 		}
 		requireNoViolations(t, vs)
 	})
+
+	t.Run("autonomous deletion of EVENT without max_age reports EV-9", func(t *testing.T) {
+		const noAgeID = ids.ObjectID(702)
+		noAgeDef := catalog.NewEvent(noAgeID)
+		noAgeKey, err := eventkey.EventBySeqKey(noAgeID, tn, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		noAgeVal := eventkey.EncodeEventBySeqValue(eventkey.EventBySeqValue{Pos: 0, Size: 64, EmittedAt: emittedAt})
+		delAt := baseTime.Add(time.Second)
+		vs, err := clockcheck.Check(clockcheck.Input{
+			CommitsByShard: map[ids.ShardID][]history.Commit{
+				shardmap.MetaID: {{LSN: 1, Data: mustEncodeEntry(t, baseTime, baseTime, mustDescPut(t, noAgeDef))}},
+				shard0: {
+					{LSN: 1, Data: mustEncodeEntry(t, baseTime, baseTime, logentry.TablePut{Key: noAgeKey, Value: noAgeVal})},
+					{LSN: 2, Data: mustEncodeEntry(t, delAt, delAt, logentry.TableDelete{Key: noAgeKey})},
+				},
+			},
+			Lives: []workload.LifeClock{{
+				Life:        0,
+				WallStart:   baseTime,
+				WallEnd:     delAt,
+				MonoElapsed: time.Second,
+			}},
+			Findings: checkcore.NewFindings(nil, nil),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireViolation(t, vs, "EV-9", "no max_age")
+	})
 }

@@ -263,7 +263,7 @@ func callsChangingFunction(sql string) (bool, error) {
 // readsAgingStream reports whether the statement sql reads events that time
 // changes: the events of the Consumers, whose deliveries expire and whose
 // DLQs delete their old events, of a Stream of the Consumers, which has
-// scheduled events, of a Stream of the load with max_age, or of the
+// scheduled events, of a Stream or EVENT of the load with max_age, or of the
 // Stream of the scheduled events, whose events become visible.
 func readsAgingStream(sql string) bool {
 	p, err := syntax.Parse(sql)
@@ -276,6 +276,9 @@ func readsAgingStream(sql string) bool {
 	name, _, ok := check.StreamRead(p.Statement)
 	if !ok {
 		return false
+	}
+	if name == workload.EventLogAge {
+		return true
 	}
 	spec, ok := workload.StreamSpecOf(name)
 	return ok && (spec.MaxAge > 0 || name == workload.SchedStream || workload.IsConsumerStreamName(name))

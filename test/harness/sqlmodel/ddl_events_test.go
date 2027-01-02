@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
@@ -28,22 +29,23 @@ func TestApplyEventSettings(t *testing.T) {
 		ms   = ids.DurationMicros(time.Millisecond / time.Microsecond)
 	)
 
-	newSeededStream := func() sqlmodel.EventDef {
+	newSeededStream := func() (*catalog.Stream, sqlmodel.EventDef) {
 		s := catalog.NewStream(1)
 		s.MaxSize = opt.Some[uint64](1 << 20)
 		s.MaxSizePerTenant = opt.Some[uint64](1 << 20)
 		s.MaxAge = opt.Some(5 * sec)
-		return sqlmodel.EventDef{Stream: s}
+		return s, sqlmodel.NewStreamEventDef(s)
 	}
-	newSeededQueue := func() sqlmodel.EventDef {
-		return sqlmodel.EventDef{Queue: &catalog.Queue{
+	newSeededQueue := func() (*catalog.Queue, sqlmodel.EventDef) {
+		q := &catalog.Queue{
 			ID:               2,
 			MaxSize:          opt.Some[uint64](1 << 20),
 			MaxSizePerTenant: opt.Some[uint64](1 << 20),
 			DeliveryPolicy: catalog.DeliveryPolicy{
 				DeadLetterMaxSize: opt.Some[uint64](1 << 20),
 			},
-		}}
+		}
+		return q, sqlmodel.NewQueueEventDef(q)
 	}
 
 	for _, tc := range []struct {
@@ -55,239 +57,330 @@ func TestApplyEventSettings(t *testing.T) {
 	}{
 		{
 			name:    "stream max_bytes size literal",
-			base:    newSeededStream,
+			base:    func() sqlmodel.EventDef { _, d := newSeededStream(); return d },
 			setting: eventSetting("max_bytes", syntax.LiteralSize, "8MiB"),
 			check: func(t *testing.T, d sqlmodel.EventDef) {
-				if got, want := d.Stream.MaxSize, opt.Some[uint64](8<<20); got != want {
+				s, _ := d.Match(sqlmodel.EventDefCases[*catalog.Stream]{
+					Stream: func(s *catalog.Stream) *catalog.Stream { return s },
+					Queue:  func(*catalog.Queue) *catalog.Stream { return nil },
+					Event:  func(*catalog.Event) *catalog.Stream { return nil },
+				})
+				if got, want := s.MaxSize, opt.Some[uint64](8<<20); got != want {
 					t.Errorf("MaxSize = %v, want %v", got, want)
 				}
 			},
 		},
 		{
 			name:    "stream max_bytes_per_tenant size literal",
-			base:    newSeededStream,
+			base:    func() sqlmodel.EventDef { _, d := newSeededStream(); return d },
 			setting: eventSetting("max_bytes_per_tenant", syntax.LiteralSize, "4MiB"),
 			check: func(t *testing.T, d sqlmodel.EventDef) {
-				if got, want := d.Stream.MaxSizePerTenant, opt.Some[uint64](4<<20); got != want {
+				s, _ := d.Match(sqlmodel.EventDefCases[*catalog.Stream]{
+					Stream: func(s *catalog.Stream) *catalog.Stream { return s },
+					Queue:  func(*catalog.Queue) *catalog.Stream { return nil },
+					Event:  func(*catalog.Event) *catalog.Stream { return nil },
+				})
+				if got, want := s.MaxSizePerTenant, opt.Some[uint64](4<<20); got != want {
 					t.Errorf("MaxSizePerTenant = %v, want %v", got, want)
 				}
 			},
 		},
 		{
 			name:    "stream max_age interval literal",
-			base:    newSeededStream,
+			base:    func() sqlmodel.EventDef { _, d := newSeededStream(); return d },
 			setting: eventSetting("max_age", syntax.LiteralInterval, "1h30m"),
 			check: func(t *testing.T, d sqlmodel.EventDef) {
-				if got, want := d.Stream.MaxAge, opt.Some(90*mins); got != want {
+				s, _ := d.Match(sqlmodel.EventDefCases[*catalog.Stream]{
+					Stream: func(s *catalog.Stream) *catalog.Stream { return s },
+					Queue:  func(*catalog.Queue) *catalog.Stream { return nil },
+					Event:  func(*catalog.Event) *catalog.Stream { return nil },
+				})
+				if got, want := s.MaxAge, opt.Some(90*mins); got != want {
 					t.Errorf("MaxAge = %v, want %v", got, want)
 				}
 			},
 		},
 		{
 			name:    "stream max_age NULL clears",
-			base:    newSeededStream,
+			base:    func() sqlmodel.EventDef { _, d := newSeededStream(); return d },
 			setting: eventSetting("max_age", syntax.LiteralNull, ""),
 			check: func(t *testing.T, d sqlmodel.EventDef) {
-				if d.Stream.MaxAge.IsSome() {
-					t.Errorf("MaxAge = %v, want none", d.Stream.MaxAge)
+				s, _ := d.Match(sqlmodel.EventDefCases[*catalog.Stream]{
+					Stream: func(s *catalog.Stream) *catalog.Stream { return s },
+					Queue:  func(*catalog.Queue) *catalog.Stream { return nil },
+					Event:  func(*catalog.Event) *catalog.Stream { return nil },
+				})
+				if s.MaxAge.IsSome() {
+					t.Errorf("MaxAge = %v, want none", s.MaxAge)
 				}
 			},
 		},
 		{
 			name:    "stream max_bytes NULL clears",
-			base:    newSeededStream,
+			base:    func() sqlmodel.EventDef { _, d := newSeededStream(); return d },
 			setting: eventSetting("max_bytes", syntax.LiteralNull, ""),
 			check: func(t *testing.T, d sqlmodel.EventDef) {
-				if d.Stream.MaxSize.IsSome() {
-					t.Errorf("MaxSize = %v, want none", d.Stream.MaxSize)
+				s, _ := d.Match(sqlmodel.EventDefCases[*catalog.Stream]{
+					Stream: func(s *catalog.Stream) *catalog.Stream { return s },
+					Queue:  func(*catalog.Queue) *catalog.Stream { return nil },
+					Event:  func(*catalog.Event) *catalog.Stream { return nil },
+				})
+				if s.MaxSize.IsSome() {
+					t.Errorf("MaxSize = %v, want none", s.MaxSize)
 				}
 			},
 		},
 		{
 			name:    "stream max_bytes_per_tenant NULL clears",
-			base:    newSeededStream,
+			base:    func() sqlmodel.EventDef { _, d := newSeededStream(); return d },
 			setting: eventSetting("max_bytes_per_tenant", syntax.LiteralNull, ""),
 			check: func(t *testing.T, d sqlmodel.EventDef) {
-				if d.Stream.MaxSizePerTenant.IsSome() {
-					t.Errorf("MaxSizePerTenant = %v, want none", d.Stream.MaxSizePerTenant)
+				s, _ := d.Match(sqlmodel.EventDefCases[*catalog.Stream]{
+					Stream: func(s *catalog.Stream) *catalog.Stream { return s },
+					Queue:  func(*catalog.Queue) *catalog.Stream { return nil },
+					Event:  func(*catalog.Event) *catalog.Stream { return nil },
+				})
+				if s.MaxSizePerTenant.IsSome() {
+					t.Errorf("MaxSizePerTenant = %v, want none", s.MaxSizePerTenant)
 				}
 			},
 		},
 		{
 			name:    "stream on_full DROP_OLDEST",
-			base:    newSeededStream,
+			base:    func() sqlmodel.EventDef { _, d := newSeededStream(); return d },
 			setting: eventSetting("on_full", syntax.LiteralString, "DROP_OLDEST"),
 			check: func(t *testing.T, d sqlmodel.EventDef) {
-				if d.Stream.OnFull != catalog.OnFullDropOldest {
-					t.Errorf("OnFull = %v, want %v", d.Stream.OnFull, catalog.OnFullDropOldest)
+				s, _ := d.Match(sqlmodel.EventDefCases[*catalog.Stream]{
+					Stream: func(s *catalog.Stream) *catalog.Stream { return s },
+					Queue:  func(*catalog.Queue) *catalog.Stream { return nil },
+					Event:  func(*catalog.Event) *catalog.Stream { return nil },
+				})
+				if s.OnFull != catalog.OnFullDropOldest {
+					t.Errorf("OnFull = %v, want %v", s.OnFull, catalog.OnFullDropOldest)
 				}
 			},
 		},
 		{
 			name:    "queue max_bytes size literal",
-			base:    newSeededQueue,
+			base:    func() sqlmodel.EventDef { _, d := newSeededQueue(); return d },
 			setting: eventSetting("max_bytes", syntax.LiteralSize, "16MiB"),
 			check: func(t *testing.T, d sqlmodel.EventDef) {
-				if got, want := d.Queue.MaxSize, opt.Some[uint64](16<<20); got != want {
+				q, _ := d.Match(sqlmodel.EventDefCases[*catalog.Queue]{
+					Stream: func(*catalog.Stream) *catalog.Queue { return nil },
+					Queue:  func(q *catalog.Queue) *catalog.Queue { return q },
+					Event:  func(*catalog.Event) *catalog.Queue { return nil },
+				})
+				if got, want := q.MaxSize, opt.Some[uint64](16<<20); got != want {
 					t.Errorf("MaxSize = %v, want %v", got, want)
 				}
 			},
 		},
 		{
 			name:    "queue max_bytes_per_tenant size literal",
-			base:    newSeededQueue,
+			base:    func() sqlmodel.EventDef { _, d := newSeededQueue(); return d },
 			setting: eventSetting("max_bytes_per_tenant", syntax.LiteralSize, "2MiB"),
 			check: func(t *testing.T, d sqlmodel.EventDef) {
-				if got, want := d.Queue.MaxSizePerTenant, opt.Some[uint64](2<<20); got != want {
+				q, _ := d.Match(sqlmodel.EventDefCases[*catalog.Queue]{
+					Stream: func(*catalog.Stream) *catalog.Queue { return nil },
+					Queue:  func(q *catalog.Queue) *catalog.Queue { return q },
+					Event:  func(*catalog.Event) *catalog.Queue { return nil },
+				})
+				if got, want := q.MaxSizePerTenant, opt.Some[uint64](2<<20); got != want {
 					t.Errorf("MaxSizePerTenant = %v, want %v", got, want)
 				}
 			},
 		},
 		{
 			name:    "queue dead_letter_max_bytes size literal",
-			base:    newSeededQueue,
+			base:    func() sqlmodel.EventDef { _, d := newSeededQueue(); return d },
 			setting: eventSetting("dead_letter_max_bytes", syntax.LiteralSize, "4MiB"),
 			check: func(t *testing.T, d sqlmodel.EventDef) {
-				if got, want := d.Queue.DeadLetterMaxSize, opt.Some[uint64](4<<20); got != want {
+				q, _ := d.Match(sqlmodel.EventDefCases[*catalog.Queue]{
+					Stream: func(*catalog.Stream) *catalog.Queue { return nil },
+					Queue:  func(q *catalog.Queue) *catalog.Queue { return q },
+					Event:  func(*catalog.Event) *catalog.Queue { return nil },
+				})
+				if got, want := q.DeadLetterMaxSize, opt.Some[uint64](4<<20); got != want {
 					t.Errorf("DeadLetterMaxSize = %v, want %v", got, want)
 				}
 			},
 		},
 		{
 			name:    "queue max_delivering integer literal",
-			base:    newSeededQueue,
+			base:    func() sqlmodel.EventDef { _, d := newSeededQueue(); return d },
 			setting: eventSetting("max_delivering", syntax.LiteralInt, "8"),
 			check: func(t *testing.T, d sqlmodel.EventDef) {
-				if got, want := d.Queue.MaxInflight, opt.Some[uint64](8); got != want {
+				q, _ := d.Match(sqlmodel.EventDefCases[*catalog.Queue]{
+					Stream: func(*catalog.Stream) *catalog.Queue { return nil },
+					Queue:  func(q *catalog.Queue) *catalog.Queue { return q },
+					Event:  func(*catalog.Event) *catalog.Queue { return nil },
+				})
+				if got, want := q.MaxInflight, opt.Some[uint64](8); got != want {
 					t.Errorf("MaxInflight = %v, want %v", got, want)
 				}
 			},
 		},
 		{
 			name:    "queue max_delivering_per_tenant integer literal",
-			base:    newSeededQueue,
+			base:    func() sqlmodel.EventDef { _, d := newSeededQueue(); return d },
 			setting: eventSetting("max_delivering_per_tenant", syntax.LiteralInt, "4"),
 			check: func(t *testing.T, d sqlmodel.EventDef) {
-				if got, want := d.Queue.MaxInflightPerTenant, opt.Some[uint64](4); got != want {
+				q, _ := d.Match(sqlmodel.EventDefCases[*catalog.Queue]{
+					Stream: func(*catalog.Stream) *catalog.Queue { return nil },
+					Queue:  func(q *catalog.Queue) *catalog.Queue { return q },
+					Event:  func(*catalog.Event) *catalog.Queue { return nil },
+				})
+				if got, want := q.MaxInflightPerTenant, opt.Some[uint64](4); got != want {
 					t.Errorf("MaxInflightPerTenant = %v, want %v", got, want)
 				}
 			},
 		},
 		{
 			name:    "queue max_deliver integer literal",
-			base:    newSeededQueue,
+			base:    func() sqlmodel.EventDef { _, d := newSeededQueue(); return d },
 			setting: eventSetting("max_deliver", syntax.LiteralInt, "5"),
 			check: func(t *testing.T, d sqlmodel.EventDef) {
-				if got, want := d.Queue.MaxDeliver, uint64(5); got != want {
+				q, _ := d.Match(sqlmodel.EventDefCases[*catalog.Queue]{
+					Stream: func(*catalog.Stream) *catalog.Queue { return nil },
+					Queue:  func(q *catalog.Queue) *catalog.Queue { return q },
+					Event:  func(*catalog.Event) *catalog.Queue { return nil },
+				})
+				if got, want := q.MaxDeliver, uint64(5); got != want {
 					t.Errorf("MaxDeliver = %d, want %d", got, want)
 				}
 			},
 		},
 		{
 			name:    "queue ack_wait interval literal",
-			base:    newSeededQueue,
+			base:    func() sqlmodel.EventDef { _, d := newSeededQueue(); return d },
 			setting: eventSetting("ack_wait", syntax.LiteralInterval, "30s"),
 			check: func(t *testing.T, d sqlmodel.EventDef) {
-				if got, want := d.Queue.AckWait, 30*sec; got != want {
+				q, _ := d.Match(sqlmodel.EventDefCases[*catalog.Queue]{
+					Stream: func(*catalog.Stream) *catalog.Queue { return nil },
+					Queue:  func(q *catalog.Queue) *catalog.Queue { return q },
+					Event:  func(*catalog.Event) *catalog.Queue { return nil },
+				})
+				if got, want := q.AckWait, 30*sec; got != want {
 					t.Errorf("AckWait = %v, want %v", got, want)
 				}
 			},
 		},
 		{
 			name:    "queue retry_delay_min interval literal",
-			base:    newSeededQueue,
+			base:    func() sqlmodel.EventDef { _, d := newSeededQueue(); return d },
 			setting: eventSetting("retry_delay_min", syntax.LiteralInterval, "500ms"),
 			check: func(t *testing.T, d sqlmodel.EventDef) {
-				if got, want := d.Queue.RetryDelayMin, 500*ms; got != want {
+				q, _ := d.Match(sqlmodel.EventDefCases[*catalog.Queue]{
+					Stream: func(*catalog.Stream) *catalog.Queue { return nil },
+					Queue:  func(q *catalog.Queue) *catalog.Queue { return q },
+					Event:  func(*catalog.Event) *catalog.Queue { return nil },
+				})
+				if got, want := q.RetryDelayMin, 500*ms; got != want {
 					t.Errorf("RetryDelayMin = %v, want %v", got, want)
 				}
 			},
 		},
 		{
 			name:    "queue retry_delay_max interval literal",
-			base:    newSeededQueue,
+			base:    func() sqlmodel.EventDef { _, d := newSeededQueue(); return d },
 			setting: eventSetting("retry_delay_max", syntax.LiteralInterval, "1m"),
 			check: func(t *testing.T, d sqlmodel.EventDef) {
-				if got, want := d.Queue.RetryDelayMax, mins; got != want {
+				q, _ := d.Match(sqlmodel.EventDefCases[*catalog.Queue]{
+					Stream: func(*catalog.Stream) *catalog.Queue { return nil },
+					Queue:  func(q *catalog.Queue) *catalog.Queue { return q },
+					Event:  func(*catalog.Event) *catalog.Queue { return nil },
+				})
+				if got, want := q.RetryDelayMax, mins; got != want {
 					t.Errorf("RetryDelayMax = %v, want %v", got, want)
 				}
 			},
 		},
 		{
 			name:    "queue dead_letter_max_bytes NULL clears",
-			base:    newSeededQueue,
+			base:    func() sqlmodel.EventDef { _, d := newSeededQueue(); return d },
 			setting: eventSetting("dead_letter_max_bytes", syntax.LiteralNull, ""),
 			check: func(t *testing.T, d sqlmodel.EventDef) {
-				if d.Queue.DeadLetterMaxSize.IsSome() {
-					t.Errorf("DeadLetterMaxSize = %v, want none", d.Queue.DeadLetterMaxSize)
+				q, _ := d.Match(sqlmodel.EventDefCases[*catalog.Queue]{
+					Stream: func(*catalog.Stream) *catalog.Queue { return nil },
+					Queue:  func(q *catalog.Queue) *catalog.Queue { return q },
+					Event:  func(*catalog.Event) *catalog.Queue { return nil },
+				})
+				if q.DeadLetterMaxSize.IsSome() {
+					t.Errorf("DeadLetterMaxSize = %v, want none", q.DeadLetterMaxSize)
 				}
 			},
 		},
 		{
 			name:      "stream max_bytes rejects quoted string",
-			base:      newSeededStream,
+			base:      func() sqlmodel.EventDef { _, d := newSeededStream(); return d },
 			setting:   eventSetting("max_bytes", syntax.LiteralString, "8 MiB"),
 			errSubstr: "not a size literal",
 		},
 		{
 			name:      "queue max_bytes rejects quoted string",
-			base:      newSeededQueue,
+			base:      func() sqlmodel.EventDef { _, d := newSeededQueue(); return d },
 			setting:   eventSetting("max_bytes", syntax.LiteralString, "8 MiB"),
 			errSubstr: "not a size literal",
 		},
 		{
 			name:      "queue dead_letter_max_bytes rejects quoted string",
-			base:      newSeededQueue,
+			base:      func() sqlmodel.EventDef { _, d := newSeededQueue(); return d },
 			setting:   eventSetting("dead_letter_max_bytes", syntax.LiteralString, "4 MiB"),
 			errSubstr: "not a size literal",
 		},
 		{
 			name:      "queue max_delivering rejects size literal",
-			base:      newSeededQueue,
+			base:      func() sqlmodel.EventDef { _, d := newSeededQueue(); return d },
 			setting:   eventSetting("max_delivering", syntax.LiteralSize, "2B"),
 			errSubstr: "not an integer literal",
 		},
 		{
 			name:      "queue max_delivering rejects quoted string",
-			base:      newSeededQueue,
+			base:      func() sqlmodel.EventDef { _, d := newSeededQueue(); return d },
 			setting:   eventSetting("max_delivering", syntax.LiteralString, "2"),
 			errSubstr: "not an integer literal",
 		},
 		{
 			name:      "queue max_delivering_per_tenant rejects size literal",
-			base:      newSeededQueue,
+			base:      func() sqlmodel.EventDef { _, d := newSeededQueue(); return d },
 			setting:   eventSetting("max_delivering_per_tenant", syntax.LiteralSize, "2B"),
 			errSubstr: "not an integer literal",
 		},
 		{
 			name:      "stream max_age rejects size literal",
-			base:      newSeededStream,
+			base:      func() sqlmodel.EventDef { _, d := newSeededStream(); return d },
 			setting:   eventSetting("max_age", syntax.LiteralSize, "2B"),
 			errSubstr: "not an interval literal",
 		},
 		{
 			name:      "queue ack_wait rejects size literal",
-			base:      newSeededQueue,
+			base:      func() sqlmodel.EventDef { _, d := newSeededQueue(); return d },
 			setting:   eventSetting("ack_wait", syntax.LiteralSize, "2B"),
 			errSubstr: "not an interval literal",
 		},
 		{
 			name:      "queue ack_wait rejects string literal",
-			base:      newSeededQueue,
+			base:      func() sqlmodel.EventDef { _, d := newSeededQueue(); return d },
 			setting:   eventSetting("ack_wait", syntax.LiteralString, "10 seconds"),
 			errSubstr: "not an interval literal",
 		},
 		{
 			name:      "stream rejects unknown max_size setting",
-			base:      newSeededStream,
+			base:      func() sqlmodel.EventDef { _, d := newSeededStream(); return d },
 			setting:   eventSetting("max_size", syntax.LiteralSize, "8MiB"),
 			errSubstr: "max_size",
 		},
 		{
 			name:      "queue rejects unknown max_inflight setting",
-			base:      newSeededQueue,
+			base:      func() sqlmodel.EventDef { _, d := newSeededQueue(); return d },
 			setting:   eventSetting("max_inflight", syntax.LiteralInt, "4"),
 			errSubstr: "max_inflight",
+		},
+		{
+			name:      "zero EventDef returns error",
+			base:      func() sqlmodel.EventDef { return sqlmodel.EventDef{} },
+			setting:   eventSetting("max_bytes", syntax.LiteralSize, "8MiB"),
+			errSubstr: "event definition is missing",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -339,5 +432,91 @@ func TestParseSizeBytes(t *testing.T) {
 				t.Errorf("ParseSizeBytes(%q) = %d, want %d", tc.raw, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestSameCreatedEventsForCreateEventAndZeroDef(t *testing.T) {
+	zero := sqlmodel.EventDef{}
+	if zero.Valid() || zero.Kind() != 0 || zero.ID() != 0 {
+		t.Fatalf("zero EventDef = (valid=%v, kind=%v, id=%v), want (false, 0, 0)", zero.Valid(), zero.Kind(), zero.ID())
+	}
+	p, err := syntax.Parse("CREATE EVENT el_t (type STRING, payload BYTES) SET max_bytes = 2MiB")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := catalog.NewEvent(10)
+	ev.Columns = []catalog.Column{
+		{ID: 1, Name: "type", Type: types.Of(types.String)},
+		{ID: 2, Name: "payload", Type: types.Of(types.Bytes)},
+	}
+	ev.MaxColumnID = 2
+	ev.MaxSize = opt.Some[uint64](2 << 20)
+	if err := sqlmodel.SameCreatedEvents(p.Statement, sqlmodel.NewEventLogEventDef(ev)); err != nil {
+		t.Fatalf("SameCreatedEvents(matching) = %v, want nil", err)
+	}
+	wrong := ev.Clone()
+	wrong.MaxSize = opt.Some[uint64](4 << 20)
+	if err := sqlmodel.SameCreatedEvents(p.Statement, sqlmodel.NewEventLogEventDef(wrong)); err == nil || !strings.Contains(err.Error(), "settings") {
+		t.Fatalf("SameCreatedEvents(wrong settings) = %v, want settings error", err)
+	}
+	wrongCols := ev.Clone()
+	wrongCols.Columns = wrongCols.Columns[:1]
+	if err := sqlmodel.SameCreatedEvents(p.Statement, sqlmodel.NewEventLogEventDef(wrongCols)); err == nil || !strings.Contains(err.Error(), "columns") {
+		t.Fatalf("SameCreatedEvents(wrong cols) = %v, want columns error", err)
+	}
+}
+
+func TestEmitQueryBindUnparseAndRowInputs(t *testing.T) {
+	cat := sqlmodel.NewCatalog(sqlmodel.DefaultTenantLayout())
+	src := catalog.NewTable(1)
+	if _, err := src.AddColumn("k", types.Of(types.Int64)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src.AddColumn("t", types.Of(types.String)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src.AddColumn("p", types.Of(types.Bytes)); err != nil {
+		t.Fatal(err)
+	}
+	if err := src.SetPrimaryKey("src_pk", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cat.PutTable("src", src); err != nil {
+		t.Fatal(err)
+	}
+	ev := catalog.NewEvent(2)
+	ev.Columns = []catalog.Column{
+		{ID: 1, Name: "type", Type: types.Of(types.String)},
+		{ID: 2, Name: "payload", Type: types.Of(types.Bytes)},
+	}
+	ev.MaxColumnID = 2
+	if err := cat.PutEvents("el_t", sqlmodel.EventTable(ev.ID, sqlmodel.EventLogSchema(ev))); err != nil {
+		t.Fatal(err)
+	}
+	p, perr := syntax.Parse("EMIT INTO el_t (type, payload) SELECT t, p FROM src")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	b, berr := sqlmodel.Bind(cat, p.Statement, nil)
+	if berr != nil {
+		t.Fatalf("Bind(EMIT ... SELECT): %v", berr)
+	}
+	text, uerr := sqlmodel.Unparse(b, cat)
+	if uerr != nil {
+		t.Fatalf("Unparse(EMIT ... SELECT): %v", uerr)
+	}
+	if !strings.Contains(text, "SELECT") {
+		t.Fatalf("Unparse(EMIT ... SELECT) = %q, want query text containing SELECT", text)
+	}
+	em := p.Statement.(*syntax.Emit)
+	if n, ok := sqlmodel.RowInputs(em, nil); ok || n != 0 {
+		t.Fatalf("RowInputs(EMIT ... SELECT) = (%d, %v), want (0, false)", n, ok)
+	}
+	synthetic := &syntax.Emit{
+		Query:  em.Query,
+		Values: [][]syntax.Expr{{&syntax.Literal{Kind: syntax.LiteralInt, Text: syntax.NewLiteralText("1")}}},
+	}
+	if n, ok := sqlmodel.RowInputs(synthetic, nil); ok || n != 0 {
+		t.Fatalf("RowInputs(synthetic Query+Values) = (%d, %v), want (0, false)", n, ok)
 	}
 }

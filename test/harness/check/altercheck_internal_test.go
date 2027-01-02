@@ -237,12 +237,13 @@ func eventsDefOf(t *testing.T, id catalog.ObjectID, sql string) sqlmodel.EventDe
 		t.Fatal(err)
 	}
 	var ed *syntax.EventDef
-	d := sqlmodel.EventDef{}
+	var sDef *catalog.Stream
+	var qDef *catalog.Queue
 	switch s := p.Statement.(type) {
 	case *syntax.CreateStream:
-		ed, d.Stream = &s.EventDef, catalog.NewStream(id)
+		ed, sDef = &s.EventDef, catalog.NewStream(id)
 	case *syntax.CreateQueue:
-		ed, d.Queue = &s.EventDef, &catalog.Queue{ID: id}
+		ed, qDef = &s.EventDef, &catalog.Queue{ID: id}
 	default:
 		t.Fatalf("%q creates no Stream and no Queue", sql)
 	}
@@ -282,10 +283,13 @@ func eventsDefOf(t *testing.T, id catalog.ObjectID, sql string) sqlmodel.EventDe
 		}
 		e.Links = append(e.Links, l)
 	}
-	if d.Stream != nil {
-		d.Stream.Schema = e
+	var d sqlmodel.EventDef
+	if sDef != nil {
+		sDef.Schema = e
+		d = sqlmodel.NewStreamEventDef(sDef)
 	} else {
-		d.Queue.Schema = e
+		qDef.Schema = e
+		d = sqlmodel.NewQueueEventDef(qDef)
 	}
 	if err := sqlmodel.ApplyEventSettings(d, ed.Settings); err != nil {
 		t.Fatal(err)
@@ -351,13 +355,31 @@ func checkEventsEntry(b *txmodel.BatchRun, got sqlmodel.EventDef, names map[stri
 	return checkEventsEntryAt(b, got, names, opt.Some(ids.StampOf(at)))
 }
 
+func streamOf(d sqlmodel.EventDef) *catalog.Stream {
+	s, _ := d.Match(sqlmodel.EventDefCases[*catalog.Stream]{
+		Stream: func(s *catalog.Stream) *catalog.Stream { return s },
+		Queue:  func(*catalog.Queue) *catalog.Stream { return nil },
+		Event:  func(*catalog.Event) *catalog.Stream { return nil },
+	})
+	return s
+}
+
+func queueOf(d sqlmodel.EventDef) *catalog.Queue {
+	q, _ := d.Match(sqlmodel.EventDefCases[*catalog.Queue]{
+		Stream: func(*catalog.Stream) *catalog.Queue { return nil },
+		Queue:  func(q *catalog.Queue) *catalog.Queue { return q },
+		Event:  func(*catalog.Event) *catalog.Queue { return nil },
+	})
+	return q
+}
+
 // checkEventsEntryAt is checkEventsEntry with the commit stamp stamp.
 func checkEventsEntryAt(b *txmodel.BatchRun, got sqlmodel.EventDef, names map[string]catalog.ObjectID, stamp opt.Val[ids.Stamp]) []string {
 	ch := ddlcheck.AlterChanges{Streams: map[catalog.ObjectID]*catalog.Stream{}, Queues: map[catalog.ObjectID]*catalog.Queue{}, StreamNames: names}
-	if got.Stream != nil {
-		ch.Streams[got.ID()] = got.Stream
+	if s := streamOf(got); s != nil {
+		ch.Streams[got.ID()] = s
 	} else {
-		ch.Queues[got.ID()] = got.Queue
+		ch.Queues[got.ID()] = queueOf(got)
 	}
 	ddl := ddlcheck.NewChecker()
 	var vs []string
@@ -446,10 +468,10 @@ func column(t *testing.T, d sqlmodel.EventDef, name string) *catalog.Column {
 // schemaOf returns the definition of the events of d, which the caller can
 // change.
 func schemaOf(d sqlmodel.EventDef) *catalog.EventSchema {
-	if d.Stream != nil {
-		return &d.Stream.Schema
+	if s := streamOf(d); s != nil {
+		return &s.Schema
 	}
-	return &d.Queue.Schema
+	return &queueOf(d).Schema
 }
 
 // addColumn adds the column name of the type sql to d with the DEFAULT def,
@@ -477,12 +499,13 @@ func eventsCases() []eventsCase {
 		return types.Field{Name: name, ID: id, Type: n}
 	}
 	otherSize := func(_ *testing.T, d sqlmodel.EventDef) {
-		if d.Stream != nil {
-			n, _ := d.Stream.MaxSize.Get()
-			d.Stream.MaxSize = opt.Some(n + 1)
+		if s := streamOf(d); s != nil {
+			n, _ := s.MaxSize.Get()
+			s.MaxSize = opt.Some(n + 1)
 		} else {
-			n, _ := d.Queue.MaxSize.Get()
-			d.Queue.MaxSize = opt.Some(n + 1)
+			q := queueOf(d)
+			n, _ := q.MaxSize.Get()
+			q.MaxSize = opt.Some(n + 1)
 		}
 	}
 	setOrigin := func(name string, v types.Value) func(t *testing.T, d sqlmodel.EventDef) {
@@ -493,22 +516,25 @@ func eventsCases() []eventsCase {
 	}
 	return []eventsCase{
 		{name: "lower max_bytes", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s SET max_bytes = 1MiB"},
-			edit:   func(_ *testing.T, d sqlmodel.EventDef) { d.Stream.MaxSize = opt.Some[uint64](1 << 20) },
+			edit:   func(_ *testing.T, d sqlmodel.EventDef) { streamOf(d).MaxSize = opt.Some[uint64](1 << 20) },
 			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"settings": otherSize}},
 		{name: "lower max_bytes_per_tenant and DROP_OLDEST", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s SET max_bytes_per_tenant = 1MiB, on_full = 'DROP_OLDEST'"},
 			edit: func(_ *testing.T, d sqlmodel.EventDef) {
-				d.Stream.MaxSizePerTenant, d.Stream.OnFull = opt.Some[uint64](1<<20), catalog.OnFullDropOldest
+				s := streamOf(d)
+				s.MaxSizePerTenant, s.OnFull = opt.Some[uint64](1<<20), catalog.OnFullDropOldest
 			},
-			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"settings": func(_ *testing.T, d sqlmodel.EventDef) { d.Stream.OnFull = catalog.OnFullReject }}},
+			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"settings": func(_ *testing.T, d sqlmodel.EventDef) { streamOf(d).OnFull = catalog.OnFullReject }}},
 		{name: "max_age and no max_bytes", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s SET max_age = 720h, max_bytes = NULL"},
 			edit: func(_ *testing.T, d sqlmodel.EventDef) {
-				d.Stream.MaxAge = opt.Some(ids.DurationMicrosOf(720 * time.Hour))
-				d.Stream.MaxSize = opt.None[uint64]()
+				s := streamOf(d)
+				s.MaxAge = opt.Some(ids.DurationMicrosOf(720 * time.Hour))
+				s.MaxSize = opt.None[uint64]()
 			},
-			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"settings": func(_ *testing.T, d sqlmodel.EventDef) { d.Stream.MaxAge = opt.None[ids.DurationMicros]() }}},
+			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"settings": func(_ *testing.T, d sqlmodel.EventDef) { streamOf(d).MaxAge = opt.None[ids.DurationMicros]() }}},
 		{name: "queue settings", base: evTestQueue, stmts: []string{"ALTER QUEUE alt_ev_q SET max_delivering = 8, ack_wait = 10s, max_deliver = 5, max_bytes = 1MiB"},
 			edit: func(_ *testing.T, d sqlmodel.EventDef) {
-				d.Queue.MaxInflight, d.Queue.AckWait, d.Queue.MaxDeliver, d.Queue.MaxSize = opt.Some[uint64](8), workload.Micros(10*time.Second), 5, opt.Some[uint64](1<<20)
+				q := queueOf(d)
+				q.MaxInflight, q.AckWait, q.MaxDeliver, q.MaxSize = opt.Some[uint64](8), workload.Micros(10*time.Second), 5, opt.Some[uint64](1<<20)
 			},
 			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"settings": otherSize}},
 		{name: "ADD COLUMN Nullable", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s ADD COLUMN c1 Nullable(INT64)"},
@@ -682,12 +708,12 @@ func TestEventCreateFollowsItsStatement(t *testing.T) {
 		t.Fatalf("SameCreatedEvents = %v on the definition of the statement, want nil", err)
 	}
 	other := d.Clone()
-	other.Stream.MaxSizePerTenant = opt.Some[uint64](1)
+	streamOf(other).MaxSizePerTenant = opt.Some[uint64](1)
 	if err := sqlmodel.SameCreatedEvents(p.Statement, other); err == nil || !strings.Contains(err.Error(), "settings") {
 		t.Errorf("SameCreatedEvents = %v on other settings, want an error of the settings", err)
 	}
 	other = d.Clone()
-	other.Stream.Schema.Columns[1].Name = "w2"
+	streamOf(other).Schema.Columns[1].Name = "w2"
 	if err := sqlmodel.SameCreatedEvents(p.Statement, other); err == nil || !strings.Contains(err.Error(), "columns") {
 		t.Errorf("SameCreatedEvents = %v on other columns, want an error of the columns", err)
 	}
@@ -994,7 +1020,7 @@ func TestDefaultNowUsesCommitStampNotEntryDate(t *testing.T) {
 			got := base.Clone()
 			addColumn(t, got, "ct", "Nullable(TIMESTAMP)", "NOW()", timestampAt(origin))
 			ch := txmodel.NewEntryChanges()
-			ch.Streams[evTestID] = got.Stream
+			ch.Streams[evTestID] = streamOf(got)
 			out, err := c.checkEntryAs(2, 0, ch, stmts, steps, 0)
 			if err != nil {
 				t.Fatalf("checkEntryAs: %v", err)
@@ -1107,7 +1133,7 @@ func TestAnEmitThatNamesAMissingNameDoesNotRunOnTheState(t *testing.T) {
 	schema := catalog.EventSchema{ColumnSchema: catalog.ColumnSchema{Columns: []catalog.Column{{ID: 1, Name: "k", Type: types.Of(types.Int64)}, {ID: 2, Name: "c", Type: nullable}}, MaxColumnID: 2}}
 	ddl := ddlcheck.NewChecker()
 	for id, name := range map[catalog.ObjectID]string{21: "alt_ev_a", 22: "alt_ev_b"} {
-		ddl.History().Seed(name, 1, sqlmodel.EventDef{Stream: &catalog.Stream{ID: id, Schema: schema}})
+		ddl.History().Seed(name, 1, sqlmodel.NewStreamEventDef(&catalog.Stream{ID: id, Schema: schema}))
 	}
 	c := &TxChecker{model: m, ddl: ddl, idem: idempotency.NewTracker(0), probes: probecheck.NewChecker(0), streams: streamcheck.NewChecker(), consumers: consumercheck.NewChecker(), fences: fencecheck.NewChecker(sqlmodel.DefaultTenantLayout()), schedules: schedulecheck.NewChecker()}
 	if err := c.streams.Apply(c.streamEnv(), 0, -1, streamcheck.ApplyChanges{

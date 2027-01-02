@@ -4,6 +4,8 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
 )
@@ -38,12 +40,38 @@ func TestEntryChangesMarkersReclaimAndDDLScope(t *testing.T) {
 
 func TestTruncateEventReclaimMarkerAttribution(t *testing.T) {
 	m := NewModel(sqlmodel.DefaultTenantLayout())
+	m.eventLogNames["el_test"] = 90
+	m.eventLogDefs[90] = catalog.NewEvent(90)
 	ch := NewEntryChanges()
 	prefix, err := keyspace.IdempotencyKeyPrefix(keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}
 	ch.Records[string(append(prefix, workload.ReclaimMarkerKey(77)...))] = nil
+	p, perr := syntax.Parse("TRUNCATE EVENT el_test")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	b := NewBatchRun(BatchRunConfig{
+		Model:        m,
+		Changes:      ch,
+		EventHist:    nil,
+		Tenant:       "",
+		SharedTables: nil,
+		IDs:          nil,
+		Numbers:      nil,
+		Recorded:     nil,
+		MissingName:  nil,
+		EmitFails:    nil,
+		EmitResult:   nil,
+		DLQFails:     nil,
+	})
+	if _, err := b.Run(p.Statement, nil); err != nil {
+		t.Fatalf("BatchRun.Run(TRUNCATE EVENT): %v", err)
+	}
+	if w := b.Wrong(); len(w) != 0 {
+		t.Fatalf("unexpected wrong messages: %v", w)
+	}
 	if got := ch.Markers(m); len(got) != 1 || got[0] != 77 {
 		t.Fatalf("Markers for TRUNCATE EVENT reclaim = %v, want [77]", got)
 	}

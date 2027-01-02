@@ -1088,4 +1088,128 @@ func TestCheckPreSendEventVerification(t *testing.T) {
 	}) {
 		t.Fatalf("violations = %+v, want OP-2 naming restored database", inMissing.Findings.Violations())
 	}
+
+	// Missing payload in backup archive must report OP-2 even when restored DB is valid.
+	inArchMissing, mArch := buildEventPreSendFixture(t, 1)
+	defer func() { _ = mArch.Close() }()
+	inArchMissing.Entries = inArchMissing.Entries[:1] // keep catalog only, drop event entry
+	inArchMissing.Findings = checkcore.NewFindings(nil, nil)
+	if err := backupcheck.CheckPreSend(inArchMissing); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(inArchMissing.Findings.Violations(), func(v history.Violation) bool {
+		return v.Invariant == "OP-2" && strings.Contains(v.Message, "backup archive")
+	}) {
+		t.Fatalf("violations = %+v, want OP-2 naming backup archive", inArchMissing.Findings.Violations())
+	}
+}
+
+func TestCheckPreSendEventMultiShardPosIsolation(t *testing.T) {
+	openSM := func(name string, muts []logentry.Mutation) *statemachine.Machine {
+		t.Helper()
+		m, err := statemachine.Open(vfs.NewMem(), name, statemachine.Options{
+			Tables:  kv.Options{Clock: clock.Real{}, Timeline: kv.InspectMode{}},
+			Streams: stream.Options{Timeline: stream.InspectMode{}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		enc, err := logentry.EncodeEntry(logentry.Entry{LSN: 1, LeaderTime: ids.Stamp(1), Mutations: muts})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Apply(1, enc); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+
+	t.Run("restored index on shard A does not resolve against payload on shard B at pos 0", func(t *testing.T) {
+		in, orig := buildEventPreSendFixture(t, 1)
+		defer func() { _ = orig.Close() }()
+		rec := in.Entries[1].Entry.Mutations // [EventBySeq put, StreamAppend]
+		idxM := openSM("idx-a", rec[:1])
+		defer func() { _ = idxM.Close() }()
+		payM := openSM("pay-b", rec[1:])
+		defer func() { _ = payM.Close() }()
+		in.Restored = []*statemachine.Machine{payM, idxM}
+		in.Findings = checkcore.NewFindings(nil, nil)
+		if err := backupcheck.CheckPreSend(in); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(in.Findings.Violations(), func(v history.Violation) bool {
+			return v.Invariant == "OP-2" && strings.Contains(v.Message, "restored database")
+		}) {
+			t.Fatalf("violations = %+v, want OP-2 for missing payload on index shard", in.Findings.Violations())
+		}
+	})
+
+	t.Run("restored cross-tenant payload on shard B does not verify shard A index at pos 0", func(t *testing.T) {
+		fx := newPreSendFixture(t)
+		in, orig := buildEventPreSendFixture(t, 1)
+		defer func() { _ = orig.Close() }()
+		rec := in.Entries[1].Entry.Mutations
+		idxM := openSM("idx-src", rec[:1])
+		defer func() { _ = idxM.Close() }()
+
+		evDef := catalog.NewEvent(99)
+		tenantType := types.NominalOf(types.NominalTarget{
+			ID: ids.ObjectID(fx.baseTypeID), Schema: catalog.PublicName, Name: "h_tenant", IsTenant: true,
+		}, types.Of(types.String))
+		evDef.Columns = []catalog.Column{
+			{ID: 1, Name: "g", Type: tenantType},
+			{ID: 2, Name: "type", Type: types.Of(types.String)},
+			{ID: 3, Name: "payload", Type: types.Of(types.Bytes)},
+		}
+		evDef.MaxColumnID = 3
+		evDef.TenantKey = opt.Some(catalog.TenantKeySpec{Column: 1, Type: fx.baseTypeID})
+		dstCols, err := codec.EncodeEventColumns(evDef.Columns, []types.Value{
+			types.StringValue(fx.dst), types.StringValue("bk.event"), types.BytesValue("dst-payload"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dstRaw, err := logentry.EncodeStreamEvent(logentry.StreamEvent{
+			EventID: [16]byte{0xee}, Seq: 1, EmittedAt: ids.EpochMicrosOf(fx.t0), VisibleAt: ids.EpochMicrosOf(fx.t0),
+			HasTenant: true, TenantTypeID: fx.baseTypeID, Tenant: fx.dst, Payload: logentry.NewEventBytes(dstCols),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dstPayM := openSM("pay-dst", []logentry.Mutation{logentry.StreamAppend{Stream: logentry.StreamID(evDef.ID), Position: 0, Events: [][]byte{dstRaw}}})
+		defer func() { _ = dstPayM.Close() }()
+
+		in.Restored = []*statemachine.Machine{dstPayM, idxM}
+		in.Findings = checkcore.NewFindings(nil, nil)
+		if err := backupcheck.CheckPreSend(in); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(in.Findings.Violations(), func(v history.Violation) bool {
+			return v.Invariant == "OP-2" && strings.Contains(v.Message, "restored database")
+		}) {
+			t.Fatalf("violations = %+v, want OP-2 when another shard holds pos 0", in.Findings.Violations())
+		}
+	})
+
+	t.Run("archive index on shard A does not resolve against payload on shard B at pos 0", func(t *testing.T) {
+		in, orig := buildEventPreSendFixture(t, 1)
+		defer func() { _ = orig.Close() }()
+		rec := in.Entries[1].Entry.Mutations
+		otherShard := ids.ShardID("shard_other")
+		in.Entries = []backupcheck.PreSendEntry{
+			in.Entries[0],
+			{Shard: otherShard, Time: in.Entries[1].Time, Entry: logentry.Entry{LSN: 1, LeaderTime: in.Entries[1].Entry.LeaderTime, Mutations: rec[1:]}},
+			{Shard: in.Entries[1].Shard, Time: in.Entries[1].Time, Entry: logentry.Entry{LSN: 1, LeaderTime: in.Entries[1].Entry.LeaderTime, Mutations: rec[:1]}},
+		}
+		in.Restored = nil
+		in.Findings = checkcore.NewFindings(nil, nil)
+		if err := backupcheck.CheckPreSend(in); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(in.Findings.Violations(), func(v history.Violation) bool {
+			return v.Invariant == "OP-2" && strings.Contains(v.Message, "backup archive")
+		}) {
+			t.Fatalf("violations = %+v, want OP-2 for cross-shard archive pos 0", in.Findings.Violations())
+		}
+	})
 }

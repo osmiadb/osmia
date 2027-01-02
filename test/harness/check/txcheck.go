@@ -784,6 +784,11 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit, localOf map[logentry.LSN]loge
 	if err := c.model.ApplyOnShard(c.shardAt(cm.LSN), cm.LSN, ch, eventRenames); err != nil {
 		return err
 	}
+	if batch >= 0 {
+		if tn, ok := purgedTenantWithoutLaterEmit(c.ops[batch], stmts[batch]); ok && c.model.HasEventEntryKeysForTenant(tn) {
+			c.findings.AddViolation("TN-2", "after the committed entry at LSN %d of the PURGE TENANT of operation %d, 0x2e EVENT keys remain for tenant %s", cm.LSN, c.ops[batch].ID, tn)
+		}
+	}
 	if len(numbers) > 0 && txmodel.EqualNumbers(c.model, numbers) {
 		c.findings.RecordScene(SceneEqualNumbers, 1)
 	}
@@ -962,6 +967,29 @@ func hasTerminalOrFailedJobPut(muts []logentry.Mutation) bool {
 		}
 	}
 	return false
+}
+
+func purgedTenantWithoutLaterEmit(op history.Op, stmts []syntax.Statement) (string, bool) {
+	purgeIdx := -1
+	for j, s := range stmts {
+		if _, ok := s.(*syntax.PurgeTenant); ok {
+			purgeIdx = j
+		}
+	}
+	if purgeIdx < 0 {
+		return "", false
+	}
+	for _, s := range stmts[purgeIdx+1:] {
+		if _, ok := s.(*syntax.Emit); ok {
+			return "", false
+		}
+	}
+	opTn, _ := op.Request.Tenant.Get()
+	tn, err := checkcore.BatchPurgedTenant(opTn)
+	if err != nil {
+		return "", false
+	}
+	return tn, true
 }
 
 func entryControlState(e logentry.Entry) (opt.Val[catalog.ControlState], error) {

@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
@@ -91,8 +92,11 @@ func TestEventPurgeSpansAndPostPurgeAbsence(t *testing.T) {
 	evTen := catalog.NewEvent(81)
 	evTen.TenantKey = opt.Some(catalog.TenantKeySpec{Column: 1, Type: typeID})
 	evGlob := catalog.NewEvent(82)
+	evOtherType := catalog.NewEvent(83)
+	evOtherType.TenantKey = opt.Some(catalog.TenantKeySpec{Column: 1, Type: typeID + 1})
 	m.eventLogDefs[evTen.ID] = evTen
 	m.eventLogDefs[evGlob.ID] = evGlob
+	m.eventLogDefs[evOtherType.ID] = evOtherType
 
 	tn1 := layout.Keyspace("t1")
 	tn2 := layout.Keyspace("t2")
@@ -143,6 +147,31 @@ func TestEventPurgeSpansAndPostPurgeAbsence(t *testing.T) {
 	}
 	if err := bMissing.checkEventPurgeSpans("t1"); err == nil && len(bMissing.Wrong()) == 0 {
 		t.Fatal("checkEventPurgeSpans accepted missing 0x2e purge span")
+	}
+
+	bRunMissing := NewBatchRun(BatchRunConfig{
+		Model:        m,
+		Changes:      NewEntryChanges(),
+		EventHist:    nil,
+		SharedTables: nil,
+		IDs:          nil,
+		Numbers:      nil,
+		Recorded:     nil,
+		Tenant:       "t1",
+		MissingName:  nil,
+		EmitFails:    nil,
+		EmitResult:   nil,
+		DLQFails:     nil,
+	})
+	purgeStmt, perr := syntax.Parse("PURGE TENANT FORCE")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	if _, err := bRunMissing.Run(purgeStmt.Statement, nil); err != nil {
+		t.Fatalf("BatchRun.Run(PURGE TENANT FORCE): %v", err)
+	}
+	if len(bRunMissing.Wrong()) == 0 {
+		t.Fatal("BatchRun.Run(PURGE TENANT FORCE) did not check EVENT 0x2e purge spans")
 	}
 
 	chPurge := NewEntryChanges()

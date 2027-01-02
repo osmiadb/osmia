@@ -206,15 +206,28 @@ func TestRunFaultsReportsIgnoredMinCatalogVersion(t *testing.T) {
 // with the load runs the setup of the load and a batch that inserts values
 // of uuidv7() and NOW(), and its second life starts with the clock of the
 // operating system, as the server reads it, stopped an hour before the
-// start of the run, and reads every table, with the Query of uuidv7() and
-// NOW().
+// start of the run, commits a marker batch on the shard that life 0 wrote,
+// and reads every table, with the Query of uuidv7() and NOW().
 func clockBack(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error) {
 	at := clock.Real{}.WallNow().Time().Add(-time.Hour)
 	lives := []serverLife{{load: true, small: true}, {small: true, bootClock: clockAt{at: at}}}
-	return runServerFault(ctx, root, serverRun{seed: s, lives: lives, defects: defects, script: func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
-		insert := p.IDInsert(rand.New(rand.NewPCG(0, 0)), 0)
-		return []workload.TxOp{workload.ExecuteTxOp("", p.Marked([]history.Step{insert})...)}
-	}})
+	var restartOps []workload.TxOp
+	return runServerFault(ctx, root, serverRun{
+		seed:    s,
+		lives:   lives,
+		defects: defects,
+		script: func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
+			insert := p.IDInsert(rand.New(rand.NewPCG(0, 0)), 0)
+			restartOps = []workload.TxOp{workload.ExecuteTxOp("", p.Marked(nil)...)}
+			return []workload.TxOp{workload.ExecuteTxOp("", p.Marked([]history.Step{insert})...)}
+		},
+		restart: func(ctx context.Context, srv scriptServer, life int) error {
+			if life != 1 {
+				return nil
+			}
+			return sendAll(ctx, srv.addr, history.EntryGRPC, srv.auth, life, srv.worker, restartOps, srv.rec)
+		},
+	})
 }
 
 // TestRunFaultsReportsALeaderTimeThatGoesBack runs a server whose clock

@@ -418,6 +418,22 @@ func TestEventWatchWakeupAndRangeSilence(t *testing.T) {
 				}
 			}
 
+			// A DDL statement can also change data in the watched range, which
+			// wakes the Watch too. The outcome counters tell the two wakes apart.
+			awaitCatalogWake := func(label, ddl string, st osmiav1connect.DatabaseServiceWatchClientStream) {
+				t.Helper()
+				catalogBefore := watchOutcomeSum(t, s, "", "catalog_changed")
+				changedBefore := watchOutcomeSum(t, s, "", "changed")
+				cl.execDDL(t, sqlStep(ddl))
+				awaitChanged(label, st)
+				if got := watchOutcomeSum(t, s, "", "catalog_changed"); got != catalogBefore+1 {
+					t.Fatalf("after %s osmia_watch_events_total{outcome=\"catalog_changed\"} = %v, want %v", label, got, catalogBefore+1)
+				}
+				if got := watchOutcomeSum(t, s, "", "changed"); got != changedBefore {
+					t.Fatalf("after %s osmia_watch_events_total{outcome=\"changed\"} = %v, want %v", label, got, changedBefore)
+				}
+			}
+
 			// 1. Open silent Watches for _seq > 10 and future _emitted_at on acme.
 			seqCtx, seqCancel := context.WithCancel(t.Context())
 			defer seqCancel()
@@ -494,8 +510,7 @@ func TestEventWatchWakeupAndRangeSilence(t *testing.T) {
 				return r["tenant"].GetStringValue() == "acme" && r["id"].GetUuidValue() != seqID && r["id"].GetUuidValue() != timeID
 			})
 			hasWatchID("before DROP EVENT", dropID)
-			cl.execDDL(t, sqlStep("DROP EVENT dev"))
-			awaitChanged("DROP EVENT", stDrop)
+			awaitCatalogWake("DROP EVENT", "DROP EVENT dev", stDrop)
 
 			// 4. ALTER EVENT wakes a Watch on an untouched range.
 			altCtx, altCancel := context.WithCancel(t.Context())
@@ -507,8 +522,7 @@ func TestEventWatchWakeupAndRangeSilence(t *testing.T) {
 				return r["tenant"].GetStringValue() == ""
 			})
 			hasWatchID("before ALTER EVENT", altID)
-			cl.execDDL(t, sqlStep("ALTER EVENT alt_ev ADD COLUMN note STRING DEFAULT ''"))
-			awaitChanged("ALTER EVENT", stAlt)
+			awaitCatalogWake("ALTER EVENT", "ALTER EVENT alt_ev ADD COLUMN note STRING DEFAULT ''", stAlt)
 
 			// 5. PURGE TENANT wakes a Watch on the purged tenant.
 			purgeCtx, purgeCancel := context.WithCancel(t.Context())

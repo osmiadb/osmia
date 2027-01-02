@@ -77,6 +77,17 @@ func watchEventCounter(t *testing.T, s *osmiaServer, bearer, shardID, outcome st
 	return 0
 }
 
+func watchOutcomeSum(t *testing.T, s *osmiaServer, bearer, outcome string) float64 {
+	t.Helper()
+	var sum float64
+	for _, m := range scrapeMetrics(t, s, bearer)["osmia_watch_events_total"].GetMetric() {
+		if endpointsLabels(m)["outcome"] == outcome {
+			sum += m.GetCounter().GetValue()
+		}
+	}
+	return sum
+}
+
 func watchAllEventsSum(t *testing.T, s *osmiaServer, bearer string) float64 {
 	t.Helper()
 	var sum float64

@@ -122,7 +122,8 @@ func (b *DDLBatch) AlteredEventLogs() map[catalog.ObjectID]*AlteredEvents { retu
 // in b (none for removed names). The caller does not change the map.
 func (b *DDLBatch) RenamedEventLogs() map[string]opt.Val[catalog.ObjectID] { return b.eventLogNames }
 
-// EventLogDropped reports whether b dropped the EVENT named name.
+// EventLogDropped reports whether b dropped the EVENT named name and no later
+// rename in b assigned that name to another EVENT.
 func (b *DDLBatch) EventLogDropped(name string) bool { return b.droppedEventLogs[name] }
 
 // RecordCreateEventLog records the CREATE EVENT statement s in b.
@@ -163,6 +164,7 @@ func (b *DDLBatch) AlterEventLog(
 	return applyAlterEventsAction(a, s.Alter, name, id,
 		func(oldN, newN string, oid catalog.ObjectID) {
 			b.eventLogNames[oldN], b.eventLogNames[newN] = opt.None[catalog.ObjectID](), opt.Some(oid)
+			delete(b.droppedEventLogs, newN)
 		},
 		func(candidate string) bool {
 			_, _, taken := lookup(candidate)

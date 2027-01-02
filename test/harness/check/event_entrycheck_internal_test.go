@@ -384,6 +384,68 @@ func TestAlterEventMultiStatementBatches(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("DROP a then RENAME b TO a then SET passes", func(t *testing.T) {
+		evB := base()
+		evB.ID = 78
+		updatedB := evB.Clone()
+		updatedB.MaxSize = opt.Some[uint64](2 << 20)
+		rawB, err := catalog.EncodeDescriptor(updatedB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tvB, err := catalog.EncodeNameTarget(catalog.NameTarget{Kind: catalog.KindEvent, ID: 78})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := txmodel.NewModel(sqlmodel.DefaultTenantLayout())
+		seed := txmodel.NewEntryChanges()
+		seed.EventLogs[77], seed.EventLogNames["el_tmp"] = base(), 77
+		seed.EventLogs[78], seed.EventLogNames["el_b"] = evB, 78
+		if err := m.Apply(1, seed, nil); err != nil {
+			t.Fatal(err)
+		}
+		ch, err := m.Decode(logentry.Entry{LSN: 2, Mutations: []logentry.Mutation{
+			logentry.TableDelete{Key: catalog.DescriptorKey(77)},
+			logentry.TableDelete{Key: catalog.NameKey(catalog.PublicID, "el_b")},
+			logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "el_tmp"), Value: tvB},
+			logentry.TablePut{Key: catalog.DescriptorKey(78), Value: rawB},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sqls := []string{"DROP EVENT el_tmp", "ALTER EVENT el_b RENAME TO el_tmp", "ALTER EVENT el_tmp SET max_bytes = 2MiB"}
+		var steps []history.Step
+		var stmts []syntax.Statement
+		for _, q := range sqls {
+			p, err := syntax.Parse(q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			steps = append(steps, history.Step{SQL: q})
+			stmts = append(stmts, p.Statement)
+		}
+		k := &TxChecker{
+			ops:     []history.Op{{ID: 1, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: steps}}}},
+			model:   m,
+			ddl:     ddlcheck.NewChecker(),
+			probes:  probecheck.NewChecker(1),
+			idem:    idempotency.NewTracker(1),
+			tables:  tablecheck.NewTracker(),
+			streams: streamcheck.NewChecker(),
+			quiesce: quiescecheck.NewChecker(nil),
+		}
+		if err := k.probes.ReadRequests(k.ops, k.idem.Index(), &k.findings, staticRefusalAll(k.probes.Statements)); err != nil {
+			t.Fatal(err)
+		}
+		out, err := k.checkEntryAs(2, 0, ch, stmts, steps, 0)
+		if err != nil {
+			t.Fatalf("checkEntryAs: %v", err)
+		}
+		if !out.Clean() {
+			t.Fatalf("unexpected violations: %+v", out.Violations())
+		}
+	})
 }
 
 func TestPurgeTenantFollowedByEmitSuppressesTN2(t *testing.T) {

@@ -923,7 +923,7 @@ func TestEventTruncateAndReturningEdgeCases(t *testing.T) {
 			SQL: "EMIT INTO " + evName + " (type, payload) SELECT 'e.a', CAST(w AS BYTES) FROM t0 WHERE k = 1" + suffix,
 		}
 	}
-	run := func(t *testing.T, steps []history.Step, results []history.StepResult, payloads []string, headers []map[string]string, truncTarget opt.Val[ids.ObjectID], after *streamcheck.ApplyChanges) *checkcore.Findings {
+	runWithLive := func(t *testing.T, steps []history.Step, results []history.StepResult, payloads []string, headers []map[string]string, truncTarget opt.Val[ids.ObjectID], liveIdx []int, after *streamcheck.ApplyChanges) *checkcore.Findings {
 		t.Helper()
 		def := newTestEventDef(t, evID, layout, true, 0, 0)
 		otherDef := newTestEventDef(t, otherEvID, layout, true, 0, 0)
@@ -968,7 +968,7 @@ func TestEventTruncateAndReturningEdgeCases(t *testing.T) {
 				}
 			}
 			raws = append(raws, raw)
-			if !truncSelf {
+			if !truncSelf || slices.Contains(liveIdx, k) {
 				ents = append(ents, eventIndexMuts(t, evID, tn, ids.StreamSeq(k+1), ids.StreamPos(k), uint32(checkcore.EventSize(ev)), at, at)...)
 			}
 		}
@@ -991,6 +991,10 @@ func TestEventTruncateAndReturningEdgeCases(t *testing.T) {
 			t.Fatal(err)
 		}
 		return f
+	}
+	run := func(t *testing.T, steps []history.Step, results []history.StepResult, payloads []string, headers []map[string]string, truncTarget opt.Val[ids.ObjectID], after *streamcheck.ApplyChanges) *checkcore.Findings {
+		t.Helper()
+		return runWithLive(t, steps, results, payloads, headers, truncTarget, nil, after)
 	}
 	assertClean := func(t *testing.T, f *checkcore.Findings) {
 		t.Helper()
@@ -1134,5 +1138,62 @@ func TestEventTruncateAndReturningEdgeCases(t *testing.T) {
 				assertClean(t, run(t, []history.Step{v}, []history.StepResult{resOf("_event_id", uuidVal(1))}, []string{"v"}, nil, opt.None[ids.ObjectID](), ch))
 			})
 		}
+	})
+
+	t.Run("order-aware matching for equal-content SELECT and VALUES", func(t *testing.T) {
+		vRet := valsStep("a")
+		vRet.SQL += " RETURNING _event_id"
+		sRet := selStep(" RETURNING _event_id")
+		t.Run("VALUES RETURNING then SELECT accepts id 1 and rejects id 2", func(t *testing.T) {
+			assertClean(t, run(t, []history.Step{vRet, selStep("")}, []history.StepResult{resOf("_event_id", uuidVal(1)), {}}, []string{"a", "a"}, nil, opt.None[ids.ObjectID](), nil))
+			assertInvariant(t, run(t, []history.Step{vRet, selStep("")}, []history.StepResult{resOf("_event_id", uuidVal(2)), {}}, []string{"a", "a"}, nil, opt.None[ids.ObjectID](), nil), "EV-1")
+		})
+		t.Run("SELECT then VALUES RETURNING accepts id 2 and rejects id 1", func(t *testing.T) {
+			assertClean(t, run(t, []history.Step{selStep(""), vRet}, []history.StepResult{{}, resOf("_event_id", uuidVal(2))}, []string{"a", "a"}, nil, opt.None[ids.ObjectID](), nil))
+			assertInvariant(t, run(t, []history.Step{selStep(""), vRet}, []history.StepResult{{}, resOf("_event_id", uuidVal(1))}, []string{"a", "a"}, nil, opt.None[ids.ObjectID](), nil), "EV-1")
+		})
+		t.Run("SELECT RETURNING then VALUES accepts id 1 and rejects id 2", func(t *testing.T) {
+			assertClean(t, run(t, []history.Step{sRet, valsStep("a")}, []history.StepResult{resOf("_event_id", uuidVal(1)), {}}, []string{"a", "a"}, nil, opt.None[ids.ObjectID](), nil))
+			assertInvariant(t, run(t, []history.Step{sRet, valsStep("a")}, []history.StepResult{resOf("_event_id", uuidVal(2)), {}}, []string{"a", "a"}, nil, opt.None[ids.ObjectID](), nil), "EV-1")
+		})
+		t.Run("SELECT then VALUES two rows RETURNING preserves forward row order", func(t *testing.T) {
+			assertClean(t, run(t, []history.Step{selStep(""), valsTwoStep(" RETURNING _event_id")}, []history.StepResult{{}, resOf("_event_id", uuidVal(2), uuidVal(3))}, []string{"a", "a", "b"}, nil, opt.None[ids.ObjectID](), nil))
+		})
+		t.Run("SELECT then TRUNCATE then VALUES checks order and liveness", func(t *testing.T) {
+			steps := []history.Step{selStep(""), truncSelf, valsStep("a")}
+			assertClean(t, runWithLive(t, steps, nil, []string{"a", "a"}, nil, opt.Some(evID), []int{1}, nil))
+			assertInvariant(t, runWithLive(t, steps, nil, []string{"a", "a"}, nil, opt.Some(evID), []int{0, 1}, nil), "TX-2")
+			assertInvariant(t, runWithLive(t, steps, nil, []string{"a", "a"}, nil, opt.Some(evID), nil, nil), "TX-2")
+		})
+		t.Run("sandwiched VALUES accepts ambiguous equal assignment and rejects reversed order", func(t *testing.T) {
+			assertClean(t, run(t, []history.Step{selStep(""), vRet, selStep("")}, []history.StepResult{{}, resOf("_event_id", uuidVal(2)), {}}, []string{"a", "a", "a"}, nil, opt.None[ids.ObjectID](), nil))
+			assertInvariant(t, run(t, []history.Step{sRet, vRet, selStep("")}, []history.StepResult{resOf("_event_id", uuidVal(2)), resOf("_event_id", uuidVal(1)), {}}, []string{"a", "a", "a"}, nil, opt.None[ids.ObjectID](), nil), "EV-1")
+			assertClean(t, runWithLive(t, []history.Step{selStep(""), truncSelf, valsStep("a"), selStep("")}, nil, []string{"a", "a", "a"}, nil, opt.Some(evID), []int{1, 2}, nil))
+			assertInvariant(t, runWithLive(t, []history.Step{selStep(""), truncSelf, valsStep("b"), selStep("")}, nil, []string{"a", "b", "a"}, nil, opt.Some(evID), []int{2}, nil), "TX-2")
+		})
+		t.Run("EMIT SELECT live after TRUNCATE reports TX-2 while TRUNCATE then SELECT passes", func(t *testing.T) {
+			assertInvariant(t, runWithLive(t, []history.Step{selStep(""), truncSelf}, nil, []string{"a"}, nil, opt.Some(evID), []int{0}, nil), "TX-2")
+			assertClean(t, runWithLive(t, []history.Step{truncSelf, selStep("")}, nil, []string{"a"}, nil, opt.Some(evID), []int{0}, nil))
+		})
+	})
+
+	t.Run("RETURNING user column uses captured table before RENAME COLUMN", func(t *testing.T) {
+		v := valsStep("v")
+		v.SQL += " RETURNING _event_id, payload"
+		res := func(p string) history.StepResult {
+			return history.StepResult{
+				Columns: []history.Column{{Name: "_event_id"}, {Name: "payload"}},
+				Rows:    [][]history.Value{{uuidVal(1), history.BytesValue([]byte(p))}},
+			}
+		}
+		renamed := newTestEventDef(t, evID, layout, true, 0, 0)
+		renamed.Columns[2].Name = "body"
+		ch := &streamcheck.ApplyChanges{EventLogs: map[catalog.ObjectID]*catalog.Event{evID: renamed}}
+		assertClean(t, run(t, []history.Step{v}, []history.StepResult{res("v")}, []string{"v"}, nil, opt.None[ids.ObjectID](), ch))
+		assertInvariant(t, run(t, []history.Step{v}, []history.StepResult{res("wrong")}, []string{"v"}, nil, opt.None[ids.ObjectID](), ch), "EV-1")
+	})
+
+	t.Run("modeled two rows RETURNING duplicate _seq reports EV-1", func(t *testing.T) {
+		assertInvariant(t, run(t, []history.Step{valsTwoStep(" RETURNING _seq")}, []history.StepResult{resOf("_seq", history.Uint64Value(1), history.Uint64Value(1))}, []string{"a", "b"}, nil, opt.None[ids.ObjectID](), nil), "EV-1")
 	})
 }

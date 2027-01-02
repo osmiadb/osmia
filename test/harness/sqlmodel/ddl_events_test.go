@@ -579,4 +579,68 @@ func TestDDLBatchAlterAndDropEventLog(t *testing.T) {
 	if v, ok := b.RenamedEventLogs()["el_tmp"]; !ok || v.IsSome() {
 		t.Fatalf("RenamedEventLogs[el_tmp] after drop = (%v, %v), want (none, true)", v, ok)
 	}
+
+	t.Run("DROP a then RENAME b TO a clears droppedEventLogs", func(t *testing.T) {
+		evA := catalog.NewEvent(101)
+		evA.Columns = []catalog.Column{{ID: 1, Name: "type", Type: types.Of(types.String)}, {ID: 2, Name: "payload", Type: types.Of(types.Bytes)}}
+		evA.MaxColumnID = 2
+		evB := catalog.NewEvent(102)
+		evB.Columns = []catalog.Column{{ID: 1, Name: "type", Type: types.Of(types.String)}, {ID: 2, Name: "payload", Type: types.Of(types.Bytes)}}
+		evB.MaxColumnID = 2
+		baseNames := map[string]catalog.ObjectID{"el_a": 101, "el_b": 102}
+		baseDefs := map[catalog.ObjectID]*catalog.Event{101: evA, 102: evB}
+		batch := sqlmodel.NewDDLBatch(sqlmodel.NewCatalog(sqlmodel.DefaultTenantLayout()))
+		lookup := func(name string) (catalog.ObjectID, *catalog.Event, bool) {
+			if batch.EventLogDropped(name) {
+				return 0, nil, false
+			}
+			if target, ok := batch.RenamedEventLogs()[name]; ok {
+				id, ok := target.Get()
+				if !ok {
+					return 0, nil, false
+				}
+				return id, baseDefs[id], baseDefs[id] != nil
+			}
+			id, ok := baseNames[name]
+			return id, baseDefs[id], ok && baseDefs[id] != nil
+		}
+		lookupIDOnly := func(name string) (catalog.ObjectID, bool) {
+			id, _, ok := lookup(name)
+			return id, ok
+		}
+		parse := func(q string) syntax.Statement {
+			t.Helper()
+			p, err := syntax.Parse(q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return p.Statement
+		}
+		if id, skip, err := batch.DropEventLog(parse("DROP EVENT el_a").(*syntax.DropEvent), lookupIDOnly); err != nil || skip || id != 101 {
+			t.Fatalf("DROP el_a = (%d, %v, %v), want (101, false, nil)", id, skip, err)
+		}
+		if !batch.EventLogDropped("el_a") {
+			t.Fatal("EventLogDropped(el_a) = false after DROP")
+		}
+		if _, _, renamed, err := batch.AlterEventLog(parse("ALTER EVENT el_b RENAME TO el_a").(*syntax.AlterEvent), lookup, func(catalog.Column) (sqlmodel.Value, error) { return history.NullValue(), nil }, nil); err != nil || !renamed {
+			t.Fatalf("RENAME el_b TO el_a = (%v, %v), want (true, nil)", renamed, err)
+		}
+		if batch.EventLogDropped("el_a") {
+			t.Fatal("EventLogDropped(el_a) = true after RENAME el_b TO el_a")
+		}
+		if _, _, _, err := batch.AlterEventLog(parse("ALTER EVENT el_a SET max_bytes = 2MiB").(*syntax.AlterEvent), lookup, func(catalog.Column) (sqlmodel.Value, error) { return history.NullValue(), nil }, nil); err != nil {
+			t.Fatalf("ALTER el_a SET max_bytes: %v", err)
+		}
+		altB := batch.AlteredEventLogs()[102]
+		if altB == nil {
+			t.Fatalf("AlteredEventLogs missing renamed event 102: %+v", batch.AlteredEventLogs())
+		}
+		sz, _ := altB.Settings.Limits()
+		if sz != 2<<20 {
+			t.Fatalf("renamed event 102 max_bytes = %d, want %d", sz, 2<<20)
+		}
+		if id, skip, err := batch.DropEventLog(parse("DROP EVENT el_a").(*syntax.DropEvent), lookupIDOnly); err != nil || skip || id != 102 {
+			t.Fatalf("second DROP el_a = (%d, %v, %v), want (102, false, nil)", id, skip, err)
+		}
+	})
 }

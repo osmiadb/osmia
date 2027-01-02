@@ -63,11 +63,29 @@ type eventStepCapture struct {
 	table     *catalog.Table
 	unmodeled bool
 	emitted   []*committedEvent
+	midPool   []*committedEvent
+}
+
+type orderedEventElem struct {
+	step      int
+	unmodeled bool
+	wants     []wantEvent
+}
+
+type orderedEventMiddle struct {
+	recs    []*committedEvent
+	recKeys []wantEvent
+	elems   []orderedEventElem
+}
+
+func (m orderedEventMiddle) hasStep(step int) bool {
+	return slices.ContainsFunc(m.elems, func(e orderedEventElem) bool { return e.step == step })
 }
 
 type eventBatchCapture struct {
 	steps     map[int]eventStepCapture
 	unmatched map[string][]*committedEvent
+	middle    map[string]orderedEventMiddle
 }
 
 type eventState struct {
@@ -529,9 +547,13 @@ func (sc *Checker) checkEventReturning(
 	if stepCap.unmodeled {
 		candidates = unmatched
 	}
+	lookup := candidates
+	if !stepCap.unmodeled && len(stepCap.midPool) > 0 {
+		lookup = stepCap.midPool
+	}
 	idSet := map[string]*committedEvent{}
 	seqSet := map[uint64]*committedEvent{}
-	for _, ce := range candidates {
+	for _, ce := range lookup {
 		idSet[checkcore.EventIDText(ce.event.EventID)] = ce
 		seqSet[uint64(ce.event.Seq)] = ce
 	}
@@ -975,6 +997,259 @@ func stripEventHeaders(s *syntax.Emit, params []history.Value) (stripped *syntax
 		}
 	}
 	return stripped, hdrText, hasHdr
+}
+
+// matchMiddleSlice finds an order-preserving assignment of recs across elems
+// where each element with exactLen(e) == Some(L) consumes exactly L consecutive
+// records and every record satisfies accept(e, ce, want).
+func matchMiddleSlice(
+	elems []orderedEventElem,
+	recs []*committedEvent,
+	accept func(elemIdx int, ce *committedEvent, want opt.Val[wantEvent]) bool,
+	exactLen func(elemIdx int) opt.Val[int],
+) ([][]*committedEvent, bool) {
+	nE, nR := len(elems), len(recs)
+	failed := make([][]bool, nE)
+	take := make([][]bool, nE)
+	for e := range nE {
+		failed[e] = make([]bool, nR+1)
+		take[e] = make([]bool, nR+1)
+	}
+	var dfs func(e, r int) bool
+	dfs = func(e, r int) bool {
+		if e == nE {
+			return r == nR
+		}
+		if failed[e][r] {
+			return false
+		}
+		el := elems[e]
+		if l, ok := exactLen(e).Get(); ok {
+			if r+l > nR {
+				failed[e][r] = true
+				return false
+			}
+			for k := range l {
+				w := opt.None[wantEvent]()
+				if !el.unmodeled {
+					w = opt.Some(el.wants[k])
+				}
+				if !accept(e, recs[r+k], w) {
+					failed[e][r] = true
+					return false
+				}
+			}
+			if dfs(e+1, r+l) {
+				return true
+			}
+			failed[e][r] = true
+			return false
+		}
+		if dfs(e+1, r) {
+			take[e][r] = false
+			return true
+		}
+		if r < nR && accept(e, recs[r], opt.None[wantEvent]()) && dfs(e, r+1) {
+			take[e][r] = true
+			return true
+		}
+		failed[e][r] = true
+		return false
+	}
+	if !dfs(0, 0) {
+		return nil, false
+	}
+	out := make([][]*committedEvent, nE)
+	e, r := 0, 0
+	for e < nE {
+		if l, ok := exactLen(e).Get(); ok {
+			out[e] = recs[r : r+l]
+			r += l
+			e++
+			continue
+		}
+		if take[e][r] {
+			out[e] = append(out[e], recs[r])
+			r++
+			continue
+		}
+		e++
+	}
+	return out, true
+}
+
+type orderedMatchResult struct {
+	unmatched       []*committedEvent
+	exemptUnmatched map[*committedEvent]bool
+	middle          opt.Val[orderedEventMiddle]
+}
+
+// matchOrderedEventLogBatch matches modeled EMITs against evRecs in statement
+// order when at least one unmodeled EMIT of evName stands in the same batch:
+// modeled EMITs before the first unmodeled EMIT match forward from the start,
+// those after the last match backward from the end, and any remaining slice is
+// assigned across sandwiched steps by matchMiddleSlice.
+func (sc *Checker) matchOrderedEventLogBatch(
+	evName string,
+	shard ids.ShardID,
+	evRecs []*committedEvent,
+	evKeys []wantEvent,
+	evWants []wantEvent,
+	unmodeledSteps []int,
+	cuts []truncation,
+	bind func(w wantEvent, ce *committedEvent),
+	missing func(w wantEvent),
+) orderedMatchResult {
+	firstU := unmodeledSteps[0]
+	lastU := unmodeledSteps[len(unmodeledSteps)-1]
+	var prefix, midWants, suffix []wantEvent
+	for _, w := range evWants {
+		switch {
+		case w.Step < firstU:
+			prefix = append(prefix, w)
+		case w.Step > lastU:
+			suffix = append(suffix, w)
+		default:
+			midWants = append(midWants, w)
+		}
+	}
+	lo, hi := 0, len(evRecs)
+	for _, w := range prefix {
+		if lo < hi && evKeys[lo] == w.Content() {
+			bind(w, evRecs[lo])
+			lo++
+			continue
+		}
+		missing(w)
+	}
+	suffixMatch := make([]opt.Val[int], len(suffix))
+	for k := len(suffix) - 1; k >= 0; k-- {
+		if hi > lo && evKeys[hi-1] == suffix[k].Content() {
+			hi--
+			suffixMatch[k] = opt.Some(hi)
+		}
+	}
+	for k, w := range suffix {
+		if idx, ok := suffixMatch[k].Get(); ok {
+			bind(w, evRecs[idx])
+			continue
+		}
+		missing(w)
+	}
+	midRecs := evRecs[lo:hi]
+	midKeys := evKeys[lo:hi]
+	if len(unmodeledSteps) == 1 {
+		return orderedMatchResult{unmatched: midRecs}
+	}
+	var elems []orderedEventElem
+	mIdx := 0
+	for _, uStep := range unmodeledSteps {
+		for mIdx < len(midWants) && midWants[mIdx].Step < uStep {
+			step := midWants[mIdx].Step
+			start := mIdx
+			for mIdx < len(midWants) && midWants[mIdx].Step == step {
+				mIdx++
+			}
+			elems = append(elems, orderedEventElem{step: step, wants: midWants[start:mIdx]})
+		}
+		elems = append(elems, orderedEventElem{step: uStep, unmodeled: true})
+	}
+	mid := orderedEventMiddle{recs: midRecs, recKeys: midKeys, elems: elems}
+	recIdx := make(map[*committedEvent]int, len(midRecs))
+	for k, ce := range midRecs {
+		recIdx[ce] = k
+	}
+	contentOK := func(e int, ce *committedEvent, want opt.Val[wantEvent]) bool {
+		w, isModeled := want.Get()
+		return !isModeled || midKeys[recIdx[ce]] == w.Content()
+	}
+	exactModeled := func(e int) opt.Val[int] {
+		if elems[e].unmodeled {
+			return opt.None[int]()
+		}
+		return opt.Some(len(elems[e].wants))
+	}
+	cutAfter := func(step int, ce *committedEvent) bool {
+		return slices.ContainsFunc(cuts, func(t truncation) bool {
+			return step < t.step && t.covers(evName, ce.event)
+		})
+	}
+	var evCuts []truncation
+	for _, t := range cuts {
+		if t.stream == "" || t.stream == evName {
+			evCuts = append(evCuts, t)
+		}
+	}
+	var assign [][]*committedEvent
+	var ok bool
+	exemptUnmatched := map[*committedEvent]bool{}
+	if len(evCuts) > 0 {
+		livenessOK := func(e int, ce *committedEvent, want opt.Val[wantEvent]) bool {
+			if !contentOK(e, ce, want) {
+				return false
+			}
+			if cutAfter(elems[e].step, ce) {
+				return !sc.eventLiveNow(ce)
+			}
+			p := eventPlace{shard: shard, stream: ce.stream, pos: ce.pos}
+			return sc.ev.dropped[ce.stream] || ce.heldAt != 0 || sc.ev.bySeqPlace[p] != ""
+		}
+		assign, ok = matchMiddleSlice(elems, midRecs, livenessOK, exactModeled)
+	}
+	if !ok {
+		assign, ok = matchMiddleSlice(elems, midRecs, contentOK, exactModeled)
+	}
+	var unmatched []*committedEvent
+	if ok {
+		for e, el := range elems {
+			if el.unmodeled {
+				unmatched = append(unmatched, assign[e]...)
+				for _, ce := range assign[e] {
+					if cutAfter(el.step, ce) {
+						exemptUnmatched[ce] = true
+					}
+				}
+				continue
+			}
+			for k, w := range el.wants {
+				bind(w, assign[e][k])
+			}
+		}
+		return orderedMatchResult{unmatched: unmatched, exemptUnmatched: exemptUnmatched, middle: opt.Some(mid)}
+	}
+	// Content-only order-preserving assignment failed; report missing modeled
+	// items greedily left-to-right and leave remaining records unmatched.
+	usedMid := make([]bool, len(midRecs))
+	pos := 0
+	for _, w := range midWants {
+		key := w.Content()
+		found := -1
+		for k := pos; k < len(midRecs); k++ {
+			if !usedMid[k] && midKeys[k] == key {
+				found = k
+				break
+			}
+		}
+		if found < 0 {
+			missing(w)
+			continue
+		}
+		usedMid[found] = true
+		bind(w, midRecs[found])
+		pos = found + 1
+	}
+	for k, ce := range midRecs {
+		if !usedMid[k] {
+			unmatched = append(unmatched, ce)
+			for _, uStep := range unmodeledSteps {
+				if cutAfter(uStep, ce) {
+					exemptUnmatched[ce] = true
+					break
+				}
+			}
+		}
+	}
+	return orderedMatchResult{unmatched: unmatched, exemptUnmatched: exemptUnmatched, middle: opt.Some(mid)}
 }
 
 func (sc *Checker) loadEventLogEmits(env Env, i, j int, w wantEvent, s *syntax.Emit, params []history.Value) (ws []wantEvent, unmodeled bool, err error) {

@@ -873,11 +873,22 @@ func (b Builder) Event(old *catalog.EventSchema, s catalog.StreamRef, e logentry
 	if err != nil {
 		return logentry.StreamEvent{}, err
 	}
-	headerBytes, err := codec.CheckHeaders(e.Headers)
-	if err != nil {
-		return logentry.StreamEvent{}, err
+	var headerBytes int
+	switch s.Kind {
+	case catalog.KindEvent:
+		if headerBytes, err = codec.CheckEventLogHeaders(e.Headers); err == nil {
+			err = codec.CheckEventLogSize(catalog.EventRef{ID: s.ID, Name: s.Name, NameIdent: s.NameIdent}, len(payload)+headerBytes)
+		}
+	case catalog.KindStream, catalog.KindQueue:
+		if headerBytes, err = codec.CheckHeaders(e.Headers); err == nil {
+			err = codec.CheckEventSize(s, len(payload)+headerBytes)
+		}
+	case catalog.KindNamespace, catalog.KindTable, catalog.KindConsumer, catalog.KindType, catalog.KindSchedule:
+		return logentry.StreamEvent{}, fmt.Errorf("rebuild event for unexpected object kind %s", s.Kind)
+	default:
+		return logentry.StreamEvent{}, fmt.Errorf("rebuild event for unexpected object kind %s", s.Kind)
 	}
-	if err := codec.CheckEventSize(s, len(payload)+headerBytes); err != nil {
+	if err != nil {
 		return logentry.StreamEvent{}, err
 	}
 	e.Payload = logentry.NewEventBytes(payload)

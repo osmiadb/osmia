@@ -26,6 +26,8 @@ type StatementCases[R any] struct {
 	CreateEvent       func(*CreateEvent) R
 	AlterEvent        func(*AlterEvent) R
 	DropEvent         func(*DropEvent) R
+	TruncateEvent     func(*TruncateEvent) R
+	EmitEvent         func(*EmitEvent) R
 	CreateStream      func(*CreateStream) R
 	AlterStream       func(*AlterStream) R
 	DropStream        func(*DropStream) R
@@ -95,6 +97,8 @@ type streamQueueVisitor interface {
 	createEvent(*CreateEvent)
 	alterEvent(*AlterEvent)
 	dropEvent(*DropEvent)
+	truncateEvent(*TruncateEvent)
+	emitEvent(*EmitEvent)
 	createStream(*CreateStream)
 	alterStream(*AlterStream)
 	dropStream(*DropStream)
@@ -172,6 +176,8 @@ type streamQueueMatcher[R any] struct {
 func (m streamQueueMatcher[R]) createEvent(s *CreateEvent)       { *m.out = m.cases.CreateEvent(s) }
 func (m streamQueueMatcher[R]) alterEvent(s *AlterEvent)         { *m.out = m.cases.AlterEvent(s) }
 func (m streamQueueMatcher[R]) dropEvent(s *DropEvent)           { *m.out = m.cases.DropEvent(s) }
+func (m streamQueueMatcher[R]) truncateEvent(s *TruncateEvent)   { *m.out = m.cases.TruncateEvent(s) }
+func (m streamQueueMatcher[R]) emitEvent(s *EmitEvent)           { *m.out = m.cases.EmitEvent(s) }
 func (m streamQueueMatcher[R]) createStream(s *CreateStream)     { *m.out = m.cases.CreateStream(s) }
 func (m streamQueueMatcher[R]) alterStream(s *AlterStream)       { *m.out = m.cases.AlterStream(s) }
 func (m streamQueueMatcher[R]) dropStream(s *DropStream)         { *m.out = m.cases.DropStream(s) }

@@ -450,7 +450,6 @@ var authStatementTable = statements.NewTable(statements.Cases[authStmtSpec]{
 		runSQL: func(*testing.T, *authMatrixEnv) string { return "DELETE FROM dead_letters(s1.c1)" },
 	},
 	TruncateEvent: stmtTxSpec{
-		wantOK: connect.CodeUnimplemented,
 		grants: []string{"GRANT TRUNCATE ON EVENT s1.evlog TO %s"},
 		runSQL: func(*testing.T, *authMatrixEnv) string { return "TRUNCATE EVENT s1.evlog" },
 	},

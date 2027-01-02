@@ -600,6 +600,15 @@ func (b binder) bindEmit(s *syntax.Emit) (Statement, error) {
 	if err := b.noScheduleEvents(s.Stream, "EMIT"); err != nil {
 		return nil, err
 	}
+	if target, _, found, err := lookupObject(s.Stream, b.s.cfg.catalog.Uses); err == nil && found && target.Kind == catalog.KindEvent {
+		if s.Async {
+			return nil, dberr.NewMsg(reasons.InvalidRequest,
+				dberr.Sprintf("EMIT ASYNC INTO cannot target the event %s; emit synchronously with EMIT INTO", dberr.Qualified(schemaIdent(s.Stream.Schema), dberr.IdentOf(s.Stream.Name))),
+				dberr.Field(reasons.MetadataObjectType, catalog.ObjectEvent),
+				dberr.FieldIdent(reasons.MetadataObjectName, dberr.Qualified(schemaIdent(s.Stream.Schema), dberr.IdentOf(s.Stream.Name))))
+		}
+		return b.bindEmitEvent(s)
+	}
 	use := b.useEvents
 	if s.Async {
 		if s.Visibility != nil {
@@ -621,6 +630,12 @@ func (b binder) bindEmit(s *syntax.Emit) (Statement, error) {
 	}
 	if err := b.s.out.recordEventPriv(priv, ek, st.Schema, st.Object); err != nil {
 		return nil, err
+	}
+	if s.Query != nil {
+		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("EMIT INTO the %s %s does not accept a query source; write VALUES or FROM", objectKindWord(st.Kind), qualifiedIdent(st.Name)))
+	}
+	if slices.ContainsFunc(s.Columns, func(id *syntax.Ident) bool { return id.Name == "_headers" }) {
+		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("EMIT INTO the %s %s does not accept _headers in the column list; write the HEADERS clause", objectKindWord(st.Kind), qualifiedIdent(st.Name)))
 	}
 	out := &Emit{Stream: st, HasOrderingKey: s.OrderingKey != nil, HasHeaders: s.Headers != nil, OnRowErrorSkip: s.OnRowErrorSkip, Async: s.Async}
 	t := eventRow(st)
@@ -890,6 +905,9 @@ func headersType() types.Type { return catalog.EventSystemColumns()[catalog.Head
 // the transaction. The receipt and the name take STRING.
 func (b binder) bindCancel(s *syntax.Cancel) (Statement, error) {
 	if err := b.noScheduleEvents(s.Target, "CANCEL"); err != nil {
+		return nil, err
+	}
+	if err := b.noEventLog(s.Target, "CANCEL"); err != nil {
 		return nil, err
 	}
 	target, err := b.eventTarget(s.Target, dberr.Sprintf("CANCEL"), catalog.ObjectStream, catalog.KindStream, catalog.KindQueue)

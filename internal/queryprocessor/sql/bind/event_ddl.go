@@ -327,14 +327,3 @@ func (b ddlBinder) bindDropEvent(s *syntax.DropEvent) (Statement, error) {
 	}
 	return &DropEvent{Namespace: ns, Name: s.Name.Name.Name, Full: nsName + "." + s.Name.Name.Name, ID: def.ID}, nil
 }
-
-func (b ddlBinder) bindTruncateEvent(s *syntax.TruncateEvent) (Statement, error) {
-	_, nsName, err := eventDesc(s.Event, b.s.cfg.catalog.Uses)
-	if err != nil {
-		return nil, err
-	}
-	if err := b.s.out.recordEventPriv(authz.PrivTruncate, eventEvent, nsName, s.Event.Name.Name); err != nil {
-		return nil, err
-	}
-	return nil, notBuilt(dberr.Sprintf("this server does not run %s", dberr.IdentOf(statements.TruncateEvent)))
-}

@@ -54,7 +54,7 @@ EMIT INTO billing.order_paid (order_id, amount, _headers)
 EMIT INTO billing.order_paid (order_id, amount)
   SELECT o.order_id, o.amount
   FROM billing.orders AS o
-  WHERE o.status = 'PAID' AND <条件>
+  WHERE o.status = 'PAID'
   ORDER BY o.order_id;
 ```
 

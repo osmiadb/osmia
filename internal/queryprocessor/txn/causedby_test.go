@@ -165,7 +165,7 @@ func TestCausedByOrderIndependenceActionFilterAndDedup(t *testing.T) {
 			finCausedBy = cb
 			return nil
 		}, nil)
-		ops, derived, err := tx.buildStreamOps(tx.snaps.PostStep(), cat, 0, nil)
+		ops, _, _, derived, err := tx.buildStreamOps(tx.snaps.PostStep(), cat, 0, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -291,7 +291,7 @@ func TestCausedBySavepointRollback(t *testing.T) {
 			t.Fatalf("tracker after rollback = %+v emits=%d, want seen=%v emits=1", tx.events.caused, tx.events.emits, preSeen)
 		}
 		want := [][16]byte{{0x01}}
-		ops, derived, err := tx.buildStreamOps(tx.snaps.PostStep(), cat, 0, nil)
+		ops, _, _, derived, err := tx.buildStreamOps(tx.snaps.PostStep(), cat, 0, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -341,7 +341,7 @@ func TestCausedBySavepointRollback(t *testing.T) {
 		if tx.Account().Writes() != preBytes || len(tx.events.caused.settledSeen) != 0 || tx.events.emits != 1 {
 			t.Fatalf("after rollback: writes=%d/%d tracker=%+v emits=%d", tx.Account().Writes(), preBytes, tx.events.caused, tx.events.emits)
 		}
-		ops, derived, err := tx.buildStreamOps(tx.snaps.PostStep(), cat, 0, nil)
+		ops, _, _, derived, err := tx.buildStreamOps(tx.snaps.PostStep(), cat, 0, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -584,7 +584,7 @@ func TestCausedByZeroAllocWithoutCausalSettles(t *testing.T) {
 	view := tx.snaps.PostStep()
 	var catReader catalog.Reader = cat
 	allocs := testing.AllocsPerRun(100, func() {
-		ops, cb, err := tx.buildStreamOps(view, catReader, 0, nil)
+		ops, _, _, cb, err := tx.buildStreamOps(view, catReader, 0, nil)
 		if err != nil || ops != nil || cb != nil {
 			t.Fatalf("unexpected result: ops=%v cb=%v err=%v", ops, cb, err)
 		}

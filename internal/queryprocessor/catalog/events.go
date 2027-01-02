@@ -5,10 +5,22 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+)
+
+// Positions of the five system columns in EventLogSystemColumns.
+const (
+	EventLogEventIDColumn = iota
+	EventLogSeqColumn
+	EventLogEmittedAtColumn
+	EventLogHeadersColumn
+	EventLogCausedByColumn
+	EventLogSystemColumnCount
 )
 
 // eventLogSystemColumns holds the five system columns of every EVENT log read,
@@ -21,10 +33,46 @@ var eventLogSystemColumns = []StreamColumn{
 	{Name: "_caused_by", Type: eventCausedByType},
 }
 
+// eventLogSystemColumnPositions maps each EventLog*Column index to its matching
+// entry in EventSystemColumns for reusing validated identifiers.
+var eventLogSystemColumnPositions = [EventLogSystemColumnCount]int{
+	EventLogEventIDColumn:   EventIDColumn,
+	EventLogSeqColumn:       SeqColumn,
+	EventLogEmittedAtColumn: EmittedAtColumn,
+	EventLogHeadersColumn:   HeadersColumn,
+	EventLogCausedByColumn:  CausedByColumn,
+}
+
 // EventLogSystemColumns returns the five system columns of an EVENT log:
 // _event_id, _seq, _emitted_at, _headers, and _caused_by. The caller must not
 // modify the returned slice.
 func EventLogSystemColumns() []StreamColumn { return eventLogSystemColumns }
+
+// EventLogSystemColumnIdent returns the validated identifier of the system
+// column at index col in EventLogSystemColumns.
+func EventLogSystemColumnIdent(col int) dberr.Ident {
+	return EventSystemColumnIdent(eventLogSystemColumnPositions[col])
+}
+
+// EventLogHeadersColumnSpec returns the column specification of the writable
+// non-Nullable _headers system column of an EVENT log.
+func EventLogHeadersColumnSpec() Column {
+	return Column{Name: "_headers", Type: eventHeadersType}
+}
+
+// EventRef identifies an EVENT log and the tenant scope of one statement
+// reading or writing its events.
+type EventRef struct {
+	ID        ObjectID
+	Def       *Event
+	Name      string
+	NameIdent dberr.Ident
+	Tenant    tenant.Key
+	Every     bool
+}
+
+// ObjectType returns ObjectEvent.
+func (EventRef) ObjectType() string { return ObjectEvent }
 
 // Event is the definition of an EVENT append-only fact log. It carries no LINK
 // fields. A limit that the Event does not have holds no value.

@@ -125,12 +125,16 @@ type TruncateQueue struct {
 type Emit struct {
 	At    int
 	Async bool
-	// Stream is the target, a Stream or a Queue.
+	// Stream is the target, an Event, a Stream, or a Queue.
 	Stream *ObjectName
 	// Columns and Values hold (<column>, ...) VALUES (<expr>, ...), ....
-	// Both are nil for a statement that writes no VALUES.
+	// Values is nil when the statement writes no VALUES.
 	Columns []*Ident
 	Values  [][]Expr
+	// Query holds the query source (SELECT, WITH ... SELECT, or parenthesized
+	// query) when the statement writes one; it is mutually exclusive with
+	// Values and From.
+	Query *Query
 	// OrderingKey is nil when the statement has no ORDERING KEY.
 	OrderingKey Expr
 	// Headers is nil when the statement has no HEADERS.
@@ -552,22 +556,36 @@ func (p *parser) emit() *Emit {
 	p.expectKeyword("INTO")
 	e.Stream = p.objectName("the name of a stream or a queue")
 	switch {
-	case p.peek().kind == tLParen:
+	case p.peek().kind == tLParen && !p.startsQuery(1):
 		e.Columns = p.identList("the name of a column")
-		p.expectKeyword("VALUES")
-		for {
-			p.expect(tLParen)
+		switch {
+		case p.acceptKeyword("VALUES"):
+			for {
+				p.expect(tLParen)
+				p.enter()
+				e.Values = append(e.Values, p.exprList())
+				p.leave()
+				p.expect(tRParen)
+				if p.peek().kind != tComma {
+					break
+				}
+				p.advance()
+			}
+		case p.startsQuery(0):
+			e.Query = p.query()
+		case p.peek().kind == tLParen && p.startsQuery(1):
+			p.advance()
 			p.enter()
-			e.Values = append(e.Values, p.exprList())
+			e.Query = p.query()
 			p.leave()
 			p.expect(tRParen)
-			if p.peek().kind != tComma {
-				break
-			}
-			p.advance()
+		default:
+			p.unexpected("VALUES or a query")
 		}
 	case isWord(p.peek(), "VALUES") && p.peekAt(1).kind == tLParen:
 		failMsg(p.peek().pos, dberr.Sprintf("expected the list of the columns that the EMIT writes, found %s; an EMIT with VALUES names its columns after the name of the stream", p.peek().kind.msg()))
+	case p.startsQuery(0) || (p.peek().kind == tLParen && p.startsQuery(1)):
+		failMsg(p.peek().pos, dberr.Sprintf("expected the list of the columns that the EMIT writes, found %s; an EMIT with a query names its columns after the name of the target", p.peek().kind.msg()))
 	}
 	if p.acceptKeyword("ORDERING") {
 		p.expectKeyword("KEY")
@@ -579,7 +597,7 @@ func (p *parser) emit() *Emit {
 	if isWord(p.peek(), "VISIBLE") {
 		e.Visibility = p.visibility()
 	}
-	if p.acceptKeyword("FROM") {
+	if e.Query == nil && p.acceptKeyword("FROM") {
 		e.From = p.from()
 		if p.acceptKeyword("WHERE") {
 			e.Where = p.topCondition()

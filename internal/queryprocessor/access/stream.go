@@ -186,22 +186,75 @@ func newEvent(s catalog.StreamRef, e Event, id [16]byte, tenantOf func(out *loge
 	return out, nil
 }
 
+// EventLogTenant returns the tenant of an event emitted to the EVENT log s, or
+// none when the transaction has no tenant ID.
+func EventLogTenant(s catalog.EventRef) opt.Val[keyspace.Tenant] {
+	id, ok := s.Tenant.Get()
+	if !ok {
+		return opt.None[keyspace.Tenant]()
+	}
+	return opt.Some(keyspace.ForTenant(s.Tenant.TypeID(), id))
+}
+
+// WroteEvent records the commit precondition that EVENT log s still exists.
+func WroteEvent(tx PreconditionRecorder, s catalog.EventRef) {
+	tx.Require(txn.ObjectExists(s.ID, s.ID, catalog.KindEvent, s.NameIdent))
+}
+
+// NewEventLogEvent checks the columns, tenant key, and _headers of an EVENT log
+// event e and returns the encoded StreamEvent with EventID id and empty
+// CausedBy.
+func NewEventLogEvent(s catalog.EventRef, e Event, id [16]byte) (logentry.StreamEvent, error) {
+	if err := codec.CheckEventLogColumns(s, e.Values); err != nil {
+		return logentry.StreamEvent{}, err
+	}
+	out := logentry.StreamEvent{EventID: id}
+	if spec, ok := s.Def.TenantKey.Get(); ok {
+		if err := checkTenantColumnValue(catalog.KindEvent, s.ID, s.NameIdent, s.Def.Columns, spec.Column, spec.Type, s.Tenant, e.Values); err != nil {
+			return logentry.StreamEvent{}, err
+		}
+		if kt, ok := EventLogTenant(s).Get(); ok {
+			tid, _ := kt.ID()
+			out.HasTenant, out.TenantTypeID, out.Tenant = true, kt.TypeID(), tid
+		}
+	}
+	headers := slices.Clone(e.Headers)
+	slices.SortFunc(headers, func(a, b logentry.StreamHeader) int { return strings.Compare(a.Name, b.Name) })
+	headerBytes, err := codec.CheckEventLogHeaders(headers)
+	if err != nil {
+		return logentry.StreamEvent{}, err
+	}
+	payload, err := codec.EncodeEventColumns(s.Def.Columns, e.Values)
+	if err != nil {
+		return logentry.StreamEvent{}, err
+	}
+	if err := codec.CheckEventLogSize(s, len(payload)+headerBytes); err != nil {
+		return logentry.StreamEvent{}, err
+	}
+	out.Headers, out.Payload = headers, logentry.NewEventBytes(payload)
+	return out, nil
+}
+
 // checkEventTenant fails with TENANT_MISMATCH when the column of TENANT KEY
 // of the values of an event of s has another tenant than the transaction,
 // and with INVALID_VALUE when its value breaks the rule of tenant IDs. The
 // value is not NULL: the column does not allow NULL.
 func checkEventTenant(s catalog.StreamRef, values []types.Value) error {
-	pos, found := s.Events.ColumnIndex(s.Events.TenantColumn)
-	if !found {
-		return fmt.Errorf("the %s %d has the tenant column ID %d, which is no column of its events", strings.ToLower(s.ObjectType()), s.ID, s.Events.TenantColumn)
+	return checkTenantColumnValue(s.Kind, s.ID, s.NameIdent, s.Events.Columns, s.Events.TenantColumn, s.Events.TenantType, s.Tenant, values)
+}
+
+func checkTenantColumnValue(kind catalog.ObjectKind, id catalog.ObjectID, nameIdent dberr.Ident, cols []catalog.Column, tenantCol catalog.ColumnID, tenantType ids.TenantTypeID, want tenant.Key, values []types.Value) error {
+	pos := slices.IndexFunc(cols, func(c catalog.Column) bool { return c.ID == tenantCol })
+	if pos < 0 {
+		return fmt.Errorf("the %s %d has the tenant column ID %d, which is no column of its events", strings.ToLower(kind.ObjectType()), id, tenantCol)
 	}
-	c := s.Events.Columns[pos]
-	got, err := tenant.OfMsg(s.Events.TenantType, values[pos], dberr.Sprintf("the tenant column %s of an event of the %s %s", dberr.IdentOf(c), dberr.IdentOf(s.Kind), s.NameIdent))
+	c := cols[pos]
+	got, err := tenant.OfMsg(tenantType, values[pos], dberr.Sprintf("the tenant column %s of an event of the %s %s", dberr.IdentOf(c), dberr.IdentOf(kind), nameIdent))
 	if err != nil {
 		return err
 	}
-	if got != s.Tenant {
-		return dberr.NewMsg(reasons.TenantMismatch, dberr.Sprintf("the tenant column %s of an event of the %s %s has another tenant ID than the transaction; a transaction with a tenant ID emits only the events of its tenant", dberr.IdentOf(c), dberr.IdentOf(s.Kind), s.NameIdent))
+	if got != want {
+		return dberr.NewMsg(reasons.TenantMismatch, dberr.Sprintf("the tenant column %s of an event of the %s %s has another tenant ID than the transaction; a transaction with a tenant ID emits only the events of its tenant", dberr.IdentOf(c), dberr.IdentOf(kind), nameIdent))
 	}
 	return nil
 }
@@ -449,6 +502,30 @@ func EventValues(e logentry.StreamEvent, cols []catalog.Column, extra ...types.V
 	values[catalog.CausedByColumn] = causedBy
 	copy(values[catalog.EventSystemColumnCount:], extra)
 	if err := codec.DecodeEventColumnsInto(cols, nil, e.Payload.Bytes(), values[base:]); err != nil {
+		return nil, fmt.Errorf("the event %d: %w", e.Seq, err)
+	}
+	return values, nil
+}
+
+// EventLogValues returns the row values of an EVENT log event in
+// catalog.EventLogSystemColumns order followed by cols, always leaving
+// _caused_by empty.
+func EventLogValues(e logentry.StreamEvent, cols []catalog.Column) ([]types.Value, error) {
+	headers, err := headersValue(e.Headers)
+	if err != nil {
+		return nil, err
+	}
+	emitted, ok := timeval.TimestampFromMicros(int64(e.EmittedAt))
+	if !ok {
+		return nil, fmt.Errorf("the event %d has the emitted_at %d, outside the range of TIMESTAMP", e.Seq, e.EmittedAt)
+	}
+	values := make([]types.Value, catalog.EventLogSystemColumnCount+len(cols))
+	values[catalog.EventLogEventIDColumn] = types.UUIDValue(uuid.UUID(e.EventID))
+	values[catalog.EventLogSeqColumn] = types.Uint64Value(uint64(e.Seq))
+	values[catalog.EventLogEmittedAtColumn] = types.TimestampValue(emitted)
+	values[catalog.EventLogHeadersColumn] = headers
+	values[catalog.EventLogCausedByColumn] = CausedByValue(nil)
+	if err := codec.DecodeEventColumnsInto(cols, nil, e.Payload.Bytes(), values[catalog.EventLogSystemColumnCount:]); err != nil {
 		return nil, fmt.Errorf("the event %d: %w", e.Seq, err)
 	}
 	return values, nil

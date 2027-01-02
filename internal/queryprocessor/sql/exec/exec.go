@@ -128,6 +128,8 @@ type SchemaUseRecorder interface {
 	// UseSchedule records that a statement used the definition of the
 	// Schedule id, as UseTable does for a table.
 	UseSchedule(id catalog.ObjectID, schema, object string, nameIdent dberr.Ident)
+	// UseEvent records that a statement used the definition of EVENT log id.
+	UseEvent(id catalog.ObjectID, schema, object string, nameIdent dberr.Ident)
 	// UseLink records that a statement traversed or checked the LINK link of
 	// table, a table, a Stream, or a Queue, whose name with its namespace is
 	// tableName, and whose link name is linkName.
@@ -148,6 +150,9 @@ type SchemaUseRecorder interface {
 	// events of dl, whose event object's namespace and name are schema and
 	// object, as UseColumns does for a table.
 	UseDeadLettersColumns(dl catalog.DeadLetters, schema, object string, objectIdent dberr.Ident, use txn.ColumnUse)
+	// UseEventColumns records the columns read, written, defaulted, and
+	// generated on EVENT log ref.
+	UseEventColumns(ref catalog.EventRef, schema, object string, objectIdent dberr.Ident, use txn.ColumnUse)
 }
 
 // CounterAllocator allocates and raises AUTO_INCREMENT counter values on the
@@ -255,6 +260,7 @@ type Txn interface {
 	Catalog() catalog.Reader
 	SchemaUseRecorder
 	TableDMLContext
+	EventLogStager
 	StreamStager
 	ConsumerDMLContext
 	CatalogDDLContext
@@ -739,11 +745,13 @@ func (queryOnly) UseType(catalog.ObjectID, string, string, dberr.Ident)         
 func (queryOnly) UseStream(catalog.ObjectID, string, string, dberr.Ident)                        {}
 func (queryOnly) UseQueue(catalog.ObjectID, string, string, dberr.Ident)                         {}
 func (queryOnly) UseSchedule(catalog.ObjectID, string, string, dberr.Ident)                      {}
+func (queryOnly) UseEvent(catalog.ObjectID, string, string, dberr.Ident)                         {}
 func (queryOnly) UseLink(catalog.ObjectID, catalog.LinkID, string, string, dberr.Ident)          {}
 func (queryOnly) UseColumns(*catalog.Table, string, string, dberr.Ident, txn.ColumnUse)          {}
 func (queryOnly) UseStreamColumns(catalog.StreamRef, string, string, dberr.Ident, txn.ColumnUse) {}
 func (queryOnly) UseDeadLettersColumns(catalog.DeadLetters, string, string, dberr.Ident, txn.ColumnUse) {
 }
+func (queryOnly) UseEventColumns(catalog.EventRef, string, string, dberr.Ident, txn.ColumnUse) {}
 
 // transactionTime returns the transaction time of tx, to the microsecond
 // of a TIMESTAMP.
@@ -1111,6 +1119,10 @@ func execute(tx Txn, r *run, p plan.Plan, env *bind.Env) (Result, error) {
 		return ddlExecutor{tx: tx}.alterEvent(p, env)
 	case *plan.DropEvent:
 		return Result{}, ddl.DropEvent(tx, p.Namespace, p.Name, p.Full, p.ID)
+	case *plan.TruncateEvent:
+		return newEventLogDML(tx, r).truncateEvent(p)
+	case *plan.EmitEvent:
+		return newEventLogDML(tx, r).emit(p, env)
 	case *plan.CreateStream:
 		return ddlExecutor{tx: tx}.createStream(p)
 	case *plan.AlterStream:

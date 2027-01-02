@@ -108,6 +108,7 @@ type usedEvents struct {
 func (u *usedEvents) UseTable(catalog.ObjectID, string, string, dberr.Ident)    {}
 func (u *usedEvents) UseType(catalog.ObjectID, string, string, dberr.Ident)     {}
 func (u *usedEvents) UseSchedule(catalog.ObjectID, string, string, dberr.Ident) {}
+func (u *usedEvents) UseEvent(catalog.ObjectID, string, string, dberr.Ident)    {}
 func (u *usedEvents) UseStream(id catalog.ObjectID, schema, object string, _ dberr.Ident) {
 	u.useDef(id, schema, object)
 }
@@ -134,6 +135,8 @@ func (u *usedEvents) UseStreamColumns(ref catalog.StreamRef, schema, object stri
 }
 func (u *usedEvents) UseDeadLettersColumns(dl catalog.DeadLetters, schema, object string, _ dberr.Ident, use txn.ColumnUse) {
 	u.recordEventColumns(dl.EventsObjectID, dl.Events, schema, object, use)
+}
+func (u *usedEvents) UseEventColumns(catalog.EventRef, string, string, dberr.Ident, txn.ColumnUse) {
 }
 
 func (u *usedEvents) recordEventColumns(id catalog.ObjectID, events *catalog.EventSchema, schema, object string, use txn.ColumnUse) {

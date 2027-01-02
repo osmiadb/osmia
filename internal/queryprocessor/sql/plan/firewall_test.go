@@ -202,6 +202,8 @@ func TestExportedPlanStructsCarryNoBoundASTOrNested(t *testing.T) {
 		reflect.TypeFor[CreateEvent](),
 		reflect.TypeFor[AlterEvent](),
 		reflect.TypeFor[DropEvent](),
+		reflect.TypeFor[TruncateEvent](),
+		reflect.TypeFor[EmitEvent](),
 		reflect.TypeFor[CreateStream](),
 		reflect.TypeFor[CreateQueue](),
 		reflect.TypeFor[AlterStream](),

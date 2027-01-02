@@ -131,3 +131,43 @@ func TestCheckHeaders(t *testing.T) {
 		wantReason(t, c.name, err, reasons.InvalidValue)
 	}
 }
+
+func TestCheckEventLogHeaders(t *testing.T) {
+	n, err := CheckEventLogHeaders([]logentry.StreamHeader{
+		{Name: "X-Trace.ID", Value: logentry.NewEventText("hi")},
+		{Name: "traceparent", Value: logentry.NewEventText("00-abc")},
+	})
+	if err != nil || n != len("X-Trace.ID")+2+len("traceparent")+6 {
+		t.Fatalf("CheckEventLogHeaders valid = (%d, %v), want (%d, nil)", n, err, len("X-Trace.ID")+2+len("traceparent")+6)
+	}
+
+	dup := []logentry.StreamHeader{
+		{Name: "k", Value: logentry.NewEventText("1")},
+		{Name: "k", Value: logentry.NewEventText("2")},
+	}
+	_, err = CheckEventLogHeaders(dup)
+	wantReason(t, "duplicate header", err, reasons.InvalidRequest)
+
+	tooMany := make([]logentry.StreamHeader, headersMax+1)
+	for i := range tooMany {
+		tooMany[i] = logentry.StreamHeader{Name: "k" + string(rune('a'+i%26)), Value: logentry.NewEventText("")}
+	}
+	_, err = CheckEventLogHeaders(tooMany)
+	wantReason(t, "too many headers", err, reasons.SizeLimitExceeded)
+
+	for _, c := range []struct {
+		name    string
+		headers []logentry.StreamHeader
+		want    reasons.Error
+	}{
+		{"empty key", []logentry.StreamHeader{{Name: "", Value: logentry.NewEventText("v")}}, reasons.InvalidValue},
+		{"invalid utf8 key", []logentry.StreamHeader{{Name: "\xff", Value: logentry.NewEventText("v")}}, reasons.InvalidValue},
+		{"control char key", []logentry.StreamHeader{{Name: "a\nb", Value: logentry.NewEventText("v")}}, reasons.InvalidValue},
+		{"invalid utf8 value", []logentry.StreamHeader{{Name: "ok", Value: logentry.NewEventText("\xff")}}, reasons.InvalidValue},
+		{"key over 64 bytes", []logentry.StreamHeader{{Name: strings.Repeat("a", headerNameMaxBytes+1), Value: logentry.NewEventText("v")}}, reasons.SizeLimitExceeded},
+		{"total bytes over 16KiB", []logentry.StreamHeader{{Name: "ok", Value: logentry.NewEventText(strings.Repeat("x", headersMaxBytes))}}, reasons.SizeLimitExceeded},
+	} {
+		_, err := CheckEventLogHeaders(c.headers)
+		wantReason(t, c.name, err, c.want)
+	}
+}

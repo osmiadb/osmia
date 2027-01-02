@@ -200,6 +200,7 @@ func (w *walker) stmt(s Statement) {
 		for _, row := range n.Values {
 			w.exprs(row)
 		}
+		w.query(n.Query)
 		w.expr(n.OrderingKey)
 		w.expr(n.Headers)
 		if n.Visibility != nil {

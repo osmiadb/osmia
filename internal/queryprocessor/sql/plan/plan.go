@@ -410,18 +410,41 @@ func build(s bind.Statement, b *builder) Plan {
 		FenceTenant: func(s *bind.FenceTenant) Plan {
 			return &FenceTenant{Subplans: b.nested(s.Nested), Replace: s.Replace.AsOptEval(), Force: s.Force}
 		},
-		UnfenceTenant:  func(s *bind.UnfenceTenant) Plan { return &UnfenceTenant{*s} },
-		CreateSchema:   func(s *bind.CreateSchema) Plan { return &CreateSchema{*s} },
-		DropSchema:     func(s *bind.DropSchema) Plan { return &DropSchema{*s} },
-		CreateType:     func(s *bind.CreateType) Plan { return &CreateType{*s} },
-		DropType:       func(s *bind.DropType) Plan { return &DropType{*s} },
-		CreateTable:    func(s *bind.CreateTable) Plan { return &CreateTable{*s} },
-		DropTable:      func(s *bind.DropTable) Plan { return &DropTable{*s} },
-		AlterTable:     func(s *bind.AlterTable) Plan { return &AlterTable{*s} },
-		DDLJobPlan:     func(s *bind.DDLJobPlan) Plan { return &DDLJobPlan{*s} },
-		CreateEvent:    func(s *bind.CreateEvent) Plan { return &CreateEvent{*s} },
-		AlterEvent:     func(s *bind.AlterEvent) Plan { return &AlterEvent{*s} },
-		DropEvent:      func(s *bind.DropEvent) Plan { return &DropEvent{*s} },
+		UnfenceTenant: func(s *bind.UnfenceTenant) Plan { return &UnfenceTenant{*s} },
+		CreateSchema:  func(s *bind.CreateSchema) Plan { return &CreateSchema{*s} },
+		DropSchema:    func(s *bind.DropSchema) Plan { return &DropSchema{*s} },
+		CreateType:    func(s *bind.CreateType) Plan { return &CreateType{*s} },
+		DropType:      func(s *bind.DropType) Plan { return &DropType{*s} },
+		CreateTable:   func(s *bind.CreateTable) Plan { return &CreateTable{*s} },
+		DropTable:     func(s *bind.DropTable) Plan { return &DropTable{*s} },
+		AlterTable:    func(s *bind.AlterTable) Plan { return &AlterTable{*s} },
+		DDLJobPlan:    func(s *bind.DDLJobPlan) Plan { return &DDLJobPlan{*s} },
+		CreateEvent:   func(s *bind.CreateEvent) Plan { return &CreateEvent{*s} },
+		AlterEvent:    func(s *bind.AlterEvent) Plan { return &AlterEvent{*s} },
+		DropEvent:     func(s *bind.DropEvent) Plan { return &DropEvent{*s} },
+		TruncateEvent: func(s *bind.TruncateEvent) Plan { return &TruncateEvent{*s} },
+		EmitEvent: func(s *bind.EmitEvent) Plan {
+			var input EmitInput = EmitValues{Rows: evalMatrix(s.Rows)}
+			if s.Query != nil {
+				input = EmitQuery{Source: b.query(s.Query)}
+			}
+			return &EmitEvent{
+				Subplans:        b.nested(s.Nested),
+				Event:           s.Event,
+				Checks:          s.Checks,
+				Targets:         s.Targets,
+				HeadersPos:      s.HeadersPos,
+				FillsTenant:     s.FillsTenant,
+				Defaults:        s.Defaults,
+				Generated:       s.Generated,
+				Input:           input,
+				Returning:       returningOf(s.Returning),
+				Deferred:        s.Deferred,
+				RowIndexed:      s.RowIndexed,
+				ErrorRowIndexed: s.ErrorRowIndexed,
+				OnRowErrorSkip:  s.OnRowErrorSkip,
+			}
+		},
 		CreateStream:   func(s *bind.CreateStream) Plan { return &CreateStream{*s} },
 		AlterStream:    func(s *bind.AlterStream) Plan { return &AlterStream{*s} },
 		DropStream:     func(s *bind.DropStream) Plan { return &DropStream{*s} },
@@ -815,6 +838,11 @@ func walkPlan(p Plan) *walk {
 	case *Insert:
 		roots = append(roots, p.Source)
 	case *Emit:
+		roots = MatchEmitInput(p.Input, EmitInputCases[[]Node]{
+			Values: func(EmitValues) []Node { return roots },
+			Query:  func(q EmitQuery) []Node { return append(roots, q.Source) },
+		})
+	case *EmitEvent:
 		roots = MatchEmitInput(p.Input, EmitInputCases[[]Node]{
 			Values: func(EmitValues) []Node { return roots },
 			Query:  func(q EmitQuery) []Node { return append(roots, q.Source) },

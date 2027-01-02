@@ -371,6 +371,27 @@ type AlterEvent struct{ bind.AlterEvent }
 // DropEvent is the plan of a DROP EVENT.
 type DropEvent struct{ bind.DropEvent }
 
+// TruncateEvent is the plan of a TRUNCATE EVENT. It reads no key and no range.
+type TruncateEvent struct{ bind.TruncateEvent }
+
+// EmitEvent is the plan of a synchronous EMIT INTO an EVENT append-only fact log.
+type EmitEvent struct {
+	Subplans
+	Event       bind.Event
+	Checks      []bind.Check
+	Targets     []int
+	HeadersPos  opt.Val[int]
+	FillsTenant bool
+	Defaults    []bind.ColumnExpr
+	Generated   []bind.ColumnExpr
+	Input       EmitInput
+	Returning
+	Deferred        []bool
+	RowIndexed      bool
+	ErrorRowIndexed bool
+	OnRowErrorSkip  bool
+}
+
 // CreateStream is the plan of a CREATE STREAM.
 type CreateStream struct{ bind.CreateStream }
 
@@ -588,6 +609,8 @@ type Cancel struct {
 func (*CreateEvent) planned()    {}
 func (*AlterEvent) planned()     {}
 func (*DropEvent) planned()      {}
+func (*TruncateEvent) planned()  {}
+func (*EmitEvent) planned()      {}
 func (*CreateStream) planned()   {}
 func (*AlterStream) planned()    {}
 func (*CreateQueue) planned()    {}
@@ -600,6 +623,7 @@ func (*Cancel) planned()         {}
 func (*CreateEvent) subplans() Subplans    { return Subplans{} }
 func (*AlterEvent) subplans() Subplans     { return Subplans{} }
 func (*DropEvent) subplans() Subplans      { return Subplans{} }
+func (*TruncateEvent) subplans() Subplans  { return Subplans{} }
 func (*CreateStream) subplans() Subplans   { return Subplans{} }
 func (*AlterStream) subplans() Subplans    { return Subplans{} }
 func (*CreateQueue) subplans() Subplans    { return Subplans{} }

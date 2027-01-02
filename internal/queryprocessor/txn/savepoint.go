@@ -67,18 +67,19 @@ type Savepoint struct {
 	addedUsedLinks   []usedLink
 	ddlChecksLen     int
 
-	eventsOpsLen   int
-	eventsEmits    int
-	eventsBytes    int64
-	eventsComplete opt.Val[emitCompletionHook]
-	outbox         map[string]outboxUndo
-	named          map[string]namedUndo
-	addedCanceled  []string
-	addedReceipts  []string
-	addedSettled   [][16]byte
-	addedDLQEvents []string
-	addedDLQTrunc  []streamTenant
-	addedDLQPurged []keyspace.Tenant
+	eventsOpsLen      int
+	eventsEmits       int
+	eventsCausedEmits int
+	eventsBytes       int64
+	eventsComplete    opt.Val[emitCompletionHook]
+	outbox            map[string]outboxUndo
+	named             map[string]namedUndo
+	addedCanceled     []string
+	addedReceipts     []string
+	addedSettled      [][16]byte
+	addedDLQEvents    []string
+	addedDLQTrunc     []streamTenant
+	addedDLQPurged    []keyspace.Tenant
 
 	counterOrderLen int
 	counterFloors   map[*counterUse]counterFloorUndo
@@ -128,25 +129,26 @@ func (t *Tx) Savepoint() (*Savepoint, error) {
 		return nil, errors.New("savepoint already active on transaction")
 	}
 	s := &Savepoint{
-		tx:               t,
-		acctWrites:       t.acct.Writes(),
-		acctReads:        t.acct.ReadRecord(),
-		readsLen:         len(t.occ.reads.reads),
-		namesLen:         len(t.occ.reads.names),
-		first:            t.occ.reads.first,
-		hasShared:        t.occ.reads.hasShared,
-		preconditionsLen: len(t.occ.preconditions),
-		definitionsLen:   len(t.schema.definitions),
-		truncatedDefsLen: len(t.schema.truncatedDefs),
-		wroteCatalog:     t.schema.wroteCatalog,
-		columnUsesLen:    len(t.schema.columnUses),
-		linkUsesLen:      len(t.schema.linkUses),
-		ddlChecksLen:     len(t.schema.ddlChecks),
-		eventsOpsLen:     len(t.events.ops),
-		eventsEmits:      t.events.emits,
-		eventsBytes:      t.events.bytes,
-		eventsComplete:   t.events.complete,
-		counterOrderLen:  len(t.alloc.counterOrder),
+		tx:                t,
+		acctWrites:        t.acct.Writes(),
+		acctReads:         t.acct.ReadRecord(),
+		readsLen:          len(t.occ.reads.reads),
+		namesLen:          len(t.occ.reads.names),
+		first:             t.occ.reads.first,
+		hasShared:         t.occ.reads.hasShared,
+		preconditionsLen:  len(t.occ.preconditions),
+		definitionsLen:    len(t.schema.definitions),
+		truncatedDefsLen:  len(t.schema.truncatedDefs),
+		wroteCatalog:      t.schema.wroteCatalog,
+		columnUsesLen:     len(t.schema.columnUses),
+		linkUsesLen:       len(t.schema.linkUses),
+		ddlChecksLen:      len(t.schema.ddlChecks),
+		eventsOpsLen:      len(t.events.ops),
+		eventsEmits:       t.events.emits,
+		eventsCausedEmits: t.events.causedEmits,
+		eventsBytes:       t.events.bytes,
+		eventsComplete:    t.events.complete,
+		counterOrderLen:   len(t.alloc.counterOrder),
 	}
 	t.sp = s
 	return s, nil
@@ -368,6 +370,7 @@ func (s *Savepoint) rollbackEvents(t *Tx) {
 	clear(ev.ops[s.eventsOpsLen:])
 	ev.ops = ev.ops[:s.eventsOpsLen]
 	ev.emits = s.eventsEmits
+	ev.causedEmits = s.eventsCausedEmits
 	ev.bytes = s.eventsBytes
 	ev.complete = s.eventsComplete
 	for k, u := range s.outbox {

@@ -4,9 +4,9 @@
 //
 // Invariants:
 //   - Aggregator owns mu and all in-memory counter maps; counters for dropped
-//     Streams, Consumers, Queues, and Schedules at or below the catalog's
-//     highest object ID are pruned on scrape so memory stays bounded by live
-//     catalog objects.
+//     Streams, Events, Consumers, Queues, and Schedules at or below the
+//     catalog's highest object ID are pruned on scrape so memory stays bounded
+//     by live catalog objects.
 //   - outboxOf returns a cloned discarded map so callers never observe
 //     concurrent mutation after mu unlocks.
 //   - TxHistorySize reports the maximum across shards with a recorded leader
@@ -27,6 +27,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/eventkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/metrics"
@@ -480,7 +481,8 @@ func (c *Collector) Shards() metrics.Shards {
 	}
 }
 
-// Buffers returns Stream, Queue, and Schedule buffer metrics across Data Shards.
+// Buffers returns Stream, Event, Queue, and Schedule buffer metrics across Data
+// Shards.
 func (c *Collector) Buffers() ([]metrics.Buffer, error) {
 	highest, err := queryprocessor.HighestObjectID(viewSource{c.meta.Machine.Views()})
 	if err != nil {
@@ -491,6 +493,10 @@ func (c *Collector) Buffers() ([]metrics.Buffer, error) {
 		return nil, err
 	}
 	streams, err := catalog.ListObjects[*catalog.Stream](meta.Scan, meta.Get)
+	var events []catalog.Named[*catalog.Event]
+	if err == nil {
+		events, err = catalog.ListObjects[*catalog.Event](meta.Scan, meta.Get)
+	}
 	var queues []catalog.Named[*catalog.Queue]
 	if err == nil {
 		queues, err = catalog.ListObjects[*catalog.Queue](meta.Scan, meta.Get)
@@ -503,19 +509,29 @@ func (c *Collector) Buffers() ([]metrics.Buffer, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := make([]metrics.Buffer, 0, len(streams)+len(queues)+len(schedules))
-	objects := make([]ids.ObjectID, 0, len(streams)+len(queues)+len(schedules))
+	total := len(streams) + len(events) + len(queues) + len(schedules)
+	out := make([]metrics.Buffer, 0, total)
+	objects := make([]ids.ObjectID, 0, total)
+	isEventLog := make([]bool, 0, total)
 	for _, d := range streams {
 		out = append(out, metrics.Buffer{ObjectType: metrics.ObjectStream, SchemaName: d.Namespace, ObjectName: d.Name, MaxSizeBytes: d.Def.MaxSize})
 		objects = append(objects, d.Def.ID)
+		isEventLog = append(isEventLog, false)
+	}
+	for _, d := range events {
+		out = append(out, metrics.Buffer{ObjectType: metrics.ObjectEvent, SchemaName: d.Namespace, ObjectName: d.Name, MaxSizeBytes: d.Def.MaxSize})
+		objects = append(objects, d.Def.ID)
+		isEventLog = append(isEventLog, true)
 	}
 	for _, q := range queues {
 		out = append(out, metrics.Buffer{ObjectType: metrics.ObjectQueue, SchemaName: q.Namespace, ObjectName: q.Name, MaxSizeBytes: q.Def.MaxSize})
 		objects = append(objects, q.Def.ID)
+		isEventLog = append(isEventLog, false)
 	}
 	for _, d := range schedules {
 		out = append(out, metrics.Buffer{ObjectType: metrics.ObjectSchedule, SchemaName: d.Namespace, ObjectName: d.Name, MaxSizeBytes: opt.Some(d.Def.MaxSizeBytes)})
 		objects = append(objects, d.Def.ID)
+		isEventLog = append(isEventLog, false)
 	}
 	c.agg.forgetDroppedStreams(objects, highest)
 	for i, id := range objects {
@@ -527,11 +543,20 @@ func (c *Collector) Buffers() ([]metrics.Buffer, error) {
 			return nil, err
 		}
 		for i, id := range objects {
-			stats, err := streamupkeep.ShardStats(v, id)
-			if err != nil {
-				return nil, errors.Join(err, v.Close())
+			var count, size uint64
+			if isEventLog[i] {
+				stats, err := eventShardStats(v, id)
+				if err != nil {
+					return nil, errors.Join(err, v.Close())
+				}
+				count, size = stats.Events()
+			} else {
+				stats, err := streamupkeep.ShardStats(v, id)
+				if err != nil {
+					return nil, errors.Join(err, v.Close())
+				}
+				count, size = stats.Events()
 			}
-			count, size := stats.Events()
 			out[i].Events += count
 			out[i].SizeBytes += size
 		}
@@ -540,6 +565,14 @@ func (c *Collector) Buffers() ([]metrics.Buffer, error) {
 		}
 	}
 	return out, nil
+}
+
+func eventShardStats(v *statemachine.View, id ids.ObjectID) (eventkey.EventShardStats, error) {
+	raw, found, err := v.Get(eventkey.EventShardStatsKey(id))
+	if err != nil || !found {
+		return eventkey.EventShardStats{}, err
+	}
+	return eventkey.DecodeEventShardStats(raw)
 }
 
 type deliveryTarget struct {

@@ -274,3 +274,38 @@ func TestExplainEmitEventRecordsColumnAndNominalTypeUses(t *testing.T) {
 		t.Fatalf("EXPLAIN EMIT INTO ev recorded nominal types = %v, want public.tag", u.types)
 	}
 }
+
+func TestExplainAndSelectEventRecordColumnAndNominalTypeUses(t *testing.T) {
+	cat := newEventsCatalog(t, catalog.KindEvent)
+	ev := cat.events.(*catalog.Event)
+	nom := types.NominalOf(types.NominalTarget{ID: 42, Schema: "public", Name: "tag"}, types.Of(types.String))
+	ev.Columns = slices.Clone(ev.Columns)
+	ev.Columns[1].Type = nom
+
+	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	runUse := func(sql string) *usedEvents {
+		t.Helper()
+		u := &usedEvents{}
+		p := bindEventsPlan(t, cat, sql)
+		if exp, ok := p.(*plan.Explain); ok {
+			if _, err := explain(u, acct, exp); err != nil {
+				t.Fatalf("explain %q: %v", sql, err)
+			}
+		} else {
+			useTables(u, p)
+		}
+		slices.Sort(u.use.Read)
+		return u
+	}
+
+	uExec := runUse("SELECT k, v FROM ev WHERE e IS NULL")
+	uExp := runUse("EXPLAIN SELECT k, v FROM ev WHERE e IS NULL")
+	for label, u := range map[string]*usedEvents{"useTables": uExec, "EXPLAIN": uExp} {
+		if !slices.Equal(u.use.Read, []catalog.ColumnID{1, 2, 3}) {
+			t.Errorf("%s Read = %v, want [1 2 3]", label, u.use.Read)
+		}
+		if !slices.Contains(u.types, "public.tag") {
+			t.Errorf("%s types = %v, want public.tag", label, u.types)
+		}
+	}
+}

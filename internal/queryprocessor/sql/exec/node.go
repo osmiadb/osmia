@@ -49,6 +49,7 @@ func init() {
 			return c.r.scanner.materialize(n, c.env, c.left, c.r.rows, c.out)
 		},
 		Scan:           func(c rowCall, n *plan.Scan) error { return c.r.scanner.scanRows(n, c.env, c.left, c.out) },
+		EventScan:      func(c rowCall, n *plan.EventScan) error { return c.r.eventScan(n, c.env, c.left, c.out) },
 		StreamScan:     func(c rowCall, n *plan.StreamScan) error { return c.r.streamScan(n, c.env, c.left, c.out) },
 		DeadLetterScan: func(c rowCall, n *plan.DeadLetterScan) error { return c.r.deadLetterScan(n, c.env, c.left, c.out) },
 		UnsettledScan:  func(c rowCall, n *plan.UnsettledScan) error { return c.r.unsettledScan(n, c.env, c.left, c.out) },

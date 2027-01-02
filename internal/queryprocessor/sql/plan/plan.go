@@ -705,6 +705,13 @@ func Reads(p Plan) []Read {
 			}
 		}
 	}
+	for _, s := range EventScans(p) {
+		r := Read{ReadName: s.ReadName(), Optional: optional[s], top: top == Node(s)}
+		if page != nil && page.Event != nil && page.Event.Scan == s {
+			r.Order = page.order()
+		}
+		all = append(all, placed{read: r, at: s.At, path: -1})
+	}
 	for _, s := range StreamScans(p) {
 		r := Read{ReadName: s.ReadName(), Optional: optional[s], top: top == Node(s)}
 		if page != nil && page.Stream != nil && page.Stream.Scan == s {
@@ -776,6 +783,13 @@ func Scans(p Plan) []*Scan {
 	w := walkPlan(p)
 	slices.SortStableFunc(w.scans, func(a, b *Scan) int { return cmp.Compare(a.At, b.At) })
 	return w.scans
+}
+
+// EventScans returns the EVENT log scans of the plan p in source order.
+func EventScans(p Plan) []*EventScan {
+	w := walkPlan(p)
+	slices.SortStableFunc(w.events, func(a, b *EventScan) int { return cmp.Compare(a.At, b.At) })
+	return w.events
 }
 
 // StreamScans returns the scans of Streams of the plan p, in the order in
@@ -875,6 +889,7 @@ func optionalScans(p Plan) map[Node]bool {
 // walk collects the scans of the nodes of a plan.
 type walk struct {
 	scans       []*Scan
+	events      []*EventScan
 	streams     []*StreamScan
 	deadLetters []*DeadLetterScan
 	unsettled   []*UnsettledScan
@@ -885,6 +900,8 @@ func (w *walk) visit(n Node) {
 	switch n := n.(type) {
 	case *Scan:
 		w.scans = append(w.scans, n)
+	case *EventScan:
+		w.events = append(w.events, n)
 	case *StreamScan:
 		w.streams = append(w.streams, n)
 	case *DeadLetterScan:

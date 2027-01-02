@@ -12,6 +12,7 @@ type NodeHandlers[Ctx, R any] struct {
 	Project        func(Ctx, *Project) R
 	Materialize    func(Ctx, *Materialize) R
 	Scan           func(Ctx, *Scan) R
+	EventScan      func(Ctx, *EventScan) R
 	StreamScan     func(Ctx, *StreamScan) R
 	DeadLetterScan func(Ctx, *DeadLetterScan) R
 	UnsettledScan  func(Ctx, *UnsettledScan) R
@@ -43,6 +44,8 @@ func MatchNode[Ctx, R any](n Node, ctx Ctx, h *NodeHandlers[Ctx, R]) R {
 		return h.Materialize(ctx, x)
 	case *Scan:
 		return h.Scan(ctx, x)
+	case *EventScan:
+		return h.EventScan(ctx, x)
 	case *StreamScan:
 		return h.StreamScan(ctx, x)
 	case *DeadLetterScan:

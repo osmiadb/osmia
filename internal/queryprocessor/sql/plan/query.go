@@ -96,9 +96,11 @@ type PagePlan struct {
 	// Scan is the scan of a table, and nil for a read of a Stream, of a
 	// DLQ, or of the unsettled events.
 	Scan *Scan
-	// Stream is the scan of a Stream, DeadLetters the scan of a DLQ, and
-	// Unsettled the scan of the unsettled events of a Consumer, Queue, or
-	// Schedule. Each is nil for a read of another source.
+	// Event is the scan of an EVENT log, Stream the scan of a Stream,
+	// DeadLetters the scan of a DLQ, and Unsettled the scan of the unsettled
+	// events of a Consumer, Queue, or Schedule. Each is nil for a read of
+	// another source.
+	Event       *EventPage
 	Stream      *StreamPage
 	DeadLetters *DeadLetterPage
 	Unsettled   *UnsettledPage
@@ -210,6 +212,11 @@ func badPagedNode(_ pagedRootArgs, n Node) struct{} {
 }
 
 var pagedRootHandlers = NodeHandlers[pagedRootArgs, struct{}]{
+	EventScan: func(a pagedRootArgs, n *EventScan) struct{} {
+		a.page.Event = eventPage(n, a.where, a.order)
+		a.page.KeyOrder = a.page.Event.keyOrder(a.order)
+		return struct{}{}
+	},
 	StreamScan: func(a pagedRootArgs, n *StreamScan) struct{} {
 		a.page.Stream = streamPage(n, a.where, a.order)
 		a.page.KeyOrder = a.page.Stream.keyOrder(a.order)

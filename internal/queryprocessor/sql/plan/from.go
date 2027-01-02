@@ -166,6 +166,9 @@ func source(item bind.FromItem, at Place, ctx fromContext) Node {
 			scan := buildScan(*t, item.At, ctx.where, ctx.order, ctx.mode, at)
 			return &scan
 		},
+		Event: func(ev *bind.Event) Node {
+			return buildEventScan(*ev, item.At, ctx.where, at)
+		},
 		Stream: func(s *bind.Stream) Node {
 			return buildStreamScan(*s, false, item.At, ctx.where, at)
 		},

@@ -20,7 +20,7 @@ type FromItem struct {
 	Columns []Column
 }
 
-// Source is what gives the rows of an item of FROM: *Table, *Stream,
+// Source is what gives the rows of an item of FROM: *Table, *Event, *Stream,
 // *ScheduledEvents, *DeadLetters, *UnsettledEvents,
 // *SystemView, *Unnest, or *WithRef.
 type Source interface {
@@ -32,6 +32,7 @@ func (*Table) source() {}
 
 type sourceVisitor interface {
 	table(*Table)
+	event(*Event)
 	stream(*Stream)
 	scheduledEvents(*ScheduledEvents)
 	deadLetters(*DeadLetters)
@@ -47,6 +48,7 @@ type sourceMatcher[R any] struct {
 }
 
 func (m *sourceMatcher[R]) table(s *Table)                     { m.out = m.h.Table(s) }
+func (m *sourceMatcher[R]) event(s *Event)                     { m.out = m.h.Event(s) }
 func (m *sourceMatcher[R]) stream(s *Stream)                   { m.out = m.h.Stream(s) }
 func (m *sourceMatcher[R]) scheduledEvents(s *ScheduledEvents) { m.out = m.h.ScheduledEvents(s) }
 func (m *sourceMatcher[R]) deadLetters(s *DeadLetters)         { m.out = m.h.DeadLetters(s) }
@@ -56,6 +58,7 @@ func (m *sourceMatcher[R]) unnest(s *Unnest)                   { m.out = m.h.Unn
 func (m *sourceMatcher[R]) withRef(s *WithRef)                 { m.out = m.h.WithRef(s) }
 
 func (s *Table) accept(v sourceVisitor)           { v.table(s) }
+func (s *Event) accept(v sourceVisitor)           { v.event(s) }
 func (s *Stream) accept(v sourceVisitor)          { v.stream(s) }
 func (s *ScheduledEvents) accept(v sourceVisitor) { v.scheduledEvents(s) }
 func (s *DeadLetters) accept(v sourceVisitor)     { v.deadLetters(s) }
@@ -69,6 +72,7 @@ func (s *WithRef) accept(v sourceVisitor)         { v.withRef(s) }
 //exhaustruct:enforce
 type SourceHandlers[R any] struct {
 	Table           func(*Table) R
+	Event           func(*Event) R
 	Stream          func(*Stream) R
 	ScheduledEvents func(*ScheduledEvents) R
 	DeadLetters     func(*DeadLetters) R
@@ -143,11 +147,13 @@ func (b binder) fromItem(ref syntax.TableRef, sc *scope) (Source, error) {
 	}
 	if target, _, found, err := lookupObject(name.Name, b.s.cfg.catalog.Uses); err == nil && found {
 		switch target.Kind {
+		case catalog.KindEvent:
+			return b.eventLogSource(name, sc)
 		case catalog.KindStream:
 			return b.streamSource(name, sc)
 		case catalog.KindQueue, catalog.KindConsumer, catalog.KindSchedule:
 			return nil, bareEvents(name, target.Kind, b.s.cfg.catalog.Uses)
-		case catalog.KindNamespace, catalog.KindTable, catalog.KindType, catalog.KindEvent:
+		case catalog.KindNamespace, catalog.KindTable, catalog.KindType:
 		}
 	}
 	t, err := b.useTable(name.Name)

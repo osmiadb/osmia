@@ -100,6 +100,7 @@ func appendAll(lists ...[]types.Value) []types.Value {
 var largestTokens = map[pageKind][][]types.Value{
 	// A heap page reads every row and stops at no ScanLimit.
 	tableHeapPage:      {rowOfWhere()},
+	eventHeapPage:      {rowOfWhere()},
 	streamHeapPage:     {rowOfWhere()},
 	deadLetterHeapPage: {rowOfWhere()},
 	unsettledHeapPage:  {rowOfWhere()},
@@ -122,6 +123,7 @@ var largestTokens = map[pageKind][][]types.Value{
 	tableCrossLinkPage: {rowOfWhere(), appendAll(keyValues(1), primaryKeyValues())},
 	// The keys of the events, beside items of the column of TENANT KEY,
 	// which has one value.
+	eventSeqPage:        {rowOfWhere(), appendAll(tenantValues(bind.MaxOrderItems), []types.Value{types.Uint64Value(1)})},
 	streamSeqPage:       {rowOfWhere(), appendAll(tenantValues(bind.MaxOrderItems), []types.Value{types.Uint64Value(1)})},
 	streamScheduledPage: {rowOfWhere(), appendAll(tenantValues(bind.MaxOrderItems), []types.Value{types.TimestampValue(timeval.Timestamp{}), types.Uint64Value(1)})},
 	deadLetterKeyPage:   {rowOfWhere(), appendAll(tenantValues(bind.MaxOrderItems), []types.Value{types.TimestampValue(timeval.Timestamp{}), types.UUIDValue([16]byte{})})},

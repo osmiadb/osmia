@@ -481,8 +481,8 @@ func TestAllSystemViewCategories(t *testing.T) {
 	want := map[authz.SystemViewCategory]int{
 		authz.Category1A: 12,
 		authz.Category1B: 4,
-		authz.Category2:  13,
-		authz.Category3A: 4,
+		authz.Category2:  14,
+		authz.Category3A: 5,
 		authz.Category3B: 3,
 		authz.Category4:  2,
 	}
@@ -491,8 +491,8 @@ func TestAllSystemViewCategories(t *testing.T) {
 			t.Errorf("category %d has %d views, want %d", cat, counts[cat], n)
 		}
 	}
-	if len(systemviews.All()) != 38 {
-		t.Fatalf("total system views = %d, want 38", len(systemviews.All()))
+	if len(systemviews.All()) != 40 {
+		t.Fatalf("total system views = %d, want 40", len(systemviews.All()))
 	}
 	// Verify built and unbuilt system views return Sysviews requirements with their categories.
 	pc, _ := newPrivCatalog(t)

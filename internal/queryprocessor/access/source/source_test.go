@@ -86,6 +86,14 @@ func (o *spyOverlay) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) 
 	return true, nil
 }
 func (o *spyOverlay) Columnar() (txn.Columnar, bool, error) { return nil, false, nil }
+func (o *spyOverlay) LookupFirst([]byte, []byte) ([]byte, []byte, bool, error) {
+	o.ranges++
+	return nil, nil, false, nil
+}
+func (o *spyOverlay) LookupLast([]byte, []byte) ([]byte, []byte, bool, error) {
+	o.revRanges++
+	return nil, nil, false, nil
+}
 func (o *spyOverlay) StreamEvent([]byte, uint64) ([]byte, error) {
 	o.events++
 	return nil, nil
@@ -282,6 +290,12 @@ type stubEventSnap struct {
 	events, eventsAt int
 }
 
+func (s *stubEventSnap) SnapshotLookupFirst([]byte, []byte) ([]byte, []byte, bool, error) {
+	return nil, nil, false, nil
+}
+func (s *stubEventSnap) SnapshotLookupLast([]byte, []byte) ([]byte, []byte, bool, error) {
+	return nil, nil, false, nil
+}
 func (s *stubEventSnap) StreamEvent([]byte, uint64) ([]byte, error) {
 	s.events++
 	return nil, nil

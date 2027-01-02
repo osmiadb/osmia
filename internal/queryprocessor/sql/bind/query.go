@@ -440,12 +440,14 @@ func (b binder) bindPaginatedSelect(q *syntax.Query) (Statement, error) {
 			pos, _ := src.Def.ColumnIndex(colID)
 			unique = append(unique, int(pos))
 		}
+	case *Event:
+		unique = []int{catalog.EventLogSeqColumn}
 	case *Stream, *ScheduledEvents, *UnsettledEvents:
 		unique = []int{catalog.SeqColumn}
 	case *DeadLetters:
 		unique = []int{catalog.EventIDColumn}
 	default:
-		return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT requires a standard base table, a stream, scheduled_events(), dead_letters(), or unsettled_events() in FROM")
+		return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT requires a standard base table, an event, a stream, scheduled_events(), dead_letters(), or unsettled_events() in FROM")
 	}
 	baseRel := sel.sc.relations[0]
 	complete := func(order []SortKey) ([]SortKey, error) { return completeOrder(order, unique, baseRel) }

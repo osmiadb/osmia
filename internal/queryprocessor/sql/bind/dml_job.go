@@ -185,6 +185,9 @@ func checkCrossDMLQueryTables(q *Query, targetTypeID ids.TenantTypeID, kind, job
 					}
 					return nil
 				},
+				Event: func(src *Event) error {
+					return rejectNonTable("event", src.NameIdent)
+				},
 				Stream: func(src *Stream) error {
 					return rejectNonTable("stream or queue", src.ObjectIdent)
 				},

@@ -68,6 +68,8 @@ type EventRef struct {
 	Name      string
 	NameIdent dberr.Ident
 	Tenant    tenant.Key
+	// Every is true when a CROSS TENANT query reads the events of every tenant.
+	Every bool
 }
 
 // ObjectType returns ObjectEvent.

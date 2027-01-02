@@ -175,7 +175,27 @@ func (m *pageTestTxn) UseStream(catalog.ObjectID, string, string, dberr.Ident)  
 func (m *pageTestTxn) UseQueue(catalog.ObjectID, string, string, dberr.Ident)    {}
 func (m *pageTestTxn) UseSchedule(catalog.ObjectID, string, string, dberr.Ident) {}
 func (m *pageTestTxn) UseEvent(catalog.ObjectID, string, string, dberr.Ident)    {}
-func (m *pageTestTxn) StreamEvent([]byte, uint64) ([]byte, error)                { return nil, nil }
+func (m *pageTestTxn) LookupFirst(lower, upper []byte) (key, value []byte, found bool, err error) {
+	err = m.LookupRange(lower, upper, func(k, v []byte) error {
+		if found {
+			return nil
+		}
+		key, value, found = append([]byte(nil), k...), append([]byte(nil), v...), true
+		return nil
+	})
+	return key, value, found, err
+}
+func (m *pageTestTxn) LookupLast(lower, upper []byte) (key, value []byte, found bool, err error) {
+	err = m.LookupRangeReverse(lower, upper, func(k, v []byte) error {
+		if found {
+			return nil
+		}
+		key, value, found = append([]byte(nil), k...), append([]byte(nil), v...), true
+		return nil
+	})
+	return key, value, found, err
+}
+func (m *pageTestTxn) StreamEvent([]byte, uint64) ([]byte, error) { return nil, nil }
 func (m *pageTestTxn) StreamEventAt(logentry.StreamID, []byte, uint64) ([]byte, error) {
 	return nil, nil
 }

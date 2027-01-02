@@ -432,12 +432,13 @@ type Named[T Descriptor] struct {
 // Listable is the type of the definitions of an object kind that ListObjects
 // lists. The set is closed, and each type has one kind.
 type Listable interface {
-	*Table | *Stream | *Queue | *Consumer | *Schedule | *NominalType
+	*Table | *Event | *Stream | *Queue | *Consumer | *Schedule | *NominalType
 	Descriptor
 	listableKind() ObjectKind
 }
 
 func (*Table) listableKind() ObjectKind       { return KindTable }
+func (*Event) listableKind() ObjectKind       { return KindEvent }
 func (*Stream) listableKind() ObjectKind      { return KindStream }
 func (*Queue) listableKind() ObjectKind       { return KindQueue }
 func (*Consumer) listableKind() ObjectKind    { return KindConsumer }

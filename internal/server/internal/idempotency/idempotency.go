@@ -115,7 +115,14 @@ func Batch(req *osmiav1.ExecuteTxRequest, fence fencetoken.Digest, res **osmiav1
 		TTL:  spec.TTL,
 		Hash: requestHash(req.ProtoReflect(), fence),
 		Response: func() ([]byte, error) {
-			return recordBytes(*res)
+			// Omit Watermark and Stamp from stored 0x05 record bytes so old-history
+			// signatures are never persisted; replay always re-signs CommitPos.Stamp.
+			var cp osmiav1.ExecuteTxResponse
+			if *res != nil {
+				cp.Results = (*res).Results
+				cp.Replayed = (*res).Replayed
+			}
+			return recordBytes(&cp)
 		},
 		Replay: func(response []byte) error {
 			r := &osmiav1.ExecuteTxResponse{}

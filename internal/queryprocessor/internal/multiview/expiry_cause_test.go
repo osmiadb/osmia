@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
@@ -53,9 +54,10 @@ func (v *hookView) ScanReverse(lower, upper []byte, fn func(key, value []byte) e
 	return nil
 }
 
-func (v *hookView) LSN() logentry.LSN            { return 1 }
-func (v *hookView) CatalogVersion() logentry.LSN { return 1 }
-func (v *hookView) Close() error                 { return nil }
+func (v *hookView) LSN() logentry.LSN              { return 1 }
+func (v *hookView) CatalogVersion() logentry.LSN   { return 1 }
+func (v *hookView) LeaderTime() opt.Val[ids.Stamp] { return opt.None[ids.Stamp]() }
+func (v *hookView) Close() error                   { return nil }
 
 type hookJournal struct {
 	readLSN func(ctx context.Context) (logentry.LSN, error)

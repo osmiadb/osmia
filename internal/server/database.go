@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -16,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/stamp"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -171,8 +173,9 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 		}
 	}
 	var wm string
+	candidateStamp := strings.Repeat("0", stamp.EncodedLen)
 	fit := func(rs []queryprocessor.Result) error {
-		res = &osmiav1.ExecuteTxResponse{Results: stepResults(rs), Watermark: wm}
+		res = &osmiav1.ExecuteTxResponse{Results: stepResults(rs), Watermark: wm, Stamp: candidateStamp}
 		return fitResponse(res)
 	}
 	_, meta, err := l.ExecuteBatch(ctx, queryprocessor.Batch{
@@ -199,6 +202,7 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 	if meta.Watermark != "" {
 		res.Watermark = meta.Watermark
 	}
+	res.Stamp = meta.Stamp
 	setCatalogVersionHeader(ctx, meta.CatalogVersion)
 	return res, nil
 }

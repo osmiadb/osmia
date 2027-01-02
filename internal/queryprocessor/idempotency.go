@@ -113,20 +113,24 @@ func (p *Processor) peekAdmissionKey(ctx context.Context, tx keyGetter, k *keyOf
 	}, nil
 }
 
-func (p *Processor) replayPeeked(ctx context.Context, tx *txn.Tx, b *batchRun, rec idempotency.Record) (wm string, done bool, err error) {
+func (p *Processor) replayPeeked(ctx context.Context, tx *txn.Tx, b *batchRun, rec idempotency.Record) (wm, st string, done bool, err error) {
 	if b.hasDDL && batchHasDropCascade(b.parsed) {
 		snapCatalog := tx.CatalogVersion()
 		if err := tx.Close(); err != nil {
-			return "", true, err
+			return "", "", true, err
 		}
 		if err := p.router.AwaitJobStopBarrier(ctx, StopAllJobs{}, snapCatalog); err != nil {
-			return "", true, err
+			return "", "", true, err
 		}
 	}
 	if !b.hasDDL {
 		wm, err = encodeReplayWatermark(p.router, b.req.Tenant(), rec.CommitPos)
 		if err != nil {
-			return "", false, err
+			return "", "", false, err
+		}
+		st, err = encodeReplayStamp(p.router, rec.CommitPos)
+		if err != nil {
+			return "", "", false, err
 		}
 	}
 	if b.runs > 0 {
@@ -134,5 +138,5 @@ func (p *Processor) replayPeeked(ctx context.Context, tx *txn.Tx, b *batchRun, r
 	}
 	b.tenant.markReplayed()
 	b.key.replayed = true
-	return wm, true, b.key.Replay(rec.Response)
+	return wm, st, true, b.key.Replay(rec.Response)
 }

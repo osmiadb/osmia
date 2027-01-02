@@ -57,9 +57,10 @@ type stubView struct {
 	catVer logentry.LSN
 }
 
-func (v *stubView) LSN() logentry.LSN            { return v.lsn }
-func (v *stubView) CatalogVersion() logentry.LSN { return v.catVer }
-func (v *stubView) Close() error                 { return nil }
+func (v *stubView) LSN() logentry.LSN              { return v.lsn }
+func (v *stubView) CatalogVersion() logentry.LSN   { return v.catVer }
+func (v *stubView) LeaderTime() opt.Val[ids.Stamp] { return opt.None[ids.Stamp]() }
+func (v *stubView) Close() error                   { return nil }
 
 type stubBarrier struct{}
 
@@ -309,11 +310,11 @@ func TestSessionMapsErrorsViaCallbackNotContextCause(t *testing.T) {
 				CheckMinWatermark: func(context.Context, tenant.Key, string) (logentry.LSN, logentry.LSN, opt.Val[logentry.LSN], error) {
 					return 0, 0, opt.None[logentry.LSN](), nil
 				},
-				OnCommitWatermark: func(opt.Val[commitrequest.CommitPos], logentry.LSN, logentry.LSN, opt.Val[logentry.LSN], logentry.LSN) error {
+				OnCommitWatermark: func(opt.Val[commitrequest.CommitPos], logentry.LSN, logentry.LSN, opt.Val[logentry.LSN], logentry.LSN, opt.Val[ids.Stamp], opt.Val[ids.Stamp]) error {
 					return nil
 				},
 				OnReplayWatermark: func(opt.Val[commitrequest.CommitPos]) error { return nil },
-				CommitTx: func(context.Context, *txn.Tx, commitrequest.DiskFullPolicy, CommitAuth) (opt.Val[commitrequest.CommitPos], logentry.LSN, error) {
+				CommitTx: func(context.Context, *txn.Tx, commitrequest.DiskFullPolicy, CommitAuth, opt.Val[ids.Stamp]) (opt.Val[commitrequest.CommitPos], logentry.LSN, error) {
 					return opt.None[commitrequest.CommitPos](), 0, commitErr
 				},
 				PeekReplayAuth: nil,
@@ -393,7 +394,7 @@ func TestInteractiveRecordedUsesDeletableUpToBehindWallClock(t *testing.T) {
 	cutoff := t0.Add(-2 * time.Hour)
 	deps := testInteractiveDeps(t, []*mapView{snap},
 		func() error { return nil },
-		func(opt.Val[commitrequest.CommitPos], logentry.LSN, logentry.LSN, opt.Val[logentry.LSN], logentry.LSN) error {
+		func(opt.Val[commitrequest.CommitPos], logentry.LSN, logentry.LSN, opt.Val[logentry.LSN], logentry.LSN, opt.Val[ids.Stamp], opt.Val[ids.Stamp]) error {
 			return nil
 		},
 		func(opt.Val[commitrequest.CommitPos]) error { return nil },
@@ -463,12 +464,14 @@ type mapView struct {
 	snapshots.View
 	lsn    logentry.LSN
 	catVer logentry.LSN
+	lt     opt.Val[ids.Stamp]
 	kv     map[string][]byte
 }
 
-func (v *mapView) LSN() logentry.LSN            { return v.lsn }
-func (v *mapView) CatalogVersion() logentry.LSN { return v.catVer }
-func (v *mapView) Close() error                 { return nil }
+func (v *mapView) LSN() logentry.LSN              { return v.lsn }
+func (v *mapView) CatalogVersion() logentry.LSN   { return v.catVer }
+func (v *mapView) LeaderTime() opt.Val[ids.Stamp] { return v.lt }
+func (v *mapView) Close() error                   { return nil }
 func (v *mapView) Get(key []byte) ([]byte, bool, error) {
 	val, ok := v.kv[string(key)]
 	return val, ok, nil
@@ -477,7 +480,7 @@ func (v *mapView) Scan(lower, upper []byte, fn func(key, value []byte) error) er
 	return nil
 }
 
-func testInteractiveDeps(t *testing.T, views []*mapView, checkDB func() error, onCommit func(opt.Val[commitrequest.CommitPos], logentry.LSN, logentry.LSN, opt.Val[logentry.LSN], logentry.LSN) error, onReplay func(opt.Val[commitrequest.CommitPos]) error) Deps[struct{}] {
+func testInteractiveDeps(t *testing.T, views []*mapView, checkDB func() error, onCommit func(opt.Val[commitrequest.CommitPos], logentry.LSN, logentry.LSN, opt.Val[logentry.LSN], logentry.LSN, opt.Val[ids.Stamp], opt.Val[ids.Stamp]) error, onReplay func(opt.Val[commitrequest.CommitPos]) error) Deps[struct{}] {
 	t.Helper()
 	t0 := time.Unix(100, 0)
 	m0 := clock.MonoFromElapsed(0)
@@ -527,7 +530,7 @@ func testInteractiveDeps(t *testing.T, views []*mapView, checkDB func() error, o
 		NewTxCustomShared: func(s *snapshots.Handle, shared txn.Snapshot, req *account.Request) *txn.Tx {
 			return txn.NewWithShared(s, shared, nil, req)
 		},
-		CommitTx: func(context.Context, *txn.Tx, commitrequest.DiskFullPolicy, CommitAuth) (opt.Val[commitrequest.CommitPos], logentry.LSN, error) {
+		CommitTx: func(context.Context, *txn.Tx, commitrequest.DiskFullPolicy, CommitAuth, opt.Val[ids.Stamp]) (opt.Val[commitrequest.CommitPos], logentry.LSN, error) {
 			return opt.None[commitrequest.CommitPos](), views[len(views)-1].lsn, nil
 		},
 		CheckDatabaseID: checkDB,
@@ -653,7 +656,7 @@ func TestNeedReopenTakeOverToOwnReplaysOrRejectsKeyReuse(t *testing.T) {
 		var replayedPos opt.Val[commitrequest.CommitPos]
 		deps := testInteractiveDeps(t, []*mapView{snap1, snap2},
 			func() error { return nil },
-			func(opt.Val[commitrequest.CommitPos], logentry.LSN, logentry.LSN, opt.Val[logentry.LSN], logentry.LSN) error {
+			func(opt.Val[commitrequest.CommitPos], logentry.LSN, logentry.LSN, opt.Val[logentry.LSN], logentry.LSN, opt.Val[ids.Stamp], opt.Val[ids.Stamp]) error {
 				return nil
 			},
 			func(cp opt.Val[commitrequest.CommitPos]) error { replayedPos = cp; return nil },
@@ -689,7 +692,7 @@ func TestNeedReopenTakeOverToOwnReplaysOrRejectsKeyReuse(t *testing.T) {
 	t.Run("mismatched hash returns IDEMPOTENCY_KEY_REUSED", func(t *testing.T) {
 		deps := testInteractiveDeps(t, []*mapView{snap1, snap2},
 			func() error { return nil },
-			func(opt.Val[commitrequest.CommitPos], logentry.LSN, logentry.LSN, opt.Val[logentry.LSN], logentry.LSN) error {
+			func(opt.Val[commitrequest.CommitPos], logentry.LSN, logentry.LSN, opt.Val[logentry.LSN], logentry.LSN, opt.Val[ids.Stamp], opt.Val[ids.Stamp]) error {
 				return nil
 			},
 			func(opt.Val[commitrequest.CommitPos]) error { return nil },
@@ -793,7 +796,7 @@ func TestNeedReopenResetsReplacedWhenExpiredRecordIsSwept(t *testing.T) {
 			var gotN, gotB int64
 			deps := testInteractiveDeps(t, []*mapView{snap1, tc.snap2},
 				func() error { return nil },
-				func(opt.Val[commitrequest.CommitPos], logentry.LSN, logentry.LSN, opt.Val[logentry.LSN], logentry.LSN) error {
+				func(opt.Val[commitrequest.CommitPos], logentry.LSN, logentry.LSN, opt.Val[logentry.LSN], logentry.LSN, opt.Val[ids.Stamp], opt.Val[ids.Stamp]) error {
 					return nil
 				},
 				func(opt.Val[commitrequest.CommitPos]) error { return nil },
@@ -831,7 +834,7 @@ func TestNeedReopenResetsReplacedWhenExpiredRecordIsSwept(t *testing.T) {
 
 func TestRequiredWatermarkCallbacksReturnInternalWhenNil(t *testing.T) {
 	noopCheckDB := func() error { return nil }
-	noopCommit := func(opt.Val[commitrequest.CommitPos], logentry.LSN, logentry.LSN, opt.Val[logentry.LSN], logentry.LSN) error {
+	noopCommit := func(opt.Val[commitrequest.CommitPos], logentry.LSN, logentry.LSN, opt.Val[logentry.LSN], logentry.LSN, opt.Val[ids.Stamp], opt.Val[ids.Stamp]) error {
 		return nil
 	}
 	noopReplay := func(opt.Val[commitrequest.CommitPos]) error { return nil }
@@ -862,7 +865,7 @@ func TestRequiredWatermarkCallbacksReturnInternalWhenNil(t *testing.T) {
 	t.Run("nil OnCommitWatermark returns INTERNAL", func(t *testing.T) {
 		committed := false
 		deps := testInteractiveDeps(t, []*mapView{snap}, noopCheckDB, nil, noopReplay)
-		deps.CommitTx = func(context.Context, *txn.Tx, commitrequest.DiskFullPolicy, CommitAuth) (opt.Val[commitrequest.CommitPos], logentry.LSN, error) {
+		deps.CommitTx = func(context.Context, *txn.Tx, commitrequest.DiskFullPolicy, CommitAuth, opt.Val[ids.Stamp]) (opt.Val[commitrequest.CommitPos], logentry.LSN, error) {
 			committed = true
 			return opt.None[commitrequest.CommitPos](), 1, nil
 		}
@@ -920,4 +923,39 @@ func TestRequiredWatermarkCallbacksReturnInternalWhenNil(t *testing.T) {
 			t.Fatalf("nil OnReplayWatermark = %v, want INTERNAL", err)
 		}
 	})
+}
+
+func TestNeedReopenRefreshesLocalLeaderTime(t *testing.T) {
+	snap1 := &mapView{lsn: 1, catVer: 1, lt: opt.Some(ids.Stamp(100)), kv: map[string][]byte{}}
+	snap2 := &mapView{lsn: 5, catVer: 2, lt: opt.Some(ids.Stamp(250)), kv: map[string][]byte{}}
+	var called bool
+	var gotLocalLT opt.Val[ids.Stamp]
+	deps := testInteractiveDeps(t, []*mapView{snap1, snap2},
+		func() error { return nil },
+		func(_ opt.Val[commitrequest.CommitPos], _, _ logentry.LSN, _ opt.Val[logentry.LSN], _ logentry.LSN, localLT, _ opt.Val[ids.Stamp]) error {
+			called = true
+			gotLocalLT = localLT
+			return nil
+		},
+		func(opt.Val[commitrequest.CommitPos]) error { return nil },
+	)
+	err := Run(t.Context(), deps, Begin{
+		Tenant:       tenant.Key{},
+		Key:          nil,
+		ReadOnly:     false,
+		Fence:        fencetoken.Digest{},
+		MinWatermark: "wm",
+		Tag:          opt.None[ids.Tag](),
+		TraceID:      "",
+		TargetShard:  "",
+		Cap:          testDataTxCap(t, tenant.Key{}),
+	}, func(*Session[struct{}]) (End, error) {
+		return Commit, nil
+	})
+	if err != nil {
+		t.Fatalf("Run = %v, want nil", err)
+	}
+	if !called || gotLocalLT != opt.Some(ids.Stamp(250)) {
+		t.Fatalf("OnCommitWatermark = (called=%t localLT=%v), want (true, Some(250))", called, gotLocalLT)
+	}
 }

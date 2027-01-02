@@ -32,8 +32,10 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -77,6 +79,9 @@ type View interface {
 	// catalog. The view reads it with LSN, from the state that it reads, so
 	// two views with one catalog version read the same catalog.
 	CatalogVersion() logentry.LSN
+	// LeaderTime returns the stamp of the entry whose state the view reads,
+	// or None when no entry has been applied to that state.
+	LeaderTime() opt.Val[ids.Stamp]
 	// CatalogChangesSince returns copies of the catalog point keys mutated in
 	// (from, LSN()] in chronological apply order, or ok == false when the
 	// view cannot prove the complete delta.

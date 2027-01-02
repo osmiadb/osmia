@@ -11,8 +11,10 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
@@ -153,9 +155,10 @@ type fakeView struct {
 	closes int
 }
 
-func (v *fakeView) LSN() logentry.LSN            { return v.lsn }
-func (v *fakeView) CatalogVersion() logentry.LSN { return v.catVer }
-func (v *fakeView) Close() error                 { v.closes++; return nil }
+func (v *fakeView) LSN() logentry.LSN              { return v.lsn }
+func (v *fakeView) CatalogVersion() logentry.LSN   { return v.catVer }
+func (v *fakeView) LeaderTime() opt.Val[ids.Stamp] { return opt.None[ids.Stamp]() }
+func (v *fakeView) Close() error                   { v.closes++; return nil }
 
 func TestHandleCloseReleasesRegistryCatalogAndViewOnce(t *testing.T) {
 	t0 := time.Unix(100, 0)

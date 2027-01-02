@@ -257,8 +257,9 @@ type killedDMLJob struct {
 }
 
 type commitEffects struct {
-	events []jobEvent
-	killed []killedDMLJob
+	events        []jobEvent
+	killed        []killedDMLJob
+	minCommitTime opt.Val[ids.Stamp]
 }
 
 // commitCatalog commits tx, and returns when the State Machine applied its
@@ -316,6 +317,7 @@ func (p *Processor) commitWithOutcome(ctx context.Context, tx *txn.Tx, send send
 	emitted, settled, purged := streamOpStats(req.StreamOps, req.DomainOps)
 	req.Tenant = sharedrefs.RefTenant(tx.Tenant())
 	req.DiskFullPolicy = diskFullPolicy
+	req.MinCommitTime = effects.minCommitTime
 	if p.holdsShared() {
 		if err = ComputeSharedDataDelta(&req, tx.PostStepSnapshot().Get, tx.SnapshotCatalog()); err != nil {
 			return commitResult{}, commitrequest.OutcomeAborted{}, abort(tx, err)

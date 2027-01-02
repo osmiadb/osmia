@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -39,9 +40,10 @@ type stubView struct {
 	closed bool
 }
 
-func (v *stubView) LSN() logentry.LSN            { return v.lsn }
-func (v *stubView) CatalogVersion() logentry.LSN { return v.catVer }
-func (v *stubView) Close() error                 { v.closed = true; return nil }
+func (v *stubView) LSN() logentry.LSN              { return v.lsn }
+func (v *stubView) CatalogVersion() logentry.LSN   { return v.catVer }
+func (v *stubView) LeaderTime() opt.Val[ids.Stamp] { return opt.None[ids.Stamp]() }
+func (v *stubView) Close() error                   { v.closed = true; return nil }
 
 type stubRef struct {
 	views []*stubView

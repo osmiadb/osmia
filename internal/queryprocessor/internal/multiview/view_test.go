@@ -2,20 +2,29 @@ package multiview
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"testing"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/seats"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -55,9 +64,10 @@ type trackedCloseView struct {
 	closed bool
 }
 
-func (v *trackedCloseView) LSN() logentry.LSN            { return 1 }
-func (v *trackedCloseView) CatalogVersion() logentry.LSN { return 1 }
-func (v *trackedCloseView) Close() error                 { v.closed = true; return nil }
+func (v *trackedCloseView) LSN() logentry.LSN              { return 1 }
+func (v *trackedCloseView) CatalogVersion() logentry.LSN   { return 1 }
+func (v *trackedCloseView) LeaderTime() opt.Val[ids.Stamp] { return opt.None[ids.Stamp]() }
+func (v *trackedCloseView) Close() error                   { v.closed = true; return nil }
 
 type openTestJournal struct{ err error }
 
@@ -359,6 +369,7 @@ type jobTempStorage struct {
 	snapshots.Storage
 	id    ids.ShardID
 	views int
+	lt    opt.Val[ids.Stamp]
 }
 
 func (s *jobTempStorage) Wait(logentry.LSN) <-chan struct{} {
@@ -371,16 +382,19 @@ func (s *jobTempStorage) Applied() (logentry.LSN, error) { return 1, nil }
 
 func (s *jobTempStorage) View() (snapshots.View, error) {
 	s.views++
-	return &jobScanView{id: s.id, val: string(s.id)}, nil
+	return &jobScanView{id: s.id, val: string(s.id), leaderTime: s.lt}, nil
 }
 
-func (v *jobScanView) Close() error                 { return nil }
-func (v *jobScanView) CatalogVersion() logentry.LSN { return 1 }
+func (v *jobScanView) Close() error                   { return nil }
+func (v *jobScanView) LSN() logentry.LSN              { return 1 }
+func (v *jobScanView) CatalogVersion() logentry.LSN   { return 1 }
+func (v *jobScanView) LeaderTime() opt.Val[ids.Stamp] { return v.leaderTime }
 
 type jobScanView struct {
 	snapshots.View
-	id  ids.ShardID
-	val string
+	id         ids.ShardID
+	val        string
+	leaderTime opt.Val[ids.Stamp]
 }
 
 func (v *jobScanView) Scan(_, _ []byte, fn func(key, value []byte) error) error {
@@ -549,5 +563,129 @@ func TestMultiViewCheckExpiredIgnoresWallClockJumps(t *testing.T) {
 	de, ok := errors.AsType[*dberr.Error](err)
 	if !ok || de.Reason() != reasons.SnapshotExpired {
 		t.Fatalf("checkExpired at HoldMax+1ns = %v, want SNAPSHOT_EXPIRED", err)
+	}
+}
+
+type stubAdminAuthSnap struct {
+	authz.Snapshot
+	entry authz.TokenEntry
+}
+
+func (s stubAdminAuthSnap) AuthEnabled() bool { return true }
+func (s stubAdminAuthSnap) LookupTokenByDigest(d authz.TokenDigest) (authz.TokenEntry, bool) {
+	return s.entry, d == s.entry.Digest
+}
+func (s stubAdminAuthSnap) TokenByID(id ids.ObjectID) (authz.TokenEntry, bool) {
+	return s.entry, id == s.entry.ID
+}
+func (s stubAdminAuthSnap) ExpandRoles(direct []authz.RoleName) []authz.RoleName { return direct }
+func (s stubAdminAuthSnap) HasPrivilege([]authz.RoleName, authz.RequiredPrivilege) bool {
+	return true
+}
+
+func testCrossQueryCap(t *testing.T) auth.QueryCap {
+	t.Helper()
+	var buf [32]byte
+	buf[0] = 9
+	raw := "osmia_tok_" + base64.RawURLEncoding.EncodeToString(buf[:])
+	sum := sha256.Sum256([]byte(raw))
+	name, err := authz.ParseTokenName("tok_cross")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(100, 0)
+	snap := stubAdminAuthSnap{entry: authz.TokenEntry{
+		ID:         1,
+		Name:       name,
+		Role:       authz.RoleAdmin(),
+		Digest:     authz.NewTokenDigest(sum),
+		Generation: 1,
+		CreatedAt:  now,
+	}}
+	p, af := auth.AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(raw), clock.WallOf(now), snap, nil)
+	if af != nil {
+		t.Fatalf("AuthenticateBearer: %v", af)
+	}
+	lp, af := auth.VerifyLiveCredential(p, clock.WallOf(now), snap)
+	if af != nil {
+		t.Fatalf("VerifyLiveCredential: %v", af)
+	}
+	qc, err := auth.AuthorizeQuery(lp, tenant.Key{})
+	if err != nil {
+		t.Fatalf("AuthorizeQuery: %v", err)
+	}
+	return qc
+}
+
+func TestCrossTenantScatterIncludesTenantDataShardLeaderTime(t *testing.T) {
+	makeShard := func(id ids.ShardID, lt ids.Stamp) openTestShard {
+		return openTestShard{
+			id:      id,
+			storage: &jobTempStorage{id: id, lt: opt.Some(lt)},
+			journal: openTestJournal{},
+		}
+	}
+	meta := makeShard(shardmap.MetaID, 100)
+	global := makeShard(shardmap.GlobalID, 150)
+	sh1 := makeShard("shard_1", 500)
+	sh2 := makeShard("shard_2", 300)
+	router := stubRouter{meta: meta, global: global, data: []Shard{sh1, sh2}}
+
+	now := func() time.Time { return time.Unix(10, 0) }
+	monoNow := func() clock.Mono { return clock.MonoFromElapsed(0) }
+	snaps := snapshots.NewRegistry(monoNow)
+	cats := catalog.NewVersions()
+	role, err := sharedrefs.MetaShard(&writtenOnceRef{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	access, ok := sharedrefs.NewCoordinator(sharedrefs.Deps{
+		Role:              role,
+		Snapshots:         snaps,
+		Catalogs:          cats,
+		Now:               now,
+		MonoNow:           monoNow,
+		ReadLSN:           nil,
+		ConfirmedSnapshot: nil,
+		SnapshotAt:        nil,
+		CatchUpCatalog:    nil,
+		MinCatalogVersion: nil,
+	}).CrossRef()
+	if !ok {
+		t.Fatal("expected CrossRef on Meta coordinator")
+	}
+
+	var called bool
+	var gotLT opt.Val[ids.Stamp]
+	req := account.NewRequest(t.Context(), tenant.Key{}, account.User)
+	_, err = Scatter(t.Context(), ScatterDeps{
+		Cap:       testCrossQueryCap(t),
+		Router:    router,
+		Snapshots: snaps,
+		Catalogs:  cats,
+		MonoNow:   monoNow,
+		Lead:      nil,
+		Prepare: func(*MetaBindView) (PreparedScatter, error) {
+			return PreparedScatter{
+				Plan:       &plan.Select{Root: &plan.SystemView{View: systemviews.Jobs, Mode: catalog.ModeCrossTenant}},
+				NeedGlobal: false,
+				OnGlobal:   nil,
+				Stream: func(mv *MultiView, _ *account.Statement, _ exec.Leader) (exec.PageTokens, error) {
+					called = true
+					gotLT = mv.LeaderTime()
+					return exec.PageTokens{}, nil
+				},
+			}, nil
+		},
+		NewStatement:         func(*account.Transaction) (*account.Statement, error) { return nil, nil },
+		EnableSeats:          nil,
+		MinCatalogVersion:    func(context.Context) (logentry.LSN, bool) { return 0, false },
+		ReportCatalogVersion: func(context.Context, logentry.LSN) {},
+	}, req, CrossScope(access))
+	if err != nil {
+		t.Fatalf("Scatter: %v", err)
+	}
+	if !called || gotLT != opt.Some(ids.Stamp(500)) {
+		t.Fatalf("CROSS TENANT Scatter = (called=%t leaderTime=%v), want (true, Some(500))", called, gotLT)
 	}
 }

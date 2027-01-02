@@ -438,3 +438,43 @@ func TestTheRecordOfAResponseIsTheSameBytesEachTime(t *testing.T) {
 		}
 	}
 }
+
+func TestBatchResponseOmitsWatermarkAndStamp(t *testing.T) {
+	var res *osmiav1.ExecuteTxResponse
+	key, err := Batch(&osmiav1.ExecuteTxRequest{IdempotencyKey: "k-strip"}, fencetoken.Digest{}, &res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res = &osmiav1.ExecuteTxResponse{
+		Results:   []*osmiav1.StepResult{{MatchedCount: 2, ChangedCount: 1}},
+		Watermark: "wm-old-history",
+		Stamp:     "s1." + strings.Repeat("a", 160),
+	}
+	raw, err := key.Response()
+	if err != nil {
+		t.Fatalf("key.Response(): %v", err)
+	}
+	if res.GetWatermark() != "wm-old-history" || res.GetStamp() != "s1."+strings.Repeat("a", 160) {
+		t.Fatalf("key.Response() mutated *res: wm=%q stamp=%q", res.GetWatermark(), res.GetStamp())
+	}
+	var stored osmiav1.ExecuteTxResponse
+	if err := proto.Unmarshal(raw, &stored); err != nil {
+		t.Fatalf("Unmarshal stored bytes: %v", err)
+	}
+	if stored.GetWatermark() != "" || stored.GetStamp() != "" {
+		t.Fatalf("stored 0x05 response kept watermark=%q stamp=%q, want both empty", stored.GetWatermark(), stored.GetStamp())
+	}
+	if len(stored.GetResults()) != 1 || stored.GetResults()[0].GetMatchedCount() != 2 || stored.GetResults()[0].GetChangedCount() != 1 {
+		t.Fatalf("stored results = %v, want matched=2 changed=1", stored.GetResults())
+	}
+	if bytes.Contains(raw, []byte("wm-old-history")) || bytes.Contains(raw, []byte("s1.")) {
+		t.Fatalf("raw stored bytes still contain watermark or stamp text")
+	}
+
+	// Nil *res encodes cleanly as an empty ExecuteTxResponse.
+	res = nil
+	emptyRaw, err := key.Response()
+	if err != nil || len(emptyRaw) != 0 {
+		t.Fatalf("nil *res Response() = (%x, %v), want empty bytes and nil error", emptyRaw, err)
+	}
+}

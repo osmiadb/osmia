@@ -214,26 +214,34 @@ func normalizeOpaqueTokens(t *testing.T, method string, res proto.Message) proto
 				break
 			}
 		}
-		if r.GetWatermark() == "" && !anyPage {
+		if r.GetWatermark() == "" && r.GetStamp() == "" && !anyPage {
 			return res
 		}
 		c := proto.CloneOf(r)
 		if c.GetWatermark() != "" {
 			checkOpaqueWatermark(t, method, c.GetWatermark())
 			c.Watermark = "<watermark>"
+		}
+		if c.GetStamp() != "" {
+			checkOpaqueStamp(t, method, c.GetStamp())
+			c.Stamp = "<stamp>"
 		}
 		for _, sr := range c.GetResults() {
 			clearStepPageToken(sr)
 		}
 		return c
 	case *osmiav1.QueryResponse:
-		if r.GetWatermark() == "" && r.GetNextPageToken() == "" && r.GetPrevPageToken() == "" {
+		if r.GetWatermark() == "" && r.GetStamp() == "" && r.GetNextPageToken() == "" && r.GetPrevPageToken() == "" {
 			return res
 		}
 		c := proto.CloneOf(r)
 		if c.GetWatermark() != "" {
 			checkOpaqueWatermark(t, method, c.GetWatermark())
 			c.Watermark = "<watermark>"
+		}
+		if c.GetStamp() != "" {
+			checkOpaqueStamp(t, method, c.GetStamp())
+			c.Stamp = "<stamp>"
 		}
 		if c.GetNextPageToken() != "" {
 			c.NextPageToken = "<page_token>"
@@ -252,8 +260,9 @@ func normalizeOpaqueTokens(t *testing.T, method string, res proto.Message) proto
 		return c
 	case *osmiav1.TransactionResponse:
 		hasWM := r.GetCommitted() != nil && r.GetCommitted().GetWatermark() != ""
+		hasStamp := r.GetCommitted() != nil && r.GetCommitted().GetStamp() != ""
 		hasPage := hasStepPageToken(r.GetStep())
-		if !hasWM && !hasPage {
+		if !hasWM && !hasStamp && !hasPage {
 			return res
 		}
 		c := proto.CloneOf(r)
@@ -261,12 +270,30 @@ func normalizeOpaqueTokens(t *testing.T, method string, res proto.Message) proto
 			checkOpaqueWatermark(t, method, c.GetCommitted().GetWatermark())
 			c.GetCommitted().Watermark = "<watermark>"
 		}
+		if hasStamp {
+			checkOpaqueStamp(t, method, c.GetCommitted().GetStamp())
+			c.GetCommitted().Stamp = "<stamp>"
+		}
 		if hasPage {
 			clearStepPageToken(c.GetStep())
 		}
 		return c
 	}
 	return res
+}
+
+func checkOpaqueStamp(t *testing.T, method, s string) {
+	t.Helper()
+	if len(s) <= 83 {
+		t.Errorf("%s returned stamp of length %d, want > 83", method, len(s))
+		return
+	}
+	for i := range len(s) {
+		if s[i] < 0x20 || s[i] > 0x7e {
+			t.Errorf("%s returned stamp with non-printable ASCII byte 0x%02x at position %d", method, s[i], i)
+			return
+		}
+	}
 }
 
 func checkOpaqueWatermark(t *testing.T, method, wm string) {
@@ -460,7 +487,7 @@ func (c *client) query(t *testing.T, req *osmiav1.QueryRequest) (outcome, *osmia
 	if err != nil {
 		return record(t, "Query", nil, err), all
 	}
-	var lastWM string
+	var lastWM, lastStamp string
 	for first := true; ; first = false {
 		part, err := stream.Receive()
 		if errors.Is(err, io.EOF) {
@@ -478,10 +505,15 @@ func (c *client) query(t *testing.T, req *osmiav1.QueryRequest) (outcome, *osmia
 		if lastWM != "" {
 			t.Errorf("Query emitted watermark on an intermediate frame before the final frame")
 		}
+		if lastStamp != "" {
+			t.Errorf("Query emitted stamp on an intermediate frame before the final frame")
+		}
 		lastWM = part.GetWatermark()
+		lastStamp = part.GetStamp()
 		all.Rows = append(all.Rows, part.GetRows()...)
 	}
 	all.Watermark = lastWM
+	all.Stamp = lastStamp
 	if err := stream.Close(); err != nil {
 		t.Fatalf("close the stream of Query: %v", err)
 	}

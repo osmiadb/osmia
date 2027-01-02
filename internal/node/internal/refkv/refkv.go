@@ -275,15 +275,16 @@ func (s *Store) Rebuild(v GlobalState, resetHistory bool) error {
 		return err
 	}
 	s.shared = shared
+	nextLeaderTime := s.leaderTime
 	if lt, ok := v.LeaderTime().Get(); ok {
-		if cur, has := s.leaderTime.Get(); !has || lt > cur {
-			s.leaderTime = opt.Some(lt)
+		if cur, has := nextLeaderTime.Get(); !has || lt > cur {
+			nextLeaderTime = opt.Some(lt)
 		}
 	}
 	if resetHistory {
 		s.history.ResetFloor(v.LSN())
 	}
-	s.publish(root, nil)
+	s.publish(root, nextLeaderTime, nil)
 	return nil
 }
 
@@ -443,11 +444,12 @@ func (s *Store) apply(lsn logentry.LSN, e logentry.Entry, c change) (Root, error
 	root := s.root
 	root.Published = lsn
 	root.Catalog = catalogAfter(lsn, e, s.root.Catalog)
-	if cur, has := s.leaderTime.Get(); !has || e.LeaderTime > cur {
-		s.leaderTime = opt.Some(e.LeaderTime)
+	nextLeaderTime := s.leaderTime
+	if cur, has := nextLeaderTime.Get(); !has || e.LeaderTime > cur {
+		nextLeaderTime = opt.Some(e.LeaderTime)
 	}
 	if len(c.mutations) == 0 {
-		s.publish(root, nil)
+		s.publish(root, nextLeaderTime, nil)
 		return root, nil
 	}
 	delta, err := s.bytesDelta(c.mutations)
@@ -476,7 +478,7 @@ func (s *Store) apply(lsn logentry.LSN, e logentry.Entry, c change) (Root, error
 			return Root{}, err
 		}
 	}
-	s.publish(root, c.writes)
+	s.publish(root, nextLeaderTime, c.writes)
 	return root, nil
 }
 
@@ -543,9 +545,10 @@ func (s *Store) bytesDelta(mutations []logentry.Mutation) (int64, error) {
 	return delta, nil
 }
 
-func (s *Store) publish(root Root, writes []commitrequest.Range) {
+func (s *Store) publish(root Root, leaderTime opt.Val[ids.Stamp], writes []commitrequest.Range) {
 	s.hooks.onBeforePublish(root)
 	s.root = root
+	s.leaderTime = leaderTime
 	if len(writes) > 0 {
 		s.hooks.onBeforeHistoryAdd(root.Published)
 		s.history.Add(root.Published, writes)
@@ -573,7 +576,7 @@ func (s *Store) View() (queryprocessor.View, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &view{View: v, lsn: s.root.Published, catalog: s.root.Catalog}, nil
+	return &view{View: v, lsn: s.root.Published, catalog: s.root.Catalog, leaderTime: s.leaderTime}, nil
 }
 
 // PublishedLSN returns the latest Global Shard LSN held by the projection.
@@ -645,12 +648,14 @@ func (s *Store) Close() error {
 type view struct {
 	kv.View
 	lsn, catalog logentry.LSN
+	leaderTime   opt.Val[ids.Stamp]
 }
 
 var _ queryprocessor.View = (*view)(nil)
 
-func (v *view) LSN() logentry.LSN            { return v.lsn }
-func (v *view) CatalogVersion() logentry.LSN { return v.catalog }
+func (v *view) LSN() logentry.LSN              { return v.lsn }
+func (v *view) CatalogVersion() logentry.LSN   { return v.catalog }
+func (v *view) LeaderTime() opt.Val[ids.Stamp] { return v.leaderTime }
 func (v *view) CatalogChangesSince(logentry.LSN) ([][]byte, bool) {
 	return nil, false
 }

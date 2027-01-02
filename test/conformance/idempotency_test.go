@@ -319,7 +319,9 @@ func TestTheRecordOfTheKeyCountsTowardTheWriteLimit(t *testing.T) {
 			_, sample := cl.executeTxResponse(t, sqlBatch("SELECT 1"))
 			sampleWM := sample.GetWatermark()
 			checkOpaqueWatermark(t, "ExecuteTx", sampleWM)
-			req, _ := sizedResponse(t, big, responseMaxBytes, sampleWM)
+			sampleStamp := sample.GetStamp()
+			checkOpaqueStamp(t, "ExecuteTx", sampleStamp)
+			req, _ := sizedResponse(t, big, responseMaxBytes, sampleWM, sampleStamp)
 			req.IdempotencyKey = "k"
 			got := cl.executeTx(t, req)
 			wantError(t, "a keyed batch with a response of 64 MiB", got, connect.CodeResourceExhausted, "TX_TOO_LARGE", map[string]string{"limit": "writes"})

@@ -154,6 +154,8 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 						reportWatermark(ctx, wm)
 						return nil
 					}
+				} else if _, rerr := requireDatabaseID(p.router); rerr != nil {
+					return multiview.PreparedScatter{}, rerr
 				}
 				if bindErr != nil {
 					ss.record(req, parsed, bindErr, 0, 0, 0, 0, nil, page.Size > 0, true, nil)
@@ -175,6 +177,13 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 						ss.record(req, parsed, err, elapsed, count, 0, 0, st, page.Size > 0, true, nil)
 						if gs := globalStatsRecorder(p); gs != nil {
 							(stmtStats{rec: gs, wall: p.wall, now: p.now}).recordTenantQuery(SnapshotOrigin{}, tenant.Key{}, mv.Time(), elapsed, st)
+						}
+						if err == nil {
+							stTok, stErr := signSnapshotStamp(p.router, mv.LeaderTime(), opt.None[ids.Stamp]())
+							if stErr != nil {
+								return exec.PageTokens{}, stErr
+							}
+							reportStamp(ctx, stTok)
 						}
 						return tokens, err
 					},
@@ -326,6 +335,7 @@ func (p *Processor) queryLocalPage(ctx context.Context, req *account.Request, fe
 			}
 		}
 		sLSN, sCatVer, sharedLSN := s.LSN(), s.CatalogVersion(), sharedHandleLSN(shared)
+		sLT, sharedLT := s.LeaderTime(), sharedHandleLeaderTime(shared)
 		admit := func(_ *plancache.Bound, bindErr error) (bool, error) {
 			checkWM := func() (bool, error) {
 				wb, werr := enforceMinWatermark(ctx, p, targetShard, p.journal, req.Tenant(), minWM)
@@ -380,6 +390,11 @@ func (p *Processor) queryLocalPage(ctx context.Context, req *account.Request, fe
 				return exec.PageTokens{}, werr
 			}
 			reportWatermark(ctx, wm)
+			stTok, stErr := signSnapshotStamp(p.router, sLT, sharedLT)
+			if stErr != nil {
+				return exec.PageTokens{}, stErr
+			}
+			reportStamp(ctx, stTok)
 		}
 		return tokens, err
 	}
@@ -440,6 +455,7 @@ func runSingleMode2(ctx context.Context, p *Processor, req *account.Request, par
 			return exec.PageTokens{}, err
 		}
 		sLSN, sCatVer := s.LSN(), s.CatalogVersion()
+		sLT := s.LeaderTime()
 		var emitsWM bool
 		admit := func(bound *plancache.Bound, _ error) (bool, error) {
 			emitsWM = !crossTenant(parsed.Statement) && !hasNonAutoIncrementSysview(bound.Sysviews)
@@ -457,10 +473,8 @@ func runSingleMode2(ctx context.Context, p *Processor, req *account.Request, par
 					return true, nil
 				}
 			}
-			if emitsWM {
-				if _, rerr := requireDatabaseID(p.router); rerr != nil {
-					return false, rerr
-				}
+			if _, rerr := requireDatabaseID(p.router); rerr != nil {
+				return false, rerr
 			}
 			reportCatalogVersion(ctx, s.Catalog().Version())
 			return false, nil
@@ -469,12 +483,19 @@ func runSingleMode2(ctx context.Context, p *Processor, req *account.Request, par
 		if reopen {
 			continue
 		}
-		if err == nil && emitsWM {
-			wm, werr := encodeSnapshotWatermark(p.router, req.Tenant(), sLSN, 0, opt.None[logentry.LSN](), sCatVer)
-			if werr != nil {
-				return exec.PageTokens{}, werr
+		if err == nil {
+			if emitsWM {
+				wm, werr := encodeSnapshotWatermark(p.router, req.Tenant(), sLSN, 0, opt.None[logentry.LSN](), sCatVer)
+				if werr != nil {
+					return exec.PageTokens{}, werr
+				}
+				reportWatermark(ctx, wm)
 			}
-			reportWatermark(ctx, wm)
+			stTok, stErr := signSnapshotStamp(p.router, sLT, opt.None[ids.Stamp]())
+			if stErr != nil {
+				return exec.PageTokens{}, stErr
+			}
+			reportStamp(ctx, stTok)
 		}
 		return tokens, err
 	}

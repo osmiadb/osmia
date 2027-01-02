@@ -23,6 +23,9 @@ type StatementCases[R any] struct {
 	DropTable         func(*DropTable) R
 	AlterTable        func(*AlterTable) R
 	DDLJobPlan        func(*DDLJobPlan) R
+	CreateEvent       func(*CreateEvent) R
+	AlterEvent        func(*AlterEvent) R
+	DropEvent         func(*DropEvent) R
 	CreateStream      func(*CreateStream) R
 	AlterStream       func(*AlterStream) R
 	DropStream        func(*DropStream) R
@@ -89,6 +92,9 @@ type schemaDDLVisitor interface {
 }
 
 type streamQueueVisitor interface {
+	createEvent(*CreateEvent)
+	alterEvent(*AlterEvent)
+	dropEvent(*DropEvent)
 	createStream(*CreateStream)
 	alterStream(*AlterStream)
 	dropStream(*DropStream)
@@ -163,6 +169,9 @@ type streamQueueMatcher[R any] struct {
 	out   *R
 }
 
+func (m streamQueueMatcher[R]) createEvent(s *CreateEvent)       { *m.out = m.cases.CreateEvent(s) }
+func (m streamQueueMatcher[R]) alterEvent(s *AlterEvent)         { *m.out = m.cases.AlterEvent(s) }
+func (m streamQueueMatcher[R]) dropEvent(s *DropEvent)           { *m.out = m.cases.DropEvent(s) }
 func (m streamQueueMatcher[R]) createStream(s *CreateStream)     { *m.out = m.cases.CreateStream(s) }
 func (m streamQueueMatcher[R]) alterStream(s *AlterStream)       { *m.out = m.cases.AlterStream(s) }
 func (m streamQueueMatcher[R]) dropStream(s *DropStream)         { *m.out = m.cases.DropStream(s) }

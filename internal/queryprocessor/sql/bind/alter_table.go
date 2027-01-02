@@ -43,19 +43,21 @@ type AlterTable struct {
 	CheckLinks bool
 }
 
-// alteration is the state of an ALTER TABLE, an ALTER STREAM, or an ALTER
-// QUEUE while its action binds: the definition of the object before and
-// after the statement, and what the statement changes with it.
+// alteration is the state of an ALTER TABLE, an ALTER STREAM, an ALTER QUEUE,
+// or an ALTER EVENT while its action binds: the definition of the object
+// before and after the statement, and what the statement changes with it.
 type alteration struct {
 	// name is the name of the object in the statement, and full its name
 	// with its namespace.
 	name *syntax.ObjectName
 	full string
-	// kind is the kind of the object: KindTable, KindStream, or KindQueue.
+	// kind is the kind of the object: KindTable, KindStream, KindQueue, or
+	// KindEvent.
 	kind catalog.ObjectKind
 	// old is the definition of the object before the statement, and def the
 	// definition after it, with the same object ID. object is the
-	// definition of the whole object that def is a part of.
+	// definition of the whole object that def is a part of; for an EVENT,
+	// def holds a ColumnSchema copy and syncedObject syncs object from def.
 	old, def schemaDef
 	object   catalog.Descriptor
 	// peers are the definitions of the other tables that the statement

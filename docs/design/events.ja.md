@@ -8,7 +8,7 @@
 
 ```sql
 CREATE EVENT [IF NOT EXISTS] <event> [ (
-  { <列の定義> | <CHECK 制約> | <既定の LINK> }, ...
+  { <列の定義> | <CHECK 制約> }, ...
 ) [ TENANT KEY (<列>) ] ] [ SET <項目> = <値>, ... ];
 ALTER EVENT <event> SET <項目> = <値>, ...;
 ALTER EVENT <event> <操作>;
@@ -28,11 +28,11 @@ CREATE EVENT billing.order_paid (
   SET max_age = 30d, max_bytes_per_tenant = 256MiB;
 ```
 
-* **列・スコープ・制約・リンク：**
-  * `EVENT` は `0` 個以上の型付き列、`CHECK` 制約、既定の非強制 [`LINK`](tables.ja.md#リンク)、および閉じ括弧 `)` の直後の後置句として最大 `1` つの `TENANT KEY (<列>)` を持つ（`0` 列で `(...)` を省いた `EVENT` は Global Shard に置かれる）。空の `()` と空の `SET` は構文エラー（`SQL_SYNTAX`）とする。
-  * 列に使える型（[`NULL`](types.ja.md#null) の非 `Nullable` コレクション不変条件を含む）、`DEFAULT <式>`、[生成列](tables.ja.md#生成列)（`AS (<式>) STORED`）、[`CHECK` 制約](tables.ja.md#check-制約)、`_` で始まる名前の予約（[名前の規則](limits.ja.md#名前の規則)）、ならびに列数（`1,000`）・`CHECK` 制約数（`64`）・リンク数（`64`）の上限（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）は、テーブルおよび Stream と同じ規則に従う。
+* **列・スコープ・制約：**
+  * `EVENT` は `0` 個以上の型付き列、`CHECK` 制約、および閉じ括弧 `)` の直後の後置句として最大 `1` つの `TENANT KEY (<列>)` を持つ（`0` 列で `(...)` を省いた `EVENT` は Global Shard に置かれる）。空の `()` と空の `SET` は構文エラー（`SQL_SYNTAX`）とする。
+  * 列に使える型（[`NULL`](types.ja.md#null) の非 `Nullable` コレクション不変条件を含む）、`DEFAULT <式>`、[生成列](tables.ja.md#生成列)（`AS (<式>) STORED`）、[`CHECK` 制約](tables.ja.md#check-制約)、`_` で始まる名前の予約（[名前の規則](limits.ja.md#名前の規則)）、ならびに列数（`1,000`）・`CHECK` 制約数（`64`）の上限（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）は、テーブルおよび Stream と同じ規則に従う。
   * 後置 `TENANT KEY (<列>)` を宣言した `EVENT` はテナント分割された `EVENT` となり、`<列>` の[テナント型](types.ja.md#テナント型)と値によって各イベントの所属テナントと担当 Tenant Shard が決まる（[宣言](tenants.ja.md#宣言)）。`TENANT KEY` を宣言しない `EVENT` は Global Shard に置かれる。
-  * `PRIMARY KEY`、`UNIQUE` 制約、`INDEX`、`AUTO_INCREMENT`、強制リンク（`LINK ... ENFORCED`）、行の `TTL`、および `SHARED` は持たない（`SHARED` は文法上書けず、`LINK ... ENFORCED` を含むそれ以外は `INVALID_REQUEST` とする。保持期間中のイベントがテーブルの親行の削除を止めないようにするためである）。
+  * `PRIMARY KEY`、`UNIQUE` 制約、`INDEX`、`AUTO_INCREMENT`、`LINK`（外部キー・強制参照）、行の `TTL`、および `SHARED` は持たない（`SHARED` は文法上書けず、`LINK` を含むそれ以外は `INVALID_REQUEST` とする。保持期間中のイベントがテーブルの親行の削除を止めないようにするためである）。
   * イベント 1 件の大きさ（`DEFAULT` 適用と生成列計算後の全定義列の符号化値と `_headers` の合計）の上限は `1 MiB` とし、超える場合は `SIZE_LIMIT_EXCEEDED` とする（保持容量の数え方は、定義列の符号化値と `_headers` の合計バイト数と `64` バイトのうち大きい方とする。[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
 
 ## `EMIT INTO` とシステム列
@@ -106,7 +106,7 @@ ORDER BY e._seq;
 
 ## 変更、削除、権限、観測
 
-* **`ALTER EVENT`：** `SET` の 3 項目（`max_age`、`max_bytes`、`max_bytes_per_tenant`）と、物理書き換えを伴わない列・リンク・`CHECK` 制約の即時オンライン変更（[変更できるもの](schema-changes.ja.md#変更できるもの)の Stream と同じ範囲）を `ExecuteCatalogTx` で即座に行える。`TENANT KEY` は作成後に変更できない。
+* **`ALTER EVENT`：** `SET` の 3 項目（`max_age`、`max_bytes`、`max_bytes_per_tenant`）と、物理書き換えを伴わない列・`CHECK` 制約の即時オンライン変更（[変更できるもの](schema-changes.ja.md#変更できるもの)の Stream と同じ範囲）を `ExecuteCatalogTx` で即座に行える。`TENANT KEY` は作成後に変更できない。
 * **`TASK` からの依存保護（`DEPENDENTS_EXIST`）：** いずれかの `TASK` が `ON EVENT` で写している列の `DROP COLUMN`・`RENAME COLUMN`・型の変更、およびいずれかの `TASK` が購読している `EVENT` の `DROP EVENT` は、`DEPENDENTS_EXIST` で拒否する。`RENAME COLUMN` も拒否するのは、`TASK` が写す列を名前で対応付けており、改名を許すと `osmia schema inspect` の出力から同じ `TASK` を再現できなくなるためである。`CREATE CONSUMER ... ON <event>` は作れない（`INVALID_REQUEST`）。
 * **`TRUNCATE EVENT` と `PURGE TENANT`：** `TRUNCATE EVENT <event>` はそのトランザクションの区画のイベントをすべて範囲削除する。`TASK` がまだ写していないイベントも消え、購読している `TASK` は欠けを記録して残っている最初のイベントから写しを続ける（[`ON EVENT` の写し方](tasks.ja.md#on-event-の写し方)）。`PURGE TENANT [FORCE]` はそのテナントの全 `EVENT` のデータを消す（[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)）。
 * **ディスク空き不足（`DISK_FULL`）と静止（`PAUSE BACKGROUND`）：** 担当シャードが [`DISK_FULL`](operations.ja.md#ディスクの空きと書き込みの失敗) の間は `EMIT INTO <event>` を `DISK_FULL` で断り、容量を空ける `TRUNCATE EVENT`・`DROP EVENT`・`PURGE TENANT` および期限到来済みの背景 `max_age` 削除は受け付ける。[`PAUSE BACKGROUND`](operations.ja.md#バックグラウンドの静止と複製)（`background_paused = TRUE`）の間は背景の `max_age` 削除を止める。

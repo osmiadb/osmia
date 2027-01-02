@@ -115,18 +115,22 @@ func DropNamespace(tx Txn, acct *account.Statement, id catalog.ObjectID, name st
 			if err := DropQueue(tx, id, o.name, name+"."+o.name, o.target.ID); err != nil {
 				return nil, err
 			}
+		case catalog.KindEvent:
+			if err := DropEvent(tx, id, o.name, name+"."+o.name, o.target.ID); err != nil {
+				return nil, err
+			}
 		case catalog.KindSchedule:
 			if err := DropSchedule(tx, id, name, o.name, o.target.ID); err != nil {
 				return nil, err
 			}
-		case catalog.KindNamespace, catalog.KindTable, catalog.KindConsumer, catalog.KindType, catalog.KindEvent:
+		case catalog.KindNamespace, catalog.KindTable, catalog.KindConsumer, catalog.KindType:
 		}
 	}
 	tables := make([]droppedTable, 0, len(objects))
 	var types []droppedType
 	for _, o := range objects {
 		switch o.target.Kind {
-		case catalog.KindStream, catalog.KindQueue, catalog.KindSchedule:
+		case catalog.KindEvent, catalog.KindStream, catalog.KindQueue, catalog.KindSchedule:
 			continue
 		case catalog.KindConsumer:
 			if !dropped[o.target.ID] {
@@ -139,8 +143,8 @@ func DropNamespace(tx Txn, acct *account.Statement, id catalog.ObjectID, name st
 		case catalog.KindType:
 			types = append(types, droppedType{ns: id, name: o.name, full: name + "." + o.name, id: o.target.ID})
 			continue
-		case catalog.KindNamespace, catalog.KindEvent:
-			return nil, fmt.Errorf("drop the namespace %d: the name %q in it names a %s, and DROP SCHEMA drops only types, tables, streams, queues, consumers, and schedules", id, o.name, o.target.Kind)
+		case catalog.KindNamespace:
+			return nil, fmt.Errorf("drop the namespace %d: the name %q in it names a %s, and DROP SCHEMA drops only types, tables, events, streams, queues, consumers, and schedules", id, o.name, o.target.Kind)
 		}
 		d, found, err := catalog.Get(unnamed(tx)).Descriptor(o.target.ID)
 		if err != nil {

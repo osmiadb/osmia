@@ -592,6 +592,14 @@ func (p *parser) statement() Statement {
 		return p.settle(statements.Term)
 	case isWord(t, "REDRIVE"):
 		return p.redrive()
+	case isWord(t, "TRUNCATE") && isWord(p.peekAt(1), "EVENT"):
+		return p.truncateEvent()
+	case isWord(t, "CREATE") && isWord(p.peekAt(1), "EVENT"):
+		return p.createEvent()
+	case isWord(t, "ALTER") && isWord(p.peekAt(1), "EVENT"):
+		return p.alterEvent()
+	case isWord(t, "DROP") && isWord(p.peekAt(1), "EVENT"):
+		return p.dropEvent()
 	case isWord(t, "TRUNCATE") && isWord(p.peekAt(1), "STREAM"):
 		return p.truncateStream()
 	case isWord(t, "CREATE") && isWord(p.peekAt(1), "STREAM"):

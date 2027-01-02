@@ -43,7 +43,7 @@ func CheckPerTenant(object string, values map[string]Value, tenant bool) error {
 	}
 	for _, name := range []string{"max_bytes_per_tenant", "dead_letter_max_bytes_per_tenant"} {
 		if v, written := values[name]; written && !v.Null {
-			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a %s without TENANT KEY has no tenant, and takes no %s but NULL", objectMsg(object), settingMsg(name)))
+			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s without TENANT KEY has no tenant, and takes no %s but NULL", withArticle(object), settingMsg(name)))
 		}
 	}
 	return nil

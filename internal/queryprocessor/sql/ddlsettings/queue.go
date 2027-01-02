@@ -74,9 +74,9 @@ func checkDelivery(s *Schema, op Op, list []*syntax.Setting, tenant bool) (map[s
 func checkDelivering(s *Schema, list []*syntax.Setting, tenant bool) error {
 	switch {
 	case !tenant && s.written(list, "max_delivering_per_tenant"):
-		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a %s of events without TENANT KEY has no tenant, and takes max_delivering in place of max_delivering_per_tenant", objectMsg(s.Object)))
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s of events without TENANT KEY has no tenant, and takes max_delivering in place of max_delivering_per_tenant", withArticle(s.Object)))
 	case tenant && s.written(list, "max_delivering"):
-		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a %s of events with TENANT KEY takes max_delivering_per_tenant in place of max_delivering", objectMsg(s.Object)))
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s of events with TENANT KEY takes max_delivering_per_tenant in place of max_delivering", withArticle(s.Object)))
 	}
 	return nil
 }

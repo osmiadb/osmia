@@ -32,6 +32,14 @@ type EventDef struct {
 	Settings []*Setting
 }
 
+// CreateEvent is CREATE EVENT.
+type CreateEvent struct {
+	At          int
+	IfNotExists bool
+	Name        *ObjectName
+	EventDef
+}
+
 // CreateStream is CREATE STREAM.
 type CreateStream struct {
 	At          int
@@ -60,6 +68,10 @@ type AlterEvents struct {
 	Alter *SchemaAlteration
 }
 
+// AlterEvent is ALTER EVENT ... SET <name> = <expr>, ... or ALTER EVENT ...
+// <action>.
+type AlterEvent struct{ AlterEvents }
+
 // AlterStream is ALTER STREAM ... SET <name> = <expr>, ... or ALTER STREAM
 // ... <action>.
 type AlterStream struct{ AlterEvents }
@@ -67,6 +79,13 @@ type AlterStream struct{ AlterEvents }
 // AlterQueue is ALTER QUEUE ... SET <name> = <expr>, ... or ALTER QUEUE ...
 // <action>.
 type AlterQueue struct{ AlterEvents }
+
+// DropEvent is DROP EVENT.
+type DropEvent struct {
+	At       int
+	IfExists bool
+	Name     *ObjectName
+}
 
 // DropStream is DROP STREAM.
 type DropStream struct {
@@ -82,6 +101,12 @@ type DropQueue struct {
 	IfExists bool
 	Name     *ObjectName
 	Cascade  bool
+}
+
+// TruncateEvent is TRUNCATE EVENT.
+type TruncateEvent struct {
+	At    int
+	Event *ObjectName
 }
 
 // TruncateStream is TRUNCATE STREAM.
@@ -160,6 +185,9 @@ const (
 )
 
 // Pos returns the offset of CREATE.
+func (n *CreateEvent) Pos() int { return n.At }
+
+// Pos returns the offset of CREATE.
 func (n *CreateStream) Pos() int { return n.At }
 
 // Pos returns the offset of CREATE.
@@ -169,10 +197,16 @@ func (n *CreateQueue) Pos() int { return n.At }
 func (n *AlterEvents) Pos() int { return n.At }
 
 // Pos returns the offset of DROP.
+func (n *DropEvent) Pos() int { return n.At }
+
+// Pos returns the offset of DROP.
 func (n *DropStream) Pos() int { return n.At }
 
 // Pos returns the offset of DROP.
 func (n *DropQueue) Pos() int { return n.At }
+
+// Pos returns the offset of TRUNCATE.
+func (n *TruncateEvent) Pos() int { return n.At }
 
 // Pos returns the offset of TRUNCATE.
 func (n *TruncateStream) Pos() int { return n.At }
@@ -185,6 +219,18 @@ func (n *Emit) Pos() int { return n.At }
 
 // Pos returns the offset of CANCEL.
 func (n *Cancel) Pos() int { return n.At }
+
+// Kind returns statements.CreateEvent.
+func (*CreateEvent) Kind() statements.Kind { return statements.CreateEvent }
+
+// Kind returns statements.AlterEvent.
+func (*AlterEvent) Kind() statements.Kind { return statements.AlterEvent }
+
+// Kind returns statements.DropEvent.
+func (*DropEvent) Kind() statements.Kind { return statements.DropEvent }
+
+// Kind returns statements.TruncateEvent.
+func (*TruncateEvent) Kind() statements.Kind { return statements.TruncateEvent }
 
 // Kind returns statements.CreateStream.
 func (*CreateStream) Kind() statements.Kind { return statements.CreateStream }
@@ -207,6 +253,10 @@ func (*DropQueue) Kind() statements.Kind { return statements.DropQueue }
 // Kind returns statements.TruncateStream.
 func (*TruncateStream) Kind() statements.Kind { return statements.TruncateStream }
 
+func (*CreateEvent) syntaxNode()    {}
+func (*AlterEvent) syntaxNode()     {}
+func (*DropEvent) syntaxNode()      {}
+func (*TruncateEvent) syntaxNode()  {}
 func (*CreateStream) syntaxNode()   {}
 func (*CreateQueue) syntaxNode()    {}
 func (*AlterEvents) syntaxNode()    {}
@@ -225,6 +275,17 @@ func (*Emit) Kind() statements.Kind { return statements.Emit }
 
 // Kind returns statements.Cancel.
 func (*Cancel) Kind() statements.Kind { return statements.Cancel }
+
+// createEvent parses CREATE EVENT [IF NOT EXISTS] <event> [(<column or
+// constraint>, ...) [TENANT KEY (<column>)]] [SET <setting>, ...].
+func (p *parser) createEvent() *CreateEvent {
+	c := &CreateEvent{At: p.advance().pos}
+	p.expectKeyword("EVENT")
+	c.IfNotExists = p.ifNotExists()
+	c.Name = p.objectName("the name of an event")
+	p.eventDef(&c.EventDef)
+	return c
+}
 
 // createStream parses CREATE STREAM [IF NOT EXISTS] <stream> [(<column,
 // constraint, or link>, ...) [TENANT KEY (<column>)]] [SET <setting>, ...].
@@ -271,6 +332,12 @@ func (p *parser) eventDef(d *EventDef) {
 	d.Settings = p.parseOptionalCreateSettings()
 }
 
+// alterEvent parses ALTER EVENT <event> SET <setting>, ... or
+// ALTER EVENT <event> <action>.
+func (p *parser) alterEvent() *AlterEvent {
+	return &AlterEvent{p.alterEvents("EVENT", "the name of an event")}
+}
+
 // alterStream parses ALTER STREAM <stream> SET <setting>, ... or
 // ALTER STREAM <stream> <action>.
 func (p *parser) alterStream() *AlterStream {
@@ -298,6 +365,15 @@ func (p *parser) alterEvents(object, want dberr.ConstMsg) AlterEvents {
 	p.alterAction(act, want)
 	a.Alter = act
 	return a
+}
+
+// dropEvent parses DROP EVENT [IF EXISTS] <event>.
+func (p *parser) dropEvent() *DropEvent {
+	d := &DropEvent{At: p.advance().pos}
+	p.expectKeyword("EVENT")
+	d.IfExists = p.ifExists()
+	d.Name = p.objectName("the name of an event")
+	return d
 }
 
 // dropStream parses DROP STREAM [IF EXISTS] <stream> [CASCADE].
@@ -419,6 +495,14 @@ func lowerAlterTableTTL(p *parser, a *AlterTable) {
 	a.Action = AlterSetTTL
 	a.TTL = s.Value
 	a.TTLText = p.lex.src[s.valueStart:s.valueEnd]
+}
+
+// truncateEvent parses TRUNCATE EVENT <event>.
+func (p *parser) truncateEvent() *TruncateEvent {
+	tr := &TruncateEvent{At: p.advance().pos}
+	p.expectKeyword("EVENT")
+	tr.Event = p.objectName("the name of an event")
+	return tr
 }
 
 // truncateStream parses TRUNCATE STREAM <stream>.

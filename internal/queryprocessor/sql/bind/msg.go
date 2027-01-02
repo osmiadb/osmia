@@ -71,6 +71,28 @@ func objectKindWord(k catalog.ObjectKind) dberr.Msg {
 	panic(fmt.Sprintf("bind: unknown catalog.ObjectKind %d", k)) // unreachable: exhaustive switch covers all catalog.ObjectKind values
 }
 
+func objectKindWithArticle(k catalog.ObjectKind) dberr.Msg {
+	switch k {
+	case catalog.KindNamespace:
+		return dberr.Sprintf("a namespace")
+	case catalog.KindTable:
+		return dberr.Sprintf("a table")
+	case catalog.KindStream:
+		return dberr.Sprintf("a stream")
+	case catalog.KindConsumer:
+		return dberr.Sprintf("a consumer")
+	case catalog.KindType:
+		return dberr.Sprintf("a type")
+	case catalog.KindQueue:
+		return dberr.Sprintf("a queue")
+	case catalog.KindSchedule:
+		return dberr.Sprintf("a schedule")
+	case catalog.KindEvent:
+		return dberr.Sprintf("an event")
+	}
+	panic(fmt.Sprintf("bind: unknown catalog.ObjectKind %d", k)) // unreachable: exhaustive switch covers all catalog.ObjectKind values
+}
+
 func objectKindUpper(k catalog.ObjectKind) dberr.Msg {
 	switch k {
 	case catalog.KindNamespace:

@@ -340,6 +340,16 @@ func (b ddlBinder) resolveGrantTarget(raw syntax.GrantTarget) (target catalog.Gr
 			return catalog.GrantTarget{}, false, err
 		}
 		return catalog.ScheduleGrantTarget(sn, on), false, nil
+	case syntax.EventGrantTarget:
+		_, nsName, err := eventDesc(t.Name, c)
+		if err != nil {
+			return catalog.GrantTarget{}, false, err
+		}
+		sn, on, err := parseGrantNames(nsName, t.Name.Name.Name)
+		if err != nil {
+			return catalog.GrantTarget{}, false, err
+		}
+		return catalog.EventGrantTarget(sn, on), false, nil
 	}
 	return catalog.GrantTarget{}, false, dberr.New(reasons.InvalidRequest, "unsupported GRANT or REVOKE target kind")
 }

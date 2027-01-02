@@ -28,6 +28,10 @@ func settingsOf(t *testing.T, sql string) (Op, []*syntax.Setting) {
 		return Create, s.Settings
 	case *syntax.AlterTable:
 		return Alter, s.Settings
+	case *syntax.CreateEvent:
+		return Create, s.Settings
+	case *syntax.AlterEvent:
+		return Alter, s.Settings
 	case *syntax.CreateStream:
 		return Create, s.Settings
 	case *syntax.AlterStream:

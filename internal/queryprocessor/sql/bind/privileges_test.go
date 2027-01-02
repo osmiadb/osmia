@@ -469,7 +469,7 @@ func TestLinkTraversalUnprunedCTEsAndStartJob(t *testing.T) {
 	}
 }
 
-func TestAll37SystemViewCategories(t *testing.T) {
+func TestAllSystemViewCategories(t *testing.T) {
 	counts := map[authz.SystemViewCategory]int{}
 	for _, v := range systemviews.All() {
 		cat := catalog.SystemViewSpecOf(v).Category
@@ -479,7 +479,7 @@ func TestAll37SystemViewCategories(t *testing.T) {
 		counts[cat]++
 	}
 	want := map[authz.SystemViewCategory]int{
-		authz.Category1A: 11,
+		authz.Category1A: 12,
 		authz.Category1B: 4,
 		authz.Category2:  13,
 		authz.Category3A: 4,
@@ -491,8 +491,8 @@ func TestAll37SystemViewCategories(t *testing.T) {
 			t.Errorf("category %d has %d views, want %d", cat, counts[cat], n)
 		}
 	}
-	if len(systemviews.All()) != 37 {
-		t.Fatalf("total system views = %d, want 37", len(systemviews.All()))
+	if len(systemviews.All()) != 38 {
+		t.Fatalf("total system views = %d, want 38", len(systemviews.All()))
 	}
 	// Verify built and unbuilt system views return Sysviews requirements with their categories.
 	pc, _ := newPrivCatalog(t)
@@ -516,6 +516,49 @@ func TestAll37SystemViewCategories(t *testing.T) {
 	bt, err := bindPriv(t, pc, "CROSS TENANT SELECT * FROM system.tenant_stats", Request{Query: true})
 	if len(bt.Sysviews) != 1 || bt.Sysviews[0].Category != authz.Category3B {
 		t.Fatalf("system.tenant_stats = (%+v, %v), want Category3B", bt.Sysviews, err)
+	}
+}
+
+func TestCreateConsumerIfNotExistsOnEvent(t *testing.T) {
+	pc, _ := newPrivCatalog(t)
+	oth := vn(t, "schema", "other")
+	evLog := catalog.NewEvent(60)
+	evLog.Columns = []catalog.Column{{ID: 1, Name: "payload", Type: types.Of(types.String)}}
+	evLog.MaxColumnID = 1
+	pc.add(catalog.PublicID, "ev_log", evLog)
+
+	// Existing consumer with IF NOT EXISTS succeeds as Nothing without PrivSubscribe.
+	b, err := bindPriv(t, pc, "CREATE CONSUMER IF NOT EXISTS other.c1 ON public.ev_log", Request{})
+	if err != nil {
+		t.Fatalf("IF NOT EXISTS existing consumer on EVENT = %v, want nil", err)
+	}
+	if _, ok := b.Statement.(*Nothing); !ok {
+		t.Fatalf("stmt = %T, want *Nothing", b.Statement)
+	}
+	if !hasPriv(b, authz.PrivCreate, authz.SchemaTarget(oth)) {
+		t.Fatalf("missing CREATE(other): %+v", b.Privileges)
+	}
+	if slices.ContainsFunc(b.Privileges, func(r authz.RequiredPrivilege) bool { return r.Privilege == authz.PrivSubscribe }) {
+		t.Fatalf("unexpected SUBSCRIBE privilege on EVENT: %+v", b.Privileges)
+	}
+
+	// Missing consumer (with or without IF NOT EXISTS) rejects ON <event> before recording PrivSubscribe.
+	for _, sql := range []string{
+		"CREATE CONSUMER IF NOT EXISTS other.c_new ON public.ev_log",
+		"CREATE CONSUMER other.c1 ON public.ev_log",
+	} {
+		parsed, perr := syntax.Parse(sql)
+		if perr != nil {
+			t.Fatalf("parse %q: %v", sql, perr)
+		}
+		cat := Catalog{Uses: pc, Reads: pc, Snapshot: pc, Scan: pc.scan}
+		binder := newBinder(bindConfig{catalog: cat}, nil, 0)
+		if _, err := binder.ddl().bindCreateConsumer(parsed.Statement.(*syntax.CreateConsumer)); reasonOf(err) != reasons.InvalidRequest {
+			t.Fatalf("%q err = %v, want INVALID_REQUEST", sql, err)
+		}
+		if slices.ContainsFunc(binder.s.out.privileges, func(r authz.RequiredPrivilege) bool { return r.Privilege == authz.PrivSubscribe }) {
+			t.Fatalf("%q recorded SUBSCRIBE privilege before rejecting EVENT: %+v", sql, binder.s.out.privileges)
+		}
 	}
 }
 

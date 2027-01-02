@@ -362,6 +362,15 @@ func (s *StreamScan) ReadName() catalog.ReadName {
 	return n
 }
 
+// CreateEvent is the plan of a CREATE EVENT.
+type CreateEvent struct{ bind.CreateEvent }
+
+// AlterEvent is the plan of an ALTER EVENT.
+type AlterEvent struct{ bind.AlterEvent }
+
+// DropEvent is the plan of a DROP EVENT.
+type DropEvent struct{ bind.DropEvent }
+
 // CreateStream is the plan of a CREATE STREAM.
 type CreateStream struct{ bind.CreateStream }
 
@@ -576,6 +585,9 @@ type Cancel struct {
 	Name    opt.Val[bind.EvalExpr]
 }
 
+func (*CreateEvent) planned()    {}
+func (*AlterEvent) planned()     {}
+func (*DropEvent) planned()      {}
 func (*CreateStream) planned()   {}
 func (*AlterStream) planned()    {}
 func (*CreateQueue) planned()    {}
@@ -585,6 +597,9 @@ func (*TruncateStream) planned() {}
 func (*Emit) planned()           {}
 func (*Cancel) planned()         {}
 
+func (*CreateEvent) subplans() Subplans    { return Subplans{} }
+func (*AlterEvent) subplans() Subplans     { return Subplans{} }
+func (*DropEvent) subplans() Subplans      { return Subplans{} }
 func (*CreateStream) subplans() Subplans   { return Subplans{} }
 func (*AlterStream) subplans() Subplans    { return Subplans{} }
 func (*CreateQueue) subplans() Subplans    { return Subplans{} }

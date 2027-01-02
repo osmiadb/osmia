@@ -364,7 +364,7 @@ func buildScheduledReceipt(t *testing.T, e *authMatrixEnv, target string) string
 }
 
 // authStatementTable is a compile-time-exhaustive statements.Table covering all
-// 71 statement kinds. Every test in TestAuthPrivilegeMatrixStatements executes
+// statement kinds. Every test in TestAuthPrivilegeMatrixStatements executes
 // directly from this table.
 var authStatementTable = statements.NewTable(statements.Cases[authStmtSpec]{
 	Select: stmtQuerySpec{
@@ -448,6 +448,11 @@ var authStatementTable = statements.NewTable(statements.Cases[authStmtSpec]{
 	DeleteFromDeadLetters: stmtTxSpec{
 		grants: []string{"GRANT DELETE ON CONSUMER s1.c1 TO %s"},
 		runSQL: func(*testing.T, *authMatrixEnv) string { return "DELETE FROM dead_letters(s1.c1)" },
+	},
+	TruncateEvent: stmtTxSpec{
+		wantOK: connect.CodeUnimplemented,
+		grants: []string{"GRANT TRUNCATE ON EVENT s1.evlog TO %s"},
+		runSQL: func(*testing.T, *authMatrixEnv) string { return "TRUNCATE EVENT s1.evlog" },
 	},
 	TruncateStream: stmtTxSpec{
 		grants: []string{"GRANT TRUNCATE ON STREAM s1.ev TO %s"},
@@ -541,6 +546,26 @@ var authStatementTable = statements.NewTable(statements.Cases[authStmtSpec]{
 			n := "s1." + e.nextName("dtb")
 			assertOK(t, "setup "+n, execCatalogErr(t, e.admin, "CREATE TABLE "+n+" (id INT64, PRIMARY KEY (id))"))
 			return "DROP TABLE " + n, nil
+		},
+	},
+	CreateEvent: stmtCatalogSpec{
+		grants: []string{"GRANT CREATE ON SCHEMA s1 TO %s"},
+		runSQL: func(_ *testing.T, e *authMatrixEnv) (string, func()) {
+			return "CREATE EVENT s1." + e.nextName("ev") + " (kind STRING)", nil
+		},
+	},
+	AlterEvent: stmtCatalogSpec{
+		grants: []string{"GRANT ALTER ON SCHEMA s1 TO %s"},
+		runSQL: func(*testing.T, *authMatrixEnv) (string, func()) {
+			return "ALTER EVENT s1.evlog SET max_age = 1h", nil
+		},
+	},
+	DropEvent: stmtCatalogSpec{
+		grants: []string{"GRANT DROP ON SCHEMA s1 TO %s"},
+		runSQL: func(t *testing.T, e *authMatrixEnv) (string, func()) {
+			n := "s1." + e.nextName("dev")
+			assertOK(t, "setup "+n, execCatalogErr(t, e.admin, "CREATE EVENT "+n+" (kind STRING)"))
+			return "DROP EVENT " + n, nil
 		},
 	},
 	CreateStream: stmtCatalogSpec{
@@ -888,6 +913,7 @@ var authMatrixViews = systemviews.NewTable(systemviews.Cases[authMatrixViewSpec]
 	Indexes:          authMatrixViewSpec{built: true, category: "1A", mode2: true},
 	Links:            authMatrixViewSpec{built: true, category: "1A", mode2: true},
 	Constraints:      authMatrixViewSpec{built: true, category: "1A", mode2: true},
+	Events:           authMatrixViewSpec{built: true, category: "1A", mode2: true},
 	Streams:          authMatrixViewSpec{built: true, category: "1A", mode2: true},
 	StreamStats:      authMatrixViewSpec{built: true, category: "2", mode2: true},
 	StreamTenants:    authMatrixViewSpec{built: true, category: "3A", mode1: true, mode3: true},
@@ -1270,8 +1296,8 @@ func assertEndpointCoverage(t *testing.T) {
 func TestAuthPrivilegeMatrixStatements(t *testing.T) {
 	parallel(t)
 	allStmts := statements.All()
-	if len(allStmts) != 72 {
-		t.Fatalf("statements.All() returned %d kinds, want 72", len(allStmts))
+	if len(allStmts) != 76 {
+		t.Fatalf("statements.All() returned %d kinds, want 76", len(allStmts))
 	}
 	assertEndpointCoverage(t)
 	e := newAuthMatrixEnv(t, false)
@@ -1286,6 +1312,7 @@ func TestAuthPrivilegeMatrixStatements(t *testing.T) {
 		"CREATE TABLE s1.job_src (id INT64, val INT64, PRIMARY KEY (id))",
 		"CREATE TABLE s1.tbl (id INT64, val INT64, seq INT64 AUTO_INCREMENT, PRIMARY KEY (id))",
 		"CREATE TABLE s1.empty_t (id INT64, val INT64, PRIMARY KEY (id))",
+		"CREATE EVENT s1.evlog (kind STRING, payload BYTES)",
 		"CREATE STREAM s1.ev (kind STRING, payload BYTES)",
 		"CREATE STREAM s2.ev2 (kind STRING)",
 		"CREATE QUEUE s1.q1 (kind STRING, payload BYTES) SET ack_wait = 10s, max_deliver = 3",
@@ -1598,8 +1625,8 @@ func TestAuthPrivilegeMatrixSystemViewsTN3(t *testing.T) {
 			}
 		})
 	}
-	if builtCount != 34 {
-		t.Errorf("authMatrixViews reports %d built views, want 34", builtCount)
+	if builtCount != 35 {
+		t.Errorf("authMatrixViews reports %d built views, want 35", builtCount)
 	}
 }
 

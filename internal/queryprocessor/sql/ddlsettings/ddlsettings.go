@@ -162,13 +162,13 @@ func (s *Schema) Check(op Op, list []*syntax.Setting) (map[string]Value, error) 
 	for _, written := range list {
 		st := s.lookup(written.Name)
 		if st == nil {
-			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a %s has no setting %s", objectMsg(s.Object), dberr.IdentOf(written.Name)))
+			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s has no setting %s", withArticle(s.Object), dberr.IdentOf(written.Name)))
 		}
 		if _, dup := out[st.Name]; dup {
 			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the setting %s is written more than once", settingMsg(st.Name)))
 		}
 		if op == Alter && !st.Mutable {
-			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the setting %s of a %s cannot change after the %s is created", settingMsg(st.Name), objectMsg(s.Object), objectMsg(s.Object)))
+			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the setting %s of %s cannot change after the %s is created", settingMsg(st.Name), withArticle(s.Object), objectMsg(s.Object)))
 		}
 		v, err := st.value(s.Object, written.Value)
 		if err != nil {
@@ -218,7 +218,7 @@ func asciiEqualFold(a, lower string) bool {
 
 func (st *Setting) nullError(object string) error {
 	if st.NullIsInvalidValue {
-		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the setting %s of a %s does not take NULL", settingMsg(st.Name), objectMsg(object)))
+		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the setting %s of %s does not take NULL", settingMsg(st.Name), withArticle(object)))
 	}
 	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the setting %s does not take NULL", settingMsg(st.Name)))
 }
@@ -421,6 +421,8 @@ func objectMsg(object string) dberr.Msg {
 	switch object {
 	case "table":
 		return dberr.Sprintf("table")
+	case "event":
+		return dberr.Sprintf("event")
 	case "stream":
 		return dberr.Sprintf("stream")
 	case "queue":
@@ -435,6 +437,14 @@ func objectMsg(object string) dberr.Msg {
 		return dberr.Sprintf("token issuer")
 	}
 	return dberr.Sprintf("object")
+}
+
+// withArticle returns the kind of the object after its indefinite article.
+func withArticle(object string) dberr.Msg {
+	if object == "event" {
+		return dberr.Sprintf("an %s", objectMsg(object))
+	}
+	return dberr.Sprintf("a %s", objectMsg(object))
 }
 
 func settingMsg(name string) dberr.Msg {

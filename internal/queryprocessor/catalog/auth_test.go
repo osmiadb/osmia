@@ -70,6 +70,9 @@ func TestAuthKeysAndRecordsRoundTrip(t *testing.T) {
 		{Role: role, Privilege: authz.PrivRedrive, Target: QueueGrantTarget(mustValidName(t, "billing"), mustValidName(t, "jobs"))},
 		{Role: role, Privilege: authz.PrivConsume, Target: ConsumerGrantTarget(mustValidName(t, "billing"), mustValidName(t, "worker"))},
 		{Role: role, Privilege: authz.PrivTrigger, Target: ScheduleGrantTarget(mustValidName(t, "billing"), mustValidName(t, "daily"))},
+		{Role: role, Privilege: authz.PrivSelect, Target: EventGrantTarget(mustValidName(t, "billing"), mustValidName(t, "order_paid"))},
+		{Role: role, Privilege: authz.PrivEmit, Target: EventGrantTarget(mustValidName(t, "billing"), mustValidName(t, "order_paid"))},
+		{Role: role, Privilege: authz.PrivTruncate, Target: EventGrantTarget(mustValidName(t, "billing"), mustValidName(t, "order_paid"))},
 	}
 	for _, g := range grants {
 		gk, err := GrantKey(g)
@@ -94,6 +97,28 @@ func TestAuthKeysAndRecordsRoundTrip(t *testing.T) {
 	}
 	if _, err := GrantKey(GrantRecord{Role: role, Privilege: authz.PrivAnyTenant, Target: TableGrantTarget(mustValidName(t, "billing"), mustValidName(t, "invoices"))}); err == nil {
 		t.Error("expected GrantKey with mismatched privilege/target to return an error")
+	}
+	for _, priv := range []authz.Privilege{authz.PrivSelect, authz.PrivEmit, authz.PrivTruncate} {
+		if !PrivilegeAllowedOn(priv, GrantTargetEvent) {
+			t.Errorf("PrivilegeAllowedOn(%s, GrantTargetEvent) = false, want true", priv)
+		}
+	}
+	for _, priv := range []authz.Privilege{
+		authz.PrivAll,
+		authz.PrivSubscribe,
+		authz.PrivEmitAsync,
+		authz.PrivConsume,
+		authz.PrivRedrive,
+		authz.PrivPause,
+		authz.PrivTrigger,
+		authz.PrivInsert,
+		authz.PrivUpdate,
+		authz.PrivDelete,
+		authz.PrivJob,
+	} {
+		if PrivilegeAllowedOn(priv, GrantTargetEvent) {
+			t.Errorf("PrivilegeAllowedOn(%s, GrantTargetEvent) = true, want false", priv)
+		}
 	}
 
 	digest := authz.NewTokenDigest(sha256.Sum256([]byte("test-token-bytes")))

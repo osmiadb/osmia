@@ -407,6 +407,7 @@ func NormalizeAuditDDL(parsed *Parsed) NormalizedSQL {
 		return StatementShape(parsed)
 	case *CreateSchema, *DropSchema, *CreateType, *DropType,
 		*CreateTable, *AlterTable, *DropTable,
+		*CreateEvent, *AlterEvent, *DropEvent,
 		*CreateStream, *AlterStream, *DropStream,
 		*CreateQueue, *AlterQueue, *DropQueue,
 		*CreateConsumer, *AlterConsumer, *DropConsumer,
@@ -497,6 +498,11 @@ func formatGrantDDL(verb, dir string, spec GrantSpec) string {
 			}
 		case ScheduleGrantTarget:
 			b.WriteString(" ON SCHEDULE ")
+			if tgt.Name != nil {
+				b.WriteString(FormatObjectName(tgt.Name))
+			}
+		case EventGrantTarget:
+			b.WriteString(" ON EVENT ")
 			if tgt.Name != nil {
 				b.WriteString(FormatObjectName(tgt.Name))
 			}

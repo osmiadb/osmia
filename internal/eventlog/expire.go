@@ -114,7 +114,7 @@ func (r *eventRun) expire(op commitrequest.EventExpire) kvstage.Step[struct{}] {
 			t.byEmittedAt().Remove(byEmittedKey)
 			r.stage.DelConflict(bkv.Key)
 			r.stage.DelConflict(byEmittedKey)
-			s.deleted = append(s.deleted, uint64(evVal.Pos))
+			s.deleted = append(s.deleted, evVal.Pos)
 			s.shard.Count--
 			s.shard.Bytes -= uint64(evVal.Size)
 			s.shardDirty = true
@@ -137,7 +137,6 @@ func (r *eventRun) expire(op commitrequest.EventExpire) kvstage.Step[struct{}] {
 		if t.stats.Count == 0 {
 			t.has = false
 			t.stats = eventkey.EventTenantStats{}
-			t.statsDirty = true
 			r.stage.Del(t.statsKey)
 			writeBytes += len(t.statsKey)
 			continue

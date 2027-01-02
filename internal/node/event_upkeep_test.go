@@ -19,6 +19,8 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
+const testNodeTenantType ids.TenantTypeID = 100
+
 func createEvent(t *testing.T, n *Node, name string, def catalog.Event) catalog.ObjectID {
 	t.Helper()
 	id, err := n.metaAdj.NewObjectID()
@@ -76,9 +78,9 @@ func shardEventCount(t *testing.T, sh *shardUnit, evID ids.ObjectID) uint64 {
 
 // TestEventIdleShardAlterMaxAgeWithoutSyncAllTo verifies that ALTER EVENT ...
 // SET max_age committed on Meta (without calling SyncAllTo and with zero
-// subsequent EMITs or reads on the shard) propagates via catsync.EventVersion
-// and eventupkeep's SyncEvents, expiring all old events, and that ResetShard
-// refreshes cached event definitions after snapshot install.
+// subsequent EMITs or reads on the shard) wakes immediately via journal.go
+// effects.Events, propagates via catsync.EventVersion and eventupkeep's
+// SyncEvents, and expires all old events.
 func TestEventIdleShardAlterMaxAgeWithoutSyncAllTo(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
@@ -103,11 +105,14 @@ func TestEventIdleShardAlterMaxAgeWithoutSyncAllTo(t *testing.T) {
 			t.Fatalf("Event count after emit = %d, want 1", got)
 		}
 
-		// Advance wall clock and deletion clock D past 1h.
+		// Advance wall clock and deletion clock D past 1h, and let the periodic
+		// sweep run once and sleep for 1m before ALTER EVENT commits so expiry
+		// below depends on journal.go waking eventUpkeep for effects.Events.
 		if _, err := clk.Advance(2 * time.Hour); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
+		n.o.Executor.RunUntilQuiet()
 
 		// Commit ALTER EVENT SET max_age = 1h directly on Meta WITHOUT SyncAllTo!
 		altered := catalog.NewEvent(evID)
@@ -136,42 +141,165 @@ func TestEventIdleShardAlterMaxAgeWithoutSyncAllTo(t *testing.T) {
 		if err := n.waitShardAppliedLSN(t.Context(), n.meta, mans.LSN); err != nil {
 			t.Fatal(err)
 		}
-		// Let background eventupkeep sync the idle shard via EventVersion and expire the event.
+		// Let background eventupkeep wake immediately via effects.Events (no clock advance),
+		// sync the idle shard via EventVersion, and expire the event.
 		n.o.Executor.RunUntilQuiet()
 		if got := shardEventCount(t, sh, evID); got != 0 {
 			t.Fatalf("idle shard event count after ALTER EVENT max_age = %d, want 0", got)
 		}
+	})
+}
 
-		// Emit e2 on n (under max_age = 1h) and install n's global snapshot onto n2.
-		// Keep e2 unexpired on n2's clock so n2 does not commit against its shorter
-		// standalone journal while still verifying InstallSnapshot invokes ResetShard cleanly.
-		ans2, err := adj.Commit(t.Context(), commitrequest.Request{
-			Snapshot:           sh.log.CommittedLSN(),
-			BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
-			DomainOps:          []commitrequest.DomainOp{testNodeEventEmit(evID, 2, commitrequest.EventLimits{MaxAge: opt.Some(ids.DurationMicrosOf(time.Hour))})},
-		})
-		if err != nil || ans2.Kind != commitrequest.Committed {
-			t.Fatalf("second EventEmit = (%+v, %v)", ans2, err)
-		}
-		adj.Release(ans2.Ticket)
-		if err := n.waitShardAppliedLSN(t.Context(), sh, ans2.LSN); err != nil {
+// TestEventSnapshotInstallResetsShard verifies that InstallSnapshot calls
+// eventUpkeep.ResetShard so cached eventDefs at the same CatalogVersion are
+// invalidated when a snapshot changes an EVENT's max_age.
+func TestEventSnapshotInstallResetsShard(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		src := streamNode(t, clk, nil)
+		evID := createEvent(t, src, "snap_ev", catalog.Event{})
+		_ = createEvent(t, src, "other_ev", catalog.Event{})
+		srcVer, err := src.router.MetaCatalogVersion(t.Context())
+		if err != nil {
 			t.Fatal(err)
 		}
-		snap, err := (shardApplier{n: n, sh: sh}).TakeSnapshot()
+		if err := src.syncer.SyncAllTo(t.Context(), srcVer); err != nil {
+			t.Fatal(err)
+		}
+		srcAdj := shardAdjudicator{termAdjudicator{n: src, sh: src.global}}
+		// Emit 3 events so src snapshot LSN is strictly greater than dst.global's applied LSN.
+		for i := byte(1); i <= 3; i++ {
+			ans, err := srcAdj.Commit(t.Context(), commitrequest.Request{
+				Snapshot:           src.global.log.CommittedLSN(),
+				BaseCatalogVersion: ids.CatalogVersion(src.global.catalogVersion()),
+				DomainOps:          []commitrequest.DomainOp{testNodeEventEmit(evID, i, commitrequest.EventLimits{})},
+			})
+			if err != nil || ans.Kind != commitrequest.Committed {
+				t.Fatalf("src emit %d = (%+v, %v)", i, ans, err)
+			}
+			srcAdj.Release(ans.Ticket)
+			if err := src.waitShardAppliedLSN(t.Context(), src.global, ans.LSN); err != nil {
+				t.Fatal(err)
+			}
+		}
+		snap, err := (shardApplier{n: src, sh: src.global}).TakeSnapshot()
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer func() { _ = snap.Close() }()
 
-		n2 := streamNode(t, clk, nil)
-		_ = createEvent(t, n2, "idle_ev", catalog.Event{})
-		n2.o.Executor.RunUntilQuiet()
-		if err := (shardApplier{n: n2, sh: n2.global}).InstallSnapshot(snap); err != nil {
+		// Warm dst's cached eventDefs at the exact same CatalogVersion with max_age = 1h.
+		dst := streamNode(t, clk, nil)
+		dstEvID := createEvent(t, dst, "snap_ev", catalog.Event{
+			MaxAge: opt.Some(ids.DurationMicrosOf(time.Hour)),
+		})
+		if dstEvID != evID {
+			t.Fatalf("dst evID=%d, want %d", dstEvID, evID)
+		}
+		_ = createEvent(t, dst, "other_ev", catalog.Event{})
+		dstVer, err := dst.router.MetaCatalogVersion(t.Context())
+		if err != nil {
 			t.Fatal(err)
 		}
-		n2.o.Executor.RunUntilQuiet()
-		if got := shardEventCount(t, n2.global, evID); got != 1 {
-			t.Fatalf("after snapshot install on n2, event count = %d, want 1", got)
+		if err := dst.syncer.SyncAllTo(t.Context(), dstVer); err != nil {
+			t.Fatal(err)
+		}
+		if dst.global.catalogVersion() != src.global.catalogVersion() {
+			t.Fatalf("dst catalogVersion=%d, want %d to match src snapshot", dst.global.catalogVersion(), src.global.catalogVersion())
+		}
+		dst.o.Executor.RunUntilQuiet()
+
+		// Install src's snapshot (max_age = None, same CatalogVersion) onto dst.global.
+		// Without ResetShard, dst keeps cached max_age = 1h and attempts EventExpire
+		// after +2h, failing against dst's standalone journal (or expiring the events).
+		if err := (shardApplier{n: dst, sh: dst.global}).InstallSnapshot(snap); err != nil {
+			t.Fatal(err)
+		}
+		if got := shardEventCount(t, dst.global, evID); got != 3 {
+			t.Fatalf("after snapshot install on dst, event count = %d, want 3", got)
+		}
+		if _, err := clk.Advance(2 * time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		dst.o.Executor.RunUntilQuiet()
+		if got := shardEventCount(t, dst.global, evID); got != 3 {
+			t.Fatalf("after snapshot install + 2h on dst, event count = %d, want 3", got)
+		}
+	})
+}
+
+func TestEventTruncateWakesIdleRetirement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		n := streamNode(t, clk, nil)
+		evID := createEvent(t, n, "retire_ev", catalog.Event{})
+		sh := n.global
+		adj := shardAdjudicator{termAdjudicator{n: n, sh: sh}}
+		tnA := keyspace.ForTenant(testNodeTenantType, "a")
+		tnB := keyspace.ForTenant(testNodeTenantType, "b")
+		emitTn := func(tn keyspace.Tenant, idByte byte) commitrequest.EventEmit {
+			var eid [16]byte
+			eid[15] = idByte
+			tid, _ := tn.ID()
+			return commitrequest.EventEmit{
+				Event: evID,
+				Name:  dberr.IdentOf(testEventIdent("public.retire_ev")),
+				Payload: logentry.StreamEvent{
+					EventID:      eid,
+					HasTenant:    true,
+					TenantTypeID: tn.TypeID(),
+					Tenant:       tid,
+					Payload:      logentry.NewEventBytes([]byte("hello")),
+				},
+			}
+		}
+
+		ans, err := adj.Commit(t.Context(), commitrequest.Request{
+			Snapshot:           sh.log.CommittedLSN(),
+			BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
+			DomainOps:          []commitrequest.DomainOp{emitTn(tnA, 1), emitTn(tnB, 2)},
+		})
+		if err != nil || ans.Kind != commitrequest.Committed {
+			t.Fatalf("EventEmit = (%+v, %v)", ans, err)
+		}
+		adj.Release(ans.Ticket)
+		if err := n.waitShardAppliedLSN(t.Context(), sh, ans.LSN); err != nil {
+			t.Fatal(err)
+		}
+		// Let retirement run its initial pass and go Idle (no periodic sweep).
+		n.o.Executor.RunUntilQuiet()
+
+		tans, err := adj.Commit(t.Context(), commitrequest.Request{
+			Snapshot:           sh.log.CommittedLSN(),
+			BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
+			DomainOps:          []commitrequest.DomainOp{commitrequest.EventTruncate{Event: evID, Tenant: tnA}},
+		})
+		if err != nil || tans.Kind != commitrequest.Committed {
+			t.Fatalf("EventTruncate = (%+v, %v)", tans, err)
+		}
+		adj.Release(tans.Ticket)
+		if err := n.waitShardAppliedLSN(t.Context(), sh, tans.LSN); err != nil {
+			t.Fatal(err)
+		}
+		counts := n.o.Executor.RunUntilQuiet()
+		if counts["event position retirement"] == 0 {
+			t.Fatalf("EventTruncate on idle shard did not wake event position retirement: %v", counts)
+		}
+		v, err := sh.machine.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = v.Close() }()
+		if _, exists, err := v.Get(eventkey.EventDiffPendingKey(evID)); err != nil || exists {
+			t.Fatalf("EventDiffPending still exists after idle retirement: exists=%v err=%v", exists, err)
+		}
+		root, ok, err := v.StreamRoot(evID)
+		if err != nil || !ok {
+			t.Fatalf("StreamRoot = (%+v, %v, %v)", root, ok, err)
+		}
+		if !root.Deleted.Contains(0) || root.Deleted.Contains(1) {
+			t.Fatalf("positions deleted: pos0=%v pos1=%v, want true false", root.Deleted.Contains(0), root.Deleted.Contains(1))
 		}
 	})
 }

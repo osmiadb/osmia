@@ -237,13 +237,13 @@ type runEvent struct {
 	shard       eventkey.EventShardStats
 	shardLoaded bool
 	shardDirty  bool
-	end         uint64
+	end         ids.StreamPos
 	endLoaded   bool
-	firstPos    uint64
+	firstPos    ids.StreamPos
 	events      [][]byte
 	emitted     uint64
-	deleted     []uint64
-	clearAllEnd uint64
+	deleted     []ids.StreamPos
+	clearAllEnd opt.Val[ids.StreamPos]
 	ages        *kvcache.Window
 	minPos      *kvcache.Window
 	tenants     []*runPartition
@@ -257,7 +257,6 @@ type runPartition struct {
 	stats         eventkey.EventTenantStats
 	has           bool
 	loaded        bool
-	statsDirty    bool
 	bySeqSpan     keyspace.Span
 	byEmittedSpan keyspace.Span
 	bySeqWin      *kvcache.Window
@@ -319,24 +318,24 @@ func (r *eventRun) shardStats(s *runEvent) kvstage.Step[eventkey.EventShardStats
 	return kvstage.Ready(st)
 }
 
-func (r *eventRun) streamEnd(s *runEvent) kvstage.Step[uint64] {
+func (r *eventRun) streamEnd(s *runEvent) kvstage.Step[ids.StreamPos] {
 	if s.endLoaded {
 		return kvstage.Ready(s.end)
 	}
 	val, ab, ok := r.stage.Point(streamkey.StreamEndKey(logentry.StreamID(s.id))).Unwrap()
 	if !ok {
-		return ab.Into[uint64]()
+		return ab.Into[ids.StreamPos]()
 	}
 	raw, found := val.Get()
 	if !found {
 		s.end = 0
 		s.endLoaded = true
-		return kvstage.Ready[uint64](0)
+		return kvstage.Ready[ids.StreamPos](0)
 	}
 	if len(raw) < 8 {
-		return kvstage.Fault[uint64](fmt.Errorf("event %d stream end has %d bytes, want at least 8", s.id, len(raw)))
+		return kvstage.Fault[ids.StreamPos](fmt.Errorf("event %d stream end has %d bytes, want at least 8", s.id, len(raw)))
 	}
-	s.end = binary.BigEndian.Uint64(raw)
+	s.end = ids.StreamPos(binary.BigEndian.Uint64(raw))
 	s.endLoaded = true
 	return kvstage.Ready(s.end)
 }
@@ -431,8 +430,9 @@ func (r *eventRun) emit(op commitrequest.EventEmit) kvstage.Step[struct{}] {
 	}
 	seq := s.shard.NextSeq
 	if seq == math.MaxUint64 {
-		return kvstage.Fault[struct{}](dberr.New(reasons.ValueOutOfRange,
-			fmt.Sprintf("the event has given every sequence number up to the limit of %d on the shard, so it takes no more events", uint64(math.MaxUint64))))
+		return kvstage.Fault[struct{}](dberr.NewMsg(reasons.ValueOutOfRange,
+			dberr.Sprintf("the event %s has given every sequence number up to the limit of %d on the shard, so it takes no more events", op.Name, uint64(math.MaxUint64)),
+			meta...))
 	}
 	if s.end == math.MaxUint64 {
 		return kvstage.Fault[struct{}](fmt.Errorf("event %d has given every position of the stream layer", s.id))
@@ -445,7 +445,7 @@ func (r *eventRun) emit(op commitrequest.EventEmit) kvstage.Step[struct{}] {
 	if err != nil {
 		return kvstage.Fault[struct{}](err)
 	}
-	pos := ids.StreamPos(s.end)
+	pos := s.end
 	if len(s.events) == 0 {
 		s.firstPos = s.end
 	}
@@ -546,7 +546,9 @@ func (r *eventRun) truncate(id ids.ObjectID, tn keyspace.Tenant) kvstage.Step[st
 		}
 		if s.shard.Count == 0 {
 			if s.end > 0 {
-				s.clearAllEnd = max(s.clearAllEnd, s.end)
+				if cur, ok := s.clearAllEnd.Get(); !ok || s.end > cur {
+					s.clearAllEnd = opt.Some(s.end)
+				}
 			}
 			if dpVal.IsSome() {
 				r.stage.DelConflict(dpKey)
@@ -568,13 +570,11 @@ func (r *eventRun) truncate(id ids.ObjectID, tn keyspace.Tenant) kvstage.Step[st
 	t.byEmittedAt().Truncate()
 	t.has = false
 	t.stats = eventkey.EventTenantStats{}
-	t.statsDirty = false
 	r.stage.ClearRange(entrySpan)
 	return kvstage.Ready(struct{}{})
 }
 
 func (r *eventRun) putStats(t *runPartition) {
-	t.statsDirty = true
 	r.stage.Put(t.statsKey, eventkey.EncodeEventTenantStats(t.stats), false)
 }
 
@@ -636,7 +636,7 @@ func (r *eventRun) buildDecision() kvstage.DomainDecision {
 			})
 			cachePoints = append(cachePoints, kvcache.Point{
 				Key:   streamkey.StreamEndKey(logentry.StreamID(s.id)),
-				Value: opt.Some(binary.BigEndian.AppendUint64(nil, s.end)),
+				Value: opt.Some(binary.BigEndian.AppendUint64(nil, uint64(s.end))),
 			})
 		}
 		if ranges := deletedPosRanges(s.clearAllEnd, s.deleted); len(ranges) > 0 {
@@ -672,13 +672,14 @@ func (r *eventRun) buildDecision() kvstage.DomainDecision {
 	}
 }
 
-func deletedPosRanges(clearAllEnd uint64, positions []uint64) []logentry.StreamPosRange {
-	if clearAllEnd == 0 && len(positions) == 0 {
+func deletedPosRanges(clearAllEnd opt.Val[ids.StreamPos], positions []ids.StreamPos) []logentry.StreamPosRange {
+	clearEnd, hasClear := clearAllEnd.Get()
+	if !hasClear && len(positions) == 0 {
 		return nil
 	}
 	raw := make([]logentry.StreamPosRange, 0, len(positions)+1)
-	if clearAllEnd > 0 {
-		raw = append(raw, logentry.StreamPosRange{Start: 0, End: logentry.StreamPos(clearAllEnd)})
+	if hasClear {
+		raw = append(raw, logentry.StreamPosRange{Start: 0, End: logentry.StreamPos(clearEnd)})
 	}
 	for _, p := range positions {
 		raw = append(raw, logentry.StreamPosRange{Start: logentry.StreamPos(p), End: logentry.StreamPos(p + 1)})

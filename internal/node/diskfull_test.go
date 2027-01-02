@@ -169,6 +169,9 @@ func TestDiskMonOnRecoverWakesStreamColumnarAndOutbox(t *testing.T) {
 		if counts["stream transitions"] == 0 {
 			t.Fatalf("OnRecover did not wake stream transitions: %v", counts)
 		}
+		if counts["event expiry"] == 0 {
+			t.Fatalf("OnRecover did not wake event expiry: %v", counts)
+		}
 		if counts["columnar steps"] == 0 {
 			t.Fatalf("OnRecover did not wake columnar steps: %v", counts)
 		}

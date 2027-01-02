@@ -20,7 +20,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/kvstage"
-	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
@@ -184,15 +183,36 @@ func TestWorkEventEmitAndExpireFlatUnderConcurrentWrites(t *testing.T) {
 				for i := range concurrent {
 					env.mustCommit(t, emitOp(evID, tn, 1000+i, lim))
 				}
-				mustAdvance(t, env.clk, time.Millisecond)
 				env.outerReads.Store(0)
 				if measureExpire {
+					// Warm expiry #1 loaded the 64-entry window (#0..#63) and
+					// removed #0. Run expiries #2..#63 (62 commits, 1ms apart)
+					// with zero outer readState scans, then confirm expiry #64
+					// triggers exactly 1 refill scan.
+					for range 62 {
+						mustAdvance(t, env.clk, time.Millisecond)
+						before := env.shardCount(t, evID)
+						env.mustCommit(t, commitrequest.EventExpire{Event: evID, MaxAgeMicros: maxAge})
+						if after := env.shardCount(t, evID); after != before-1 {
+							t.Fatalf("warm trickle expire Count %d -> %d, want %d", before, after, before-1)
+						}
+					}
+					got = uint64(env.outerReads.Load())
+					if got != 0 {
+						t.Fatalf("warm expiries #2..#63 performed %d readState scans, want 0", got)
+					}
+					mustAdvance(t, env.clk, time.Millisecond)
 					before := env.shardCount(t, evID)
 					env.mustCommit(t, commitrequest.EventExpire{Event: evID, MaxAgeMicros: maxAge})
-					if env.shardCount(t, evID) != before-1 {
-						t.Fatalf("warm expire did not remove 1 event")
+					if after := env.shardCount(t, evID); after != before-1 {
+						t.Fatalf("window refill expire #64 Count %d -> %d, want %d", before, after, before-1)
 					}
+					if refill := env.outerReads.Load(); refill != 1 {
+						t.Fatalf("window refill expire #64 performed %d readState scans, want 1", refill)
+					}
+					return
 				} else {
+					mustAdvance(t, env.clk, time.Millisecond)
 					env.mustCommit(t, emitOp(evID, tn, 999999, lim))
 				}
 				got = uint64(env.outerReads.Load())
@@ -202,68 +222,11 @@ func TestWorkEventEmitAndExpireFlatUnderConcurrentWrites(t *testing.T) {
 				return
 			}
 
-			// Cold mode: evict cache and interleave concurrent EventEmit on unrelated event (or same partition)
-			// between outer readState calls.
-			if measureExpire {
-				// Re-open or emit on unrelated event so we start cold with 200 events present.
-				env2 := newCountingReadEnv(t, 16<<20)
-				for i := range 200 {
-					env2.mustCommit(t, emitOp(evID, tn, i, lim))
-					mustAdvance(t, env2.clk, time.Millisecond)
-				}
-				mustAdvance(t, env2.clk, 10*time.Second+500*time.Microsecond-200*time.Millisecond)
-				// Warm nothing: restart Adjudicator at current LSN so kvstage.Cache is completely empty.
-				views := env2.m.Views()
-				var coldAdj *adjudicator.Adjudicator
-				coldAdj = adjudicator.Start(adjudicator.Config{
-					Journal: env2.j,
-					Closed:  errTestClosed, NotLeader: errTestNotLeader, EntryLost: errTestEntryLost,
-					Clock: env2.clk, Floor: env2.j.lsn, LeaderTime: views.LeaderTime(),
-					ReadState: func(_ context.Context, _ logentry.LSN) (commitrequest.StateRead, error) {
-						if !env2.inInter.Load() {
-							env2.outerReads.Add(1)
-							if env2.interleave.Add(-1) >= 0 {
-								env2.inInter.Store(true)
-								ians, ierr := coldAdj.Commit(t.Context(), commitrequest.Request{
-									Snapshot:  env2.j.lsn,
-									DomainOps: []commitrequest.DomainOp{emitOp(evID, tn, 50000+int(env2.outerReads.Load()), lim)},
-								})
-								if ierr != nil || ians.Kind != commitrequest.Committed {
-									t.Fatalf("interleaved EventEmit = (%+v, %v)", ians, ierr)
-								}
-								coldAdj.Release(ians.Ticket)
-								env2.inInter.Store(false)
-							}
-						}
-						v, verr := views.View()
-						if verr != nil {
-							return nil, verr
-						}
-						return viewRead{v}, nil
-					},
-					Extensions:          []kvstage.DomainExtension{eventlog.NewDecider()},
-					DeletableUpTo:       func() ids.EpochMicros { return ids.EpochMicrosOf(env2.clk.WallNow().Time()) },
-					MaxStreamCacheBytes: 16 << 20,
-				})
-				defer coldAdj.StopWaiting()
-				env2.interleave.Store(int64(concurrent))
-				env2.outerReads.Store(0)
-				ans, err := coldAdj.Commit(t.Context(), commitrequest.Request{
-					Snapshot:  env2.j.lsn,
-					DomainOps: []commitrequest.DomainOp{commitrequest.EventExpire{Event: evID, MaxAgeMicros: maxAge}},
-				})
-				if err != nil || ans.Kind != commitrequest.Committed {
-					t.Fatalf("cold EventExpire = (%+v, %v)", ans, err)
-				}
-				coldAdj.Release(ans.Ticket)
-				got = uint64(env2.outerReads.Load())
-				if got == 0 {
-					t.Fatal("cold EventExpire performed 0 readState scans")
-				}
-				return
-			}
-			// Cold EventEmit against fresh Adjudicator with concurrent unrelated emits.
+			// Cold mode: start a fresh Adjudicator over existing state so
+			// kvstage.Cache is empty, and interleave concurrent EventEmits on an
+			// unrelated event between outer readState calls.
 			views := env.m.Views()
+			var interCommits atomic.Int64
 			var coldAdj *adjudicator.Adjudicator
 			coldAdj = adjudicator.Start(adjudicator.Config{
 				Journal: env.j,
@@ -282,6 +245,7 @@ func TestWorkEventEmitAndExpireFlatUnderConcurrentWrites(t *testing.T) {
 								t.Fatalf("interleaved EventEmit = (%+v, %v)", ians, ierr)
 							}
 							coldAdj.Release(ians.Ticket)
+							interCommits.Add(1)
 							env.inInter.Store(false)
 						}
 					}
@@ -298,17 +262,35 @@ func TestWorkEventEmitAndExpireFlatUnderConcurrentWrites(t *testing.T) {
 			defer coldAdj.StopWaiting()
 			env.interleave.Store(int64(concurrent))
 			env.outerReads.Store(0)
-			ans, err := coldAdj.Commit(t.Context(), commitrequest.Request{
-				Snapshot:  env.j.lsn,
-				DomainOps: []commitrequest.DomainOp{emitOp(evID, tn, 999999, lim)},
-			})
-			if err != nil || ans.Kind != commitrequest.Committed {
-				t.Fatalf("cold EventEmit = (%+v, %v)", ans, err)
+			if measureExpire {
+				before := env.shardCount(t, evID)
+				ans, err := coldAdj.Commit(t.Context(), commitrequest.Request{
+					Snapshot:  env.j.lsn,
+					DomainOps: []commitrequest.DomainOp{commitrequest.EventExpire{Event: evID, MaxAgeMicros: maxAge}},
+				})
+				if err != nil || ans.Kind != commitrequest.Committed {
+					t.Fatalf("cold EventExpire = (%+v, %v)", ans, err)
+				}
+				coldAdj.Release(ans.Ticket)
+				if after := env.shardCount(t, evID); after != before-1 {
+					t.Fatalf("cold EventExpire Count %d -> %d, want %d", before, after, before-1)
+				}
+			} else {
+				ans, err := coldAdj.Commit(t.Context(), commitrequest.Request{
+					Snapshot:  env.j.lsn,
+					DomainOps: []commitrequest.DomainOp{emitOp(evID, tn, 999999, lim)},
+				})
+				if err != nil || ans.Kind != commitrequest.Committed {
+					t.Fatalf("cold EventEmit = (%+v, %v)", ans, err)
+				}
+				coldAdj.Release(ans.Ticket)
 			}
-			coldAdj.Release(ans.Ticket)
 			got = uint64(env.outerReads.Load())
 			if got == 0 {
-				t.Fatal("cold EventEmit performed 0 readState scans")
+				t.Fatal("cold op performed 0 readState scans")
+			}
+			if gotCommits := uint64(interCommits.Load()); gotCommits != got {
+				t.Fatalf("cold op interleaved %d commits across %d scans, want 1 per scan", gotCommits, got)
 			}
 		})
 		return got
@@ -331,7 +313,11 @@ func TestWorkEventEmitAndExpireFlatUnderConcurrentWrites(t *testing.T) {
 			mustAdvance(t, env.clk, time.Millisecond)
 			env.outerReads.Store(0)
 			if measureExpire {
+				before := env.shardCount(t, evID)
 				env.mustCommit(t, commitrequest.EventExpire{Event: evID, MaxAgeMicros: maxAge})
+				if after := env.shardCount(t, evID); after != before-1 {
+					t.Fatalf("expire under TABLE writes Count %d -> %d, want %d", before, after, before-1)
+				}
 			} else {
 				env.mustCommit(t, emitOp(evID, tn, 888888, lim))
 			}
@@ -396,8 +382,6 @@ func TestWorkEventExpireMultiPartitionPrefetchFlat(t *testing.T) {
 			}
 			mustAdvance(t, env.clk, time.Minute)
 			if warm {
-				// Emit one more event per partition (not expired yet) so every partition cache stays warm,
-				// wait: we want the expire itself to hit warmed cache. Actually expire once? No, seed 2nd round.
 				env.outerReads.Store(0)
 				env.mustCommit(t, commitrequest.EventExpire{Event: evID, MaxAgeMicros: maxAge})
 				if c := env.shardCount(t, evID); c != 0 {
@@ -599,6 +583,97 @@ func TestWorkEventScatteredRetireScaling(t *testing.T) {
 	if largeVal < 5*smallVal {
 		t.Fatalf("expected non-vacuous scaling (large=%d >= 5*small=%d)", largeVal, smallVal)
 	}
-	// Ensure shardcommit.Leader import stays used if refactored later.
-	var _ shardcommit.Leader
+}
+
+func TestWorkEventScatteredRetireDirectSeek(t *testing.T) {
+	const (
+		evID        ids.ObjectID = 222
+		windowStart uint64       = 4096
+		chunkCap    uint64       = 100
+	)
+	sizes := workmeter.Sizes{Small: 100, Large: 1000}
+	workmeter.Check(t, "scattered retirement direct seek keys scanned", sizes, workmeter.Flat{Slack: 0}, func(belowLive int) uint64 {
+		var scanned uint64
+		synctest.Test(t, func(t *testing.T) {
+			h := newUpkeepHarness(t, 16<<20)
+			h.putEventDesc(t, evID, opt.None[ids.DurationMicros]())
+			tn := keyspace.ForTenant(testTenantType, "surv")
+			totalPos := windowStart + chunkCap
+
+			rawEv, err := logentry.EncodeStreamEvent(logentry.StreamEvent{Payload: logentry.NewEventBytes([]byte("x"))})
+			if err != nil {
+				t.Fatal(err)
+			}
+			events := make([][]byte, totalPos)
+			for i := range events {
+				events[i] = rawEv
+			}
+			var muts []logentry.Mutation
+			muts = append(muts, logentry.StreamAppend{Stream: evID, Position: 0, Events: events})
+			for p := range belowLive {
+				seq := ids.StreamSeq(p + 1)
+				bySeqKey, _ := eventkey.EventBySeqKey(evID, tn, seq)
+				bySeqVal := eventkey.EncodeEventBySeqValue(eventkey.EventBySeqValue{Pos: ids.StreamPos(p), Size: 64, Stamp: 1, EmittedAt: 1})
+				muts = append(muts, logentry.TablePut{Key: bySeqKey, Value: bySeqVal})
+			}
+			// Keep one live event at windowStart so the scan must seek into the chunk.
+			liveSeq := ids.StreamSeq(windowStart + 1)
+			liveKey, _ := eventkey.EventBySeqKey(evID, tn, liveSeq)
+			liveVal := eventkey.EncodeEventBySeqValue(eventkey.EventBySeqValue{Pos: ids.StreamPos(windowStart), Size: 64, Stamp: 1, EmittedAt: 1})
+			tsKey, _ := eventkey.EventTenantStatsKey(evID, tn)
+			tsVal := eventkey.EncodeEventTenantStats(eventkey.EventTenantStats{Count: uint64(belowLive + 1), Bytes: uint64((belowLive + 1) * 64), OldestEmittedAt: 1, OldestSeq: 1, MinLivePos: 0})
+			mpKey, _ := eventkey.EventShardMinPosKey(evID, 0, tn)
+			dpKey := eventkey.EventDiffPendingKey(evID)
+			dpVal := eventkey.EncodeEventDiffPending(eventkey.EventDiffPending{Cursor: ids.StreamPos(windowStart)})
+			muts = append(muts,
+				logentry.TablePut{Key: liveKey, Value: liveVal},
+				logentry.TablePut{Key: tsKey, Value: tsVal},
+				logentry.TablePut{Key: mpKey, Value: nil},
+				logentry.TablePut{Key: eventkey.EventShardStatsKey(evID), Value: eventkey.EncodeEventShardStats(eventkey.EventShardStats{NextSeq: ids.StreamSeq(totalPos + 1), Count: uint64(belowLive + 1), Bytes: uint64((belowLive + 1) * 64)})},
+				logentry.TablePut{Key: dpKey, Value: dpVal},
+			)
+			h.j.lsn++
+			raw, err := logentry.EncodeEntry(logentry.Entry{LSN: h.j.lsn, LeaderTime: ids.StampOf(h.clk.WallNow().Time()) + ids.Stamp(h.j.lsn), Mutations: muts})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := h.m.Apply(h.j.lsn, raw); err != nil {
+				t.Fatal(err)
+			}
+			mustAdvance(t, h.clk, time.Second)
+			st := h.runner.shards[0]
+			h.runner.retirement.begin()
+			v, err := h.m.Views().View()
+			if err != nil {
+				t.Fatal(err)
+			}
+			n, err := h.runner.retireScattered(t.Context(), st, v, evID, dpKey, dpVal, chunkCap)
+			_ = v.Close()
+			if err != nil {
+				t.Fatalf("retireScattered: %v", err)
+			}
+			scanned = uint64(n)
+			vf, err := h.m.Views().View()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = vf.Close() }()
+			root, ok, err := vf.StreamRoot(evID)
+			if err != nil || !ok {
+				t.Fatalf("StreamRoot = (%+v, %v, %v)", root, ok, err)
+			}
+			if root.Deleted.Contains(windowStart) {
+				t.Fatalf("live position %d was deleted", windowStart)
+			}
+			for p := windowStart + 1; p < totalPos; p++ {
+				if !root.Deleted.Contains(p) {
+					t.Fatalf("dead position %d leaked", p)
+				}
+			}
+			if len(h.j.deletes) != 1 || !h.j.deletes[0].Erase {
+				t.Fatalf("direct seek StreamDelete = %+v, want 1 Erase", h.j.deletes)
+			}
+		})
+		return scanned
+	})
 }

@@ -324,12 +324,6 @@ func descriptorFlags(m logentry.TablePut) (isSchedule, isEvent bool, err error) 
 	}
 }
 
-// putsSchedule reports whether m puts a Schedule descriptor.
-func putsSchedule(m logentry.TablePut) (bool, error) {
-	isSchedule, _, err := descriptorFlags(m)
-	return isSchedule, err
-}
-
 func deletesScheduleState(m logentry.Mutation) bool {
 	d, ok := m.(logentry.TableDelete)
 	return ok && bytes.HasPrefix(d.Key, keys.ScheduleState.Tag())

@@ -388,15 +388,6 @@ func (c *Checker) Apply(findings *checkcore.Findings, shard ids.ShardID, lsn log
 						outboxDeliver = true
 					}
 				}
-			case bytes.HasPrefix(m.Key, keys.EventEntry.Tag()):
-				if !checkAuto {
-					continue
-				}
-				if _, _, _, err := eventkey.DecodeEventBySeqKey(m.Key); err == nil {
-					eventDel = true
-				} else if _, _, _, _, err := eventkey.DecodeEventByEmittedAtKey(m.Key); err == nil {
-					eventDel = true
-				}
 			case bytes.HasPrefix(m.Key, keys.StreamEvent.Tag()):
 				if checkAuto {
 					if _, _, _, err := streamkey.DecodeStreamBySeqKey(m.Key); err == nil {

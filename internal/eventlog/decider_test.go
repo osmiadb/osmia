@@ -9,6 +9,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/eventkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/kvstage"
 	"github.com/osmiadb/osmia/internal/kvstage/kvcache"
@@ -340,12 +342,22 @@ func TestEventEmitLimitsAndMaxSeqAndMetadata(t *testing.T) {
 			t.Fatalf("buffer full objectName = (%q, %v), want public.events", on, ok)
 		}
 
-		// Exhausted sequence number returns VALUE_OUT_OF_RANGE.
+		// Exhausted sequence number returns VALUE_OUT_OF_RANGE naming the event.
 		m.setKey(eventkey.EventShardStatsKey(evID), eventkey.EncodeEventShardStats(eventkey.EventShardStats{NextSeq: math.MaxUint64}))
 		m.resetCache()
 		_, err = m.exec(t, makeEventEmit(evID, tnA, 6, 10, commitrequest.EventLimits{}))
-		if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.ValueOutOfRange {
+		de, ok = errors.AsType[*dberr.Error](err)
+		if !ok || de.Reason() != reasons.ValueOutOfRange {
 			t.Fatalf("max seq err = %v, want VALUE_OUT_OF_RANGE", err)
+		}
+		if !strings.Contains(de.Error(), "public.events") {
+			t.Fatalf("max seq err = %q, want message naming public.events", de.Error())
+		}
+		if ot, ok := de.Value(reasons.MetadataObjectType); !ok || ot != "EVENT" {
+			t.Fatalf("max seq objectType = (%q, %v), want EVENT", ot, ok)
+		}
+		if on, ok := de.Value(reasons.MetadataObjectName); !ok || on != "public.events" {
+			t.Fatalf("max seq objectName = (%q, %v), want public.events", on, ok)
 		}
 	})
 }
@@ -657,21 +669,25 @@ func TestEventOperationsKeepTheModelOfTheEvents(t *testing.T) {
 
 				type modelEv struct {
 					seq       ids.StreamSeq
-					pos       uint64
+					pos       ids.StreamPos
 					size      uint64
+					stamp     ids.Stamp
 					emittedAt ids.EpochMicros
 				}
 				type modelState struct {
-					nextSeq ids.StreamSeq
-					end     uint64
-					parts   map[string][]modelEv
-					deleted map[uint64]bool
-					dp      opt.Val[eventkey.EventDiffPending]
+					nextSeq           ids.StreamSeq
+					shardStatsPresent bool
+					end               ids.StreamPos
+					parts             map[string][]modelEv
+					maxStampLead      map[string]ids.DurationMicros
+					deleted           map[ids.StreamPos]bool
+					dp                opt.Val[eventkey.EventDiffPending]
 				}
 				ms := modelState{
-					nextSeq: 1,
-					parts:   map[string][]modelEv{},
-					deleted: map[uint64]bool{},
+					nextSeq:      1,
+					parts:        map[string][]modelEv{},
+					maxStampLead: map[string]ids.DurationMicros{},
+					deleted:      map[ids.StreamPos]bool{},
 				}
 				partKey := func(tn keyspace.Tenant) string {
 					b, err := eventkey.EncodeEventTenantPart(tn)
@@ -698,74 +714,89 @@ func TestEventOperationsKeepTheModelOfTheEvents(t *testing.T) {
 				}
 				checkModel := func(step int) {
 					t.Helper()
+					wantKV := make(map[string][]byte)
 					wantC, wantB := totalBytes()
-					if raw, ok := m.kv[string(eventkey.EventShardStatsKey(mode.evID))]; ok {
-						got, err := eventkey.DecodeEventShardStats(raw)
-						if err != nil {
-							t.Fatalf("step %d: decode shard stats: %v", step, err)
-						}
-						if got.NextSeq != ms.nextSeq || got.Count != wantC || got.Bytes != wantB {
-							t.Fatalf("step %d: shard stats = %+v, want {NextSeq:%d Count:%d Bytes:%d}", step, got, ms.nextSeq, wantC, wantB)
-						}
-					} else if wantC != 0 || ms.nextSeq != 1 {
-						t.Fatalf("step %d: missing shard stats, want nextSeq=%d count=%d", step, ms.nextSeq, wantC)
+					if ms.shardStatsPresent {
+						wantKV[string(eventkey.EventShardStatsKey(mode.evID))] = eventkey.EncodeEventShardStats(eventkey.EventShardStats{
+							NextSeq: ms.nextSeq,
+							Count:   wantC,
+							Bytes:   wantB,
+						})
 					}
 					for _, tn := range mode.tenants {
 						pk := partKey(tn)
 						list := ms.parts[pk]
+						if len(list) == 0 {
+							continue
+						}
 						_, tb := tenantBytes(pk)
 						sk, err := eventkey.EventTenantStatsKey(mode.evID, tn)
 						if err != nil {
 							t.Fatal(err)
 						}
-						raw, ok := m.kv[string(sk)]
-						if len(list) == 0 {
-							if ok {
-								t.Fatalf("step %d: tenant %v has stats key with 0 live events", step, tn)
-							}
-							continue
-						}
-						if !ok {
-							t.Fatalf("step %d: tenant %v missing stats key for %d live events", step, tn, len(list))
-						}
-						got, err := eventkey.DecodeEventTenantStats(raw)
+						wantKV[string(sk)] = eventkey.EncodeEventTenantStats(eventkey.EventTenantStats{
+							Count:           uint64(len(list)),
+							Bytes:           tb,
+							OldestEmittedAt: list[0].emittedAt,
+							OldestSeq:       list[0].seq,
+							MinLivePos:      list[0].pos,
+							MaxStampLead:    ms.maxStampLead[pk],
+						})
+						wantKV[string(eventkey.EventShardAgeKey(mode.evID, list[0].emittedAt, list[0].seq))] = []byte(pk)
+						mpk, err := eventkey.EventShardMinPosKey(mode.evID, list[0].pos, tn)
 						if err != nil {
 							t.Fatal(err)
 						}
-						if got.Count != uint64(len(list)) || got.Bytes != tb || got.OldestSeq != list[0].seq || got.OldestEmittedAt != list[0].emittedAt || uint64(got.MinLivePos) != list[0].pos {
-							t.Fatalf("step %d: tenant %v stats = %+v, want count=%d bytes=%d oldest=(%d,%d) minPos=%d", step, tn, got, len(list), tb, list[0].emittedAt, list[0].seq, list[0].pos)
-						}
+						wantKV[string(mpk)] = nil
 						for _, ev := range list {
-							if m.deleted[mode.evID][ev.pos] {
+							if m.deleted[mode.evID][uint64(ev.pos)] {
 								t.Fatalf("step %d: live event pos=%d seq=%d marked deleted in stream", step, ev.pos, ev.seq)
 							}
-							k, _ := eventkey.EventBySeqKey(mode.evID, tn, ev.seq)
-							if _, exists := m.kv[string(k)]; !exists {
-								t.Fatalf("step %d: missing by_seq key for live event seq=%d", step, ev.seq)
+							k, err := eventkey.EventBySeqKey(mode.evID, tn, ev.seq)
+							if err != nil {
+								t.Fatal(err)
 							}
-							ek, _ := eventkey.EventByEmittedAtKey(mode.evID, tn, ev.emittedAt, ev.seq)
-							if _, exists := m.kv[string(ek)]; !exists {
-								t.Fatalf("step %d: missing by_emitted_at key for live event seq=%d", step, ev.seq)
+							wantKV[string(k)] = eventkey.EncodeEventBySeqValue(eventkey.EventBySeqValue{
+								Pos:       ev.pos,
+								Size:      uint32(ev.size),
+								Stamp:     ev.stamp,
+								EmittedAt: ev.emittedAt,
+							})
+							ek, err := eventkey.EventByEmittedAtKey(mode.evID, tn, ev.emittedAt, ev.seq)
+							if err != nil {
+								t.Fatal(err)
 							}
+							wantKV[string(ek)] = eventkey.EncodeEventByEmittedAtValue(eventkey.EventByEmittedAtValue{
+								Pos:  ev.pos,
+								Size: uint32(ev.size),
+							})
+						}
+					}
+					if dp, ok := ms.dp.Get(); ok {
+						wantKV[string(eventkey.EventDiffPendingKey(mode.evID))] = eventkey.EncodeEventDiffPending(dp)
+					}
+					for ks, val := range m.kv {
+						kb := []byte(ks)
+						if !bytes.HasPrefix(kb, keys.EventEntry.Tag()) && !bytes.HasPrefix(kb, keys.EventMeta.Tag()) {
+							continue
+						}
+						wantVal, exists := wantKV[ks]
+						if !exists {
+							t.Fatalf("step %d: unexpected orphan event key %x (val=%x)", step, kb, val)
+						}
+						if !bytes.Equal(val, wantVal) {
+							t.Fatalf("step %d: event key %x val=%x, want %x", step, kb, val, wantVal)
+						}
+					}
+					for ks := range wantKV {
+						if _, exists := m.kv[ks]; !exists {
+							t.Fatalf("step %d: missing event key %x", step, []byte(ks))
 						}
 					}
 					for pos := range ms.deleted {
-						if !m.deleted[mode.evID][pos] {
+						if !m.deleted[mode.evID][uint64(pos)] {
 							t.Fatalf("step %d: expected deleted pos=%d in stream store", step, pos)
 						}
-					}
-					dpKey := eventkey.EventDiffPendingKey(mode.evID)
-					if raw, ok := m.kv[string(dpKey)]; ok {
-						got, err := eventkey.DecodeEventDiffPending(raw)
-						if err != nil {
-							t.Fatal(err)
-						}
-						want, wantOK := ms.dp.Get()
-						if !wantOK || got != want {
-							t.Fatalf("step %d: diff_pending = %+v, want (%+v, %v)", step, got, want, wantOK)
-						}
-					} else if ms.dp.IsSome() {
-						t.Fatalf("step %d: missing diff_pending, want %+v", step, ms.dp)
 					}
 				}
 
@@ -808,7 +839,11 @@ func TestEventOperationsKeepTheModelOfTheEvents(t *testing.T) {
 							if err != nil {
 								t.Fatalf("step %d: emit unexpected err: %v", step, err)
 							}
-							ms.parts[pk] = append(ms.parts[pk], modelEv{seq: ms.nextSeq, pos: ms.end, size: size, emittedAt: date})
+							ms.parts[pk] = append(ms.parts[pk], modelEv{seq: ms.nextSeq, pos: ms.end, size: size, stamp: m.stamp, emittedAt: date})
+							if delay := m.stamp.DelaySince(date); delay > ms.maxStampLead[pk] {
+								ms.maxStampLead[pk] = delay
+							}
+							ms.shardStatsPresent = true
 							ms.nextSeq++
 							ms.end++
 						}
@@ -837,8 +872,14 @@ func TestEventOperationsKeepTheModelOfTheEvents(t *testing.T) {
 							for len(list) > 0 && list[0].emittedAt <= cutoff {
 								ms.deleted[list[0].pos] = true
 								list = list[1:]
+								ms.shardStatsPresent = true
 							}
-							ms.parts[bestPK] = list
+							if len(list) == 0 {
+								delete(ms.parts, bestPK)
+								delete(ms.maxStampLead, bestPK)
+							} else {
+								ms.parts[bestPK] = list
+							}
 						}
 					case 7: // EventTruncate or EventPurgeTenant
 						var op commitrequest.DomainOp = commitrequest.EventTruncate{Event: mode.evID, Tenant: tn}
@@ -850,7 +891,9 @@ func TestEventOperationsKeepTheModelOfTheEvents(t *testing.T) {
 						}
 						had := len(ms.parts[pk]) > 0
 						delete(ms.parts, pk)
+						delete(ms.maxStampLead, pk)
 						if had {
+							ms.shardStatsPresent = true
 							rem, _ := totalBytes()
 							if rem == 0 {
 								for p := range ms.end {
@@ -866,9 +909,11 @@ func TestEventOperationsKeepTheModelOfTheEvents(t *testing.T) {
 							makeEventEmit(mode.evID, tn, byte(step), 16, lim),
 							commitrequest.EventTruncate{Event: mode.evID, Tenant: tn},
 						); err == nil {
+							ms.shardStatsPresent = true
 							ms.nextSeq++
 							ms.end++
 							delete(ms.parts, pk)
+							delete(ms.maxStampLead, pk)
 							rem, _ := totalBytes()
 							if rem == 0 {
 								for p := range ms.end {
@@ -890,6 +935,7 @@ func TestEventOperationsKeepTheModelOfTheEvents(t *testing.T) {
 						had := len(ms.parts[pk]) > 0
 						oldEnd := ms.end
 						delete(ms.parts, pk)
+						delete(ms.maxStampLead, pk)
 						if had {
 							rem, _ := totalBytes()
 							if rem == 0 {
@@ -901,7 +947,9 @@ func TestEventOperationsKeepTheModelOfTheEvents(t *testing.T) {
 								ms.dp = opt.Some(eventkey.NextEventDiffPending(ms.dp))
 							}
 						}
-						ms.parts[pk] = []modelEv{{seq: ms.nextSeq, pos: ms.end, size: 64, emittedAt: date}}
+						ms.shardStatsPresent = true
+						ms.parts[pk] = []modelEv{{seq: ms.nextSeq, pos: ms.end, size: 64, stamp: m.stamp, emittedAt: date}}
+						ms.maxStampLead[pk] = m.stamp.DelaySince(date)
 						ms.nextSeq++
 						ms.end++
 					}

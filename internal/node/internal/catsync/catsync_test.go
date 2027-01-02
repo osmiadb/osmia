@@ -118,8 +118,8 @@ func TestThePutOfADefinitionIsNoWriteOfTheSync(t *testing.T) {
 	if _, err := isDefinition(bad); err == nil || !strings.Contains(err.Error(), "object 9") {
 		t.Errorf("isDefinition on corrupt descriptor = %v, want error naming object 9", err)
 	}
-	if _, err := putsSchedule(bad); err == nil || !strings.Contains(err.Error(), "object 9") {
-		t.Errorf("putsSchedule on corrupt descriptor = %v, want error naming object 9", err)
+	if _, _, err := descriptorFlags(bad); err == nil || !strings.Contains(err.Error(), "object 9") {
+		t.Errorf("descriptorFlags on corrupt descriptor = %v, want error naming object 9", err)
 	}
 	for _, tc := range []struct {
 		name  string
@@ -129,19 +129,19 @@ func TestThePutOfADefinitionIsNoWriteOfTheSync(t *testing.T) {
 		{"key version zero", []byte{0x12, 0x00}},
 	} {
 		put := logentry.TablePut{Key: catalog.DescriptorKey(9), Value: tc.value}
-		if _, err := putsSchedule(put); err == nil || !strings.Contains(err.Error(), "object 9") {
-			t.Errorf("putsSchedule(%s) = %v, want error naming object 9", tc.name, err)
+		if _, _, err := descriptorFlags(put); err == nil || !strings.Contains(err.Error(), "object 9") {
+			t.Errorf("descriptorFlags(%s) = %v, want error naming object 9", tc.name, err)
 		}
 		// isDefinition peeks only the outer kind; RecordDelta validates the full descriptor first.
 		if got, err := isDefinition(put); err != nil || !got {
 			t.Errorf("isDefinition(%s) = (%v, %v), want (true, nil)", tc.name, got, err)
 		}
 	}
-	if got, err := putsSchedule(logentry.TablePut{Key: catalog.DescriptorKey(14), Value: encode(testSchedule(14))}); err != nil || !got {
-		t.Errorf("putsSchedule(schedule) = (%v, %v), want (true, nil)", got, err)
+	if isSched, isEv, err := descriptorFlags(logentry.TablePut{Key: catalog.DescriptorKey(14), Value: encode(testSchedule(14))}); err != nil || !isSched || isEv {
+		t.Errorf("descriptorFlags(schedule) = (%v, %v, %v), want (true, false, nil)", isSched, isEv, err)
 	}
-	if got, err := putsSchedule(logentry.TablePut{Key: catalog.DescriptorKey(9), Value: encode(def)}); err != nil || got {
-		t.Errorf("putsSchedule(table) = (%v, %v), want (false, nil)", got, err)
+	if isSched, isEv, err := descriptorFlags(logentry.TablePut{Key: catalog.DescriptorKey(9), Value: encode(def)}); err != nil || isSched || isEv {
+		t.Errorf("descriptorFlags(table) = (%v, %v, %v), want (false, false, nil)", isSched, isEv, err)
 	}
 }
 

@@ -1,6 +1,7 @@
 package quiescecheck
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -962,7 +963,10 @@ func TestQuiesceCheckEventExpire(t *testing.T) {
 	}{
 		{"autonomous EventBySeq delete", OriginAutonomous, []logentry.Mutation{logentry.TableDelete{Key: bySeqKey}}, true},
 		{"autonomous EventByEmittedAt delete", OriginAutonomous, []logentry.Mutation{logentry.TableDelete{Key: byEmittedKey}}, true},
-		{"client EventTruncate range delete", OriginClient, []logentry.Mutation{logentry.TableDeleteRange{Lower: bySeqKey, Upper: append(bySeqKey, 0)}}, false},
+		{"autonomous EventBySeq put", OriginAutonomous, []logentry.Mutation{logentry.TablePut{Key: bySeqKey}}, false},
+		{"autonomous EventByEmittedAt put", OriginAutonomous, []logentry.Mutation{logentry.TablePut{Key: byEmittedKey}}, false},
+		{"catalog sync DROP EVENT range delete", OriginCatalogSync, []logentry.Mutation{logentry.TableDeleteRange{Lower: bySeqKey, Upper: append(slices.Clone(bySeqKey), 0)}}, false},
+		{"client EventTruncate range delete", OriginClient, []logentry.Mutation{logentry.TableDeleteRange{Lower: bySeqKey, Upper: append(slices.Clone(bySeqKey), 0)}}, false},
 		{"autonomous physical StreamDelete", OriginAutonomous, []logentry.Mutation{logentry.StreamDelete{Stream: evID, Ranges: []logentry.StreamPosRange{{Start: 0, End: 1}}, Erase: true}}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

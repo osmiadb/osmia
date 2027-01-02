@@ -3,6 +3,7 @@ package node
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -332,12 +333,36 @@ func applyWonTakeover(ctx context.Context, n *Node) error {
 	return backup.FinishTakeover(n.records)
 }
 
+func planTakeoverIdentity(v *statemachine.View, identity ids.DatabaseHistory, r io.Reader) ([]logentry.Mutation, bool, error) {
+	rotation, err := backup.PlanIdentityRotation(v, r, opt.Some(identity))
+	if err != nil {
+		return nil, false, fmt.Errorf("plan takeover identity: %w", err)
+	}
+	newKey, ok := rotation.Get()
+	if !ok {
+		return nil, true, nil
+	}
+	wantID := identity.Bytes()
+	rawKey := newKey.Bytes()
+	return []logentry.Mutation{
+		logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: wantID[:]},
+		logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: rawKey[:]},
+	}, false, nil
+}
+
 func commitMetaIdentity(ctx context.Context, n *Node, identity ids.DatabaseHistory) error {
-	key := keyspace.DatabaseIdKey()
-	raw := identity.Bytes()
-	return commitMutationsOnShard(ctx, n, n.meta, []logentry.Mutation{
-		logentry.TablePut{Key: key, Value: raw[:]},
-	}, false)
+	mv, err := n.meta.machine.Views().View()
+	if err != nil {
+		return err
+	}
+	idMuts, already, perr := planTakeoverIdentity(mv, identity, rand.Reader)
+	if err := errors.Join(perr, mv.Close()); err != nil {
+		return err
+	}
+	if already {
+		return nil
+	}
+	return commitMutationsOnShard(ctx, n, n.meta, idMuts, false)
 }
 
 func applyRestoredTakeoverJobs(ctx context.Context, n *Node, identity ids.DatabaseHistory) error {
@@ -374,13 +399,20 @@ func applyRestoredTakeoverJobs(ctx context.Context, n *Node, identity ids.Databa
 	if err != nil {
 		return err
 	}
-	jobMuts, perr := backup.PlanMetaJobFixup(mv2, metaSnap, activeLeases)
-	if err := errors.Join(perr, mv2.Close()); err != nil {
+	idMuts, already, ierr := planTakeoverIdentity(mv2, identity, rand.Reader)
+	var jobMuts []logentry.Mutation
+	var perr error
+	if ierr == nil {
+		jobMuts, perr = backup.PlanMetaJobFixup(mv2, metaSnap, activeLeases)
+	}
+	if err := errors.Join(ierr, perr, mv2.Close()); err != nil {
 		return err
 	}
-	raw := identity.Bytes()
-	metaMuts := make([]logentry.Mutation, 0, 1+len(jobMuts))
-	metaMuts = append(metaMuts, logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: raw[:]})
+	if already && len(jobMuts) == 0 {
+		return nil
+	}
+	metaMuts := make([]logentry.Mutation, 0, len(idMuts)+len(jobMuts))
+	metaMuts = append(metaMuts, idMuts...)
 	metaMuts = append(metaMuts, jobMuts...)
 	if err := n.hooks.onTakeoverStep(takeoverBeforeIdentity); err != nil {
 		return err

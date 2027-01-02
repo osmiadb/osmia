@@ -501,7 +501,11 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 		if err != nil {
 			return nil, fmt.Errorf("start the leader: %w", err)
 		}
-		p.router = singleShardRouter{shard: singleShard{reader: p.reader}, dbHistory: opt.Some(dh)}
+		ident, err := randomStampIdentity(dh)
+		if err != nil {
+			return nil, fmt.Errorf("start the leader: %w", err)
+		}
+		p.router = singleShardRouter{shard: singleShard{reader: p.reader}, identity: opt.Some(ident)}
 	}
 	p.auth = authorizer{
 		clock:    c.Clock,

@@ -138,9 +138,14 @@ func buildIntegArchive(
 		}
 		var muts []logentry.Mutation
 		if sid == shardmap.MetaID {
+			var srcKey [32]byte
+			for i := range srcKey {
+				srcKey[i] = byte(i + 1)
+			}
 			muts = append(muts,
 				logentry.TablePut{Key: keyspace.ShardMapKey(), Value: rawSM},
 				logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: rawID[:]},
+				logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: srcKey[:]},
 			)
 		}
 		muts = append(muts, baseMut[sid]...)

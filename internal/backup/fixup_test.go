@@ -2,6 +2,8 @@ package backup
 
 import (
 	"bytes"
+	"crypto/rand"
+	"errors"
 	"fmt"
 	"math"
 	"path/filepath"
@@ -12,12 +14,14 @@ import (
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/format/stamp"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
@@ -196,9 +200,15 @@ func stageFourShardDB(t *testing.T, oldID ids.DatabaseID, tBase time.Time, bySha
 		var muts []logentry.Mutation
 		var catVer logentry.LSN
 		if isMeta {
+			sk, serr := stamp.GenerateSigningKey(rand.Reader, opt.None[stamp.SigningKey]())
+			if serr != nil {
+				t.Fatal(serr)
+			}
+			rawKey := sk.Bytes()
 			muts = append(muts,
 				logentry.TablePut{Key: keyspace.ShardMapKey(), Value: rawSM},
 				logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: rawOld[:]},
+				logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: rawKey[:]},
 			)
 		} else {
 			catVer = 1
@@ -431,6 +441,7 @@ func TestApplyPreStartFixupTwoPassDMLAndLeases(t *testing.T) {
 	for _, tc := range modes {
 		t.Run(tc.name, func(t *testing.T) {
 			mem, allShards := stageFourShardDB(t, oldID, tBase, baseByShard)
+			srcKey := readMetaSigningKeyBytes(t, mem, "/stage/shards/meta")
 			// Pass shards out of order to confirm seedLSNs preserves canonical order.
 			unsorted := []ids.ShardID{s2, s1, shardmap.GlobalID, shardmap.MetaID}
 			newHistory := testHistoryFromDBID(t, newID, 1)
@@ -501,6 +512,16 @@ func TestApplyPreStartFixupTwoPassDMLAndLeases(t *testing.T) {
 			wantMetaDB := newHistory.Bytes()
 			if dbErr != nil || !foundDB || !bytes.Equal(rawMetaDB, wantMetaDB[:]) {
 				t.Fatalf("meta database_id = (%x, %v, %v), want %x", rawMetaDB, foundDB, dbErr, wantMetaDB)
+			}
+			rawMetaKey, foundKey, keyErr := metaCheckV.Get(keyspace.StampSigningKeyKey())
+			if keyErr != nil || !foundKey {
+				t.Fatalf("meta stamp_signing_key missing (found=%v err=%v)", foundKey, keyErr)
+			}
+			if _, derr := stamp.DecodeSigningKey(rawMetaKey); derr != nil {
+				t.Fatalf("meta stamp_signing_key invalid: %v", derr)
+			}
+			if bytes.Equal(rawMetaKey, srcKey[:]) {
+				t.Fatal("ApplyPreStartFixup did not rotate meta stamp_signing_key")
 			}
 			if err := errorsJoinClose(metaCheckV, metaCheckM); err != nil {
 				t.Fatal(err)
@@ -1168,6 +1189,213 @@ func TestApplyPreStartFixupAdvancesStampStrictly(t *testing.T) {
 				if !ok || got <= baseStamp {
 					t.Fatalf("shard %s post-fixup LeaderTime = (%d, %v), want > %d", seed.ShardID, got, ok, baseStamp)
 				}
+			}
+		})
+	}
+}
+
+func readMetaSigningKeyBytes(t *testing.T, fsys vfs.FS, metaDir string) [stamp.SigningKeySize]byte {
+	t.Helper()
+	ex := background.New(background.Options{Clock: clock.Real{}, Stepped: true})
+	m, err := statemachine.Open(fsys, metaDir, statemachine.Options{
+		CatalogOnly: true,
+		Tables:      kv.Options{Clock: clock.Real{}, Executor: ex},
+	})
+	if err != nil {
+		_ = ex.Close()
+		t.Fatal(err)
+	}
+	v, err := m.Views().View()
+	if err != nil {
+		_ = errors.Join(m.Close(), ex.Close())
+		t.Fatal(err)
+	}
+	raw, found, gerr := v.Get(keyspace.StampSigningKeyKey())
+	if cerr := errors.Join(gerr, v.Close(), m.Close(), ex.Close()); cerr != nil {
+		t.Fatal(cerr)
+	}
+	if !found {
+		t.Fatalf("%s missing stamp_signing_key", metaDir)
+	}
+	sk, err := stamp.DecodeSigningKey(raw)
+	if err != nil {
+		t.Fatalf("decode %s stamp_signing_key: %v", metaDir, err)
+	}
+	return sk.Bytes()
+}
+
+func TestPlanFixupSigningKey(t *testing.T) {
+	oldID, _ := ids.ParseDatabaseID("019512ef-0000-7000-8000-000000000901")
+	newID, _ := ids.ParseDatabaseID("019512ef-0000-7000-8000-000000000902")
+	rawOld := testHistoryFromDBID(t, oldID, 1).Bytes()
+	var prevRaw, nextRaw [stamp.SigningKeySize]byte
+	for i := range prevRaw {
+		prevRaw[i] = byte(i + 1)
+		nextRaw[i] = byte(i + 101)
+	}
+	var zeroRaw [stamp.SigningKeySize]byte
+	tBase := time.Date(2026, 4, 2, 0, 0, 0, 0, time.UTC)
+
+	openMetaWith := func(t *testing.T, muts ...logentry.Mutation) (*vfs.Mem, *statemachine.Machine, func()) {
+		t.Helper()
+		mem := vfs.NewMem()
+		ex := background.New(background.Options{Clock: clock.Real{}, Stepped: true})
+		m, err := statemachine.Open(mem, "/stage/shards/meta", statemachine.Options{
+			CatalogOnly: true,
+			Tables:      kv.Options{Clock: clock.Real{}, Executor: ex},
+		})
+		if err != nil {
+			_ = ex.Close()
+			t.Fatal(err)
+		}
+		if len(muts) > 0 {
+			enc, eerr := logentry.EncodeEntry(logentry.Entry{LSN: 1, LeaderTime: ids.StampOf(tBase), Mutations: muts})
+			if eerr != nil {
+				_ = errors.Join(m.Close(), ex.Close())
+				t.Fatal(eerr)
+			}
+			if eerr := m.Apply(1, enc); eerr != nil {
+				_ = errors.Join(m.Close(), ex.Close())
+				t.Fatal(eerr)
+			}
+			if eerr := m.Checkpoint(); eerr != nil {
+				_ = errors.Join(m.Close(), ex.Close())
+				t.Fatal(eerr)
+			}
+		}
+		return mem, m, func() {
+			if err := errors.Join(m.Close(), ex.Close()); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// Valid 0x24 + 0x2d passes prevKey so a matching first random key retries.
+	t.Run("rotates_past_previous_key", func(t *testing.T) {
+		_, m, cleanup := openMetaWith(t,
+			logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: rawOld[:]},
+			logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: prevRaw[:]},
+		)
+		defer cleanup()
+		v, err := m.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = v.Close() }()
+		var stream bytes.Buffer
+		stream.Write(prevRaw[:])
+		stream.Write(nextRaw[:])
+		plan, err := PlanIdentityRotation(v, &stream, opt.None[ids.DatabaseHistory]())
+		if err != nil {
+			t.Fatalf("PlanIdentityRotation: %v", err)
+		}
+		got, ok := plan.Get()
+		if !ok {
+			t.Fatal("PlanIdentityRotation = None, want a new key")
+		}
+		if got.Bytes() != nextRaw {
+			t.Fatalf("PlanIdentityRotation = %x, want %x", got.Bytes(), nextRaw)
+		}
+	})
+
+	// A target equal to the persisted history needs no rotation and no key.
+	t.Run("target_already_persisted", func(t *testing.T) {
+		_, m, cleanup := openMetaWith(t,
+			logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: rawOld[:]},
+			logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: prevRaw[:]},
+		)
+		defer cleanup()
+		v, err := m.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = v.Close() }()
+		plan, err := PlanIdentityRotation(v, bytes.NewReader(nil), opt.Some(testHistoryFromDBID(t, oldID, 1)))
+		if err != nil || plan.IsSome() {
+			t.Fatalf("PlanIdentityRotation = (some=%v, %v), want (None, nil)", plan.IsSome(), err)
+		}
+	})
+
+	// Missing both keys generates a fresh key from the reader.
+	t.Run("both_absent", func(t *testing.T) {
+		_, m, cleanup := openMetaWith(t)
+		defer cleanup()
+		v, err := m.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = v.Close() }()
+		plan, err := PlanIdentityRotation(v, bytes.NewReader(nextRaw[:]), opt.None[ids.DatabaseHistory]())
+		if err != nil {
+			t.Fatalf("PlanIdentityRotation: %v", err)
+		}
+		got, ok := plan.Get()
+		if !ok {
+			t.Fatal("PlanIdentityRotation = None, want a new key")
+		}
+		if got.Bytes() != nextRaw {
+			t.Fatalf("PlanIdentityRotation = %x, want %x", got.Bytes(), nextRaw)
+		}
+	})
+
+	// Inconsistent or corrupt 0x24/0x2d states return ErrDataCorrupted.
+	for _, tc := range []struct {
+		name string
+		muts []logentry.Mutation
+	}{
+		{"id_without_key", []logentry.Mutation{
+			logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: rawOld[:]},
+		}},
+		{"id_with_zero_key", []logentry.Mutation{
+			logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: rawOld[:]},
+			logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: zeroRaw[:]},
+		}},
+		{"id_with_short_key", []logentry.Mutation{
+			logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: rawOld[:]},
+			logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: prevRaw[:31]},
+		}},
+		{"zero_id_with_key", []logentry.Mutation{
+			logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: make([]byte, ids.DatabaseHistorySize)},
+			logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: prevRaw[:]},
+		}},
+		{"short_id_with_key", []logentry.Mutation{
+			logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: rawOld[:3]},
+			logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: prevRaw[:]},
+		}},
+		{"key_without_id", []logentry.Mutation{
+			logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: prevRaw[:]},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, m, cleanup := openMetaWith(t, tc.muts...)
+			defer cleanup()
+			v, err := m.Views().View()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = v.Close() }()
+			if _, err := PlanIdentityRotation(v, bytes.NewReader(nextRaw[:]), opt.None[ids.DatabaseHistory]()); !errors.Is(err, diskerr.ErrDataCorrupted) {
+				t.Fatalf("PlanIdentityRotation(%s) = %v, want ErrDataCorrupted", tc.name, err)
+			}
+		})
+	}
+
+	// ApplyPreStartFixup also rejects a half or malformed pair.
+	for _, tc := range []struct {
+		name string
+		mut  logentry.Mutation
+	}{
+		{"missing_key", logentry.TableDelete{Key: keyspace.StampSigningKeyKey()}},
+		{"zero_key", logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: zeroRaw[:]}},
+		{"zero_id", logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: make([]byte, ids.DatabaseHistorySize)}},
+		{"short_id", logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: rawOld[:3]}},
+	} {
+		t.Run("apply_fixup_"+tc.name, func(t *testing.T) {
+			mem, allShards := stageFourShardDB(t, oldID, tBase, map[ids.ShardID][]logentry.Mutation{
+				shardmap.MetaID: {tc.mut},
+			})
+			if _, err := ApplyPreStartFixup(mem, "/stage", allShards, testHistoryFromDBID(t, newID, 1), FixupRestore{}, fixupFixedClock{now: tBase.Add(time.Minute)}); !errors.Is(err, diskerr.ErrDataCorrupted) {
+				t.Fatalf("ApplyPreStartFixup(%s) = %v, want ErrDataCorrupted", tc.name, err)
 			}
 		})
 	}

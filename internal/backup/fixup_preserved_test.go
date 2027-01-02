@@ -2,6 +2,7 @@ package backup
 
 import (
 	"bytes"
+	"crypto/rand"
 	"math"
 	"path/filepath"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/format/stamp"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -93,9 +95,15 @@ func TestApplyPreStartFixupPausesRunningJobs(t *testing.T) {
 			var muts []logentry.Mutation
 			var catVer logentry.LSN
 			if isMeta {
+				sk, serr := stamp.GenerateSigningKey(rand.Reader, opt.None[stamp.SigningKey]())
+				if serr != nil {
+					t.Fatal(serr)
+				}
+				rawKey := sk.Bytes()
 				muts = append(muts,
 					logentry.TablePut{Key: keyspace.ShardMapKey(), Value: rawSM},
 					logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: rawOld[:]},
+					logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: rawKey[:]},
 				)
 				muts = append(muts, metaMuts...)
 			} else {

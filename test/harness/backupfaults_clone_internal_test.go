@@ -2,8 +2,11 @@ package harness
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/osmiadb/osmia/internal/format/stamp"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -103,4 +106,39 @@ func TestSnapshotTableRowsByNameRowCell(t *testing.T) {
 			t.Fatal("expected error for malformed table_row key, got nil")
 		}
 	})
+}
+
+func TestCheckClonedSigningKey(t *testing.T) {
+	var srcKey, dstKey, zeroKey [stamp.SigningKeySize]byte
+	for i := range srcKey {
+		srcKey[i] = byte(i + 1)
+		dstKey[i] = byte(i + 65)
+	}
+	for _, tc := range []struct {
+		name       string
+		cloneRaw   []byte
+		srcRaw     []byte
+		wantSubstr string
+	}{
+		{"valid_rotated", dstKey[:], srcKey[:], ""},
+		{"clone_missing", nil, srcKey[:], "cloned meta stamp_signing_key invalid"},
+		{"clone_zero", zeroKey[:], srcKey[:], "cloned meta stamp_signing_key invalid"},
+		{"clone_short", dstKey[:stamp.SigningKeySize-1], srcKey[:], "cloned meta stamp_signing_key invalid"},
+		{"source_missing", dstKey[:], nil, "source meta stamp_signing_key invalid"},
+		{"source_zero", dstKey[:], zeroKey[:], "source meta stamp_signing_key invalid"},
+		{"unrotated_matches_source", srcKey[:], srcKey[:], "cloned stamp_signing_key matches source"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vs := checkClonedSigningKey(tc.cloneRaw, tc.srcRaw)
+			if tc.wantSubstr == "" {
+				if len(vs) != 0 {
+					t.Fatalf("checkClonedSigningKey(%s) = %v, want no violations", tc.name, vs)
+				}
+				return
+			}
+			if len(vs) != 1 || vs[0].Invariant != "OP-2" || !strings.Contains(vs[0].Message, tc.wantSubstr) {
+				t.Fatalf("checkClonedSigningKey(%s) = %v, want 1 OP-2 violation containing %q", tc.name, vs, tc.wantSubstr)
+			}
+		})
+	}
 }

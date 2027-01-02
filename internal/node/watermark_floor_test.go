@@ -310,9 +310,10 @@ func TestDatabaseIDPersistsAcrossRestartAndRejectsCorruption(t *testing.T) {
 		t.Fatalf("global view: %v", err)
 	}
 	_, found, gerr := gv.Get(keyspace.DatabaseIdKey())
-	gerr = errors.Join(gerr, gv.Close())
-	if gerr != nil || found {
-		t.Fatalf("global shard database_id = (found=%v, err=%v), want (false, nil)", found, gerr)
+	_, foundKey, kerr := gv.Get(keyspace.StampSigningKeyKey())
+	gerr = errors.Join(gerr, kerr, gv.Close())
+	if gerr != nil || found || foundKey {
+		t.Fatalf("global shard database_id/stamp_signing_key = (found=%v, foundKey=%v, err=%v), want (false, false, nil)", found, foundKey, gerr)
 	}
 
 	// Corrupt 0x24 database_id with legacy 16 bytes, then with 40 zero bytes,
@@ -362,13 +363,63 @@ func TestDatabaseIDPersistsAcrossRestartAndRejectsCorruption(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open zero-corrupted node: %v", err)
 	}
-	defer func() {
-		if err := n4.Close(context.Background(), false); err != nil {
-			t.Errorf("close corrupted node: %v", err)
-		}
-	}()
 	if _, err := n4.Lead(t.Context()); !errors.Is(err, diskerr.ErrDataCorrupted) {
 		t.Fatalf("Lead with zero database_id = %v, want ErrDataCorrupted", err)
+	}
+	// Restore valid 0x24 and delete 0x2d, then verify Lead returns ErrDataCorrupted.
+	rawID1 := id1.Bytes()
+	n4LT, _ := n4.meta.machine.Views().LeaderTime().Get()
+	dataNoKey, err := logentry.EncodeEntry(logentry.Entry{
+		LeaderTime: n4LT.Add(ids.DurationMicrosOf(3 * time.Second)),
+		Mutations: []logentry.Mutation{
+			logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: rawID1[:]},
+			logentry.TableDelete{Key: keyspace.StampSigningKeyKey()},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tktNoKey := journaltest.MustAppend(t, t.Context(), n4.meta.log, dataNoKey)
+	if err := n4.meta.log.WaitCommitted(t.Context(), tktNoKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := n4.Close(context.Background(), false); err != nil {
+		t.Fatalf("close before missing 0x2d check: %v", err)
+	}
+	n5, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop}))
+	if err != nil {
+		t.Fatalf("open missing-0x2d node: %v", err)
+	}
+	if _, err := n5.Lead(t.Context()); !errors.Is(err, diskerr.ErrDataCorrupted) {
+		t.Fatalf("Lead without stamp_signing_key = %v, want ErrDataCorrupted", err)
+	}
+	var zeroSig [32]byte
+	n5LT, _ := n5.meta.machine.Views().LeaderTime().Get()
+	dataZeroKey, err := logentry.EncodeEntry(logentry.Entry{
+		LeaderTime: n5LT.Add(ids.DurationMicrosOf(4 * time.Second)),
+		Mutations:  []logentry.Mutation{logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: zeroSig[:]}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tktZeroKey := journaltest.MustAppend(t, t.Context(), n5.meta.log, dataZeroKey)
+	if err := n5.meta.log.WaitCommitted(t.Context(), tktZeroKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := n5.Close(context.Background(), false); err != nil {
+		t.Fatalf("close before zero 0x2d check: %v", err)
+	}
+	n6, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop}))
+	if err != nil {
+		t.Fatalf("open zero-0x2d node: %v", err)
+	}
+	defer func() {
+		if err := n6.Close(context.Background(), false); err != nil {
+			t.Errorf("close zero-0x2d node: %v", err)
+		}
+	}()
+	if _, err := n6.Lead(t.Context()); !errors.Is(err, diskerr.ErrDataCorrupted) {
+		t.Fatalf("Lead with zero stamp_signing_key = %v, want ErrDataCorrupted", err)
 	}
 	if len(*codes) != 0 {
 		t.Errorf("unexpected exit codes: %v", *codes)

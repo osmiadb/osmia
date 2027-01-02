@@ -157,24 +157,30 @@ func TestSimulateCounterTakes(t *testing.T) {
 }
 
 func TestCommitPosAndMarkCommitPos(t *testing.T) {
+	if commitrequest.CommitPosBytes != 41 {
+		t.Fatalf("CommitPosBytes = %d, want 41", commitrequest.CommitPosBytes)
+	}
 	for _, ref := range []opt.Val[logentry.LSN]{
 		opt.None[logentry.LSN](),
 		opt.Some(logentry.LSN(0)),
 		opt.Some(logentry.LSN(42)),
 	} {
-		pos := commitrequest.CommitPos{
-			LSN:            17,
-			RefLSN:         ref,
-			CatalogVersion: 9,
-			ShardMapEpoch:  3,
-		}
-		enc := commitrequest.EncodeCommitPos(pos)
-		if len(enc) != commitrequest.CommitPosBytes {
-			t.Fatalf("len(EncodeCommitPos) = %d, want %d", len(enc), commitrequest.CommitPosBytes)
-		}
-		got, err := commitrequest.DecodeCommitPos([commitrequest.CommitPosBytes]byte(enc))
-		if err != nil || got != pos {
-			t.Fatalf("DecodeCommitPos(%+v) = (%+v, %v)", pos, got, err)
+		for _, st := range []ids.Stamp{-123456, 0, 987654321} {
+			pos := commitrequest.CommitPos{
+				LSN:            17,
+				RefLSN:         ref,
+				CatalogVersion: 9,
+				ShardMapEpoch:  3,
+				Stamp:          st,
+			}
+			enc := commitrequest.EncodeCommitPos(pos)
+			if len(enc) != commitrequest.CommitPosBytes {
+				t.Fatalf("len(EncodeCommitPos) = %d, want %d", len(enc), commitrequest.CommitPosBytes)
+			}
+			got, err := commitrequest.DecodeCommitPos([commitrequest.CommitPosBytes]byte(enc))
+			if err != nil || got != pos {
+				t.Fatalf("DecodeCommitPos(%+v) = (%+v, %v)", pos, got, err)
+			}
 		}
 	}
 
@@ -197,7 +203,7 @@ func TestCommitPosAndMarkCommitPos(t *testing.T) {
 		Suffix: []byte("sfx"),
 	}
 	at := time.Unix(1_800_000_000, 123_456_789).UTC()
-	pos := commitrequest.CommitPos{LSN: 5, RefLSN: opt.Some(logentry.LSN(2)), CatalogVersion: 4, ShardMapEpoch: 1}
+	pos := commitrequest.CommitPos{LSN: 5, RefLSN: opt.Some(logentry.LSN(2)), CatalogVersion: 4, ShardMapEpoch: 1, Stamp: ids.StampOf(at)}
 	val := m.FillCommitPos(at, pos, opt.None[[]byte]())
 	if len(val) != m.EncodedLen() {
 		t.Fatalf("len(FillCommitPos) = %d, want EncodedLen %d", len(val), m.EncodedLen())

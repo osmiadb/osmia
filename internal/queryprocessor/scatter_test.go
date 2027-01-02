@@ -23,6 +23,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/format/stamp"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/journal"
@@ -195,7 +196,7 @@ type multiRouter struct {
 	dataShards   []*instrumentedShard
 	byID         map[ids.ShardID]*instrumentedShard
 	placement    shardmap.Map
-	dbHistory    opt.Val[ids.DatabaseHistory]
+	identity     opt.Val[stamp.Identity]
 	catchUpErr   error
 	catchUpCalls []catchUpCall
 	onCatchUp    func(ctx context.Context) error
@@ -206,11 +207,19 @@ type multiRouter struct {
 	dropErr error
 }
 
-func (r *multiRouter) Meta() Shard                                   { return r.meta }
-func (r *multiRouter) Global() Shard                                 { return r.global }
-func (r *multiRouter) DatabaseHistory() opt.Val[ids.DatabaseHistory] { return r.dbHistory }
-func (r *multiRouter) ShardMapEpoch() ids.ShardMapEpoch              { return r.placement.Epoch }
-func (r *multiRouter) Watches() (WatchRegistry, bool)                { return nil, false }
+func (r *multiRouter) Meta() Shard   { return r.meta }
+func (r *multiRouter) Global() Shard { return r.global }
+func (r *multiRouter) DatabaseHistory() opt.Val[ids.DatabaseHistory] {
+	return identityHistory(r.identity)
+}
+func (r *multiRouter) SignStamp(st ids.Stamp) (string, error) {
+	return signStampWith(r.identity, st)
+}
+func (r *multiRouter) VerifyStamp(p stamp.Parsed) (ids.Stamp, error) {
+	return verifyStampWith(r.identity, p)
+}
+func (r *multiRouter) ShardMapEpoch() ids.ShardMapEpoch { return r.placement.Epoch }
+func (r *multiRouter) Watches() (WatchRegistry, bool)   { return nil, false }
 
 func (r *multiRouter) DataShards() []Shard {
 	out := make([]Shard, len(r.dataShards))
@@ -408,13 +417,17 @@ func newMultiEnvClocks(t testing.TB, clocks map[string]clock.Clock) *multiEnv {
 	if err != nil {
 		t.Fatalf("NewDatabaseHistory: %v", err)
 	}
+	testIdent, err := randomStampIdentity(testDBHist)
+	if err != nil {
+		t.Fatalf("randomStampIdentity: %v", err)
+	}
 	router := &multiRouter{
 		meta:       meta,
 		global:     global,
 		dataShards: dataShards,
 		byID:       byID,
 		placement:  shardmap.Default(),
-		dbHistory:  opt.Some(testDBHist),
+		identity:   opt.Some(testIdent),
 	}
 
 	refEnv := newEnv(t, true)

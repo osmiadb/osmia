@@ -38,8 +38,8 @@ func (a *Adjudicator) runBatch(ctx context.Context, fn func(ops batchOps) error)
 	var appended logentry.Ticket
 	err := fn(batchOps{
 		appendTry: func(mutations []logentry.Mutation) (logentry.Appended, error) {
-			entryCatalog, pos := a.entryMeta(false, false, 0, opt.None[logentry.LSN]())
 			stamp, date := a.clock.Next(opt.None[ids.Stamp]())
+			entryCatalog, pos := a.entryMeta(false, false, 0, opt.None[logentry.LSN](), stamp)
 			res, err := a.appender.try(ctx, stamp, date, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, mutations)
 			if acc, ok := res.(logentry.Accepted); ok && err == nil {
 				appended = acc.Ticket

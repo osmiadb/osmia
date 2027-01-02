@@ -27,6 +27,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/format/stamp"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
@@ -168,9 +169,11 @@ func buildSynthArchiveBuilder(
 		var muts []logentry.Mutation
 		if sid == shardmap.MetaID {
 			rawID := testHistoryFromDBID(t, dbID, 1).Bytes()
+			rawKey := testStampKeyBytes(0x11)
 			muts = append(muts,
 				logentry.TablePut{Key: keyspace.ShardMapKey(), Value: rawSM},
 				logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: rawID[:]},
+				logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: rawKey[:]},
 			)
 		}
 		muts = append(muts, baseMut[sid]...)
@@ -317,7 +320,11 @@ func materializeRestored(t *testing.T, objs map[string][]byte, sm shardmap.Map, 
 		var catVer logentry.LSN
 		if sid == shardmap.MetaID {
 			raw := testHistoryFromDBID(t, newDBID, 1).Bytes()
-			muts = append(muts, logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: raw[:]})
+			rawKey := testStampKeyBytes(0x22)
+			muts = append(muts,
+				logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: raw[:]},
+				logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: rawKey[:]},
+			)
 			switch md := mode.(type) {
 			case backupcheck.ModeRestoreQuiesced:
 				enc, err := catalog.EncodeControlState(catalog.ControlState{
@@ -1760,7 +1767,11 @@ func TestCheckRestoreJobsAndFalsifiability(t *testing.T) {
 			var jobMuts []logentry.Mutation
 			if sid == shardmap.MetaID {
 				raw := testHistoryFromDBID(t, newID, 1).Bytes()
-				muts = append(muts, logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: raw[:]})
+				rawKey := testStampKeyBytes(0x22)
+				muts = append(muts,
+					logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: raw[:]},
+					logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: rawKey[:]},
+				)
 				switch md := mode.(type) {
 				case backupcheck.ModeRestoreQuiesced:
 					enc, err := catalog.EncodeControlState(catalog.ControlState{BackgroundPaused: true, BackgroundPausedAtMicros: opt.Some(md.PausedAt)})
@@ -2217,6 +2228,138 @@ func TestCheckRestoreDatabaseHistoryChecks(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCheckRestoreValidatesSigningKeyRotation(t *testing.T) {
+	sm := shardmap.Default()
+	oldID := testDBID(t, "019512ef-0000-7000-8000-000000000811")
+	newID := testDBID(t, "019512ef-0000-7000-8000-000000000812")
+	newHist := testHistoryFromDBID(t, newID, 1)
+	tBase := backupfmt.UnixNanos(time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC).UnixNano())
+	tSafe := tBase + backupfmt.UnixNanos(10*time.Second)
+	objs := buildSynthArchiveWith(t, oldID, sm, nil, nil, nil, tBase, tSafe)
+	srcKey := testStampKeyBytes(0x11)
+	var zeroKey [stamp.SigningKeySize]byte
+
+	archiveWith := func(mut logentry.Mutation) map[string][]byte {
+		at := tBase + backupfmt.UnixNanos(time.Second)
+		return buildSynthArchiveWith(t, oldID, sm, nil, nil, map[ids.ShardID][]struct {
+			meta  backupfmt.WalEntryMeta
+			entry logentry.Entry
+		}{
+			shardmap.MetaID: {{
+				meta:  backupfmt.WalEntryMeta{LSN: 2, Time: at},
+				entry: logentry.Entry{LSN: 2, LeaderTime: ids.StampOf(time.Unix(0, int64(at)).UTC()), Mutations: []logentry.Mutation{mut}},
+			}},
+		}, tBase, tSafe)
+	}
+	mutateMetaKey := func(mut logentry.Mutation) func(vfs.FS, string, ids.ShardID, *statemachine.Machine) {
+		return func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
+			if sid != shardmap.MetaID {
+				return
+			}
+			next := m.AppliedLSN() + 1
+			last, _ := m.LeaderTime().Get()
+			enc, eerr := logentry.EncodeEntry(logentry.Entry{
+				LSN:        next,
+				LeaderTime: last.Add(ids.DurationMicrosOf(time.Second)),
+				Mutations:  []logentry.Mutation{mut},
+			})
+			if eerr != nil {
+				t.Fatal(eerr)
+			}
+			if eerr := m.Apply(next, enc); eerr != nil {
+				t.Fatal(eerr)
+			}
+		}
+	}
+
+	for _, tc := range []struct {
+		name       string
+		archObjs   map[string][]byte
+		restMut    logentry.Mutation
+		wantSubstr string
+	}{
+		{
+			name:     "valid_rotated",
+			archObjs: objs,
+		},
+		{
+			name:       "restored_matches_source",
+			archObjs:   objs,
+			restMut:    logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: srcKey[:]},
+			wantSubstr: "restored stamp_signing_key matches source stamp_signing_key",
+		},
+		{
+			name:       "restored_missing",
+			archObjs:   objs,
+			restMut:    logentry.TableDelete{Key: keyspace.StampSigningKeyKey()},
+			wantSubstr: "restored meta missing stamp_signing_key",
+		},
+		{
+			name:       "restored_all_zeros",
+			archObjs:   objs,
+			restMut:    logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: zeroKey[:]},
+			wantSubstr: "decode restored stamp_signing_key from meta",
+		},
+		{
+			name:       "restored_short",
+			archObjs:   objs,
+			restMut:    logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: srcKey[:31]},
+			wantSubstr: "decode restored stamp_signing_key from meta",
+		},
+		{
+			name:       "source_missing",
+			archObjs:   archiveWith(logentry.TableDelete{Key: keyspace.StampSigningKeyKey()}),
+			wantSubstr: "archive meta missing stamp_signing_key",
+		},
+		{
+			name:       "source_all_zeros",
+			archObjs:   archiveWith(logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: zeroKey[:]}),
+			wantSubstr: "decode source stamp_signing_key from archive meta",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mut func(vfs.FS, string, ids.ShardID, *statemachine.Machine)
+			if tc.restMut != nil {
+				mut = mutateMetaKey(tc.restMut)
+			}
+			fsys, dir := materializeRestored(t, tc.archObjs, sm, newID, backupcheck.ModeRestore{}, mut, 0)
+			f := checkcore.NewFindings(nil, nil)
+			if err := backupcheck.CheckRestore(backupcheck.Input{
+				ArchiveObjects: tc.archObjs,
+				RestoredFS:     fsys,
+				RestoredDir:    dir,
+				NewHistory:     newHist,
+				Mode:           backupcheck.ModeRestore{},
+				Findings:       f,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			got := joinedViolations(f)
+			if tc.wantSubstr == "" {
+				if got != "" {
+					t.Fatalf("unexpected violations: %s", got)
+				}
+				return
+			}
+			if !strings.Contains(got, tc.wantSubstr) {
+				t.Fatalf("violations = %q, want substring %q", got, tc.wantSubstr)
+			}
+		})
+	}
+}
+
+func testStampKeyBytes(seed byte) [stamp.SigningKeySize]byte {
+	var raw [stamp.SigningKeySize]byte
+	for i := range raw {
+		v := seed + byte(i*13+5)
+		if v == 0 {
+			v = 1
+		}
+		raw[i] = v
+	}
+	return raw
 }
 
 func TestCheckRestoreR1Guards(t *testing.T) {

@@ -350,7 +350,7 @@ func (m *model) decide(req Request) (Answer, []logentry.Mutation) {
 		Ticket:      logentry.NewTicket(journalTerm, lsn),
 		CommitTime:  t0,
 		CommitStamp: stamp,
-		CommitPos:   opt.Some(commitrequest.CommitPos{LSN: lsn, RefLSN: req.SharedSnapshot, CatalogVersion: ids.CatalogVersion(m.catalog)}),
+		CommitPos:   opt.Some(commitrequest.CommitPos{LSN: lsn, RefLSN: req.SharedSnapshot, CatalogVersion: ids.CatalogVersion(m.catalog), Stamp: stamp}),
 	}, mutations
 }
 

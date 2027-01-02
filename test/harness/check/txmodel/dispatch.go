@@ -419,18 +419,19 @@ var tenantRangeChecks = keys.NewTable(keys.Cases[tenantRangeCheck]{
 		_, tn, err := tablekey.DecodeRowIdCounterKey(lower, tt)
 		return err == nil && tn.HasTenant()
 	}),
-	RowIdMap:      notTenantRange,
-	ColumnarMark:  notTenantRange,
-	StreamEvent:   notTenantRange,
-	StreamMeta:    notTenantRange,
-	ScheduleState: notTenantRange,
-	TenantFence:   notTenantRange,
-	OutboxMeta:    notTenantRange,
-	OutboxPayload: notTenantRange,
-	InboxDedup:    notTenantRange,
-	RetiredDedup:  notTenantRange,
-	ControlState:  notTenantRange,
-	DatabaseId:    notTenantRange,
+	RowIdMap:        notTenantRange,
+	ColumnarMark:    notTenantRange,
+	StreamEvent:     notTenantRange,
+	StreamMeta:      notTenantRange,
+	ScheduleState:   notTenantRange,
+	TenantFence:     notTenantRange,
+	OutboxMeta:      notTenantRange,
+	OutboxPayload:   notTenantRange,
+	InboxDedup:      notTenantRange,
+	RetiredDedup:    notTenantRange,
+	ControlState:    notTenantRange,
+	DatabaseId:      notTenantRange,
+	StampSigningKey: notTenantRange,
 	TenantStats: statelessTenantRange(func(lower []byte) bool {
 		tn, rest, err := keyspace.DecodeTenantStatsPrefix(lower)
 		return err == nil && tn.HasTenant() && len(rest) == 0

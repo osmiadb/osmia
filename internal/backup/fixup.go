@@ -3,20 +3,24 @@ package backup
 import (
 	"bytes"
 	"cmp"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"path/filepath"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/format/stamp"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -91,6 +95,35 @@ type MetaJobSnapshot struct {
 	cutTime     ids.EpochMicros
 	liveTables  map[ids.ObjectID]bool
 	dmlReserved map[ids.ObjectID]bool
+}
+
+// PlanIdentityRotation reads the persisted database_id and stamp_signing_key of
+// Meta and returns the signing key to write with the next database_id, which
+// differs from the persisted key. It returns None, and reads nothing from r,
+// when the persisted database history already equals target. A half or
+// malformed persisted pair fails with diskerr.ErrDataCorrupted.
+func PlanIdentityRotation(v *statemachine.View, r io.Reader, target opt.Val[ids.DatabaseHistory]) (opt.Val[stamp.SigningKey], error) {
+	idRaw, idFound, idErr := v.Get(keyspace.DatabaseIdKey())
+	sigRaw, sigFound, sigErr := v.Get(keyspace.StampSigningKeyKey())
+	if err := errors.Join(idErr, sigErr); err != nil {
+		return opt.None[stamp.SigningKey](), fmt.Errorf("read persisted identity from meta: %w", err)
+	}
+	pair, err := stamp.DecodeIdentityPair(idRaw, idFound, sigRaw, sigFound)
+	if err != nil {
+		return opt.None[stamp.SigningKey](), diskerr.Corrupted(fmt.Errorf("read persisted identity from meta: %w", err))
+	}
+	var prev opt.Val[stamp.SigningKey]
+	if current, ok := pair.Get(); ok {
+		if want, has := target.Get(); has && current.History() == want {
+			return opt.None[stamp.SigningKey](), nil
+		}
+		prev = opt.Some(current.SigningKey())
+	}
+	next, err := stamp.GenerateSigningKey(r, prev)
+	if err != nil {
+		return opt.None[stamp.SigningKey](), err
+	}
+	return opt.Some(next), nil
 }
 
 // ApplyPreStartFixup applies mode to the replayed State Machines under
@@ -196,16 +229,34 @@ func ApplyPreStartFixup(
 		}
 	}
 
-	// Pass 2: apply one Meta entry covering identity, control_state, auth, 0x06/0x08 jobs, and 0x29 leases.
+	// Pass 2: apply one Meta entry covering identity, signing key, control_state, auth, 0x06/0x08 jobs, and 0x29 leases.
 	mm, err := openShard(shardmap.MetaID)
 	if err != nil {
 		return nil, err
 	}
+	prevKeyView, err := mm.Views().View()
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("apply pre-start fixup: open meta view for signing key: %w", err), mm.Close())
+	}
+	// A fixup has no target history, so the plan always has a new key.
+	rotation, keyErr := PlanIdentityRotation(prevKeyView, rand.Reader, opt.None[ids.DatabaseHistory]())
+	if err := errors.Join(keyErr, prevKeyView.Close()); err != nil {
+		return nil, errors.Join(fmt.Errorf("apply pre-start fixup: %w", err), mm.Close())
+	}
+	newKey, ok := rotation.Get()
+	if !ok {
+		return nil, errors.Join(errors.New("apply pre-start fixup: no new signing key"), mm.Close())
+	}
 	rawID := newHistory.Bytes()
+	rawKey := newKey.Bytes()
 	metaMuts := []logentry.Mutation{
 		logentry.TablePut{
 			Key:   keyspace.DatabaseIdKey(),
 			Value: rawID[:],
+		},
+		logentry.TablePut{
+			Key:   keyspace.StampSigningKeyKey(),
+			Value: rawKey[:],
 		},
 	}
 	if pat, ok := pauseAt.Get(); ok {

@@ -450,6 +450,13 @@ kinds {
   encodings: "opaque"
   class: KEY_CLASS_DATA
 }
+kinds {
+  name: "stamp_signing_key"
+  tag: "2d"
+  value: "The 32-byte secret signing key for cross-shard ordering stamps"
+  description: "The secret signing key written in Meta when the database is initialized, restored, or cloned, and at the first start after a takeover. Stored as data so catalog synchronization does not copy it from Meta to Data Shards"
+  class: KEY_CLASS_DATA
+}
 retired: "reclaim"
 retired: "columnar_tombstone"
 retired: "columnar_seq"

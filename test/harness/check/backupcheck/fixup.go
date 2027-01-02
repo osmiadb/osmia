@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/format/stamp"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -39,7 +40,11 @@ type modelActiveDML struct {
 	tables []ids.ObjectID
 }
 
-func applyModelFixup(machines map[ids.ShardID]*statemachine.Machine, shardIDs []ids.ShardID, newHistory ids.DatabaseHistory, mode FixupMode, fixupFinishedAt opt.Val[ids.EpochMicros]) error {
+func applyModelFixup(machines map[ids.ShardID]*statemachine.Machine, shardIDs []ids.ShardID, newHistory ids.DatabaseHistory, newSigningKey stamp.SigningKey, mode FixupMode, fixupFinishedAt opt.Val[ids.EpochMicros]) error {
+	rawKey := newSigningKey.Bytes()
+	if rawKey == ([stamp.SigningKeySize]byte{}) {
+		return errors.New("invalid restored stamp signing key")
+	}
 	var (
 		pauseAt   opt.Val[ids.EpochMicros]
 		clearAuth bool
@@ -89,10 +94,11 @@ func applyModelFixup(machines map[ids.ShardID]*statemachine.Machine, shardIDs []
 		}
 	}
 
-	// Pass 2: apply one Meta entry covering identity, control_state, auth, 0x06/0x08 jobs, and 0x29 leases.
+	// Pass 2: apply one Meta entry covering identity, signing key, control_state, auth, 0x06/0x08 jobs, and 0x29 leases.
 	raw := newHistory.Bytes()
 	metaMuts := []logentry.Mutation{
 		logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: raw[:]},
+		logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: rawKey[:]},
 	}
 	if pat, ok := pauseAt.Get(); ok {
 		prev, found, err := readKey(mm, keyspace.ControlStateKey())

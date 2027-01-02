@@ -935,8 +935,9 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 		return nil, err
 	}
 	if _, err := n.dbID.LoadOrInit(ctx, metaView, dbid.Committer{
-		NewID:   n.newDatabaseIdentity,
-		Leading: func() (shardcommit.Leader, error) { return n.meta.leading() },
+		NewID:         n.newDatabaseIdentity,
+		NewSigningKey: dbid.RandomSigningKey,
+		Leading:       func() (shardcommit.Leader, error) { return n.meta.leading() },
 		Committed: func(ctx context.Context, ans commitrequest.Answer) error {
 			return n.waitShardAppliedLSN(ctx, n.meta, ans.LSN)
 		},

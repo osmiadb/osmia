@@ -87,6 +87,7 @@ var outboxGroupDecoders = keys.NewTable(keys.Cases[func(key []byte) (outboxGroup
 	ActiveDmlJob:      notOutboxGroupKey,
 	JobData:           notOutboxGroupKey,
 	RowCell:           notOutboxGroupKey,
+	StampSigningKey:   notOutboxGroupKey,
 })
 
 type outboxPutKind uint8
@@ -104,6 +105,7 @@ const (
 var outboxPutKinds = keys.NewTable(keys.Cases[outboxPutKind]{
 	ControlState:      outboxPutControl,
 	DatabaseId:        outboxPutNone,
+	StampSigningKey:   outboxPutNone,
 	OutboxMeta:        outboxPutMeta,
 	OutboxPayload:     outboxPutPayload,
 	InboxDedup:        outboxPutInbox,

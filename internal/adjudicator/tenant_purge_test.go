@@ -91,6 +91,7 @@ var tenantKeyChecks = keys.NewTable(keys.Cases[func(t *testing.T, key []byte, tn
 	ActiveDmlJob:      notTenantKey,
 	JobData:           notTenantKey,
 	RowCell:           notTenantKey,
+	StampSigningKey:   notTenantKey,
 })
 
 // ofTenant reports whether the key of the state of EMIT ASYNC INTO is a key

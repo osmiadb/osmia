@@ -23,6 +23,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/format/stamp"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/node"
@@ -764,6 +765,30 @@ func snapshotTableRowsByName(m *statemachine.Machine, tablesByID map[ids.ObjectI
 	return out, err
 }
 
+func checkClonedSigningKey(cloneRaw, srcRaw []byte) []history.Violation {
+	var vs []history.Violation
+	_, cloneSigErr := stamp.DecodeSigningKey(cloneRaw)
+	_, srcSigErr := stamp.DecodeSigningKey(srcRaw)
+	if cloneSigErr != nil {
+		vs = append(vs, history.Violation{
+			Check: history.CheckNameBackup, Invariant: "OP-2",
+			Message: fmt.Sprintf("cloned meta stamp_signing_key invalid: %v", cloneSigErr),
+		})
+	}
+	if srcSigErr != nil {
+		vs = append(vs, history.Violation{
+			Check: history.CheckNameBackup, Invariant: "OP-2",
+			Message: fmt.Sprintf("source meta stamp_signing_key invalid: %v", srcSigErr),
+		})
+	} else if cloneSigErr == nil && bytes.Equal(cloneRaw, srcRaw) {
+		vs = append(vs, history.Violation{
+			Check: history.CheckNameBackup, Invariant: "OP-2",
+			Message: "cloned stamp_signing_key matches source",
+		})
+	}
+	return vs
+}
+
 func verifyCloneAgainstSourceAtCut(clonedDir, srcData string, plan workload.BackupWorkloadPlan, cutTime time.Time, cloneHistory ids.DatabaseHistory, live liveCloneBatch) (vs []history.Violation, retErr error) {
 	mem := vfs.NewMem()
 	cloneM := map[ids.ShardID]*statemachine.Machine{}
@@ -813,12 +838,14 @@ func verifyCloneAgainstSourceAtCut(clonedDir, srcData string, plan workload.Back
 	names := map[string]catalog.NameTarget{}
 	tablesByID := map[ids.ObjectID]*catalog.Table{}
 	streamsByID := map[ids.ObjectID]*catalog.Stream{}
-	var rawSM, cloneRawDBID, srcRawDBID []byte
+	var rawSM, cloneRawDBID, srcRawDBID, cloneRawSigKey, srcRawSigKey []byte
 	metaTables, _ := cloneM[shardmap.MetaID].Layers()
 	if err := metaTables.Scan(nil, nil, func(k, v []byte) error {
 		switch {
 		case bytes.Equal(k, keyspace.DatabaseIdKey()):
 			cloneRawDBID = bytes.Clone(v)
+		case bytes.Equal(k, keyspace.StampSigningKeyKey()):
+			cloneRawSigKey = bytes.Clone(v)
 		case bytes.Equal(k, keyspace.ShardMapKey()):
 			rawSM = bytes.Clone(v)
 		case bytes.HasPrefix(k, keys.Name.Tag()):
@@ -861,6 +888,15 @@ func verifyCloneAgainstSourceAtCut(clonedDir, srcData string, plan workload.Back
 	}); err != nil {
 		return nil, fmt.Errorf("read source meta database_id: %w", err)
 	}
+	if err := srcMetaTables.Scan(keyspace.StampSigningKeyKey(), keys.StampSigningKey.End(), func(k, v []byte) error {
+		if bytes.Equal(k, keyspace.StampSigningKeyKey()) {
+			srcRawSigKey = bytes.Clone(v)
+		}
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("read source meta stamp_signing_key: %w", err)
+	}
+	vs = append(vs, checkClonedSigningKey(cloneRawSigKey, srcRawSigKey)...)
 	gotCloneHist, cerr := ids.DatabaseHistoryFromBytes(cloneRawDBID)
 	gotSrcHist, serr := ids.DatabaseHistoryFromBytes(srcRawDBID)
 	if cerr != nil {

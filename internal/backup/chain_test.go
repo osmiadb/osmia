@@ -2,6 +2,7 @@ package backup
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"io"
 	"maps"
@@ -19,6 +20,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/format/stamp"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -88,8 +90,13 @@ func realHost(t *testing.T) *fakeHost {
 		t.Fatal(err)
 	}
 	raw := h.history.Bytes()
+	sk, err := stamp.GenerateSigningKey(rand.Reader, opt.None[stamp.SigningKey]())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawKey := sk.Bytes()
 	h.clk.Advance(time.Millisecond)
-	h.commit(t, shardmap.MetaID, logentry.TablePut{Key: keyspace.ShardMapKey(), Value: sm}, logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: raw[:]})
+	h.commit(t, shardmap.MetaID, logentry.TablePut{Key: keyspace.ShardMapKey(), Value: sm}, logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: raw[:]}, logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: rawKey[:]})
 	h.checkpoint(t, h.shards...)
 	return h
 }

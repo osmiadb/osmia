@@ -876,6 +876,7 @@ type QueryResponse struct {
 	NextPageToken string                 `protobuf:"bytes,3,opt,name=next_page_token,json=nextPageToken,proto3" json:"next_page_token,omitempty"` // Set on the last response frame when more rows may follow.
 	PrevPageToken string                 `protobuf:"bytes,4,opt,name=prev_page_token,json=prevPageToken,proto3" json:"prev_page_token,omitempty"` // Set on the last response frame when a previous page can be requested.
 	Watermark     string                 `protobuf:"bytes,5,opt,name=watermark,proto3" json:"watermark,omitempty"`                                // Set on the last response frame for a single-data-shard snapshot. Empty otherwise.
+	Stamp         string                 `protobuf:"bytes,6,opt,name=stamp,proto3" json:"stamp,omitempty"`                                        // Set on the last response frame. ASCII ordering token whose first 83 bytes identify the database history; when stamp[:83] matches, ASCII '<' / '>' matches commit order.
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -941,6 +942,13 @@ func (x *QueryResponse) GetPrevPageToken() string {
 func (x *QueryResponse) GetWatermark() string {
 	if x != nil {
 		return x.Watermark
+	}
+	return ""
+}
+
+func (x *QueryResponse) GetStamp() string {
+	if x != nil {
+		return x.Stamp
 	}
 	return ""
 }
@@ -1313,7 +1321,10 @@ func (x *BeginTx) GetMinWatermark() string {
 
 // Ends the interactive transaction and commits it.
 type CommitTx struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Optional. An opaque ordering stamp that this commit must follow.
+	// Fails with INVALID_VALUE if advancing it by 1 microsecond overflows the supported range.
+	AfterStamp    string `protobuf:"bytes,1,opt,name=after_stamp,json=afterStamp,proto3" json:"after_stamp,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1346,6 +1357,13 @@ func (x *CommitTx) ProtoReflect() protoreflect.Message {
 // Deprecated: Use CommitTx.ProtoReflect.Descriptor instead.
 func (*CommitTx) Descriptor() ([]byte, []int) {
 	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *CommitTx) GetAfterStamp() string {
+	if x != nil {
+		return x.AfterStamp
+	}
+	return ""
 }
 
 type RollbackTx struct {
@@ -1523,6 +1541,7 @@ type CommitTxResult struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Replayed      bool                   `protobuf:"varint,1,opt,name=replayed,proto3" json:"replayed,omitempty"`  // The server returned the first response because of idempotency_key.
 	Watermark     string                 `protobuf:"bytes,2,opt,name=watermark,proto3" json:"watermark,omitempty"` // Opaque watermark of the committed position or read-only snapshot.
+	Stamp         string                 `protobuf:"bytes,3,opt,name=stamp,proto3" json:"stamp,omitempty"`         // ASCII ordering token of the committed position or read-only snapshot. When stamp[:83] matches, ASCII '<' / '>' matches commit order.
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1571,6 +1590,13 @@ func (x *CommitTxResult) GetWatermark() string {
 	return ""
 }
 
+func (x *CommitTxResult) GetStamp() string {
+	if x != nil {
+		return x.Stamp
+	}
+	return ""
+}
+
 type ExecuteTxRequest struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	IdempotencyKey string                 `protobuf:"bytes,1,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`
@@ -1589,7 +1615,11 @@ type ExecuteTxRequest struct {
 	// tenant must leave it empty.
 	FenceToken string `protobuf:"bytes,12,opt,name=fence_token,json=fenceToken,proto3" json:"fence_token,omitempty"`
 	// Optional. An opaque watermark that the snapshot must be at or after.
-	MinWatermark  string `protobuf:"bytes,13,opt,name=min_watermark,json=minWatermark,proto3" json:"min_watermark,omitempty"`
+	MinWatermark string `protobuf:"bytes,13,opt,name=min_watermark,json=minWatermark,proto3" json:"min_watermark,omitempty"`
+	// Optional. An opaque ordering stamp that this write commit must follow.
+	// Fails with INVALID_REQUEST when read_only or dry_run is true, and with
+	// INVALID_VALUE if advancing it by 1 microsecond overflows the supported range.
+	AfterStamp    string `protobuf:"bytes,14,opt,name=after_stamp,json=afterStamp,proto3" json:"after_stamp,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1683,6 +1713,13 @@ func (x *ExecuteTxRequest) GetFenceToken() string {
 func (x *ExecuteTxRequest) GetMinWatermark() string {
 	if x != nil {
 		return x.MinWatermark
+	}
+	return ""
+}
+
+func (x *ExecuteTxRequest) GetAfterStamp() string {
+	if x != nil {
+		return x.AfterStamp
 	}
 	return ""
 }
@@ -2072,6 +2109,7 @@ type ExecuteTxResponse struct {
 	Results       []*StepResult          `protobuf:"bytes,1,rep,name=results,proto3" json:"results,omitempty"`     // One for each element of steps, in the same order.
 	Replayed      bool                   `protobuf:"varint,3,opt,name=replayed,proto3" json:"replayed,omitempty"`  // The server returned the first response because of idempotency_key.
 	Watermark     string                 `protobuf:"bytes,5,opt,name=watermark,proto3" json:"watermark,omitempty"` // Opaque watermark of the committed position or snapshot.
+	Stamp         string                 `protobuf:"bytes,6,opt,name=stamp,proto3" json:"stamp,omitempty"`         // ASCII ordering token of the committed position or snapshot. When stamp[:83] matches, ASCII '<' / '>' matches commit order.
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2123,6 +2161,13 @@ func (x *ExecuteTxResponse) GetReplayed() bool {
 func (x *ExecuteTxResponse) GetWatermark() string {
 	if x != nil {
 		return x.Watermark
+	}
+	return ""
+}
+
+func (x *ExecuteTxResponse) GetStamp() string {
+	if x != nil {
+		return x.Stamp
 	}
 	return ""
 }
@@ -4209,13 +4254,14 @@ const file_osmia_v1_database_service_proto_rawDesc = "" +
 	"\rmin_watermark\x18\t \x01(\tR\fminWatermark\x1aJ\n" +
 	"\vParamsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12%\n" +
-	"\x05value\x18\x02 \x01(\v2\x0f.osmia.v1.ValueR\x05value:\x028\x01J\x04\b\x02\x10\x03\"\xcc\x01\n" +
+	"\x05value\x18\x02 \x01(\v2\x0f.osmia.v1.ValueR\x05value:\x028\x01J\x04\b\x02\x10\x03\"\xe2\x01\n" +
 	"\rQueryResponse\x12*\n" +
 	"\acolumns\x18\x01 \x03(\v2\x10.osmia.v1.ColumnR\acolumns\x12!\n" +
 	"\x04rows\x18\x02 \x03(\v2\r.osmia.v1.RowR\x04rows\x12&\n" +
 	"\x0fnext_page_token\x18\x03 \x01(\tR\rnextPageToken\x12&\n" +
 	"\x0fprev_page_token\x18\x04 \x01(\tR\rprevPageToken\x12\x1c\n" +
-	"\twatermark\x18\x05 \x01(\tR\twatermark\"\xed\x02\n" +
+	"\twatermark\x18\x05 \x01(\tR\twatermark\x12\x14\n" +
+	"\x05stamp\x18\x06 \x01(\tR\x05stamp\"\xed\x02\n" +
 	"\fWatchRequest\x12+\n" +
 	"\x06tenant\x18\x01 \x01(\v2\x13.osmia.v1.TenantKeyR\x06tenant\x12\x1f\n" +
 	"\vfence_token\x18\x02 \x01(\tR\n" +
@@ -4248,9 +4294,10 @@ const file_osmia_v1_database_service_proto_rawDesc = "" +
 	"\x17idempotency_fingerprint\x18\x06 \x01(\fR\x16idempotencyFingerprint\x12\x1f\n" +
 	"\vfence_token\x18\a \x01(\tR\n" +
 	"fenceToken\x12#\n" +
-	"\rmin_watermark\x18\b \x01(\tR\fminWatermark\"\n" +
-	"\n" +
-	"\bCommitTx\"\f\n" +
+	"\rmin_watermark\x18\b \x01(\tR\fminWatermark\"+\n" +
+	"\bCommitTx\x12\x1f\n" +
+	"\vafter_stamp\x18\x01 \x01(\tR\n" +
+	"afterStamp\"\f\n" +
 	"\n" +
 	"RollbackTx\"\xb6\x01\n" +
 	"\x13TransactionResponse\x12/\n" +
@@ -4258,10 +4305,11 @@ const file_osmia_v1_database_service_proto_rawDesc = "" +
 	"\x04step\x18\x02 \x01(\v2\x14.osmia.v1.StepResultH\x00R\x04step\x128\n" +
 	"\tcommitted\x18\x03 \x01(\v2\x18.osmia.v1.CommitTxResultH\x00R\tcommittedB\b\n" +
 	"\x06result\"\x0f\n" +
-	"\rBeginTxResult\"J\n" +
+	"\rBeginTxResult\"`\n" +
 	"\x0eCommitTxResult\x12\x1a\n" +
 	"\breplayed\x18\x01 \x01(\bR\breplayed\x12\x1c\n" +
-	"\twatermark\x18\x02 \x01(\tR\twatermark\"\xfb\x02\n" +
+	"\twatermark\x18\x02 \x01(\tR\twatermark\x12\x14\n" +
+	"\x05stamp\x18\x03 \x01(\tR\x05stamp\"\x9c\x03\n" +
 	"\x10ExecuteTxRequest\x12'\n" +
 	"\x0fidempotency_key\x18\x01 \x01(\tR\x0eidempotencyKey\x12B\n" +
 	"\x0fidempotency_ttl\x18\x02 \x01(\v2\x19.google.protobuf.DurationR\x0eidempotencyTtl\x12'\n" +
@@ -4273,7 +4321,9 @@ const file_osmia_v1_database_service_proto_rawDesc = "" +
 	"\adry_run\x18\v \x01(\bR\x06dryRun\x12\x1f\n" +
 	"\vfence_token\x18\f \x01(\tR\n" +
 	"fenceToken\x12#\n" +
-	"\rmin_watermark\x18\r \x01(\tR\fminWatermarkJ\x04\b\x03\x10\x04J\x04\b\x04\x10\x05J\x04\b\x05\x10\x06J\x04\b\b\x10\t\"\x9d\x03\n" +
+	"\rmin_watermark\x18\r \x01(\tR\fminWatermark\x12\x1f\n" +
+	"\vafter_stamp\x18\x0e \x01(\tR\n" +
+	"afterStampJ\x04\b\x03\x10\x04J\x04\b\x04\x10\x05J\x04\b\x05\x10\x06J\x04\b\b\x10\t\"\x9d\x03\n" +
 	"\aSqlStep\x12\x10\n" +
 	"\x03sql\x18\x01 \x01(\tR\x03sql\x125\n" +
 	"\x06params\x18\x02 \x03(\v2\x1d.osmia.v1.SqlStep.ParamsEntryR\x06params\x12B\n" +
@@ -4306,11 +4356,12 @@ const file_osmia_v1_database_service_proto_rawDesc = "" +
 	"\x05count\x18\x02 \x01(\x04H\x00R\x05count\x12\x16\n" +
 	"\x05param\x18\x03 \x01(\tH\x00R\x05param\x12\x1d\n" +
 	"\tparam_len\x18\x04 \x01(\tH\x00R\bparamLenB\b\n" +
-	"\x06target\"\x89\x01\n" +
+	"\x06target\"\x9f\x01\n" +
 	"\x11ExecuteTxResponse\x12.\n" +
 	"\aresults\x18\x01 \x03(\v2\x14.osmia.v1.StepResultR\aresults\x12\x1a\n" +
 	"\breplayed\x18\x03 \x01(\bR\breplayed\x12\x1c\n" +
-	"\twatermark\x18\x05 \x01(\tR\twatermarkJ\x04\b\x02\x10\x03J\x04\b\x04\x10\x05\"\xb4\x02\n" +
+	"\twatermark\x18\x05 \x01(\tR\twatermark\x12\x14\n" +
+	"\x05stamp\x18\x06 \x01(\tR\x05stampJ\x04\b\x02\x10\x03J\x04\b\x04\x10\x05\"\xb4\x02\n" +
 	"\n" +
 	"StepResult\x12#\n" +
 	"\rmatched_count\x18\x01 \x01(\x04R\fmatchedCount\x12#\n" +

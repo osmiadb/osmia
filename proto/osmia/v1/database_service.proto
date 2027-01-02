@@ -142,6 +142,7 @@ message QueryResponse {
   string next_page_token = 3;  // Set on the last response frame when more rows may follow.
   string prev_page_token = 4;  // Set on the last response frame when a previous page can be requested.
   string watermark = 5;        // Set on the last response frame for a single-data-shard snapshot. Empty otherwise.
+  string stamp = 6;            // Set on the last response frame. ASCII ordering token whose first 83 bytes identify the database history; when stamp[:83] matches, ASCII '<' / '>' matches commit order.
 }
 
 enum WatchState {
@@ -188,7 +189,11 @@ message BeginTx {
 }
 
 // Ends the interactive transaction and commits it.
-message CommitTx {}
+message CommitTx {
+  // Optional. An opaque ordering stamp that this commit must follow.
+  // Fails with INVALID_VALUE if advancing it by 1 microsecond overflows the supported range.
+  string after_stamp = 1;
+}
 
 message RollbackTx {}
 
@@ -206,6 +211,7 @@ message BeginTxResult {}
 message CommitTxResult {
   bool replayed = 1;               // The server returned the first response because of idempotency_key.
   string watermark = 2;            // Opaque watermark of the committed position or read-only snapshot.
+  string stamp = 3;                // ASCII ordering token of the committed position or read-only snapshot. When stamp[:83] matches, ASCII '<' / '>' matches commit order.
 }
 
 message ExecuteTxRequest {
@@ -233,6 +239,11 @@ message ExecuteTxRequest {
 
   // Optional. An opaque watermark that the snapshot must be at or after.
   string min_watermark = 13;
+
+  // Optional. An opaque ordering stamp that this write commit must follow.
+  // Fails with INVALID_REQUEST when read_only or dry_run is true, and with
+  // INVALID_VALUE if advancing it by 1 microsecond overflows the supported range.
+  string after_stamp = 14;
 
   reserved 3, 4, 5, 8;
 }
@@ -287,6 +298,7 @@ message ExecuteTxResponse {
   repeated StepResult results = 1;   // One for each element of steps, in the same order.
   bool replayed = 3;                 // The server returned the first response because of idempotency_key.
   string watermark = 5;              // Opaque watermark of the committed position or snapshot.
+  string stamp = 6;                  // ASCII ordering token of the committed position or snapshot. When stamp[:83] matches, ASCII '<' / '>' matches commit order.
 
   reserved 2, 4;
 }

@@ -13,10 +13,10 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/format/stamp"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -51,7 +51,7 @@ func checkSerial(ctx context.Context, dir string, c *check.TxChecker, state hist
 	if err != nil {
 		return nil, fmt.Errorf("plan the serial run: %w", err)
 	}
-	dbHistory, err := databaseHistoryFromModel(state)
+	dbIdentity, err := databaseIdentityFromModel(state)
 	if err != nil {
 		return nil, err
 	}
@@ -59,8 +59,8 @@ func checkSerial(ctx context.Context, dir string, c *check.TxChecker, state hist
 		return nil, fmt.Errorf("make the directory of the serial run: %w", err)
 	}
 	dataDir := filepath.Join(dir, "data")
-	if dh, ok := dbHistory.Get(); ok {
-		if err := seedDatabaseHistory(dataDir, dh); err != nil {
+	if ident, ok := dbIdentity.Get(); ok {
+		if err := seedDatabaseHistory(dataDir, ident); err != nil {
 			return nil, fmt.Errorf("give the serial run the database history: %w", err)
 		}
 	}
@@ -102,27 +102,28 @@ func checkSerial(ctx context.Context, dir string, c *check.TxChecker, state hist
 	return append(vs, check.CheckSerialState(state, serial, layout)...), nil
 }
 
-// databaseHistoryFromModel decodes the run's persisted DatabaseHistory from
-// state when present.
-func databaseHistoryFromModel(m history.Model) (opt.Val[ids.DatabaseHistory], error) {
-	raw, ok := m.Tables[string(keyspace.DatabaseIdKey())]
-	if !ok {
-		return opt.None[ids.DatabaseHistory](), nil
-	}
-	dh, err := ids.DatabaseHistoryFromBytes([]byte(raw))
+// databaseIdentityFromModel decodes the run's persisted DatabaseHistory and
+// stamp SigningKey from state as one validated stamp.Identity when present.
+func databaseIdentityFromModel(m history.Model) (opt.Val[stamp.Identity], error) {
+	rawID, hasID := m.Tables[string(keyspace.DatabaseIdKey())]
+	rawKey, hasKey := m.Tables[string(keyspace.StampSigningKeyKey())]
+	pair, err := stamp.DecodeIdentityPair([]byte(rawID), hasID, []byte(rawKey), hasKey)
 	if err != nil {
-		return opt.None[ids.DatabaseHistory](), fmt.Errorf("decode database history from run state: %w", err)
+		return opt.None[stamp.Identity](), fmt.Errorf("decode database identity from run state: %w", err)
 	}
-	return opt.Some(dh), nil
+	return pair, nil
 }
 
-// seedDatabaseHistory makes the new data directory dataDir hold history as
-// the identity of its database, so that a server that starts on it keeps
-// history and does not make a new one. A page token is valid only under the
-// database history that made it. The directory gets the state of a restore:
-// the state of Meta holds the entry that writes history, and the CommitLog
-// starts after that entry.
-func seedDatabaseHistory(dataDir string, history ids.DatabaseHistory) error {
+// seedDatabaseHistory makes the new data directory dataDir hold identity as
+// the database history and stamp signing key of its database, so that a server
+// that starts on it keeps both and does not make new ones. A page token is
+// valid only under the database history that made it. The directory gets the
+// state of a restore: the state of Meta holds the entry that writes both keys,
+// and the CommitLog starts after that entry.
+func seedDatabaseHistory(dataDir string, identity stamp.Identity) error {
+	if !identity.Valid() {
+		return errors.New("seed database history: stamp identity is invalid")
+	}
 	// A data directory whose CommitLog has a shard must have the directory of
 	// every shard.
 	for _, sid := range node.AllShardIDs() {
@@ -130,11 +131,15 @@ func seedDatabaseHistory(dataDir string, history ids.DatabaseHistory) error {
 			return fmt.Errorf("make the directory of the shard %q: %w", sid, err)
 		}
 	}
-	raw := history.Bytes()
+	raw := identity.History().Bytes()
+	rawKey := identity.SigningKey().Bytes()
 	const lsn = logentry.LSN(1)
 	entry, err := logentry.EncodeEntry(logentry.Entry{
-		LSN:       lsn,
-		Mutations: []logentry.Mutation{logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: raw[:]}},
+		LSN: lsn,
+		Mutations: []logentry.Mutation{
+			logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: raw[:]},
+			logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: rawKey[:]},
+		},
 	})
 	if err != nil {
 		return fmt.Errorf("encode the entry of the database history: %w", err)

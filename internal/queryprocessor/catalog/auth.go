@@ -69,6 +69,7 @@ var countsTowardCatalogMaxBytes = keys.NewTable(keys.Cases[bool]{
 	ActiveDmlJob:      false,
 	JobData:           false,
 	RowCell:           false,
+	StampSigningKey:   false,
 })
 
 // SizeSpans returns the key spans whose value byte sizes count toward

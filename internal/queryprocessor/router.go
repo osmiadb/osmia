@@ -2,6 +2,8 @@ package queryprocessor
 
 import (
 	"context"
+	"crypto/rand"
+	"errors"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -11,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/format/stamp"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/multiview"
@@ -56,6 +59,8 @@ type ShardRouter interface {
 	CatchUpCatalog(ctx context.Context, minVersion logentry.LSN, shardIDs ...ids.ShardID) error
 	CatchUpCatalogFor(ctx context.Context, minVersion logentry.LSN, subject dberr.ConstMsg, shardIDs ...ids.ShardID) error
 	DatabaseHistory() opt.Val[ids.DatabaseHistory]
+	SignStamp(ids.Stamp) (string, error)
+	VerifyStamp(stamp.Parsed) (ids.Stamp, error)
 	ShardMapEpoch() ids.ShardMapEpoch
 	Watches() (WatchRegistry, bool)
 	DropOutbox(ctx context.Context, d OutboxDrop) ([]ShardDiscardCount, error)
@@ -125,16 +130,67 @@ func (s singleShard) BeginInFlight(SlotAdmission) (func(), error) { return func(
 func (s singleShard) Processor() (*Processor, bool)               { return nil, false }
 
 type singleShardRouter struct {
-	shard     singleShard
-	dbHistory opt.Val[ids.DatabaseHistory]
+	shard    singleShard
+	identity opt.Val[stamp.Identity]
 }
 
-func (r singleShardRouter) Meta() Shard                                   { return r.shard }
-func (r singleShardRouter) Global() Shard                                 { return r.shard }
-func (r singleShardRouter) DataShards() []Shard                           { return []Shard{r.shard} }
-func (r singleShardRouter) DatabaseHistory() opt.Val[ids.DatabaseHistory] { return r.dbHistory }
-func (r singleShardRouter) ShardMapEpoch() ids.ShardMapEpoch              { return shardmap.Default().Epoch }
-func (r singleShardRouter) Watches() (WatchRegistry, bool)                { return nil, false }
+func (r singleShardRouter) Meta() Shard         { return r.shard }
+func (r singleShardRouter) Global() Shard       { return r.shard }
+func (r singleShardRouter) DataShards() []Shard { return []Shard{r.shard} }
+func (r singleShardRouter) DatabaseHistory() opt.Val[ids.DatabaseHistory] {
+	return identityHistory(r.identity)
+}
+func (r singleShardRouter) SignStamp(st ids.Stamp) (string, error) {
+	return signStampWith(r.identity, st)
+}
+func (r singleShardRouter) VerifyStamp(p stamp.Parsed) (ids.Stamp, error) {
+	return verifyStampWith(r.identity, p)
+}
+func (r singleShardRouter) ShardMapEpoch() ids.ShardMapEpoch { return shardmap.Default().Epoch }
+
+func identityHistory(idOpt opt.Val[stamp.Identity]) opt.Val[ids.DatabaseHistory] {
+	if id, ok := idOpt.Get(); ok {
+		return opt.Some(id.History())
+	}
+	return opt.None[ids.DatabaseHistory]()
+}
+
+func signStampWith(idOpt opt.Val[stamp.Identity], st ids.Stamp) (string, error) {
+	id, ok := idOpt.Get()
+	if !ok {
+		return "", errors.New("sign stamp: database identity and signing key are not set")
+	}
+	return id.Sign(st)
+}
+
+func verifyStampWith(idOpt opt.Val[stamp.Identity], p stamp.Parsed) (ids.Stamp, error) {
+	id, ok := idOpt.Get()
+	if !ok {
+		return 0, errors.New("verify stamp: database identity and signing key are not set")
+	}
+	st, err := id.Verify(p)
+	switch {
+	case err == nil:
+		return st, nil
+	case errors.Is(err, stamp.ErrHistoryMismatch):
+		return 0, dberr.New(reasons.WatermarkInvalid, "stamp database history does not match this database")
+	case errors.Is(err, stamp.ErrInvalidStamp):
+		return 0, dberr.New(reasons.InvalidValue, "stamp token is invalid")
+	case errors.Is(err, stamp.ErrSignatureMismatch):
+		return 0, dberr.New(reasons.InvalidValue, "stamp signature is invalid")
+	default:
+		return 0, err
+	}
+}
+
+func randomStampIdentity(dh ids.DatabaseHistory) (stamp.Identity, error) {
+	sk, err := stamp.GenerateSigningKey(rand.Reader, opt.None[stamp.SigningKey]())
+	if err != nil {
+		return stamp.Identity{}, err
+	}
+	return stamp.NewIdentity(dh, sk)
+}
+func (r singleShardRouter) Watches() (WatchRegistry, bool) { return nil, false }
 func (r singleShardRouter) ShardForTenant(ids.TenantTypeID, string) (Shard, error) {
 	return r.shard, nil
 }

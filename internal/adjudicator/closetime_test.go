@@ -326,6 +326,7 @@ func TestMarkCommitPosAndEmitCompletionAfterPromoteDueAndDataShardStamping(t *te
 		RefLSN:         opt.Some(logentry.LSN(5)),
 		CatalogVersion: 11,
 		ShardMapEpoch:  7,
+		Stamp:          e3.LeaderTime,
 	}
 	if finPos != wantPos {
 		t.Fatalf("EmitCompletion CommitPos = %+v, want %+v", finPos, wantPos)

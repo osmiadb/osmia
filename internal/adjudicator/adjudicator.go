@@ -1160,7 +1160,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if a.beforeFill != nil {
 		a.beforeFill()
 	}
-	entryCatalog, pos := a.entryMeta(changesCatalog, hasTarget, logentry.LSN(target), req.SharedSnapshot)
+	entryCatalog, pos := a.entryMeta(changesCatalog, hasTarget, logentry.LSN(target), req.SharedSnapshot, stamp)
 	mutations, baseMutations, filled, usedCommitPos, err := a.fill(req.Mutations, req.Marks, req.CommitFills, now, date, pos, deleted, raises)
 	if err != nil {
 		return commitrequest.Answer{}, false, err

@@ -85,12 +85,13 @@ func statsRuleFor(kind keys.Kind) statsRule {
 			shardLocal: isShardLocalTenantStatsKey,
 			check:      checkTenantStatsKey,
 		},
-		JobProgress:   none,
-		TenantJob:     none,
-		TableJobLease: none,
-		ActiveDmlJob:  none,
-		JobData:       none,
-		RowCell:       none,
+		JobProgress:     none,
+		TenantJob:       none,
+		TableJobLease:   none,
+		ActiveDmlJob:    none,
+		JobData:         none,
+		RowCell:         none,
+		StampSigningKey: none,
 	})
 }
 

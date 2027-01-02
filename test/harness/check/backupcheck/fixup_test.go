@@ -345,7 +345,11 @@ func TestCheckRestoreDMLJobsAndFalsifiability(t *testing.T) {
 			switch sid {
 			case shardmap.MetaID:
 				raw := testHistoryFromDBID(t, newID, 1).Bytes()
-				muts = append(muts, logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: raw[:]})
+				rawKey := testStampKeyBytes(0x22)
+				muts = append(muts,
+					logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: raw[:]},
+					logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: rawKey[:]},
+				)
 				switch md := mode.(type) {
 				case backupcheck.ModeRestoreQuiesced:
 					enc, err := catalog.EncodeControlState(catalog.ControlState{BackgroundPaused: true, BackgroundPausedAtMicros: opt.Some(md.PausedAt)})

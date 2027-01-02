@@ -265,7 +265,7 @@ func (r *Alone) held(ctx context.Context) flusher {
 // writes no key that a request reads, so it does not join the history.
 func (a *Adjudicator) flush(ctx context.Context, marks []commitrequest.Mark) error {
 	stamp, date := a.clock.Next(opt.None[ids.Stamp]())
-	entryCatalog, pos := a.entryMeta(false, false, 0, opt.None[logentry.LSN]())
+	entryCatalog, pos := a.entryMeta(false, false, 0, opt.None[logentry.LSN](), stamp)
 	mutations, _, filled, _, err := a.fill(nil, marks, nil, date.Time(), date, pos, nil, nil)
 	if err != nil {
 		return err
@@ -518,7 +518,7 @@ func (a *Adjudicator) SaveNumbers(ctx context.Context, saves []commitrequest.Sav
 			return err
 		}
 		stamp, date := a.clock.Next(opt.None[ids.Stamp]())
-		entryCatalog, pos := a.entryMeta(false, false, 0, opt.None[logentry.LSN]())
+		entryCatalog, pos := a.entryMeta(false, false, 0, opt.None[logentry.LSN](), stamp)
 		mutations, _, filled, _, err := a.fill(nil, marks, nil, date.Time(), date, pos, nil, nil)
 		if err != nil {
 			a.unlock()

@@ -979,6 +979,7 @@ var counterKeyChecks = keys.NewTable(keys.Cases[func(def *catalog.Table, key []b
 	ActiveDmlJob:      keepOtherCounter,
 	JobData:           keepOtherCounter,
 	RowCell:           keepOtherCounter,
+	StampSigningKey:   keepOtherCounter,
 })
 
 // Counter reports whether the table def keeps the counter at key: a counter

@@ -204,6 +204,38 @@ func TestTheCheckOfAChangedFileComparesTheQueriesOfOneTenant(t *testing.T) {
 	}
 }
 
+// A Query of the same rows at another snapshot has another Stamp. The
+// encoding of a response does not depend on the Stamp, and depends on the
+// rows, with and without ORDER BY. It does not change the response.
+func TestEncodeQueryResultIgnoresTheStamp(t *testing.T) {
+	response := func(stamp string, k int64) *history.Response {
+		return &history.Response{
+			Results: []history.StepResult{{Rows: [][]history.Value{{history.Int64Value(k)}}}},
+			Stamp:   opt.Some(stamp),
+		}
+	}
+	encode := func(sql string, resp *history.Response) string {
+		s, err := encodeQueryResult(sql, resp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	for _, sql := range []string{"SELECT * FROM t", "SELECT * FROM t ORDER BY k"} {
+		before, after := response("before", 1), response("after", 1)
+		want := encode(sql, before)
+		if got := encode(sql, after); got != want {
+			t.Errorf("the encodings of %q with other Stamps are %s and %s, want one encoding", sql, want, got)
+		}
+		if got := encode(sql, response("after", 2)); got == want {
+			t.Errorf("the encoding of %q with other rows is %s, as with the rows before", sql, got)
+		}
+		if before.Stamp != opt.Some("before") || after.Stamp != opt.Some("after") {
+			t.Errorf("the encoding of %q changed the Stamps to %v and %v", sql, before.Stamp, after.Stamp)
+		}
+	}
+}
+
 // After a change of a bit of a data file, the reads of a life can miss the
 // bit, and the stop that SIGTERM begins after them can read it. The server
 // answered every read of the life before that stop, so the life read what

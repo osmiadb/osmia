@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
@@ -303,27 +304,32 @@ func queryResults(ops []history.Op, life int) map[queryKey]*history.Response {
 	return out
 }
 
-// encodeQueryResult returns resp, the response of the Query sql, encoded. A
-// Query without ORDER BY returns its rows in any order, which can change
-// when the storage engine reads a table from another kind of file, so the
-// encoding sorts the rows of each result of such a Query by their own
-// encoding. It does not change resp.
+// encodeQueryResult returns resp, the response of the Query sql, encoded
+// without its Stamp: the Stamp names the snapshot that the Query read, which
+// can advance from one life to the next while the rows stay the same. A Query
+// without ORDER BY returns its rows in any order, which can change when the
+// storage engine reads a table from another kind of file, so the encoding
+// sorts the rows of each result of such a Query by their own encoding. It
+// does not change resp.
 func encodeQueryResult(sql string, resp *history.Response) (string, error) {
 	p, perr := syntax.Parse(sql)
 	if perr != nil {
 		return "", fmt.Errorf("parse the Query %q: %w", sql, perr)
 	}
-	if q, ok := p.Statement.(*syntax.Query); ok && len(q.OrderBy) == 0 && q.OrderSwitch == nil && resp != nil {
-		sorted := *resp
-		sorted.Results = make([]history.StepResult, len(resp.Results))
-		for i, r := range resp.Results {
-			var err error
-			if r.Rows, err = sortedRows(r.Rows); err != nil {
-				return "", err
+	if resp != nil {
+		read := *resp
+		read.Stamp = opt.None[string]()
+		if q, ok := p.Statement.(*syntax.Query); ok && len(q.OrderBy) == 0 && q.OrderSwitch == nil {
+			read.Results = make([]history.StepResult, len(resp.Results))
+			for i, r := range resp.Results {
+				var err error
+				if r.Rows, err = sortedRows(r.Rows); err != nil {
+					return "", err
+				}
+				read.Results[i] = r
 			}
-			sorted.Results[i] = r
 		}
-		resp = &sorted
+		resp = &read
 	}
 	b, err := json.Marshal(resp)
 	if err != nil {

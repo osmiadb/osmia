@@ -85,6 +85,8 @@ func TestEventErrorMessagesUseAnEvent(t *testing.T) {
 		"ALTER EVENT ev ADD INDEX (a)",
 		"ALTER EVENT ev ADD CHECK (a > 0)",
 		"ALTER EVENT ev ADD COLUMN u UUID DEFAULT uuidv7()",
+		"ALTER EVENT ev SET on_full = 'REJECT'",
+		"ALTER EVENT ev SET max_bytes_per_tenant = 2MiB",
 	} {
 		_, _, err := p.ExecuteCatalogTx(t.Context(), []Step{step(sql)}, nil, nil)
 		if err == nil {

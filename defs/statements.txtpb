@@ -181,6 +181,11 @@ statements {
   }
 }
 statements {
+  name: "TRUNCATE EVENT"
+  class: "stream_dml"
+  result {}
+}
+statements {
   name: "TRUNCATE STREAM"
   class: "stream_dml"
   result {}
@@ -245,6 +250,21 @@ statements {
 }
 statements {
   name: "DROP TABLE"
+  class: "ddl"
+  result {}
+}
+statements {
+  name: "CREATE EVENT"
+  class: "ddl"
+  result {}
+}
+statements {
+  name: "ALTER EVENT"
+  class: "ddl"
+  result {}
+}
+statements {
+  name: "DROP EVENT"
   class: "ddl"
   result {}
 }

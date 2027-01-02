@@ -116,7 +116,7 @@ Meta Shard のカタログに定義されたテーブルごとに 1 行を返す
 
 * 列は、`schema_name`（`STRING`）、`object_type`（`STRING`：`'TABLE'`、`'STREAM'`、または `'QUEUE'`）、`object_name`（`STRING`）、`constraint_name`（`STRING`）、`constraint_type`（`STRING`：`'PRIMARY_KEY'`、`'UNIQUE'`、または `'CHECK'`）、`column_names`（`Array(STRING)`：`'PRIMARY_KEY'` と `'UNIQUE'` では構成列の定義順の配列、`'CHECK'` では空配列 `[]`）、`check_expr`（`Nullable(STRING)`：`'CHECK'` では条件式、`'PRIMARY_KEY'` と `'UNIQUE'` では `NULL`）、`key_encoding_version`（`Nullable(UINT64)`：`'PRIMARY_KEY'` と `'UNIQUE'` の[キーの符号化の版](architecture.ja.md#キーの符号化の版)、`'CHECK'` では `NULL`）である（旧 `table_name`・`definition` の廃止と `object_type`・`object_name`・`column_names`・`check_expr` の追加は、実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に反映する）。
 
-* [`EVENT`](events.ja.md) と [`TASK`](tasks.ja.md) を実装する各 Milestone 以降、`system.columns`・`system.links`・`system.constraints` は `object_type` が `'EVENT'`・`'TASK'` の行も返し、`system.indexes` と `system.auto_increments` は `TASK` の行も返す（`system.auto_increments` では `table_name` に `TASK` の名前が入る）。
+* [`EVENT`](events.ja.md) と [`TASK`](tasks.ja.md) を実装する各 Milestone 以降、`system.columns`・`system.constraints` は `object_type` が `'EVENT'`・`'TASK'` の行も返し、`system.links` は `object_type` が `'TASK'` の行も返し、`system.indexes` と `system.auto_increments` は `TASK` の行も返す（`system.auto_increments` では `table_name` に `TASK` の名前が入る）。
 
 ## EVENT・TASK・Stream・Queue・Consumer・Schedule
 

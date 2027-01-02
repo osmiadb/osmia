@@ -106,6 +106,14 @@ func (b ddlBinder) bindCreateConsumer(s *syntax.CreateConsumer) (Statement, erro
 		return nil, err
 	}
 	if s.Stream != nil {
+		target, nsName, found, err := lookupObject(s.Stream, b.s.cfg.catalog.Reads)
+		if err != nil {
+			if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.ObjectNotFound {
+				return nil, err
+			}
+		} else if found && target.Kind == catalog.KindEvent {
+			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("CREATE CONSUMER cannot subscribe to the event %s; a consumer subscribes only to a stream", dberr.Qualified(nameIdent("schema", nsName), dberr.IdentOf(s.Stream.Name))))
+		}
 		if err := b.s.out.recordEventPriv(authz.PrivSubscribe, eventStream, schemaNameOf(s.Stream), s.Stream.Name.Name); err != nil {
 			return nil, err
 		}

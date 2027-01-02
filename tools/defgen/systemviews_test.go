@@ -27,8 +27,8 @@ views {
 	src := string(want["internal/gen/defs/systemviews/zz_generated.go"])
 	for _, line := range []string{
 		"\t// Sessions returns what reads system.sessions.\n\tSessions(v View) Reader[C, SessionsRow[V]]\n",
-		"\tt.r[31] = values(impl.Sessions(Sessions))\n\tt.r[32] = values(impl.StatementStats(StatementStats))\n",
-		"= View{31} // system.sessions\n",
+		"\tt.r[32] = values(impl.Sessions(Sessions))\n\tt.r[33] = values(impl.StatementStats(StatementStats))\n",
+		"= View{32} // system.sessions\n",
 		"//exhaustruct:enforce\ntype SessionsRow[V any] struct {\n\tId        V // id UUID\n\tRoleNames V // role_names Array(STRING)\n\tEndedAt   V // ended_at Nullable(TIMESTAMP)\n}\n",
 		"return []V{r.Id, r.RoleNames, r.EndedAt}",
 		"\t{name: \"sessions\", columns: []Column{\n",
@@ -46,6 +46,7 @@ views {
 		"func SettingGroupByName(col string) (SettingGroup, bool) {\n",
 		"func IsByteSizeSetting(v View, col string) bool {\n",
 		"//exhaustruct:enforce\ntype TablesSettings[V any] struct {\n\tTtl V // ttl Nullable(STRING)\n}\n",
+		"//exhaustruct:enforce\ntype EventsSettings[V any] struct {\n",
 		"//exhaustruct:enforce\ntype StreamsSettings[V any] struct {\n",
 		"//exhaustruct:enforce\ntype QueuesSettings[V any] struct {\n",
 		"//exhaustruct:enforce\ntype ConsumersSettings[V any] struct {\n",
@@ -85,27 +86,27 @@ func TestRejectsABrokenListOfSystemViews(t *testing.T) {
 		{
 			name: "a view whose name is not lower case",
 			edit: edit(systemViewsPath, "views {\n"+roles, "views {\n  name: \"Roles\"\n"),
-			want: `defs/systemviews.txtpb: view 36: the name "Roles" must be lower case letters and digits`,
+			want: `defs/systemviews.txtpb: view 37: the name "Roles" must be lower case letters and digits`,
 		},
 		{
 			name: "a view whose name is not unique",
 			edit: edit(systemViewsPath, "views {\n"+roles, "views {\n  name: \"tokens\"\n"),
-			want: `defs/systemviews.txtpb: view 36: the name "tokens" is not unique`,
+			want: `defs/systemviews.txtpb: view 37: the name "tokens" is not unique`,
 		},
 		{
 			name: "a view with no column",
 			edit: edit(systemViewsPath, "views {\n"+roles, "views {\n  name: \"empty\"\n}\nviews {\n"+roles),
-			want: "defs/systemviews.txtpb: view 36: system.empty: it has no column",
+			want: "defs/systemviews.txtpb: view 37: system.empty: it has no column",
 		},
 		{
 			name: "a column whose name is not lower case",
 			edit: edit(systemViewsPath, `name: "member_of"`, `name: "memberOf"`),
-			want: `defs/systemviews.txtpb: view 36: system.roles: column 3: the name "memberOf" must be lower case letters and digits`,
+			want: `defs/systemviews.txtpb: view 37: system.roles: column 3: the name "memberOf" must be lower case letters and digits`,
 		},
 		{
 			name: "a column whose name is not unique",
 			edit: edit(systemViewsPath, `name: "inherited_roles"`, `name: "member_of"`),
-			want: `defs/systemviews.txtpb: view 36: system.roles: column 4: the name "member_of" is not unique`,
+			want: `defs/systemviews.txtpb: view 37: system.roles: column 4: the name "member_of" is not unique`,
 		},
 		{
 			name: "two columns that give one Go identifier",
@@ -113,47 +114,47 @@ func TestRejectsABrokenListOfSystemViews(t *testing.T) {
 				replace(t, dir, systemViewsPath, `name: "member_of"`, `name: "a_1b"`)
 				replace(t, dir, systemViewsPath, `name: "inherited_roles"`, `name: "a1b"`)
 			},
-			want: "defs/systemviews.txtpb: view 36: system.roles: column 4: the column a1b gives the Go identifier A1b, which the column a_1b also gives",
+			want: "defs/systemviews.txtpb: view 37: system.roles: column 4: the column a1b gives the Go identifier A1b, which the column a_1b also gives",
 		},
 		{
 			name: "a column that gives the identifier of the method of a row",
 			edit: edit(systemViewsPath, `name: "inherited_roles"`, `name: "values"`),
-			want: "defs/systemviews.txtpb: view 36: system.roles: column 4: the column values gives the Go identifier Values",
+			want: "defs/systemviews.txtpb: view 37: system.roles: column 4: the column values gives the Go identifier Values",
 		},
 		{
 			name: "a column of a type that is not in the list of the types",
 			edit: edit(systemViewsPath, builtIn, `name: "built_in" type: "BOOLEAN" description: "Whether it is a built-in role"`),
-			want: `defs/systemviews.txtpb: view 36: system.roles: column 2: built_in has the type "BOOLEAN", which is not a type of the list defs/sqltypes.txtpb`,
+			want: `defs/systemviews.txtpb: view 37: system.roles: column 2: built_in has the type "BOOLEAN", which is not a type of the list defs/sqltypes.txtpb`,
 		},
 		{
 			name: "a column of a type that SQL writes with arguments",
 			edit: edit(systemViewsPath, builtIn, `name: "built_in" type: "DECIMAL" description: "Whether it is a built-in role"`),
-			want: "defs/systemviews.txtpb: view 36: system.roles: column 2: built_in has the type DECIMAL, which SQL cannot write without arguments",
+			want: "defs/systemviews.txtpb: view 37: system.roles: column 2: built_in has the type DECIMAL, which SQL cannot write without arguments",
 		},
 		{
 			name: "an Array with no element",
 			edit: edit(systemViewsPath, memberOf, `name: "member_of" type: "Array"`),
-			want: "defs/systemviews.txtpb: view 36: system.roles: column 3: member_of is an Array with no element",
+			want: "defs/systemviews.txtpb: view 37: system.roles: column 3: member_of is an Array with no element",
 		},
 		{
 			name: "an element that is not in the list of the types",
 			edit: edit(systemViewsPath, memberOf, `name: "member_of" type: "Array" element: "TEXT"`),
-			want: `defs/systemviews.txtpb: view 36: system.roles: column 3: member_of has the element "TEXT", which is not a type of the list defs/sqltypes.txtpb`,
+			want: `defs/systemviews.txtpb: view 37: system.roles: column 3: member_of has the element "TEXT", which is not a type of the list defs/sqltypes.txtpb`,
 		},
 		{
 			name: "an element that an Array cannot hold",
 			edit: edit(systemViewsPath, memberOf, `name: "member_of" type: "Array" element: "JSON"`),
-			want: "defs/systemviews.txtpb: view 36: system.roles: column 3: member_of has the element JSON, which an Array of a column cannot hold",
+			want: "defs/systemviews.txtpb: view 37: system.roles: column 3: member_of has the element JSON, which an Array of a column cannot hold",
 		},
 		{
 			name: "an element that SQL writes with arguments",
 			edit: edit(systemViewsPath, memberOf, `name: "member_of" type: "Array" element: "DECIMAL"`),
-			want: "defs/systemviews.txtpb: view 36: system.roles: column 3: member_of has the element DECIMAL, which an Array of a column cannot hold",
+			want: "defs/systemviews.txtpb: view 37: system.roles: column 3: member_of has the element DECIMAL, which an Array of a column cannot hold",
 		},
 		{
 			name: "an element of a column that is not an Array",
 			edit: edit(systemViewsPath, builtIn, `name: "built_in" type: "BOOL" element: "STRING" description: "Whether it is a built-in role"`),
-			want: `defs/systemviews.txtpb: view 36: system.roles: column 2: built_in has the element "STRING", but only an Array has an element`,
+			want: `defs/systemviews.txtpb: view 37: system.roles: column 2: built_in has the element "STRING", but only an Array has an element`,
 		},
 		{
 			name: "a Nullable column of a type that Nullable cannot hold",
@@ -161,22 +162,22 @@ func TestRejectsABrokenListOfSystemViews(t *testing.T) {
 				replace(t, dir, sqlTypesPath, "  index_note: \"multi-valued\"\n  nullable: true\n", "  index_note: \"multi-valued\"\n")
 				replace(t, dir, systemViewsPath, memberOf, memberOf+` nullable: true`)
 			},
-			want: "defs/systemviews.txtpb: view 36: system.roles: column 3: member_of is a Nullable Array, but Nullable cannot hold Array",
+			want: "defs/systemviews.txtpb: view 37: system.roles: column 3: member_of is a Nullable Array, but Nullable cannot hold Array",
 		},
 		{
 			name: "a column with no description",
 			edit: edit(systemViewsPath, inherited, `name: "inherited_roles" type: "Array" element: "STRING" description: ""`),
-			want: "defs/systemviews.txtpb: view 36: system.roles: column 4: inherited_roles has no description",
+			want: "defs/systemviews.txtpb: view 37: system.roles: column 4: inherited_roles has no description",
 		},
 		{
 			name: "a description with a link",
 			edit: edit(systemViewsPath, inherited, `name: "inherited_roles" type: "Array" element: "STRING" description: "Every [role](a.md)"`),
-			want: "defs/systemviews.txtpb: view 36: system.roles: column 4: a text of inherited_roles has a Markdown link",
+			want: "defs/systemviews.txtpb: view 37: system.roles: column 4: a text of inherited_roles has a Markdown link",
 		},
 		{
 			name: "a column with a retired name",
 			edit: edit(systemViewsPath, explain, "retired: \"roles.member_of\"\n"+explain),
-			want: "defs/systemviews.txtpb: view 36: system.roles: the column member_of is retired",
+			want: "defs/systemviews.txtpb: view 37: system.roles: the column member_of is retired",
 		},
 		{
 			name: "a view that gives an identifier of the Go code",
@@ -217,7 +218,7 @@ func TestRejectsABrokenListOfSystemViews(t *testing.T) {
 			edit: edit(systemViewsPath,
 				`  columns { name: "built_in" type: "BOOL" description: "Whether it is a built-in role" }`,
 				`  columns { name: "built_in" type: "UINT64" byte_size: true description: "Whether it is a built-in role" }`),
-			want: "defs/systemviews.txtpb: view 36: system.roles: column 2: built_in has byte_size true, but only a setting column with a setting_group can set byte_size",
+			want: "defs/systemviews.txtpb: view 37: system.roles: column 2: built_in has byte_size true, but only a setting column with a setting_group can set byte_size",
 		},
 		{
 			name: "byte_size on a non-UINT64 setting column",
@@ -231,28 +232,28 @@ func TestRejectsABrokenListOfSystemViews(t *testing.T) {
 			edit: edit(systemViewsPath,
 				`  columns { name: "on_full" type: "STRING" description: "`+"`'REJECT'` or `'DROP_OLDEST'`"+`" setting_group: SETTING_GROUP_CAPACITY }`,
 				`  columns { name: "on_full" type: "STRING" description: "`+"`'REJECT'` or `'DROP_OLDEST'`"+`" setting_group: SETTING_GROUP_RETENTION }`),
-			want: "defs/systemviews.txtpb: view 16: system.streams: column 9 (on_full) has setting_group SETTING_GROUP_RETENTION (2) after SETTING_GROUP_CAPACITY (4)",
+			want: "defs/systemviews.txtpb: view 17: system.streams: column 9 (on_full) has setting_group SETTING_GROUP_RETENTION (2) after SETTING_GROUP_CAPACITY (4)",
 		},
 		{
 			name: "non-monotonic setting_group order skipping a NONE column",
 			edit: edit(systemViewsPath,
 				`  columns { name: "expires_at" type: "TIMESTAMP" nullable: true description: "The time at which it expires" setting_group: SETTING_GROUP_RETENTION }`,
 				`  columns { name: "expires_at" type: "TIMESTAMP" nullable: true description: "The time at which it expires" setting_group: SETTING_GROUP_RATE }`),
-			want: "defs/systemviews.txtpb: view 33: system.tokens: column 5 (expires_at) has setting_group SETTING_GROUP_RATE (1) after SETTING_GROUP_RETENTION (2)",
+			want: "defs/systemviews.txtpb: view 34: system.tokens: column 5 (expires_at) has setting_group SETTING_GROUP_RATE (1) after SETTING_GROUP_RETENTION (2)",
 		},
 		{
 			name: "shared non-auth setting column disagrees on byte_size",
 			edit: edit(systemViewsPath,
 				`  columns { name: "max_bytes" type: "UINT64" description: "The setting `+"`max_bytes`"+`, in bytes" setting_group: SETTING_GROUP_CAPACITY byte_size: true }`,
 				`  columns { name: "max_bytes" type: "UINT64" description: "The setting `+"`max_bytes`"+`, in bytes" setting_group: SETTING_GROUP_CAPACITY }`),
-			want: "setting column max_bytes disagrees between system.streams (UINT64, SETTING_GROUP_CAPACITY, byte_size=true) and system.schedules (UINT64, SETTING_GROUP_CAPACITY, byte_size=false)",
+			want: "setting column max_bytes disagrees between system.events (UINT64, SETTING_GROUP_CAPACITY, byte_size=true) and system.schedules (UINT64, SETTING_GROUP_CAPACITY, byte_size=false)",
 		},
 		{
 			name: "shared non-auth setting column disagrees on type",
 			edit: edit(systemViewsPath,
 				`  columns { name: "max_bytes" type: "UINT64" description: "The setting `+"`max_bytes`"+`, in bytes" setting_group: SETTING_GROUP_CAPACITY byte_size: true }`,
 				`  columns { name: "max_bytes" type: "INT64" description: "The setting `+"`max_bytes`"+`, in bytes" setting_group: SETTING_GROUP_CAPACITY }`),
-			want: "setting column max_bytes disagrees between system.streams (UINT64, SETTING_GROUP_CAPACITY, byte_size=true) and system.schedules (INT64, SETTING_GROUP_CAPACITY, byte_size=false)",
+			want: "setting column max_bytes disagrees between system.events (UINT64, SETTING_GROUP_CAPACITY, byte_size=true) and system.schedules (INT64, SETTING_GROUP_CAPACITY, byte_size=false)",
 		},
 		{
 			name: "shared non-auth Array setting column disagrees on element type",

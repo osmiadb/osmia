@@ -514,6 +514,12 @@ func referencesCreatedSchema(st syntax.Statement, created map[string]bool) bool 
 		name = s.Name
 	case *syntax.DropType:
 		name = s.Name
+	case *syntax.CreateEvent:
+		name = s.Name
+	case *syntax.AlterEvent:
+		name = s.Name
+	case *syntax.DropEvent:
+		name = s.Name
 	case *syntax.CreateStream:
 		name = s.Name
 	case *syntax.AlterStream:

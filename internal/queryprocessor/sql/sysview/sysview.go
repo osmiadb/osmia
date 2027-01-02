@@ -462,6 +462,10 @@ func (handlers) Settings(systemviews.View) systemviews.Reader[*Context, systemvi
 	return nil
 }
 
+func (handlers) Events(systemviews.View) systemviews.Reader[*Context, systemviews.EventsRow[types.Value]] {
+	return readEvents
+}
+
 func (handlers) Streams(systemviews.View) systemviews.Reader[*Context, systemviews.StreamsRow[types.Value]] {
 	return readStreams
 }

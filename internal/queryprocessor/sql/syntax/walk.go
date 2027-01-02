@@ -163,6 +163,11 @@ func (w *walker) stmt(s Statement) {
 			return
 		}
 		w.typ(n.Base)
+	case *CreateEvent:
+		if n == nil || !w.visit(n) {
+			return
+		}
+		w.eventDef(n.EventDef)
 	case *CreateStream:
 		if n == nil || !w.visit(n) {
 			return
@@ -173,6 +178,11 @@ func (w *walker) stmt(s Statement) {
 			return
 		}
 		w.eventDef(n.EventDef)
+	case *AlterEvent:
+		if n == nil || !w.visit(n) {
+			return
+		}
+		w.alterEvents(&n.AlterEvents)
 	case *AlterStream:
 		if n == nil || !w.visit(n) {
 			return
@@ -336,11 +346,19 @@ func (w *walker) stmt(s Statement) {
 		if n != nil {
 			w.visit(n)
 		}
+	case *DropEvent:
+		if n != nil {
+			w.visit(n)
+		}
 	case *DropStream:
 		if n != nil {
 			w.visit(n)
 		}
 	case *DropQueue:
+		if n != nil {
+			w.visit(n)
+		}
+	case *TruncateEvent:
 		if n != nil {
 			w.visit(n)
 		}

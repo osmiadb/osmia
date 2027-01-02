@@ -869,6 +869,10 @@ func useTables(tx SchemaUseRecorder, p plan.Plan) {
 		useTableNominalTypes(tx, p.Def)
 	case *plan.AlterTable:
 		useTableNominalTypes(tx, p.Def)
+	case *plan.CreateEvent:
+		useColumnsNominalTypes(tx, p.Def.Columns)
+	case *plan.AlterEvent:
+		useColumnsNominalTypes(tx, p.Def.Columns)
 	case *plan.CreateStream:
 		useColumnsNominalTypes(tx, p.Def.Schema.Columns)
 	case *plan.CreateQueue:
@@ -1101,6 +1105,12 @@ func execute(tx Txn, r *run, p plan.Plan, env *bind.Env) (Result, error) {
 		return Result{KilledJobs: killed}, err
 	case *plan.AlterTable:
 		return ddlExecutor{tx: tx}.alterTable(p, env)
+	case *plan.CreateEvent:
+		return ddlExecutor{tx: tx}.createEvent(p)
+	case *plan.AlterEvent:
+		return ddlExecutor{tx: tx}.alterEvent(p, env)
+	case *plan.DropEvent:
+		return Result{}, ddl.DropEvent(tx, p.Namespace, p.Name, p.Full, p.ID)
 	case *plan.CreateStream:
 		return ddlExecutor{tx: tx}.createStream(p)
 	case *plan.AlterStream:

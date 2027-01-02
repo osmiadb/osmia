@@ -45,6 +45,9 @@ type ConsumerGrantTarget struct{ Name *ObjectName }
 // ScheduleGrantTarget targets ON SCHEDULE <name>.
 type ScheduleGrantTarget struct{ Name *ObjectName }
 
+// EventGrantTarget targets ON EVENT <name>.
+type EventGrantTarget struct{ Name *ObjectName }
+
 func (InstanceGrantTarget) grantTarget()   {}
 func (SchemaGrantTarget) grantTarget()     {}
 func (TenantTypeGrantTarget) grantTarget() {}
@@ -53,6 +56,7 @@ func (StreamGrantTarget) grantTarget()     {}
 func (QueueGrantTarget) grantTarget()      {}
 func (ConsumerGrantTarget) grantTarget()   {}
 func (ScheduleGrantTarget) grantTarget()   {}
+func (EventGrantTarget) grantTarget()      {}
 
 // GrantSpec is the sealed clause shared by GRANT and REVOKE.
 //
@@ -339,8 +343,10 @@ func parseGrantTarget(p *parser) GrantTarget {
 		return ConsumerGrantTarget{Name: p.objectName("the name of a consumer")}
 	case p.acceptKeyword("SCHEDULE"):
 		return ScheduleGrantTarget{Name: p.objectName("the name of a schedule")}
+	case p.acceptKeyword("EVENT"):
+		return EventGrantTarget{Name: p.objectName("the name of an event")}
 	}
-	p.unexpected("SCHEMA, TENANT TYPE, TABLE, STREAM, QUEUE, CONSUMER, or SCHEDULE")
+	p.unexpected("SCHEMA, TENANT TYPE, TABLE, STREAM, QUEUE, CONSUMER, SCHEDULE, or EVENT")
 	return InstanceGrantTarget{}
 }
 

@@ -28,6 +28,7 @@ const (
 	eventQueue
 	eventConsumer
 	eventSchedule
+	eventEvent
 )
 
 func eventKindOf(k catalog.ObjectKind) (eventKind, error) {
@@ -40,7 +41,9 @@ func eventKindOf(k catalog.ObjectKind) (eventKind, error) {
 		return eventConsumer, nil
 	case catalog.KindSchedule:
 		return eventSchedule, nil
-	case catalog.KindNamespace, catalog.KindTable, catalog.KindType, catalog.KindEvent:
+	case catalog.KindEvent:
+		return eventEvent, nil
+	case catalog.KindNamespace, catalog.KindTable, catalog.KindType:
 	}
 	return 0, dberr.Internal(fmt.Errorf("object kind %d is not an event privilege target", k))
 }
@@ -167,6 +170,10 @@ func (o *stmtOutput) recordEventPriv(priv authz.Privilege, kind eventKind, schem
 		sn, on, perr := parseValidPair(schema, "schedule", name)
 		err = perr
 		target = authz.ScheduleTarget(sn, on)
+	case eventEvent:
+		sn, on, perr := parseValidPair(schema, "event", name)
+		err = perr
+		target = authz.EventTarget(sn, on)
 	default:
 		return dberr.Internal(fmt.Errorf("event privilege requirement has invalid event kind %d", kind))
 	}

@@ -306,7 +306,10 @@ func (b ddlBinder) addEventCheck(s *syntax.SchemaAlteration, a *alteration) (*Or
 	if err != nil || !existed {
 		return nil, err
 	}
-	before, ok := catalog.EventsOf(d)
+	if d == nil {
+		return nil, fmt.Errorf("the object %d of the ALTER of the events %s has no events at the snapshot", id, a.full)
+	}
+	hasCol, ok := snapshotColumnIndex(d)
 	if !ok {
 		return nil, fmt.Errorf("the object %d of the ALTER of the events %s has no events at the snapshot", id, a.full)
 	}
@@ -322,13 +325,33 @@ func (b ddlBinder) addEventCheck(s *syntax.SchemaAlteration, a *alteration) (*Or
 		if !reads[pos] {
 			continue
 		}
-		if _, had := before.ColumnIndex(col.ID); had {
+		if hasCol(col.ID) {
 			word := objectKindWord(a.kind)
 			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the CHECK constraint %s of the %s %s reads the column %s, which the events that are there have, and the events do not change to be checked; a CHECK constraint added to a %s that has events reads only columns that the same transaction added", dberr.IdentOf(def.Checks[len(def.Checks)-1]), word, qualifiedIdent(a.full), dberr.IdentOf(col), word))
 		}
 		out.Columns = append(out.Columns, pos)
 	}
 	return out, nil
+}
+
+func snapshotColumnIndex(d catalog.Descriptor) (func(catalog.ColumnID) bool, bool) {
+	fn := catalog.MatchDescriptor(d, catalog.DescriptorCases[func(catalog.ColumnID) bool]{
+		Namespace:   func(*catalog.Namespace) func(catalog.ColumnID) bool { return nil },
+		NominalType: func(*catalog.NominalType) func(catalog.ColumnID) bool { return nil },
+		Table:       func(*catalog.Table) func(catalog.ColumnID) bool { return nil },
+		Stream: func(s *catalog.Stream) func(catalog.ColumnID) bool {
+			return func(id catalog.ColumnID) bool { _, ok := s.Schema.ColumnIndex(id); return ok }
+		},
+		Queue: func(q *catalog.Queue) func(catalog.ColumnID) bool {
+			return func(id catalog.ColumnID) bool { _, ok := q.Schema.ColumnIndex(id); return ok }
+		},
+		Consumer: func(*catalog.Consumer) func(catalog.ColumnID) bool { return nil },
+		Schedule: func(*catalog.Schedule) func(catalog.ColumnID) bool { return nil },
+		Event: func(e *catalog.Event) func(catalog.ColumnID) bool {
+			return func(id catalog.ColumnID) bool { _, ok := e.ColumnIndex(id); return ok }
+		},
+	})
+	return fn, fn != nil
 }
 
 // setEventSettings checks the settings list of a statement of the kind op

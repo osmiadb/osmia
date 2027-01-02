@@ -421,6 +421,8 @@ func objectMsg(object string) dberr.Msg {
 	switch object {
 	case "table":
 		return dberr.Sprintf("table")
+	case "event":
+		return dberr.Sprintf("event")
 	case "stream":
 		return dberr.Sprintf("stream")
 	case "queue":

@@ -445,10 +445,18 @@ func dumpTo(b *strings.Builder, n any) {
 		list("unfence-tenant", items...)
 	case *SetAutoIncrement:
 		list("set-auto-increment", n.Table, n.Column, n.Value)
+	case *CreateEvent:
+		list("create-event", eventItems(n.IfNotExists, n.Name, &n.EventDef)...)
 	case *CreateStream:
 		list("create-stream", eventItems(n.IfNotExists, n.Name, &n.EventDef)...)
 	case *CreateQueue:
 		list("create-queue", eventItems(n.IfNotExists, n.Name, &n.EventDef)...)
+	case *AlterEvent:
+		if n.Alter != nil {
+			list("alter-event", n.Name, dumpAlter(n.Alter))
+			break
+		}
+		list("alter-event", n.Name, settings(n.Settings))
 	case *AlterStream:
 		if n.Alter != nil {
 			list("alter-stream", n.Name, dumpAlter(n.Alter))
@@ -473,6 +481,15 @@ func dumpTo(b *strings.Builder, n any) {
 		list("drop-queue", items...)
 	case *TruncateQueue:
 		list("truncate-queue", n.Queue)
+	case *DropEvent:
+		items := []any{}
+		if n.IfExists {
+			items = append(items, "if-exists")
+		}
+		items = append(items, n.Name)
+		list("drop-event", items...)
+	case *TruncateEvent:
+		list("truncate-event", n.Event)
 	case *DropStream:
 		items := []any{}
 		if n.IfExists {
@@ -751,6 +768,8 @@ func dumpGrantSpec(s GrantSpec) []any {
 		case ConsumerGrantTarget:
 			items = append(items, "(on "+dump(tgt.Name)+")")
 		case ScheduleGrantTarget:
+			items = append(items, "(on "+dump(tgt.Name)+")")
+		case EventGrantTarget:
 			items = append(items, "(on "+dump(tgt.Name)+")")
 		default:
 			panic(fmt.Sprintf("dump: unknown grant target %T", tgt))

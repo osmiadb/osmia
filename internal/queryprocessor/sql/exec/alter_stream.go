@@ -38,8 +38,14 @@ func (d ddlExecutor) alterEvents(p *plan.AlterStream, env *bind.Env) (Result, er
 			return Result{}, err
 		}
 	}
-	if err := checkOrigin(p, def, env); err != nil {
-		return Result{}, err
+	if p.OriginCheck != nil {
+		e, ok := catalog.EventsOf(def)
+		if !ok {
+			return Result{}, fmt.Errorf("the ALTER of the events of %s holds the definition of a %s", p.Full, def.Object().Kind)
+		}
+		if err := checkOrigin(p.Kind, p.Full, p.FullIdent, p.OriginCheck, e.Columns, env); err != nil {
+			return Result{}, err
+		}
 	}
 	full := p.Full
 	if n := p.Rename; n != nil {
@@ -61,20 +67,43 @@ func (d ddlExecutor) alterEvents(p *plan.AlterStream, env *bind.Env) (Result, er
 	return Result{}, nil
 }
 
-// checkOrigin checks the CHECK constraint that the plan p adds to an object
-// with events, when it has one, on the values that the events read: the
-// OriginDefault of each column of def that the condition reads. A condition
-// that is FALSE fails with CHECK_VIOLATION.
-func checkOrigin(p *plan.AlterStream, def catalog.Descriptor, env *bind.Env) error {
-	ck := p.OriginCheck
+// alterEvent runs the plan p of an ALTER EVENT in env.
+func (d ddlExecutor) alterEvent(p *plan.AlterEvent, env *bind.Env) (Result, error) {
+	def := p.Def
+	if o := p.Origin; o != nil {
+		v, err := o.Value.Eval(nil, env)
+		if err != nil {
+			return Result{}, err
+		}
+		def = def.Clone()
+		c := &def.Columns[o.Pos]
+		if c.OriginDefault, err = codec.OriginDefaultIdent(catalog.KindEvent, p.Full, p.FullIdent, *c, v); err != nil {
+			return Result{}, err
+		}
+	}
+	if err := checkOrigin(catalog.KindEvent, p.Full, p.FullIdent, p.OriginCheck, def.Columns, env); err != nil {
+		return Result{}, err
+	}
+	full := p.Full
+	if n := p.Rename; n != nil {
+		schema, _ := catalog.SplitName(p.Full)
+		full = schema + "." + n.To
+		if err := ddl.RenameEvent(d.tx, n.Namespace, n.From, n.To, full, def); err != nil {
+			return Result{}, err
+		}
+	}
+	if err := ddl.AlterEvent(d.tx, p.Old, def, full); err != nil {
+		return Result{}, err
+	}
+	return Result{}, nil
+}
+
+// checkOrigin checks ck against the OriginDefault values of cols. A condition
+// that evaluates to FALSE fails with CHECK_VIOLATION.
+func checkOrigin(kind catalog.ObjectKind, _ string, fullIdent dberr.Ident, ck *bind.OriginCheck, cols []catalog.Column, env *bind.Env) error {
 	if ck == nil {
 		return nil
 	}
-	e, ok := catalog.EventsOf(def)
-	if !ok {
-		return fmt.Errorf("the ALTER of the events of %s holds the definition of a %s", p.Full, def.Object().Kind)
-	}
-	cols := e.Columns
 	row := make([]types.Value, len(cols))
 	for i := range row {
 		row[i] = types.Null()
@@ -93,13 +122,13 @@ func checkOrigin(p *plan.AlterStream, def catalog.Descriptor, env *bind.Env) err
 		return err
 	}
 	fields := []dberr.FieldValue{
-		dberr.FieldIdent(reasons.MetadataObjectName, p.FullIdent),
+		dberr.FieldIdent(reasons.MetadataObjectName, fullIdent),
 		dberr.FieldIdent(reasons.MetadataConstraint, ck.NameIdent),
 	}
-	if fv, ok := catalog.ObjectTypeField(p.Kind.ObjectType()); ok {
+	if fv, ok := catalog.ObjectTypeField(kind.ObjectType()); ok {
 		fields = append(fields, fv)
 	}
-	return dberr.NewMsg(reasons.CheckViolation, dberr.Sprintf("the events of the %s %s break the CHECK constraint %s with the values that ADD COLUMN gave them", dberr.IdentOf(p.Kind), p.FullIdent, ck.NameIdent), fields...)
+	return dberr.NewMsg(reasons.CheckViolation, dberr.Sprintf("the events of the %s %s break the CHECK constraint %s with the values that ADD COLUMN gave them", dberr.IdentOf(kind), fullIdent, ck.NameIdent), fields...)
 }
 
 // cloneEvents returns a copy of d, a Stream or a Queue, that the statement

@@ -106,7 +106,7 @@ views {
 views {
   name: "columns"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
-  columns { name: "object_type" type: "STRING" description: "The kind of the object: `'TABLE'`, `'STREAM'`, or `'QUEUE'`" }
+  columns { name: "object_type" type: "STRING" description: "The kind of the object: `'TABLE'`, `'STREAM'`, `'QUEUE'`, or `'EVENT'`" }
   columns { name: "object_name" type: "STRING" description: "The name of the object" }
   columns { name: "column_name" type: "STRING" description: "The name of the column" }
   columns { name: "ordinal_position" type: "UINT64" description: "The position of the column (counted from 1)" }
@@ -149,13 +149,24 @@ views {
 views {
   name: "constraints"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
-  columns { name: "object_type" type: "STRING" description: "The kind of the object: `'TABLE'`, `'STREAM'`, or `'QUEUE'`" }
+  columns { name: "object_type" type: "STRING" description: "The kind of the object: `'TABLE'`, `'STREAM'`, `'QUEUE'`, or `'EVENT'`" }
   columns { name: "object_name" type: "STRING" description: "The name of the object" }
   columns { name: "constraint_name" type: "STRING" description: "The name of the constraint" }
   columns { name: "constraint_type" type: "STRING" description: "`'PRIMARY_KEY'`, `'UNIQUE'`, or `'CHECK'`" }
-  columns { name: "column_names" type: "Array" element: "STRING" description: "The columns of a primary key or a unique constraint, in order. An empty array for `'CHECK'`, the one kind of constraint of a Stream and a Queue" }
+  columns { name: "column_names" type: "Array" element: "STRING" description: "The columns of a primary key or a unique constraint, in order. An empty array for `'CHECK'`, the one kind of constraint of a Stream, a Queue, and an Event" }
   columns { name: "check_expr" type: "STRING" nullable: true description: "The condition of `'CHECK'`. `NULL` for `'PRIMARY_KEY'` and `'UNIQUE'`" }
   columns { name: "key_encoding_version" type: "UINT64" nullable: true description: "The version of the encoding of the keys. For a primary key, the version of the rows of the table. For a unique constraint, the version of its entries. `NULL` for a `CHECK` constraint" }
+}
+views {
+  name: "events"
+  columns { name: "schema_name" type: "STRING" description: "The namespace" }
+  columns { name: "event_name" type: "STRING" description: "The name of the Event" }
+  columns { name: "scope" type: "STRING" description: "`'TENANT'` with `TENANT KEY`, and `'GLOBAL'` without it" }
+  columns { name: "tenant_type" type: "STRING" nullable: true description: "The tenant type of the `TENANT KEY` column, as `<schema>.<type>`. `NULL` without `TENANT KEY`" }
+  columns { name: "tenant_key_column" type: "STRING" nullable: true description: "The name of the `TENANT KEY` column. `NULL` without `TENANT KEY`" }
+  columns { name: "max_age" type: "INTERVAL" nullable: true description: "The setting `max_age`. `NULL` when there is no limit" setting_group: SETTING_GROUP_CAPACITY }
+  columns { name: "max_bytes" type: "UINT64" nullable: true description: "The setting `max_bytes`, in bytes. `NULL` when there is no limit" setting_group: SETTING_GROUP_CAPACITY byte_size: true }
+  columns { name: "max_bytes_per_tenant" type: "UINT64" nullable: true description: "The setting `max_bytes_per_tenant`, in bytes. `NULL` when there is no limit" setting_group: SETTING_GROUP_CAPACITY byte_size: true }
 }
 views {
   name: "streams"
@@ -503,9 +514,9 @@ views {
   name: "grants"
   columns { name: "role_name" type: "STRING" description: "The role that has the privilege" }
   columns { name: "privilege" type: "STRING" description: "The privilege, as `GRANT` writes it (for example `'SELECT'`, `'CREATE SCHEMA'`, `'CROSS TENANT SELECT'`)" }
-  columns { name: "object_type" type: "STRING" nullable: true description: "`'SCHEMA'`, `'TYPE'`, `'TABLE'`, `'STREAM'`, `'QUEUE'`, `'CONSUMER'`, or `'SCHEDULE'`. `NULL` for a privilege with no `ON`" }
+  columns { name: "object_type" type: "STRING" nullable: true description: "`'SCHEMA'`, `'TYPE'`, `'TABLE'`, `'STREAM'`, `'QUEUE'`, `'CONSUMER'`, `'SCHEDULE'`, or `'EVENT'`. `NULL` for a privilege with no `ON`" }
   columns { name: "schema_name" type: "STRING" nullable: true description: "The namespace of the object. `NULL` for a privilege with no `ON`" }
-  columns { name: "object_name" type: "STRING" nullable: true description: "The name of the type, the table, the Stream, the Queue, the Consumer, or the Schedule. `NULL` when `object_type` is `'SCHEMA'`, and for a privilege with no `ON`" }
+  columns { name: "object_name" type: "STRING" nullable: true description: "The name of the type, the table, the Stream, the Queue, the Consumer, the Schedule, or the Event. `NULL` when `object_type` is `'SCHEMA'`, and for a privilege with no `ON`" }
 }
 statements {
   name: "EXPLAIN"

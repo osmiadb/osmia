@@ -280,6 +280,17 @@ func newEventDML(tx Txn, r *run) *eventDML {
 	}
 }
 
+// createEvent runs the plan p of a CREATE EVENT.
+func (d ddlExecutor) createEvent(p *plan.CreateEvent) (Result, error) {
+	id, err := d.tx.NewObjectID()
+	if err != nil {
+		return Result{}, err
+	}
+	def := p.Def.Clone()
+	def.ID = id
+	return Result{}, ddl.CreateEvent(d.tx, p.Namespace, p.Name, p.Full, def)
+}
+
 // createStream runs the plan p of a CREATE STREAM. The Stream gets an object
 // ID that the instance never gave, which is not a read of the transaction.
 func (d ddlExecutor) createStream(p *plan.CreateStream) (Result, error) {

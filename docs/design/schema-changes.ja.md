@@ -55,7 +55,7 @@ ALTER TOKEN ISSUER <発行元> SET <項目> = <値>, ...;
 
 ## 変更できるもの
 
-[`EVENT`](events.ja.md#変更削除権限観測) の即時変更（`ALTER EVENT <event> ...`：`SET` の 3 項目、および下の Stream と同じ範囲の即時オンライン変更）と、[`TASK`](tasks.ja.md#create-task) の即時変更（`ALTER TASK <task> ...`）および既存行の走査・バックフィルを伴うバックグラウンド変更（`START JOB ALTER TASK <task> <操作>`：主キーと中間句を除く列・索引・一意制約・`CHECK` 制約の追加や型変換で、`TABLE` と同じ基準で即時かジョブかが決まる。ただし `TASK` が `ON EVENT` で写している `EVENT` の列の削除・改名・型変更は `DEPENDENTS_EXIST` で拒否する）も、以下の規則に従う。
+[`EVENT`](events.ja.md#変更削除権限観測) の即時変更（`ALTER EVENT <event> ...`：`SET` の 3 項目、および下の Stream と同じ範囲の即時オンライン変更。ただし `EVENT` と `TASK` は `LINK` も [`FOREIGN KEY`](tables.ja.md#外部キー制約foreign-key) も持たず `INVALID_REQUEST` とする）と、[`TASK`](tasks.ja.md#create-task) の即時変更（`ALTER TASK <task> ...`）および既存行の走査・バックフィルを伴うバックグラウンド変更（`START JOB ALTER TASK <task> <操作>`：主キーと中間句を除く列・索引・一意制約・`CHECK` 制約の追加や型変換で、`TABLE` と同じ基準で即時かジョブかが決まる。ただし `TASK` が `ON EVENT` で写している `EVENT` の列の削除・改名・型変更は `DEPENDENTS_EXIST` で拒否する）も、以下の規則に従う。
 
 ```sql
 ALTER TABLE <テーブル> <操作>;
@@ -80,15 +80,16 @@ ALTER QUEUE <queue> <操作>;
 | `ALTER COLUMN <列> RENAME FIELD <フィールド> TO <名前>` | フィールドの名前を変える |
 | `ALTER COLUMN <列> DROP FIELD <フィールド>` | フィールドを消す |
 | `ADD INDEX (<列>)` | 単一列の索引を足す（`ALTER TABLE` のみ） |
-| `DROP INDEX (<列>)` | 単一列の索引を消す（`ALTER TABLE` のみ。非主キー前方一致の `LINK ... ENFORCED` が必要としている列では `DEPENDENTS_EXIST`。[リンクと索引](tables.ja.md#リンクと索引)） |
+| `DROP INDEX (<列>)` | 単一列の索引を消す（`ALTER TABLE` のみ。非主キー前方一致の [`FOREIGN KEY`](tables.ja.md#外部キー制約foreign-key) または廃止前の `LINK ... ENFORCED` が必要としている列では `DEPENDENTS_EXIST`。`FOREIGN KEY` では `objectType = "CONSTRAINT"`・`objectName = "<子スキーマ>.<子テーブル>.<制約名>"`） |
 | `REBUILD INDEX (<列>)` | 単一列の索引を、最新のキーの符号化の版で作り直す（`ALTER TABLE` のみ） |
-| `ADD LINK <リンク名> (<列>, ...) TO <テーブル> [(<列>, ...)] [ENFORCED]` | リンクを足す（既定の `LINK` はテーブル・Stream・Queue 共通、`ENFORCED` は同一書き込みシャードのテーブル間のみ。[リンク](tables.ja.md#リンク)） |
-| `DROP LINK <リンク名>` | リンクを消す（テーブル・Stream・Queue 共通。行の `TTL` の式がたどるリンクでは `DEPENDENTS_EXIST`） |
+| `ADD LINK <リンク名> (<列>, ...) TO <テーブル> [(<列>, ...)] [ENFORCED]` | リンクを足す（Milestone 58 で廃止。既定の `LINK` はテーブル・Stream・Queue 共通、`ENFORCED` は同一書き込みシャードのテーブル間のみ。[リンク](tables.ja.md#リンク)） |
+| `DROP LINK <リンク名>` | リンクを消す（Milestone 58 で廃止。テーブル・Stream・Queue 共通。行の `TTL` の式がたどるリンクでは `DEPENDENTS_EXIST`） |
 | `ADD [CONSTRAINT <名前>] UNIQUE (<列>, ...)` | ユニーク制約を足す（`ALTER TABLE` のみ） |
 | `ADD [CONSTRAINT <名前>] CHECK (<条件>)` | `CHECK` 制約を足す |
-| `DROP CONSTRAINT <名前>` | 制約（テーブルではユニーク制約または `CHECK` 制約、Stream・Queue では `CHECK` 制約）を消す（リンクが指すユニーク制約では `DEPENDENTS_EXIST`。`objectType` は `"LINK"`、`objectName` は `<名前空間>.<テーブル>.<リンク名>`） |
+| `ADD [CONSTRAINT <名前>] FOREIGN KEY (<列>, ...) REFERENCES <テーブル> [(<対象列>, ...)]` | 外部キー制約を足す（Milestone 57、`ALTER TABLE` のみ。既存テーブルでは `START JOB ALTER TABLE`、同じ `ExecuteCatalogTx` 内で新規作成した空テーブルでは即時。[外部キー制約（`FOREIGN KEY`）](tables.ja.md#外部キー制約foreign-key)） |
+| `DROP CONSTRAINT <名前>` | 制約（テーブルではユニーク制約・`CHECK` 制約・Milestone 57 の `FOREIGN KEY` 制約、`EVENT`・`TASK`・Stream・Queue では `CHECK` 制約、`TASK` ではユニーク制約も）を消す（他または自テーブルの `FOREIGN KEY`・[`SET ttl`](tables.ja.md#宣言の規則) の `@<table><key>`・旧 `LINK` が指すユニーク制約では `DEPENDENTS_EXIST`。`objectType` と `objectName` は、`FOREIGN KEY` では `"CONSTRAINT"` と `<子スキーマ>.<子テーブル>.<制約名>`、`SET ttl` では `"TABLE"` と `<ttl_schema>.<ttl_table>`、旧 `LINK` では `"LINK"` と `<名前空間>.<テーブル>.<リンク名>`） |
 | `REBUILD CONSTRAINT <名前>` | ユニーク制約を、最新のキーの符号化の版で作り直す（`ALTER TABLE` のみ） |
-| `SET ttl = <timestamp式>` | テーブルの行の TTL を設定または変更する（`ALTER TABLE` のみ。強制リンクの対象のテーブルでは `DEPENDENTS_EXIST`。[行の TTL](tables.ja.md#行の-ttl)） |
+| `SET ttl = <timestamp式>` | テーブルの行の TTL を設定または変更する（`ALTER TABLE` のみ。`FOREIGN KEY` または強制リンクの参照先テーブルでは `DEPENDENTS_EXIST`。[行の TTL](tables.ja.md#行の-ttl)） |
 | `SET ttl = NULL` | テーブルの行の TTL を解除して無期限にする（`ALTER TABLE` のみ） |
 
 * 1 つの `ALTER TABLE`、`ALTER STREAM`、または `ALTER QUEUE` に書ける操作は 1 つとする（`ALTER { STREAM | QUEUE } ... SET <項目> = <値>, ...` では設定項目を複数まとめて書ける）。
@@ -108,10 +109,11 @@ ALTER QUEUE <queue> <操作>;
 | --- | --- | --- |
 | すぐ終わる | `Nullable` の列の追加、定数または `NOW()` を既定値にした列の追加 | テーブル・Stream・Queue の大きさによらず、すぐ終わる。既存の行とイベントは、足した列の値として、既定値を持つ（既定値のない `Nullable` の列では `NULL`）。`NOW()` の場合は、既存のすべての行とイベントに、DDL を実行した時刻を入れる |
 | | 列の削除 | すぐに見えなくなる。行やイベントに残る値の扱いは、[領域の回収](#領域の回収)にある。参照されている列の規則は、[参照されている列](#参照されている列)にある。削除した列の ID の扱いは、[ID の規則](architecture.ja.md#id-の規則)にある |
-| | 名目型と、その基底スカラー型の間の、`NULL` の可否を変えない変更（`B` ⇔ `M`、`Nullable(B)` ⇔ `Nullable(M)`。ただし `TENANT KEY` 列と、`STRING` ⇔ `STRING` 基底のテナント型のうち文字種制約が加わる向きを除く） | 行・イベントと索引を書き直さない。物理表現と順序が基底型と同一であるためである（[名目型](types.ja.md#名目型)）。`LINK` の構成列と対象主キー列の型の一致検査は、`ExecuteCatalogTx` の終わりで行う（[参照されている列](#参照されている列)） |
-| | 既定のリンクの追加（`ENFORCED` なしの `ADD LINK`） | 既存行・イベントの検査を行わず、テーブル・Stream・Queue のすべてで即座に終わる（`START JOB` は付けられない。なお、同じ `ExecuteCatalogTx` 内で新規作成した空のテーブルへの `ADD LINK ... ENFORCED` も、必要な構成列の `INDEX (<列>)` がそろっていれば即座に終わる） |
-| | リンクの削除（`DROP LINK`） | カタログからリンク定義を即座に消す（強制リンク `LINK ... ENFORCED` では参照検査も止まる。構成列の `INDEX (<列>)` は自動では消さない。[リンクと索引](tables.ja.md#リンクと索引)） |
-| | テーブル・Stream・Queue・列の名前の変更、既定値の変更、索引の削除、制約（`UNIQUE`・`CHECK`）の削除、テーブルの行の `TTL` の設定・変更・解除 | `TTL` の設定・変更は、既存の行をその場で書き換えず、バックグラウンドの期限切れ処理に任せる |
+| | 名目型と、その基底スカラー型の間の、`NULL` の可否を変えない変更（`B` ⇔ `M`、`Nullable(B)` ⇔ `Nullable(M)`。ただし `TENANT KEY` 列と、`STRING` ⇔ `STRING` 基底のテナント型のうち文字種制約が加わる向きを除く） | 行・イベントと索引を書き直さない。物理表現と順序が基底型と同一であるためである（[名目型](types.ja.md#名目型)）。`FOREIGN KEY`・`SET ttl`・`CANCEL IF ABSENT`・旧 `LINK` との型整合検査は、`ExecuteCatalogTx` の終わりで行う（[参照されている列](#参照されている列)） |
+| | 既定のリンクの追加（`ENFORCED` なしの `ADD LINK`、Milestone 58 で廃止） | 既存行・イベントの検査を行わず、テーブル・Stream・Queue のすべてで即座に終わる（`START JOB` は付けられない。なお、同じ `ExecuteCatalogTx` 内で新規作成した空のテーブルへの `ADD LINK ... ENFORCED` も、必要な構成列の `INDEX (<列>)` がそろっていれば即座に終わる） |
+| | 同じ `ExecuteCatalogTx` 内で新規作成した空のテーブルへの `ADD [CONSTRAINT <名前>] FOREIGN KEY ...`（Milestone 57） | 必要な構成列の `INDEX (<列>)` がそろっていれば、既存の行の検査なしで即座に終わる（`START JOB` は付けられない） |
+| | リンクの削除（`DROP LINK`、Milestone 58 で廃止） | カタログからリンク定義を即座に消す（強制リンク `LINK ... ENFORCED` では参照検査も止まる。構成列の `INDEX (<列>)` は自動では消さない。[リンクと索引](tables.ja.md#リンクと索引)） |
+| | テーブル・`EVENT`・`TASK`・Stream・Queue・列の名前の変更、既定値の変更、索引の削除、制約（`UNIQUE`・`CHECK`・Milestone 57 の `FOREIGN KEY`）の削除、テーブルの行の `TTL` の設定・変更・解除 | `FOREIGN KEY` の削除（`DROP CONSTRAINT`）は参照検査を即座に止め、構成列の `INDEX (<列>)` は自動では消さない。`TTL` の設定・変更は既存の行をその場で書き換えず、バックグラウンドの期限切れ処理に任せる |
 | | `NULL` を許すように変える（`STRING` を `Nullable(STRING)` にする。列に使えない `Nullable(Array(T))` と `Nullable(Map(K, V))` を除く。[`NULL`](types.ja.md#null)） | |
 | | `DECIMAL` の桁を広げる（`DECIMAL(12, 2)` を `DECIMAL(18, 2)` にする） | 小数点以下の桁数は変えられない。行・イベントと索引を書き直さないための符号化の規則は、[値の符号化](architecture.ja.md#値の符号化)にある |
 | | 生成列を普通の列に変える | 保存済みの値は、そのまま残る。以後の書き込みでは、式を適用しない。列に、値を直接書き込めるようになる |
@@ -119,7 +121,7 @@ ALTER QUEUE <queue> <操作>;
 | バックグラウンドで処理する | 索引の作成、ユニーク制約の追加（テーブルのみ） | 作成中も、対象への読み書きは止まらない。完了した時点で、すべての行が索引に入っている。ユニーク制約に違反する行があれば取り消して、エラー（`UNIQUE_VIOLATION`）を返す |
 | | `NULL` を許さないように変える、既存列を参照する `CHECK` 制約の追加、`STRING`（または `Nullable(STRING)`）から `STRING` 基底のテナント型（またはその `Nullable`）への変更（テーブルのみ） | 先に `WRITE_ONLY` 段階で新規の違反書き込みを止めてから、その境界 `LSN` 以下の既存の論理有効行を検証する。違反があれば取り消して、エラー（`NOT_NULL_VIOLATION`、`CHECK_VIOLATION`、または `INVALID_VALUE`）を返す |
 | | `uuidv7()` か `uuidv4()` を既定値にした列の追加、生成列の追加（既存のテーブルのみ） | 既存の行に値を埋める |
-| | 強制リンクの追加（`ADD LINK ... ENFORCED`、既存のテーブルのみ） | リンク全体が主キーの先頭と一致しない場合は必要な構成列の `INDEX (<列>)` がすでにあることを確かめたうえで（なければ `INVALID_REQUEST`。[リンクと索引](tables.ja.md#リンクと索引)）、既存のすべての行（全構成列が非 `NULL` の行）が対象の行を指しているか確かめる（[リンク](tables.ja.md#リンク)）。ない行を指す行があれば取り消して、エラー（`REFERENCE_VIOLATION`）を返す |
+| | 外部キー制約の追加（`ADD [CONSTRAINT <名前>] FOREIGN KEY ...`、Milestone 57、既存のテーブルのみ）および旧強制リンクの追加（`ADD LINK ... ENFORCED`、Milestone 58 で廃止） | 構成列リスト（`TENANT KEY` を除く）が主キーの先頭と一致しない場合は必要な構成列すべての単一列 `INDEX (<列>)` がすでにあることを確かめたうえで（なければ `INVALID_REQUEST`）、既存のすべての行（全構成列が非 `NULL` の行）が参照先の行を指しているか確かめる（[外部キー制約（`FOREIGN KEY`）](tables.ja.md#外部キー制約foreign-key)）。ない行を指す行があれば取り消して、エラー（`REFERENCE_VIOLATION`）を返す |
 | | `AUTO_INCREMENT` の列の追加（既存のテーブルのみ） | 既存の行に、主キーの順に番号を振る。`TENANT KEY` を宣言したテーブルでは、テナントごとに振る。ジョブの間に挿入した行の番号が、間に入ることがある |
 | | 索引とユニーク制約の作り直し（既存のテーブルのみ） | 作り直しの間も、テーブルへの読み書きは止まらない。成功したときに、古いものと入れ替える（[キーの符号化の版](architecture.ja.md#キーの符号化の版)） |
 | できない | 主キーの変更、`TENANT KEY` の変更、`SHARED` の変更、オブジェクト種別（`TABLE`・`STREAM`・`QUEUE`）の切り替え | 変える操作は、持たない（[主キーと `TENANT KEY`](#主キーと-tenant-key)、[Queue から Stream への移行](queues.ja.md#queue-から-stream-への移行)） |
@@ -142,21 +144,25 @@ ALTER QUEUE <queue> <操作>;
 
 ### 参照されている列
 
-列は、主キー、`TENANT KEY`、索引、リンク（`LINK`、`ENFORCED` を含む）、ユニーク制約、`CHECK` 制約、生成列の式、および行の `TTL` の式（リンクの先のテーブルの列を含む）から参照される（Stream と Queue の列は `LINK`、`CHECK` 制約、および生成列の式から参照される）。参照されている列への操作は、次のとおりとする。
+列は、主キー、`TENANT KEY`、索引、リンク（`LINK`、`ENFORCED` を含む）、[`FOREIGN KEY`](tables.ja.md#外部キー制約foreign-key)、ユニーク制約、`CHECK` 制約、生成列の式、[`TASK`](tasks.ja.md#create-task) の `CANCEL IF ABSENT` と `ON TABLE ... SCHEDULE`、および行の `TTL` の式（リンクの先のテーブルの列を含む）から参照される（Stream と Queue の列は `LINK`、`CHECK` 制約、および生成列の式から参照される）。参照されている列への操作は、次のとおりとする。
 
-| 操作 | 主キーの列、`TENANT KEY` の列 | リンク（`LINK`）、ユニーク制約、`CHECK` 制約、生成列、またはテーブルの `TTL` の式が参照する列 |
+| 操作 | 主キーの列、`TENANT KEY` の列 | リンク（`LINK`）、`FOREIGN KEY`、ユニーク制約、`CHECK` 制約、生成列、またはテーブルの `TTL` の式が参照する列 |
 | --- | --- | --- |
 | `DROP COLUMN` | できない | エラー（`DEPENDENTS_EXIST`）とする。参照しているものを、先に削除する |
-| `RENAME COLUMN` | できる | できる。参照しているものは、名前を変えた列を参照し続ける |
-| 型の変更 | `TENANT KEY` の列は変えられない。それ以外は `NULL` を許すようには変えられない | 変更の後で、索引、リンク（対象の主キー列との型の一致。名目型とその基底スカラー型の間の `NULL` 可否を変えない切替は同じ DDL トランザクションの終わりで判定する）、生成列、`CHECK` 制約、または `TTL` の式が型の規則に合わなくなる場合は、エラー（`DEPENDENTS_EXIST`）とする |
+| `RENAME COLUMN` | できる（下の `TTL` と `TASK` の例外を除く） | できる。参照しているものは、名前を変えた列を参照し続ける（下の `TTL` と `TASK` の例外を除く） |
+| 型の変更 | `TENANT KEY` の列は変えられない。それ以外は `NULL` を許すようには変えられない | 変更の後で、索引、`FOREIGN KEY`、リンク（対象の主キー列との型の一致。名目型とその基底スカラー型の間の `NULL` 可否を変えない切替は同じ DDL トランザクションの終わりで判定する）、生成列、`CHECK` 制約、または `TTL` の式が型の規則に合わなくなる場合は、エラー（`DEPENDENTS_EXIST`）とする |
 
 * 列を削除するときに、その列を参照しているリンク、制約、生成列、またはテーブルの `TTL` を、自動では削除しない。複数の列にまたがるリンクやユニーク制約から、その列だけを外すこともしない。ただし、削除する列自身に設定された単一列索引は、列と一緒に削除する。
 * 参照しているものの削除と、列の削除は、同じトランザクションに書けば、同時に確定できる（[DDL とトランザクション](#ddl-とトランザクション)）。
 * `AUTO_INCREMENT` を宣言した列も、`NULL` を許すようには変えられない。
-* `DROP FIELD` と `RENAME FIELD` にも、`DROP COLUMN` と `RENAME COLUMN` の規則を適用する。フィールドを参照する `CHECK` 制約、生成列、または `TTL` の式がある場合、`DROP FIELD` はエラー（`DEPENDENTS_EXIST`）とする。`RENAME FIELD` の後も、それらは、名前を変えたフィールドを参照し続ける。
-* 他のテーブル・Stream・Queue のリンク（`ENFORCED` の有無を問わない）が指すキー（主キーまたはユニーク制約）の列の型の変更は、エラー（`DEPENDENTS_EXIST`）とする。ただし、名目型 `M` とその基底スカラー型 `B` の間の `NULL` の可否を変えない型変更については、1 つの `ExecuteCatalogTx` の中でキーの列とそれを指すすべての `LINK` 構成列を一緒に揃えられ、トランザクションが終わる時点で型が一致していなければエラー（`DEPENDENTS_EXIST`）とする。リンクの対象のテーブルと、そのキーの列の名前を変えても、リンクは、そのテーブルを指し続ける。
-* **`TTL` の式がたどるもの：** 行の `TTL` の式がたどるリンク、リンクの先のテーブル、およびリンクの先の列は、`ENFORCED` の有無にかかわらず、その `TTL` から参照される。それらの削除（`DROP LINK`、`DROP TABLE`、`DROP COLUMN`）と、式が型の規則に合わなくなる型の変更は、エラー（`DEPENDENTS_EXIST`、`objectType` は `"TABLE"`、`objectName` は `TTL` を持つテーブル）とする。先に行の `TTL` を `SET ttl = NULL` するか変更すれば、同じ `ExecuteCatalogTx` で削除できる（[宣言の規則](tables.ja.md#宣言の規則)）。
-* **行の `TTL` と強制リンク：** 強制リンク（`LINK ... ENFORCED`）の対象のテーブルへの `SET ttl = <timestamp式>` はエラー（`DEPENDENTS_EXIST`、`objectType` は `"LINK"`、`objectName` は親を指している強制リンク）とし、行の `TTL` を持つテーブルを対象とする `ADD LINK ... ENFORCED` はエラー（`INVALID_REQUEST`）とする。理由は [宣言の規則](tables.ja.md#宣言の規則)にある。
+* `DROP FIELD` と `RENAME FIELD` にも、`DROP COLUMN` と `RENAME COLUMN` の規則を適用する。フィールドを参照する `CHECK` 制約、生成列、または `TTL` の式がある場合、`DROP FIELD` はエラー（`DEPENDENTS_EXIST`）とする。`RENAME FIELD` の後も、それらは、名前を変えたフィールドを参照し続ける。ただし、`SET ttl` の [`@<table><key>`](expressions.ja.md#候補キー参照関数tablekey) が読む他テーブルのフィールドの `RENAME FIELD` は、下の `TTL` の規則で拒否する。
+* 他または自テーブルの [`FOREIGN KEY`](tables.ja.md#外部キー制約foreign-key)（および廃止前の `LINK`）が指すキー（主キーまたはユニーク制約）の列の型の変更は、エラー（`DEPENDENTS_EXIST`、`FOREIGN KEY` では `objectType = "CONSTRAINT"`・`objectName = "<子スキーマ>.<子テーブル>.<制約名>"`）とする。ただし、名目型 `M` とその基底スカラー型 `B` の間の `NULL` の可否を変えない型変更については、1 つの `ExecuteCatalogTx` の中で参照先キー列とそれを指すすべての `FOREIGN KEY`（および `LINK`）構成列を一緒に揃えられ、トランザクションが終わる時点で型が一致していなければエラー（`DEPENDENTS_EXIST`）とする。`FOREIGN KEY` はカタログ上でテーブル ID と列 ID により構造保持されるため、親子いずれのテーブル改名および参照元・参照先の列改名（`RENAME COLUMN`）もそのまま成功して新しい名前へ自動追随する。廃止前の `LINK` も、対象のテーブルと、そのキーの列の名前を変えても、そのテーブルを指し続ける。
+* **`TTL` の式が参照するもの（削除・型の変更・改名の `DEPENDENTS_EXIST` 保護）：**
+  * 行の `TTL`（[`SET ttl`](tables.ja.md#宣言の規則)）は、自テーブルの列・フィールド・テーブル名の改名（`RENAME COLUMN`・`RENAME FIELD`・`RENAME TO`）に追随し、改名後の名前を参照し続ける（自テーブルを指す `@<self_table><key>` による参照も同じ）。
+  * [`@<table><key>`](expressions.ja.md#候補キー参照関数tablekey) で参照している他テーブルの `DROP TABLE`（同じ `DROP SCHEMA ... CASCADE` で同時に削除される場合を除く）、使用中の候補キー `UNIQUE` 制約の `DROP CONSTRAINT`、参照先の列・`Struct` フィールドの `DROP COLUMN` / `DROP FIELD`（その文の時点で検査する）、型が不一致となる `ALTER COLUMN ... SET DATA TYPE`（単発 DDL はその文の時点、`ExecuteCatalogTx` はコミットの時点で検査する）、ならびに **`@<table><key>` で参照している他テーブルの改名（`RENAME TO`）および他テーブルの参照先のキー列・射影列・フィールドの `RENAME COLUMN` / `RENAME FIELD`** は、すべてエラー（`DEPENDENTS_EXIST`、`objectType = "TABLE"`、`objectName = "<ttl_schema>.<ttl_table>"`）で拒否する（先に `SET ttl = NULL` するか式を変更すれば、同じ `ExecuteCatalogTx` で削除や改名ができる。[宣言の規則](tables.ja.md#宣言の規則)）。
+  * 廃止前の `LINK` をたどる `TTL` の式では、たどるリンク、リンクの先のテーブル、およびリンクの先の列の削除（`DROP LINK`、`DROP TABLE`、`DROP COLUMN`）と、式が型の規則に合わなくなる型の変更を、`DEPENDENTS_EXIST`（`objectType = "TABLE"`、`objectName` は `TTL` を持つテーブル）で拒否する（Milestone 58 で廃止）。
+* **`TASK` が参照するもの：** [`TASK`](tasks.ja.md#create-task) が参照する親テーブルと列は、削除、改名、型の変更を拒否する。型の変更は、`ON TABLE ... SCHEDULE` の `SCHEDULE` 列と写している列ではどの型への変更も拒否し、`CANCEL IF ABSENT` の親 `PRIMARY KEY` 列と引数にした `TASK` 自身の列では基底型が一致しなくなる変更を拒否する。引数にした `TASK` 自身の列は、`DROP COLUMN` も拒否する（いずれも `DEPENDENTS_EXIST`、`objectType = "TASK"`、`objectName = "<task_schema>.<task>"`）。`CANCEL IF ABSENT` の型の一致は、単発 DDL ではその文の時点、`ExecuteCatalogTx` ではコミットの時点で検査するので、引数の列を写していない `TASK` では、名目型とその基底スカラー型の間の切り替えを、両方の列を 1 つの `ExecuteCatalogTx` で揃えれば、`TASK` を削除せずに行える。
+* **行の `TTL` と外部キー制約（および強制リンク）：** `FOREIGN KEY`（または廃止前の `LINK ... ENFORCED`）の対象のテーブルへの `SET ttl = <timestamp式>` はエラー（`DEPENDENTS_EXIST`、`FOREIGN KEY` では `objectType = "CONSTRAINT"`・`objectName = "<子スキーマ>.<子テーブル>.<制約名>"`）とし、行の `TTL` を持つテーブルを対象とする `ADD FOREIGN KEY`（または `ADD LINK ... ENFORCED`）はエラー（`INVALID_REQUEST`）とする。理由は[宣言の規則](tables.ja.md#宣言の規則)にある。
 
 ### 列の値を変換する
 
@@ -385,7 +391,7 @@ EMIT ASYNC INTO notes_move (workspace_id, kind)
 
 * イベントの大きさの上限を超える行（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)、[イベントの構造](streams.ja.md#イベントの構造)）。テーブルの行はイベントの上限より大きくなりうるため、収まらない行はイベントに載せず別に移す。
 * `AUTO_INCREMENT`（[自動採番](tables.ja.md#自動採番)）。番号を明示して挿入すれば各テナントのカウンタはその値以上に進む。削除された末尾の番号を再利用しない場合は、移行後に `SET AUTO_INCREMENT` で進める。
-* 強制リンク（`LINK ... ENFORCED`）の順序（[リンクの検査](tables.ja.md#リンクの検査)）。親のテーブルから子のテーブルの順に移す（または移行の間だけ強制リンクを外し、後で付け直す）。
+* [外部キー制約（`FOREIGN KEY`）](tables.ja.md#外部キー制約foreign-key)および強制リンク（`LINK ... ENFORCED`）の順序（[リンクの検査](tables.ja.md#リンクの検査)）。親のテーブルから子のテーブルの順に移す（または移行の間だけ外部キー制約／強制リンクを外し、後で付け直す）。
 
 ## 実行中のトランザクションへの影響
 
@@ -395,11 +401,13 @@ DDL は Meta Shard の Schema Lease により、クラスタ内で同時に使�
 | --- | --- |
 | 列の追加 | 成功する。追加された列には既定値が入る |
 | テーブル・Stream・Queue・列の名前の変更 | 成功する（行・イベントとキーはオブジェクト ID を持つため影響しない） |
-| 索引・制約の追加、非 `Nullable` 化・`STRING` 基底テナント型への型変更検査 | `WRITE_ONLY` 段階を経由してから `PUBLIC` になるため、新旧どちらの版でも整合が保たれる。制約・型違反があれば `UNIQUE_VIOLATION`、`CHECK_VIOLATION`、`NOT_NULL_VIOLATION`、または `INVALID_VALUE` で失敗する |
+| 索引・制約（`UNIQUE`・`CHECK`・Milestone 57 の `FOREIGN KEY`）の追加、非 `Nullable` 化・`STRING` 基底テナント型への型変更検査 | `WRITE_ONLY` 段階を経由してから `PUBLIC` になるため、新旧どちらの版でも整合が保たれる。制約・型違反があれば `UNIQUE_VIOLATION`、`CHECK_VIOLATION`、`REFERENCE_VIOLATION`、`NOT_NULL_VIOLATION`、または `INVALID_VALUE` で失敗する |
 | 索引・ユニーク制約の作り直し（`REBUILD`） | 作り直した古い索引や古いユニーク制約を読まなかったトランザクションは、成功する。切り替えをまたいで古い索引や古いユニーク制約を[読み](transactions.ja.md#競合の条件)、書き込んだトランザクションは、競合とする（対話型トランザクションは `TX_CONFLICT` を返す。一括の `ExecuteTx` は、[サーバーがやり直す](transactions.ja.md#一括トランザクションのやり直し)）。読み取りだけのトランザクションは自分のスナップショットの版で成功する |
-| 列・テーブル・Stream・Queue の削除 | `WRITE_ONLY` → `DELETE_ONLY` 段階を経て `ABSENT` になる。削除済みの列・テーブル・Stream・Queue へ書き込むトランザクションは `OBJECT_NOT_FOUND` で失敗し、やり直さない。削除された列・テーブル・Stream・Queue を読み、他に書き込んだトランザクションは、競合とする。読み取りだけのトランザクションは自分のスナップショットの版で成功する。削除された列・テーブル・Stream・Queue を読みも書きもしなかったトランザクションは、成功する |
-| リンクの追加 | `WRITE_ONLY` 段階を経由して参照検査を有効化してから `PUBLIC` になる。存在しない行を指す書き込みは `REFERENCE_VIOLATION` で失敗する |
-| リンクの削除（`DROP LINK`） | `WRITE_ONLY` → `DELETE_ONLY` 段階を経て `ABSENT` になる。削除されたリンクをパスでたどるか削除されたリンクの検査を行い、他に書き込んだトランザクションは、競合とする。読み取りだけのトランザクションは自分のスナップショットの版で成功する |
+| 列・テーブル・Stream・Queue の削除 | 列・オブジェクトの削除は `WRITE_ONLY` → `DELETE_ONLY` 段階を経て `ABSENT` になる。削除済みの列・テーブル・Stream・Queue へ書き込むトランザクションは `OBJECT_NOT_FOUND` で失敗し、やり直さない。削除された列・テーブル・Stream・Queue を読み（[`@<table><key>`](expressions.ja.md#候補キー参照関数tablekey) による参照を含む）、他に書き込んだトランザクションは、競合とする。読み取りだけのトランザクションは自分のスナップショットの版で成功する。削除された列・テーブル・Stream・Queue を読みも書きもしなかったトランザクションは、成功する |
+| リンクの追加（Milestone 58 で廃止） | `WRITE_ONLY` 段階を経由して参照検査を有効化してから `PUBLIC` になる。存在しない行を指す書き込みは `REFERENCE_VIOLATION` で失敗する |
+| リンクの削除（`DROP LINK`、Milestone 58 で廃止） | `WRITE_ONLY` → `DELETE_ONLY` 段階を経て `ABSENT` になる。削除されたリンクをパスでたどるか削除されたリンクの検査を行い、他に書き込んだトランザクションは、競合とする。読み取りだけのトランザクションは自分のスナップショットの版で成功する |
+| `FOREIGN KEY` 制約の削除（`DROP CONSTRAINT`） | 削除された `FOREIGN KEY` の検査を行い、他に書き込んだトランザクションは、競合とする。読み取りだけのトランザクションは自分のスナップショットの版で成功する |
+| ユニーク制約の削除（`DROP CONSTRAINT`） | `@<table><unique>(...)` でそのユニーク制約の行を参照し（参照した行が 0 件の場合や引数が `NULL` の場合を含む）、他に書き込んだトランザクションは、競合とする。読み取りだけのトランザクションは自分のスナップショットの版で成功する |
 | 名目型の削除（`DROP TYPE`） | 削除された名目型を `CAST` や `unnest` の列型指定で使い、書き込んだトランザクションは、競合とする（`metadata` は `objectType` を `"TYPE"`、`objectName` を `<名前空間>.<型名>` とする）。読み取りだけのトランザクションは自分のスナップショットの版で成功する |
 | 既定値の変更と削除、型の変更、フィールドの追加・名前の変更・削除、生成列を普通の列に変える | 変更された部分を使い、書き込んだトランザクションは、競合とする。使う部分は、下記のとおりである。読み取りだけのトランザクションは自分のスナップショットの版で成功する。変更された部分を使わなかったトランザクションは、成功する |
 
@@ -415,7 +423,7 @@ DDL は Meta Shard の Schema Lease により、クラスタ内で同時に使�
 * これも、コミット順に 1 つずつ実行した場合と結果を一致させるためである（[不変条件](architecture.ja.md#不変条件)の TX-3）。そのトランザクションは、変更の後にコミットする。その順で実行すると、文は変更の後の定義を使う。`INSERT` や `EMIT` は新しい既定値を入れる。式をなくした列には、値を計算しない。名前を変えたフィールドや削除したフィールドを書く文は、エラーになる。やり直しは、変更の後のスナップショットから読むので、その順で実行した場合と同じ結果になる。
 * 文が読んだ列には、文が計算する生成列の式が読む列も含める。その列の型が変わると、式が計算する値も変わるためである。
 * 既定値か式だけを使った列が削除された場合は、競合としない。その順で実行すると、文はその列に値を書かず、結果が同じになるためである。
-* 競合の `metadata` は、削除された名目型、削除された列・リンク・テーブル・Stream・Queue、または変更された列の、オブジェクトを示す（[エラー](api.ja.md#エラー)）。
+* 競合の `metadata` は、削除された名目型、削除された列・リンク・制約・テーブル・Stream・Queue、または変更された列の、オブジェクトを示す（[エラー](api.ja.md#エラー)）。
 
 ## 削除
 
@@ -437,13 +445,13 @@ DROP { SCHEMA | TYPE | TABLE | STREAM | QUEUE | CONSUMER | SCHEDULE } [IF EXISTS
 
 * Consumer、Queue、または Schedule を削除すると（`DROP STREAM ... CASCADE` や `DROP SCHEMA ... CASCADE` で一緒に削除された場合も含む）、その対象を購読している `Consume` ストリームをエラー（`OBJECT_NOT_FOUND`、`objectType` はそれぞれ `"CONSUMER"`・`"QUEUE"`・`"SCHEDULE"`、`objectName` は `"<namespace>.<name>"`）で終了する。
 * 既定の名前空間 `public` と予約名前空間 `system` は削除できない。
-* 他のテーブル・[`TASK`](tasks.ja.md)・Stream・Queue のリンク（既定の `LINK` および `LINK ... ENFORCED`）が指すテーブルの `DROP TABLE` と `DROP SCHEMA` は、カタログ内に存在しない対象テーブルを指す壊れた定義を残さないため、エラー（`DEPENDENTS_EXIST`）とする。`metadata` は、指しているリンクを `<名前空間>.<オブジェクト>.<リンク名>` で示す（[リンクの検査](tables.ja.md#リンクの検査)）。そのリンクを持つオブジェクトを同じ文（`DROP SCHEMA ... CASCADE`）が一緒に削除する場合は、成功する。それ以外では `CASCADE` を付けても同じであり、`CASCADE` は削除対象外のオブジェクトのリンクを勝手に削除しない。他の名前空間のテーブル・[`EVENT`](events.ja.md)・`TASK`・Stream・Queue の列が使っている名目型を含む名前空間の `DROP SCHEMA ... CASCADE` も、同様にエラー（`DEPENDENTS_EXIST`、`metadata` はその列を示す）とする。
-  * 理由：オブジェクトを削除する文が、削除対象の外にある別のオブジェクトの定義を黙って変えないようにするためである（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。指しているリンク（`ALTER { TABLE | TASK | STREAM | QUEUE } ... DROP LINK`）またはそのオブジェクト・列を先に削除すれば、同じ `ExecuteCatalogTx` で削除できる。
+* 他のテーブルの [`FOREIGN KEY`](tables.ja.md#外部キー制約foreign-key)（`metadata` は `objectType = "CONSTRAINT"`・`objectName = "<子スキーマ>.<子テーブル>.<制約名>"`）、他テーブルの [`SET ttl`](tables.ja.md#宣言の規則) 内の [`@<table><key>`](expressions.ja.md#候補キー参照関数tablekey)（`objectType = "TABLE"`・`objectName = "<ttl_schema>.<ttl_table>"`）、または廃止前のリンク（`objectType = "LINK"`・`objectName = "<名前空間>.<オブジェクト>.<リンク名>"`）が指すテーブルの `DROP TABLE` と `DROP SCHEMA` は、カタログ内に存在しない対象テーブルを指す壊れた定義を残さないため、エラー（`DEPENDENTS_EXIST`）とする。その制約・`SET ttl`・リンクを持つオブジェクトを同じ文（`DROP SCHEMA ... CASCADE`）が一緒に削除する場合は、成功する。それ以外では `CASCADE` を付けても同じであり、`CASCADE` は削除対象外のオブジェクトの定義を勝手に書き換えない。他の名前空間のテーブル・`EVENT`・`TASK`・Stream・Queue の列が使っている名目型を含む名前空間の `DROP SCHEMA ... CASCADE` も、同様にエラー（`DEPENDENTS_EXIST`、`metadata` はその列を示す）とする。
+  * 理由：オブジェクトを削除する文が、削除対象の外にある別のオブジェクトの定義を黙って変えないようにするためである（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。指している `FOREIGN KEY`（`ALTER TABLE ... DROP CONSTRAINT`）・`SET ttl`（`ALTER TABLE ... SET ttl = NULL`）・リンク（`DROP LINK`）またはそのオブジェクト・列を先に削除・解除すれば、同じ `ExecuteCatalogTx` で削除できる。
 * 未完了のジョブ（**DDL ジョブ、全テナント横断の DML ジョブ、非テナントの DML ジョブ、およびいずれかの Tenant Shard 上の単一テナント DML ジョブのすべて**。[枠](jobs.ja.md#枠)）が枠を使っているテーブル（`INSERT ... SELECT` の読む元と入れる先の両方を含む）や、そのようなオブジェクトを含む名前空間に対する `DROP` は、Meta Shard 上のジョブ記録およびデータシャード単位のテーブル枠リース（[整合性・性能・運用を支える内部設計と周辺部品](architecture.ja.md#整合性性能運用を支える内部設計と周辺部品)）によって検査し、既定でエラー（`JOB_IN_PROGRESS`）とする。`CASCADE` を付けた場合は（[`system.migrations`](migrations.ja.md#記録)に紐付くマイグレーションジョブが枠を使用中のときは `admin` ロールを必須とし）、Meta Shard 上の該当する未完了ジョブ（横断 DML ジョブでは `fence_seq` 停止確認バリアを含む）と各データシャード上の該当する未完了の単一パーティション DML ジョブ（`RUNNING`、`PAUSED`、`FAILED` のすべて）を `KILLED` に遷移させてそのジョブが保持していたすべての枠（削除されない相手側の枠を含む）を解放し、コミット時点で `table_job_lease` を保持していたすべての健全なデータシャードで削除カタログ版の Raft 適用（応答しないシャードがある場合は Schema Lease の満了）を確認してから成功を返す（`JB-3`、[状態と操作](jobs.ja.md#状態と操作)）。
 * **[`DROP EVENT`](events.ja.md#変更削除権限観測) と [`DROP TASK`](tasks.ja.md#利用者の文)：**
   * `DROP EVENT [IF EXISTS] <event>` は、`CASCADE` 句を持たず、その `EVENT` を `ON EVENT` で購読している `TASK` が残っていれば `DEPENDENTS_EXIST` で拒否する（同じ `DROP SCHEMA ... CASCADE` で一緒に削除する場合を除く）。
   * `DROP TASK [IF EXISTS] <task> [CASCADE]` は、`TASK` とその行・控え・写し位置・定期発火の記録を削除して有効な `receipt` を失効させ、接続中の `Consume` ストリームを `OBJECT_NOT_FOUND`（`objectType = "TASK"`）で終了する。未完了のジョブが枠を使っている `TASK` は `DROP TABLE` と同じく既定で `JOB_IN_PROGRESS`、`CASCADE` で強制終了して削除する。
-  * `ON TABLE <table> SCHEDULE (<列>)` または `CANCEL IF ABSENT (<リンク>)` を持つ `TASK` が参照している親テーブルの `DROP TABLE` と、その対象の列の削除・改名・型の変更は、その `TASK` が残っている間 `DEPENDENTS_EXIST` で拒否する（同じ `DROP SCHEMA ... CASCADE` で一緒に削除する場合を除く）。`TASK` のそれ以外の既定の `LINK` が指すテーブルと列には、上の `TABLE` のリンクと同じ規則を当てる（改名はできる）。
+  * `ON TABLE ... SCHEDULE` または `CANCEL IF ABSENT` を持つ `TASK` が参照している親テーブルと列の削除・改名・型の変更の拒否は、[`TASK` の規則](tasks.ja.md#create-task)にある。
 * 削除したものを取り消す仕組みは持たない。
 
 ### 領域の回収

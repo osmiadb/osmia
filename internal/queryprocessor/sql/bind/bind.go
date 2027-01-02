@@ -877,8 +877,6 @@ func notFoundIdent(objectType string, id dberr.Ident) error {
 		return catalog.NotFound(catalog.ObjectQueue, id)
 	case catalog.ObjectConsumer:
 		return catalog.NotFound(catalog.ObjectConsumer, id)
-	case catalog.ObjectSchedule:
-		return catalog.NotFound(catalog.ObjectSchedule, id)
 	case catalog.ObjectColumn:
 		return catalog.NotFound(catalog.ObjectColumn, id)
 	case catalog.ObjectLink:

@@ -207,7 +207,6 @@ var checkOracles = []string{
 	"test/harness/check/outboxcheck",
 	"test/harness/check/probecheck",
 	"test/harness/check/quiescecheck",
-	"test/harness/check/schedulecheck",
 	"test/harness/check/sharedcheck",
 	"test/harness/check/statscheck",
 	"test/harness/check/streamcheck",

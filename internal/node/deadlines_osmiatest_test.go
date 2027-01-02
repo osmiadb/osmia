@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
 	"github.com/osmiadb/osmia/internal/node/internal/streamupkeep"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -108,6 +109,43 @@ var deadlineCases = map[adjudicator.DeadlineKind]deadlineCase{
 			return st.HasLastScheduled && st.LastScheduledMicros == ids.EpochMicros(at.UnixMicro())
 		}
 	},
+}
+
+// createSchedule creates the Schedule s with the name name in the namespace
+// public, and returns its ID.
+func createSchedule(t *testing.T, n *Node, name string, s catalog.Schedule) catalog.ObjectID {
+	t.Helper()
+	id, err := n.metaAdj.NewObjectID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.ID = catalog.ObjectID(id)
+	target, err := catalog.EncodeNameTarget(s.Object())
+	if err != nil {
+		t.Fatal(err)
+	}
+	desc, err := catalog.EncodeDescriptor(&s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changeCatalog(t, n, []logentry.Mutation{
+		logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, name), Value: target},
+		logentry.TablePut{Key: catalog.DescriptorKey(s.ID), Value: desc},
+	}, []commitrequest.Mark{{Key: catalog.IDCounterKey(), Prefix: catalog.IDCounterPrefix(), Value: commitrequest.HighestObjectID}})
+	return s.ID
+}
+
+// pausedScheduleDef returns a Schedule with the default settings whose
+// automatic firing PAUSE SCHEDULE stopped.
+func pausedScheduleDef() catalog.Schedule {
+	return catalog.Schedule{
+		Cron:           "0 9 * * *",
+		TimeZone:       "UTC",
+		MaxSizeBytes:   64 << 20,
+		PausedAt:       opt.Some[ids.EpochMicros](1),
+		Anchor:         catalog.CommitTimeAt(ids.EpochMicros(1)),
+		DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](1), AckWait: 300_000_000, MaxDeliver: 5, MaxDefer: 100, RetryDelayMin: 5_000_000, RetryDelayMax: 300_000_000},
+	}
 }
 
 // visibleCount returns the number of the visible events of the stream id

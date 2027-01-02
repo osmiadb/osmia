@@ -119,7 +119,6 @@ func (u *usedEvents) UseTable(catalog.ObjectID, string, string, dberr.Ident) {}
 func (u *usedEvents) UseType(_ catalog.ObjectID, schema, name string, _ dberr.Ident) {
 	u.types = append(u.types, schema+"."+name)
 }
-func (u *usedEvents) UseSchedule(catalog.ObjectID, string, string, dberr.Ident) {}
 func (u *usedEvents) UseEvent(id catalog.ObjectID, schema, object string, _ dberr.Ident) {
 	u.useDef(id, schema, object)
 }

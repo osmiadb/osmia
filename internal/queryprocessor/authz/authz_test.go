@@ -445,7 +445,7 @@ func TestPrivilegeTargetValidationAndMatch(t *testing.T) {
 	if (PrivilegeTarget{}).Valid() {
 		t.Fatal("zero PrivilegeTarget must be invalid")
 	}
-	if PrivUnspecified.Valid() || Privilege(20).Valid() || Privilege(24).Valid() || Privilege(255).Valid() || !PrivSelect.Valid() || !PrivTrigger.Valid() {
+	if PrivUnspecified.Valid() || Privilege(20).Valid() || Privilege(23).Valid() || Privilege(24).Valid() || Privilege(255).Valid() || !PrivSelect.Valid() || !PrivPause.Valid() {
 		t.Fatal("Privilege.Valid classification mismatch")
 	}
 	wantPrivs := []struct {
@@ -474,7 +474,6 @@ func TestPrivilegeTargetValidationAndMatch(t *testing.T) {
 		{PrivConsume, 19},
 		{PrivRedrive, 21},
 		{PrivPause, 22},
-		{PrivTrigger, 23},
 	}
 	seen := make(map[uint8]bool, len(wantPrivs))
 	for _, tc := range wantPrivs {

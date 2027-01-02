@@ -77,35 +77,6 @@ const (
 	defectDeliversWhilePaused = "consumer_delivers_while_paused"
 )
 
-// The defects of the automatic firing of the Schedules:
-const (
-	// defectFiresBeforeScheduledAt makes a firing with no time that passed
-	// add a tick for the next time, before it comes.
-	defectFiresBeforeScheduledAt = "schedule_fires_before_scheduled_at"
-	// defectReplaysLastScheduled makes a firing that adds a tick not move
-	// the last counted time, so the next firing adds a tick for the same
-	// time again.
-	defectReplaysLastScheduled = "schedule_replays_last_scheduled_at"
-	// defectFiresOverdueBacklog makes a firing add a tick for each time that
-	// passed, and count none as missed.
-	defectFiresOverdueBacklog = "schedule_fires_overdue_backlog"
-	// defectSkipsWhenBufferFull makes a firing with no room count the times
-	// as missed in place of waiting.
-	defectSkipsWhenBufferFull = "schedule_skips_when_buffer_full"
-	// defectScheduleSkipsWhenDiskFull makes a firing during DISK_FULL count
-	// the times as missed in place of waiting with blocked_reason = 'DISK_FULL'.
-	defectScheduleSkipsWhenDiskFull = "schedule_skips_when_disk_full"
-	// defectFiresWhilePaused makes a firing ignore the pause.
-	defectFiresWhilePaused = "schedule_fires_while_paused"
-	// defectFiresWhileStillRunning makes a firing ignore the last tick that
-	// is not settled.
-	defectFiresWhileStillRunning = "schedule_fires_while_still_running"
-	// defectRedriveOrManualBlocks makes a tick of TRIGGER SCHEDULE or of
-	// REDRIVE become the last tick of the firing, which holds the next
-	// firing back.
-	defectRedriveOrManualBlocks = "schedule_redrive_or_manual_blocks_still_running"
-)
-
 // The defects of the outboxes of EMIT ASYNC INTO:
 const (
 	// defectPurgeKeepsDedup makes PURGE TENANT keep the records of the

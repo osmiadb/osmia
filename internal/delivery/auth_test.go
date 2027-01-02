@@ -435,10 +435,6 @@ func TestSubscribeFailsClosedAndExtendChecksConsumeAndEmit(t *testing.T) {
 		if err := svc.Extend(t.Context(), Extension{Kind: ScheduledExtension, Target: "s", Receipt: schedRec}, 0, ec); err != nil {
 			t.Fatalf("Extend scheduled with EMIT: %v", err)
 		}
-		// Schedule without CONSUME -> PERMISSION_DENIED before inspecting receipt.
-		if err := svc.Extend(t.Context(), Extension{Kind: DeliveryExtension, Target: "sc", Receipt: "bad"}, 0, ec); reasonOf(err) != reasons.PermissionDenied {
-			t.Fatalf("Extend schedule without CONSUME = %v, want PERMISSION_DENIED", err)
-		}
 		// Drop token from live snapshot -> UNAUTHENTICATED.
 		fs.authSnap = fakeAuthSnap{enabled: true, tokens: map[ids.ObjectID]authz.TokenEntry{}}
 		if err := svc.Extend(t.Context(), Extension{Kind: DeliveryExtension, Target: "c", Receipt: delivRec}, 0, ec); reasonOf(err) != reasons.Unauthenticated {

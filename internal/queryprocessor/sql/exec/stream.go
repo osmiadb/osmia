@@ -243,8 +243,8 @@ func streamBound(b scanplan.Bound[bind.EvalExpr], byTime, lower bool, left []typ
 	return indexValue{seq: seq}, true, false
 }
 
-// eventDML executes Stream, Queue, and Schedule DML statements (EMIT, EMIT
-// ASYNC, CANCEL, TRIGGER SCHEDULE, TRUNCATE STREAM, and TRUNCATE QUEUE) using
+// eventDML executes Stream and Queue DML statements (EMIT, EMIT
+// ASYNC, CANCEL, TRUNCATE STREAM, and TRUNCATE QUEUE) using
 // only StreamStager, PreconditionRecorder, and SchemaUseRecorder write
 // capabilities.
 //

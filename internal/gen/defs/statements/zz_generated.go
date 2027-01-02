@@ -145,7 +145,7 @@ func (c Class) Explain() bool { return classTable[c.i].explain }
 
 // All returns every kind, in the order of the list.
 func All() []Kind {
-	return []Kind{Select, Explain, Insert, Update, Delete, TruncateTable, SetAutoIncrement, Emit, Cancel, Ack, Nak, Defer, Term, InsertIntoDeadLetters, RedriveFromDeadLetters, DeleteFromDeadLetters, TruncateEvent, TruncateStream, TruncateQueue, TriggerSchedule, PurgeTenant, FenceTenant, UnfenceTenant, CreateSchema, DropSchema, CreateType, DropType, CreateTable, AlterTable, DropTable, CreateEvent, AlterEvent, DropEvent, CreateStream, AlterStream, DropStream, CreateQueue, AlterQueue, DropQueue, CreateConsumer, AlterConsumer, DropConsumer, CreateSchedule, AlterSchedule, DropSchedule, CreateRole, DropRole, Grant, Revoke, CreateToken, AlterToken, DropToken, CreateTokenIssuer, AlterTokenIssuer, DropTokenIssuer, StartJob, PauseJob, ResumeJob, KillJob, PauseConsumer, ResumeConsumer, PauseQueue, ResumeQueue, PauseSchedule, ResumeSchedule, PauseOutbox, ResumeOutbox, PauseBackground, ResumeBackground, DropOutbox, KillQuery, KillWatch, AlterCluster, Begin, Commit, Rollback}
+	return []Kind{Select, Explain, Insert, Update, Delete, TruncateTable, SetAutoIncrement, Emit, Cancel, Ack, Nak, Defer, Term, InsertIntoDeadLetters, RedriveFromDeadLetters, DeleteFromDeadLetters, TruncateEvent, TruncateStream, TruncateQueue, PurgeTenant, FenceTenant, UnfenceTenant, CreateSchema, DropSchema, CreateType, DropType, CreateTable, AlterTable, DropTable, CreateEvent, AlterEvent, DropEvent, CreateStream, AlterStream, DropStream, CreateQueue, AlterQueue, DropQueue, CreateConsumer, AlterConsumer, DropConsumer, CreateRole, DropRole, Grant, Revoke, CreateToken, AlterToken, DropToken, CreateTokenIssuer, AlterTokenIssuer, DropTokenIssuer, StartJob, PauseJob, ResumeJob, KillJob, PauseConsumer, ResumeConsumer, PauseQueue, ResumeQueue, PauseOutbox, ResumeOutbox, PauseBackground, ResumeBackground, DropOutbox, KillQuery, KillWatch, AlterCluster, Begin, Commit, Rollback}
 }
 
 // The kinds of the list, in the order of the list.
@@ -169,63 +169,57 @@ var (
 	TruncateEvent          = Kind{17} // TRUNCATE EVENT
 	TruncateStream         = Kind{18} // TRUNCATE STREAM
 	TruncateQueue          = Kind{19} // TRUNCATE QUEUE
-	TriggerSchedule        = Kind{20} // TRIGGER SCHEDULE
-	PurgeTenant            = Kind{21} // PURGE TENANT
-	FenceTenant            = Kind{22} // FENCE TENANT
-	UnfenceTenant          = Kind{23} // UNFENCE TENANT
-	CreateSchema           = Kind{24} // CREATE SCHEMA
-	DropSchema             = Kind{25} // DROP SCHEMA
-	CreateType             = Kind{26} // CREATE TYPE
-	DropType               = Kind{27} // DROP TYPE
-	CreateTable            = Kind{28} // CREATE TABLE
-	AlterTable             = Kind{29} // ALTER TABLE
-	DropTable              = Kind{30} // DROP TABLE
-	CreateEvent            = Kind{31} // CREATE EVENT
-	AlterEvent             = Kind{32} // ALTER EVENT
-	DropEvent              = Kind{33} // DROP EVENT
-	CreateStream           = Kind{34} // CREATE STREAM
-	AlterStream            = Kind{35} // ALTER STREAM
-	DropStream             = Kind{36} // DROP STREAM
-	CreateQueue            = Kind{37} // CREATE QUEUE
-	AlterQueue             = Kind{38} // ALTER QUEUE
-	DropQueue              = Kind{39} // DROP QUEUE
-	CreateConsumer         = Kind{40} // CREATE CONSUMER
-	AlterConsumer          = Kind{41} // ALTER CONSUMER
-	DropConsumer           = Kind{42} // DROP CONSUMER
-	CreateSchedule         = Kind{43} // CREATE SCHEDULE
-	AlterSchedule          = Kind{44} // ALTER SCHEDULE
-	DropSchedule           = Kind{45} // DROP SCHEDULE
-	CreateRole             = Kind{46} // CREATE ROLE
-	DropRole               = Kind{47} // DROP ROLE
-	Grant                  = Kind{48} // GRANT
-	Revoke                 = Kind{49} // REVOKE
-	CreateToken            = Kind{50} // CREATE TOKEN
-	AlterToken             = Kind{51} // ALTER TOKEN
-	DropToken              = Kind{52} // DROP TOKEN
-	CreateTokenIssuer      = Kind{53} // CREATE TOKEN ISSUER
-	AlterTokenIssuer       = Kind{54} // ALTER TOKEN ISSUER
-	DropTokenIssuer        = Kind{55} // DROP TOKEN ISSUER
-	StartJob               = Kind{56} // START JOB
-	PauseJob               = Kind{57} // PAUSE JOB
-	ResumeJob              = Kind{58} // RESUME JOB
-	KillJob                = Kind{59} // KILL JOB
-	PauseConsumer          = Kind{60} // PAUSE CONSUMER
-	ResumeConsumer         = Kind{61} // RESUME CONSUMER
-	PauseQueue             = Kind{62} // PAUSE QUEUE
-	ResumeQueue            = Kind{63} // RESUME QUEUE
-	PauseSchedule          = Kind{64} // PAUSE SCHEDULE
-	ResumeSchedule         = Kind{65} // RESUME SCHEDULE
-	PauseOutbox            = Kind{66} // PAUSE OUTBOX
-	ResumeOutbox           = Kind{67} // RESUME OUTBOX
-	PauseBackground        = Kind{68} // PAUSE BACKGROUND
-	ResumeBackground       = Kind{69} // RESUME BACKGROUND
-	DropOutbox             = Kind{70} // DROP OUTBOX
-	KillQuery              = Kind{71} // KILL QUERY
-	KillWatch              = Kind{72} // KILL WATCH
-	AlterCluster           = Kind{73} // ALTER CLUSTER
-	Begin                  = Kind{74} // BEGIN
-	Commit                 = Kind{75} // COMMIT
-	Rollback               = Kind{76} // ROLLBACK
+	PurgeTenant            = Kind{20} // PURGE TENANT
+	FenceTenant            = Kind{21} // FENCE TENANT
+	UnfenceTenant          = Kind{22} // UNFENCE TENANT
+	CreateSchema           = Kind{23} // CREATE SCHEMA
+	DropSchema             = Kind{24} // DROP SCHEMA
+	CreateType             = Kind{25} // CREATE TYPE
+	DropType               = Kind{26} // DROP TYPE
+	CreateTable            = Kind{27} // CREATE TABLE
+	AlterTable             = Kind{28} // ALTER TABLE
+	DropTable              = Kind{29} // DROP TABLE
+	CreateEvent            = Kind{30} // CREATE EVENT
+	AlterEvent             = Kind{31} // ALTER EVENT
+	DropEvent              = Kind{32} // DROP EVENT
+	CreateStream           = Kind{33} // CREATE STREAM
+	AlterStream            = Kind{34} // ALTER STREAM
+	DropStream             = Kind{35} // DROP STREAM
+	CreateQueue            = Kind{36} // CREATE QUEUE
+	AlterQueue             = Kind{37} // ALTER QUEUE
+	DropQueue              = Kind{38} // DROP QUEUE
+	CreateConsumer         = Kind{39} // CREATE CONSUMER
+	AlterConsumer          = Kind{40} // ALTER CONSUMER
+	DropConsumer           = Kind{41} // DROP CONSUMER
+	CreateRole             = Kind{42} // CREATE ROLE
+	DropRole               = Kind{43} // DROP ROLE
+	Grant                  = Kind{44} // GRANT
+	Revoke                 = Kind{45} // REVOKE
+	CreateToken            = Kind{46} // CREATE TOKEN
+	AlterToken             = Kind{47} // ALTER TOKEN
+	DropToken              = Kind{48} // DROP TOKEN
+	CreateTokenIssuer      = Kind{49} // CREATE TOKEN ISSUER
+	AlterTokenIssuer       = Kind{50} // ALTER TOKEN ISSUER
+	DropTokenIssuer        = Kind{51} // DROP TOKEN ISSUER
+	StartJob               = Kind{52} // START JOB
+	PauseJob               = Kind{53} // PAUSE JOB
+	ResumeJob              = Kind{54} // RESUME JOB
+	KillJob                = Kind{55} // KILL JOB
+	PauseConsumer          = Kind{56} // PAUSE CONSUMER
+	ResumeConsumer         = Kind{57} // RESUME CONSUMER
+	PauseQueue             = Kind{58} // PAUSE QUEUE
+	ResumeQueue            = Kind{59} // RESUME QUEUE
+	PauseOutbox            = Kind{60} // PAUSE OUTBOX
+	ResumeOutbox           = Kind{61} // RESUME OUTBOX
+	PauseBackground        = Kind{62} // PAUSE BACKGROUND
+	ResumeBackground       = Kind{63} // RESUME BACKGROUND
+	DropOutbox             = Kind{64} // DROP OUTBOX
+	KillQuery              = Kind{65} // KILL QUERY
+	KillWatch              = Kind{66} // KILL WATCH
+	AlterCluster           = Kind{67} // ALTER CLUSTER
+	Begin                  = Kind{68} // BEGIN
+	Commit                 = Kind{69} // COMMIT
+	Rollback               = Kind{70} // ROLLBACK
 )
 
 type kindEntry struct {
@@ -264,7 +258,6 @@ var kindTable = [...]kindEntry{
 	{name: "TRUNCATE EVENT", class: Class{3}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
 	{name: "TRUNCATE STREAM", class: Class{3}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
 	{name: "TRUNCATE QUEUE", class: Class{3}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
-	{name: "TRIGGER SCHEDULE", class: Class{3}, hasMatchedCount: false, hasChangedCount: true, hasControlCount: false},
 	{name: "PURGE TENANT", class: Class{4}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
 	{name: "FENCE TENANT", class: Class{4}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
 	{name: "UNFENCE TENANT", class: Class{4}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
@@ -287,9 +280,6 @@ var kindTable = [...]kindEntry{
 	{name: "CREATE CONSUMER", class: Class{5}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
 	{name: "ALTER CONSUMER", class: Class{5}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
 	{name: "DROP CONSUMER", class: Class{5}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
-	{name: "CREATE SCHEDULE", class: Class{5}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
-	{name: "ALTER SCHEDULE", class: Class{5}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
-	{name: "DROP SCHEDULE", class: Class{5}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
 	{name: "CREATE ROLE", class: Class{6}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
 	{name: "DROP ROLE", class: Class{6}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
 	{name: "GRANT", class: Class{6}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
@@ -308,8 +298,6 @@ var kindTable = [...]kindEntry{
 	{name: "RESUME CONSUMER", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
 	{name: "PAUSE QUEUE", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
 	{name: "RESUME QUEUE", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
-	{name: "PAUSE SCHEDULE", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
-	{name: "RESUME SCHEDULE", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
 	{name: "PAUSE OUTBOX", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
 	{name: "RESUME OUTBOX", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
 	{name: "PAUSE BACKGROUND", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
@@ -339,7 +327,7 @@ var classTable = [...]classEntry{
 }
 
 // Count is the number of the kinds of the list.
-const Count = 76
+const Count = 70
 
 // kindTable has one entry for each kind, after the entry of the zero Kind.
 var _ *[Count + 1]kindEntry = &kindTable
@@ -373,7 +361,6 @@ type Cases[V any] struct {
 	TruncateEvent          V
 	TruncateStream         V
 	TruncateQueue          V
-	TriggerSchedule        V
 	PurgeTenant            V
 	FenceTenant            V
 	UnfenceTenant          V
@@ -396,9 +383,6 @@ type Cases[V any] struct {
 	CreateConsumer         V
 	AlterConsumer          V
 	DropConsumer           V
-	CreateSchedule         V
-	AlterSchedule          V
-	DropSchedule           V
 	CreateRole             V
 	DropRole               V
 	Grant                  V
@@ -417,8 +401,6 @@ type Cases[V any] struct {
 	ResumeConsumer         V
 	PauseQueue             V
 	ResumeQueue            V
-	PauseSchedule          V
-	ResumeSchedule         V
 	PauseOutbox            V
 	ResumeOutbox           V
 	PauseBackground        V
@@ -459,63 +441,57 @@ func NewTable[V any](c Cases[V]) Table[V] {
 		17: c.TruncateEvent,
 		18: c.TruncateStream,
 		19: c.TruncateQueue,
-		20: c.TriggerSchedule,
-		21: c.PurgeTenant,
-		22: c.FenceTenant,
-		23: c.UnfenceTenant,
-		24: c.CreateSchema,
-		25: c.DropSchema,
-		26: c.CreateType,
-		27: c.DropType,
-		28: c.CreateTable,
-		29: c.AlterTable,
-		30: c.DropTable,
-		31: c.CreateEvent,
-		32: c.AlterEvent,
-		33: c.DropEvent,
-		34: c.CreateStream,
-		35: c.AlterStream,
-		36: c.DropStream,
-		37: c.CreateQueue,
-		38: c.AlterQueue,
-		39: c.DropQueue,
-		40: c.CreateConsumer,
-		41: c.AlterConsumer,
-		42: c.DropConsumer,
-		43: c.CreateSchedule,
-		44: c.AlterSchedule,
-		45: c.DropSchedule,
-		46: c.CreateRole,
-		47: c.DropRole,
-		48: c.Grant,
-		49: c.Revoke,
-		50: c.CreateToken,
-		51: c.AlterToken,
-		52: c.DropToken,
-		53: c.CreateTokenIssuer,
-		54: c.AlterTokenIssuer,
-		55: c.DropTokenIssuer,
-		56: c.StartJob,
-		57: c.PauseJob,
-		58: c.ResumeJob,
-		59: c.KillJob,
-		60: c.PauseConsumer,
-		61: c.ResumeConsumer,
-		62: c.PauseQueue,
-		63: c.ResumeQueue,
-		64: c.PauseSchedule,
-		65: c.ResumeSchedule,
-		66: c.PauseOutbox,
-		67: c.ResumeOutbox,
-		68: c.PauseBackground,
-		69: c.ResumeBackground,
-		70: c.DropOutbox,
-		71: c.KillQuery,
-		72: c.KillWatch,
-		73: c.AlterCluster,
-		74: c.Begin,
-		75: c.Commit,
-		76: c.Rollback,
+		20: c.PurgeTenant,
+		21: c.FenceTenant,
+		22: c.UnfenceTenant,
+		23: c.CreateSchema,
+		24: c.DropSchema,
+		25: c.CreateType,
+		26: c.DropType,
+		27: c.CreateTable,
+		28: c.AlterTable,
+		29: c.DropTable,
+		30: c.CreateEvent,
+		31: c.AlterEvent,
+		32: c.DropEvent,
+		33: c.CreateStream,
+		34: c.AlterStream,
+		35: c.DropStream,
+		36: c.CreateQueue,
+		37: c.AlterQueue,
+		38: c.DropQueue,
+		39: c.CreateConsumer,
+		40: c.AlterConsumer,
+		41: c.DropConsumer,
+		42: c.CreateRole,
+		43: c.DropRole,
+		44: c.Grant,
+		45: c.Revoke,
+		46: c.CreateToken,
+		47: c.AlterToken,
+		48: c.DropToken,
+		49: c.CreateTokenIssuer,
+		50: c.AlterTokenIssuer,
+		51: c.DropTokenIssuer,
+		52: c.StartJob,
+		53: c.PauseJob,
+		54: c.ResumeJob,
+		55: c.KillJob,
+		56: c.PauseConsumer,
+		57: c.ResumeConsumer,
+		58: c.PauseQueue,
+		59: c.ResumeQueue,
+		60: c.PauseOutbox,
+		61: c.ResumeOutbox,
+		62: c.PauseBackground,
+		63: c.ResumeBackground,
+		64: c.DropOutbox,
+		65: c.KillQuery,
+		66: c.KillWatch,
+		67: c.AlterCluster,
+		68: c.Begin,
+		69: c.Commit,
+		70: c.Rollback,
 	}}
 }
 
@@ -565,118 +541,106 @@ func (k Kind) Match[R any](c Cases[R]) R {
 	case 19:
 		return c.TruncateQueue
 	case 20:
-		return c.TriggerSchedule
-	case 21:
 		return c.PurgeTenant
-	case 22:
+	case 21:
 		return c.FenceTenant
-	case 23:
+	case 22:
 		return c.UnfenceTenant
-	case 24:
+	case 23:
 		return c.CreateSchema
-	case 25:
+	case 24:
 		return c.DropSchema
-	case 26:
+	case 25:
 		return c.CreateType
-	case 27:
+	case 26:
 		return c.DropType
-	case 28:
+	case 27:
 		return c.CreateTable
-	case 29:
+	case 28:
 		return c.AlterTable
-	case 30:
+	case 29:
 		return c.DropTable
-	case 31:
+	case 30:
 		return c.CreateEvent
-	case 32:
+	case 31:
 		return c.AlterEvent
-	case 33:
+	case 32:
 		return c.DropEvent
-	case 34:
+	case 33:
 		return c.CreateStream
-	case 35:
+	case 34:
 		return c.AlterStream
-	case 36:
+	case 35:
 		return c.DropStream
-	case 37:
+	case 36:
 		return c.CreateQueue
-	case 38:
+	case 37:
 		return c.AlterQueue
-	case 39:
+	case 38:
 		return c.DropQueue
-	case 40:
+	case 39:
 		return c.CreateConsumer
-	case 41:
+	case 40:
 		return c.AlterConsumer
-	case 42:
+	case 41:
 		return c.DropConsumer
-	case 43:
-		return c.CreateSchedule
-	case 44:
-		return c.AlterSchedule
-	case 45:
-		return c.DropSchedule
-	case 46:
+	case 42:
 		return c.CreateRole
-	case 47:
+	case 43:
 		return c.DropRole
-	case 48:
+	case 44:
 		return c.Grant
-	case 49:
+	case 45:
 		return c.Revoke
-	case 50:
+	case 46:
 		return c.CreateToken
-	case 51:
+	case 47:
 		return c.AlterToken
-	case 52:
+	case 48:
 		return c.DropToken
-	case 53:
+	case 49:
 		return c.CreateTokenIssuer
-	case 54:
+	case 50:
 		return c.AlterTokenIssuer
-	case 55:
+	case 51:
 		return c.DropTokenIssuer
-	case 56:
+	case 52:
 		return c.StartJob
-	case 57:
+	case 53:
 		return c.PauseJob
-	case 58:
+	case 54:
 		return c.ResumeJob
-	case 59:
+	case 55:
 		return c.KillJob
-	case 60:
+	case 56:
 		return c.PauseConsumer
-	case 61:
+	case 57:
 		return c.ResumeConsumer
-	case 62:
+	case 58:
 		return c.PauseQueue
-	case 63:
+	case 59:
 		return c.ResumeQueue
-	case 64:
-		return c.PauseSchedule
-	case 65:
-		return c.ResumeSchedule
-	case 66:
+	case 60:
 		return c.PauseOutbox
-	case 67:
+	case 61:
 		return c.ResumeOutbox
-	case 68:
+	case 62:
 		return c.PauseBackground
-	case 69:
+	case 63:
 		return c.ResumeBackground
-	case 70:
+	case 64:
 		return c.DropOutbox
-	case 71:
+	case 65:
 		return c.KillQuery
-	case 72:
+	case 66:
 		return c.KillWatch
-	case 73:
+	case 67:
 		return c.AlterCluster
-	case 74:
+	case 68:
 		return c.Begin
-	case 75:
+	case 69:
 		return c.Commit
-	case 76:
+	case 70:
 		return c.Rollback
 	}
 	var zero R

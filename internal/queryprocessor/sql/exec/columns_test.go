@@ -25,7 +25,6 @@ func (u *usedColumns) UseTable(catalog.ObjectID, string, string, dberr.Ident)   
 func (u *usedColumns) UseType(catalog.ObjectID, string, string, dberr.Ident)                 {}
 func (u *usedColumns) UseStream(catalog.ObjectID, string, string, dberr.Ident)               {}
 func (u *usedColumns) UseQueue(catalog.ObjectID, string, string, dberr.Ident)                {}
-func (u *usedColumns) UseSchedule(catalog.ObjectID, string, string, dberr.Ident)             {}
 func (u *usedColumns) UseEvent(catalog.ObjectID, string, string, dberr.Ident)                {}
 func (u *usedColumns) UseLink(catalog.ObjectID, catalog.LinkID, string, string, dberr.Ident) {}
 func (u *usedColumns) DeferDDLCheck(func(catalog.Reader) error)                              {}

@@ -24,7 +24,6 @@ const (
 	BackupEvent          = "bk_ev_log"
 	BackupConsumer       = "bk_c"
 	BackupOutboxStream   = "bk_ob_dst"
-	BackupSchedule       = "bk_sched"
 
 	BackupMarkerBase int64 = 1 << 42
 	// BackupColumnarSealRows matches the small-threshold sealing count so a
@@ -77,7 +76,6 @@ type BackupWorkloadPlan struct {
 	EventEmit    BackupStep
 	CausalPairs  []BackupCausalPair
 	OutboxStep   opt.Val[BackupStep]
-	ScheduleStep opt.Val[BackupStep]
 }
 
 // PreHealGlobalStep returns the Global SHARED write executed before healing an
@@ -101,9 +99,6 @@ func (p BackupWorkloadPlan) UnreachableLateSteps() []BackupStep {
 		out = append(out, pair.TenantStep, pair.GlobalStep)
 	}
 	if s, ok := p.OutboxStep.Get(); ok {
-		out = append(out, s)
-	}
-	if s, ok := p.ScheduleStep.Get(); ok {
 		out = append(out, s)
 	}
 	return out
@@ -147,7 +142,7 @@ func BackupTenantPair(layout sqlmodel.TenantLayout) (src, dst string, srcShard, 
 }
 
 // BackupObjectSetupOps creates the multi-store tables, delayed/expiring Stream,
-// Consumer, cross-shard Outbox target Stream, and Schedule used by backup and
+// Consumer, and cross-shard Outbox target Stream used by backup and
 // quiesce runs. It assumes h_tenant and the marker tables already exist.
 func BackupObjectSetupOps() []TxOp {
 	maxAge := formatSecondsDuration(BackupStreamMaxAge)
@@ -160,7 +155,6 @@ func BackupObjectSetupOps() []TxOp {
 		ExecuteTxOp("", history.Step{SQL: "CREATE EVENT IF NOT EXISTS " + BackupEvent + " (g h_tenant, type STRING, payload BYTES) TENANT KEY (g) SET max_bytes = 4MiB"}),
 		ExecuteTxOp("", history.Step{SQL: "CREATE CONSUMER IF NOT EXISTS " + BackupConsumer + " ON " + BackupStream + " SET max_delivering_per_tenant = 8, ack_wait = " + ackWait + ", max_deliver = 3, retry_delay_min = 1s, retry_delay_max = 2s"}),
 		ExecuteTxOp("", history.Step{SQL: "CREATE STREAM IF NOT EXISTS " + BackupOutboxStream + " (g h_tenant, type STRING, payload BYTES) TENANT KEY (g) SET max_bytes = 4MiB"}),
-		ExecuteTxOp("", history.Step{SQL: "CREATE SCHEDULE IF NOT EXISTS " + BackupSchedule + " SET cron = '* * * * *', ack_wait = " + ackWait + ", max_deliver = 2, retry_delay_min = 1s, retry_delay_max = 2s"}),
 	}
 }
 
@@ -266,20 +260,12 @@ func BackupEventEmitOp(tenant, eventType string, payload []byte, marker int64) T
 	)
 }
 
-// BackupTriggerScheduleOp manually fires bk_sched and records marker.
-func BackupTriggerScheduleOp(marker int64) TxOp {
-	return ExecuteTxOp("",
-		history.Step{SQL: "TRIGGER SCHEDULE " + BackupSchedule},
-		MarkerStep(marker),
-	)
-}
-
 // BackupBuildWorkload builds a deterministic multi-store workload featuring
 // multiple Global SHARED updates (ensuring >= 3 frames in one WAL pass on
 // Global when executed in a burst), a mandatory tenant read of bk_cfg writing
 // bk_out (setting RefLSN), a columnar bulk insert, immediate and delayed stream
-// emits, an EVENT emit, four sequential tenant-to-global causal pairs, a
-// cross-shard EMIT ASYNC INTO, and a manual TRIGGER SCHEDULE.
+// emits, an EVENT emit, four sequential tenant-to-global causal pairs, and a
+// cross-shard EMIT ASYNC INTO.
 func BackupBuildWorkload(seed uint64, layout sqlmodel.TenantLayout, startMarker int64) BackupWorkloadPlan {
 	rng := seedRand(seed, StreamBackup)
 	src, dst, srcShard, dstShard := BackupTenantPair(layout)
@@ -452,19 +438,6 @@ func BackupBuildWorkload(seed uint64, layout sqlmodel.TenantLayout, startMarker 
 		}
 	}()
 
-	scheduleStep := func() BackupStep {
-		mk := nextM()
-		return BackupStep{
-			Op: BackupTriggerScheduleOp(mk),
-			PreSend: BackupPreSendPlan{
-				Action: history.BackupPreSendAction{Kind: history.BackupScheduleTrigger{
-					Schedule: BackupSchedule,
-				}},
-				Marker: opt.Some(mk),
-			},
-		}
-	}()
-
 	return BackupWorkloadPlan{
 		SrcTenant:    src,
 		DstTenant:    dst,
@@ -478,6 +451,5 @@ func BackupBuildWorkload(seed uint64, layout sqlmodel.TenantLayout, startMarker 
 		EventEmit:    eventEmit,
 		CausalPairs:  causalPairs,
 		OutboxStep:   opt.Some(outboxStep),
-		ScheduleStep: opt.Some(scheduleStep),
 	}
 }

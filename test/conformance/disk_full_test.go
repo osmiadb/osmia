@@ -33,7 +33,7 @@ func TestDiskFullAdmissionAndRecovery(t *testing.T) {
 		sqlStep("CREATE TABLE t (id INT64, v INT64, PRIMARY KEY (id), INDEX (v))"),
 		sqlStep("CREATE STREAM s (id INT64)"),
 		sqlStep("CREATE CONSUMER c ON s"),
-		sqlStep("CREATE SCHEDULE sc SET cron = '* * * * *'"),
+		sqlStep("CREATE QUEUE q (id INT64)"),
 	)
 	if out := cl.executeTx(t, &osmiav1.ExecuteTxRequest{
 		Steps: []*osmiav1.SqlStep{sqlStep("INSERT INTO t (id, v) VALUES (1, 10)")},
@@ -41,7 +41,10 @@ func TestDiskFullAdmissionAndRecovery(t *testing.T) {
 		t.Fatalf("seed INSERT: %s", out)
 	}
 	if out := cl.executeTx(t, &osmiav1.ExecuteTxRequest{
-		Steps: []*osmiav1.SqlStep{sqlStep("EMIT INTO s (id) VALUES (1)")},
+		Steps: []*osmiav1.SqlStep{
+			sqlStep("EMIT INTO s (id) VALUES (1)"),
+			sqlStep("EMIT INTO q (id) VALUES (1) VISIBLE AFTER 1m"),
+		},
 	}); out.code != 0 {
 		t.Fatalf("seed EMIT: %s", out)
 	}
@@ -124,34 +127,34 @@ func TestDiskFullAdmissionAndRecovery(t *testing.T) {
 		t.Errorf("Extend during DISK_FULL failed: %s", out)
 	}
 
-	// Advance past 3 schedule minutes during DISK_FULL and confirm blocked_reason = 'DISK_FULL' with 0 skips.
+	// Advance past VISIBLE AFTER during DISK_FULL and confirm the scheduled event stays scheduled.
 	advanceClock(control, 3*time.Minute)
-	if !procrunner.Until(processLimit, func() bool {
-		advanceClock(control, time.Second)
-		rows := cl.queryNotRecorded(t, "", "SELECT blocked_reason, skipped_count FROM system.schedule_stats WHERE schedule_name = 'sc'")
-		if len(rows) == 1 && rows[0].GetValues()[0].GetStringValue() == "DISK_FULL" {
-			return rows[0].GetValues()[1].GetUint64Value() == 0
+	readQ := func() (pending, scheduled uint64) {
+		rows := cl.queryNotRecorded(t, "", "SELECT pending_count, scheduled_event_count FROM system.queue_stats WHERE queue_name = 'q'")
+		if len(rows) != 1 || len(rows[0].GetValues()) != 2 {
+			t.Fatalf("system.queue_stats(q) = %v, want 1 row with 2 columns", rows)
 		}
-		procrunner.WaitWallClockAdvance(t, 100*time.Millisecond)
-		return false
-	}) {
-		t.Fatal("schedule did not enter blocked_reason = 'DISK_FULL' with 0 skips")
+		vs := rows[0].GetValues()
+		return vs[0].GetUint64Value(), vs[1].GetUint64Value()
 	}
+	procrunner.AssertQuietFor(t, time.Second, "scheduled event promoted while DISK_FULL", func() bool {
+		advanceClock(control, time.Second)
+		p, sc := readQ()
+		return p == 0 && sc == 1
+	})
 
-	// Clear DISK_FULL and verify schedule fires once and counts earlier due minutes MISSED.
+	// Clear DISK_FULL and verify the overdue scheduled event becomes visible.
 	control(`{"op":"space","name":"disk_space","mode":"clear"}`)
 	if !procrunner.Until(processLimit, func() bool {
-		rows := cl.queryNotRecorded(t, "", "SELECT blocked_reason, skipped_count FROM system.schedule_stats WHERE schedule_name = 'sc'")
-		if len(rows) == 1 {
-			if _, isNull := rows[0].GetValues()[0].GetKind().(*osmiav1.Value_Null); isNull && rows[0].GetValues()[1].GetUint64Value() >= 2 {
-				return true
-			}
+		p, sc := readQ()
+		if p == 1 && sc == 0 {
+			return true
 		}
 		procrunner.WaitWallClockAdvance(t, 100*time.Millisecond)
 		return false
 	}) {
-		rows := cl.queryNotRecorded(t, "", "SELECT blocked_reason, skipped_count FROM system.schedule_stats WHERE schedule_name = 'sc'")
-		t.Fatalf("schedule did not clear DISK_FULL and record MISSED skips after recovery: %v", rows)
+		p, sc := readQ()
+		t.Fatalf("scheduled event did not become visible after DISK_FULL cleared: pending=%d scheduled=%d", p, sc)
 	}
 
 	cs.close(t)

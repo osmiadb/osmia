@@ -321,25 +321,6 @@ const (
 // Compile-time guard: ClockPatternMargin must exceed ClockPatternMaxForward.
 const _ = uint(ClockPatternMargin - ClockPatternMaxForward - 1)
 
-// KindSchedule is the kind of the target of Control of a Schedule.
-const KindSchedule = "SCHEDULE"
-
-// ScheduleStatsSQL reads the state of the firing of each Schedule, in
-// ScheduleStatsColumns columns.
-const (
-	ScheduleStatsSQL     = "SELECT schedule_name, state, paused_at, next_at, blocked_reason, last_scheduled_at, skipped_count FROM system.schedule_stats ORDER BY schedule_name"
-	ScheduleStatsColumns = 7
-)
-
-// ValueTime returns the time of the TIMESTAMP v, and false for NULL.
-func ValueTime(v history.Value) (time.Time, bool) {
-	if v.Timestamp == nil {
-		return time.Time{}, false
-	}
-	t, err := time.Parse(time.RFC3339Nano, *v.Timestamp)
-	return t, err == nil
-}
-
 // StreamSpec is a Stream or a Queue of the load: its name, the shape of its
 // events, the settings of its CREATE STREAM or CREATE QUEUE, and the limits
 // that the settings give.
@@ -661,8 +642,6 @@ var RefusalInvariant = map[string]string{
 	RefusalEmitNotNull: "TX-5", RefusalEmitCheck: "TX-5", RefusalEmitTenant: "TN-1", RefusalEmitVisible: "EV-5",
 	RefusalDLQNotNull: "TX-5", RefusalDLQCheck: "TX-5", RefusalDLQTenant: "TN-1", RefusalDLQReason: "TX-5",
 	RefusalExtendStale: "EV-4", RefusalExtendTenant: "TN-1", RefusalExtendTarget: "EV-4",
-	RefusalScheduleEmit: "CR-1", RefusalScheduleCancel: "CR-1", RefusalScheduleRead: "TX-3",
-	RefusalScheduleTriggerTenant: "TN-1", RefusalScheduleTriggerNull: "CR-1",
 	RefusalEmitAsyncVisible: "EV-11", RefusalEmitAsyncReceipt: "EV-11", RefusalEmitAsyncTenantKey: "TN-1",
 	RefusalPurgePending: "TN-2", RefusalPurgeDLQ: "TN-2", RefusalPurgeScheduled: "TN-2", RefusalPurgeOutbox: "TN-2",
 }
@@ -779,16 +758,6 @@ var ConsumerAlters = []ConsumerAlter{
 		c.MaxDeliver, c.MaxInflightPerTenant = 4, opt.Some[uint64](3)
 	}},
 }
-
-// The refusals of the requests that a Schedule does not take, each a
-// scene when the server answered with its reason.
-const (
-	RefusalScheduleEmit          = "refused_emit_into_schedule"
-	RefusalScheduleCancel        = "refused_cancel_on_schedule"
-	RefusalScheduleRead          = "refused_bare_from_schedule"
-	RefusalScheduleTriggerTenant = "refused_trigger_schedule_with_tenant"
-	RefusalScheduleTriggerNull   = "refused_trigger_schedule_at_null"
-)
 
 // EventShape is the columns of the events of a Stream or a Queue of the
 // load: the text of its column definitions after its name, with TENANT KEY,
@@ -1124,12 +1093,6 @@ func StepParamsMatch(p *syntax.Parsed, n int) bool {
 
 // Global reports whether the object has no TENANT KEY.
 func (s StreamSpec) Global() bool { return s.Shape.TenantType == "" }
-
-// UnsettledTicksSQL returns the read of the ticks of the Schedule name that
-// the load sends, which checkTickReads checks.
-func UnsettledTicksSQL(name string) string {
-	return "SELECT _event_id, _seq, _scheduled_at, _trigger, _state FROM unsettled_events(" + name + ") ORDER BY _seq"
-}
 
 // Mark returns the parameter that takes the value at index i of the Params
 // of a Step: $p<i+1>.

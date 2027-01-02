@@ -251,7 +251,6 @@ func hasConfirmedFullWindow(windows []history.DiskSpaceWindow) bool {
 
 const (
 	diskFullMidLoadVariant = iota
-	diskFullScheduleVariant
 	diskFullStatsVariant
 )
 
@@ -264,8 +263,6 @@ func diskFullFaultRun(variant int) func(context.Context, string, Seed, []string)
 		switch variant {
 		case diskFullMidLoadVariant:
 			run = planDiskFullMidLoad(s, defects, true)
-		case diskFullScheduleVariant:
-			run = scheduleRun(s, scheduleDiskFull, false, 0, defects)
 		case diskFullStatsVariant:
 			run = planDiskFullStats(s, defects)
 		default:

@@ -612,3 +612,14 @@ func TestLeaderOnlyHistoryBytesMetricAcrossFailover(t *testing.T) {
 		}
 	})
 }
+
+// waitTestShardCatalogApplied waits until sh has applied its latest
+// committed or appended catalog LSN.
+func waitTestShardCatalogApplied(t *testing.T, sh *shardUnit) {
+	t.Helper()
+	target := sh.log.CommittedLSN()
+	if adj := sh.currentAdj(); adj != nil {
+		target = max(target, adj.CatalogLSN())
+	}
+	waitTestShardApplied(t, sh, target)
+}

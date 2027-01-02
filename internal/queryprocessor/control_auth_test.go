@@ -18,12 +18,10 @@ func TestControlAuthOrderBeforeLookupAndDiskFull(t *testing.T) {
 		step("CREATE STREAM ts (tn tk_s, id INT64) TENANT KEY (tn)"),
 		step("CREATE CONSUMER c ON s"),
 		step("CREATE QUEUE q (id INT64)"),
-		step("CREATE SCHEDULE sc SET cron = '0 * * * *'"),
 		step("CREATE ROLE r_none"),
 		step("CREATE ROLE r_pause"),
 		step("GRANT PAUSE ON CONSUMER public.c TO r_pause"),
 		step("GRANT PAUSE ON QUEUE public.q TO r_pause"),
-		step("GRANT PAUSE ON SCHEDULE public.sc TO r_pause"),
 		step("CREATE ROLE r_ops_all"),
 		step("GRANT ALL ON SCHEMA ops TO r_ops_all"),
 		step("CREATE ROLE r_admin_tok"),
@@ -82,8 +80,6 @@ func TestControlAuthOrderBeforeLookupAndDiskFull(t *testing.T) {
 		"RESUME CONSUMER missing_c",
 		"PAUSE QUEUE missing_q",
 		"RESUME QUEUE missing_q",
-		"PAUSE SCHEDULE missing_sc",
-		"RESUME SCHEDULE missing_sc",
 		"PAUSE CONSUMER missing_schema.x",
 		"RESUME QUEUE missing_schema.x",
 	} {
@@ -108,7 +104,6 @@ func TestControlAuthOrderBeforeLookupAndDiskFull(t *testing.T) {
 		"RESUME OUTBOX",
 		"RESUME CONSUMER c",
 		"RESUME QUEUE q",
-		"RESUME SCHEDULE sc",
 	} {
 		_, err := p.Control(t.Context(), sql, nil, noneCap)
 		wantDiskFullReason(t, "unauthorized under DISK_FULL "+sql, err, reasons.PermissionDenied)
@@ -118,7 +113,6 @@ func TestControlAuthOrderBeforeLookupAndDiskFull(t *testing.T) {
 	for _, sql := range []string{
 		"RESUME CONSUMER c",
 		"RESUME QUEUE q",
-		"RESUME SCHEDULE sc",
 	} {
 		_, err := p.Control(t.Context(), sql, nil, pauseCap)
 		wantDiskFullReason(t, "authorized under DISK_FULL "+sql, err, reasons.DiskFull)

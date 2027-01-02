@@ -225,12 +225,8 @@ func runM33LightOpsMarked(ctx context.Context, addr string, auth authIdentity, l
 	}
 	// Select a deterministic seed whose SettleAndEmit step targets queueName
 	// so two live deliveries are always supplied without introducing an
-	// uncatalogued Consumer or wall-clock-anchored Schedule into
-	// consumercheck/serial checks.
-	const (
-		unusedConsumer = "m33_unused_consumer"
-		unusedSchedule = "m33_unused_schedule"
-	)
+	// uncatalogued Consumer into consumercheck/serial checks.
+	const unusedConsumer = "m33_unused_consumer"
 	compSeed := uint64(seed) ^ uint64(life+1)*0x517cc1b7
 	var preview []workload.CompletedLoadStep
 	for {
@@ -238,7 +234,6 @@ func runM33LightOpsMarked(ctx context.Context, addr string, auth authIdentity, l
 			Seed:     compSeed,
 			Consumer: unusedConsumer,
 			Queue:    queueName,
-			Schedule: unusedSchedule,
 			Stream:   queueName,
 			Tenants:  tenants,
 			Steps:    1,
@@ -262,7 +257,6 @@ func runM33LightOpsMarked(ctx context.Context, addr string, auth authIdentity, l
 		Seed:       compSeed,
 		Consumer:   unusedConsumer,
 		Queue:      queueName,
-		Schedule:   unusedSchedule,
 		Stream:     queueName,
 		Tenants:    tenants,
 		Deliveries: deliveries,
@@ -630,7 +624,7 @@ func m33WaitScenePast(ctl *control, name string, before uint64, stepFn func() er
 }
 
 // statsDrive drives the M33 query-cancellation, slot-bypass, and statistics
-// scenes against a frozen-clock server process without CREATE SCHEDULE state.
+// scenes against a frozen-clock server process.
 type statsDrive struct {
 	p      *workload.Planner
 	s      scriptServer

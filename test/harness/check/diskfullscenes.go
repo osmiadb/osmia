@@ -8,5 +8,4 @@ const (
 	SceneDiskFullRejected        = diskfullcheck.SceneDiskFullRejected
 	SceneDiskFullResumed         = diskfullcheck.SceneDiskFullResumed
 	SceneDiskFullReclaimAdmitted = diskfullcheck.SceneDiskFullReclaimAdmitted
-	SceneScheduleBlockedDiskFull = diskfullcheck.SceneScheduleBlockedDiskFull
 )

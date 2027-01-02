@@ -22,7 +22,6 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check/fencecheck"
 	"github.com/osmiadb/osmia/test/harness/check/idempotency"
 	"github.com/osmiadb/osmia/test/harness/check/probecheck"
-	"github.com/osmiadb/osmia/test/harness/check/schedulecheck"
 	"github.com/osmiadb/osmia/test/harness/check/streamcheck"
 	"github.com/osmiadb/osmia/test/harness/check/txmodel"
 	"github.com/osmiadb/osmia/test/harness/history"
@@ -97,7 +96,6 @@ func newDLQTestHarness(t *testing.T, ops ...history.Op) *dlqTestHarness {
 		streams:   streamcheck.NewChecker(),
 		consumers: consumercheck.NewChecker(),
 		fences:    fencecheck.NewChecker(sqlmodel.DefaultTenantLayout()),
-		schedules: schedulecheck.NewChecker(),
 		shardOf:   map[logentry.LSN]ids.ShardID{},
 	}
 	c.idem.Index().Group = make([]int, len(ops))
@@ -409,7 +407,7 @@ func TestTheChecksOfTheConsumersFollowAnInsertIntoTheDLQ(t *testing.T) {
 // DLQ, with VALUES and from unnest of a parameter: the checks agree with an
 // answer that skips that row, and report an answer that writes it.
 func TestDLQInsertsWithOnRowErrorSkipSkipTheRowsThatFail(t *testing.T) {
-	c := &TxChecker{model: txmodel.NewModel(sqlmodel.DefaultTenantLayout()), ddl: ddlcheck.NewChecker(), streams: streamcheck.NewChecker(), consumers: consumercheck.NewChecker(), fences: fencecheck.NewChecker(sqlmodel.DefaultTenantLayout()), schedules: schedulecheck.NewChecker()}
+	c := &TxChecker{model: txmodel.NewModel(sqlmodel.DefaultTenantLayout()), ddl: ddlcheck.NewChecker(), streams: streamcheck.NewChecker(), consumers: consumercheck.NewChecker(), fences: fencecheck.NewChecker(sqlmodel.DefaultTenantLayout())}
 	spec, ok := workload.ConsumerSpecOf(workload.CwFanName)
 	if !ok {
 		t.Fatalf("the load has no Consumer %s", workload.CwFanName)

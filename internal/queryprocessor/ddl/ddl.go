@@ -1,7 +1,7 @@
 // Package ddl writes the changes of the catalog that the DDL statements
 // make: the definitions and the names of the namespaces, the nominal types,
-// the tables, the Streams, the Queues, the Consumers, and the Schedules, in
-// the keys of the catalog.
+// the tables, the Streams, the Queues, and the Consumers, in the keys of the
+// catalog.
 //
 // Each function reads and writes through a Txn: the transaction of the
 // statement, which records the reads that decide its conflicts. A statement

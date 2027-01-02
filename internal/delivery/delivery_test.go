@@ -36,7 +36,6 @@ const (
 	fakeTenantType ids.TenantTypeID = 2
 	fakeStreamID   catalog.ObjectID = 10
 	fakeConsumerID catalog.ObjectID = 20
-	fakeSchedID    catalog.ObjectID = 30
 	fakeTenStream  catalog.ObjectID = 40
 	fakeTenCons    catalog.ObjectID = 50
 )
@@ -138,15 +137,10 @@ func newFakeShards(t *testing.T) *fakeShards {
 	policy := catalog.DeliveryPolicy{AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000}
 	tenLimits := catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](16)}
 	c := &catalog.Consumer{ID: fakeConsumerID, Stream: fakeStreamID, StreamSchema: catalog.PublicName, StreamName: "s", Start: catalog.StartLatest{}, DeliveryPolicy: policy, TenantDeliveryLimits: tenLimits}
-	schedPolicy := policy
-	schedPolicy.MaxInflight = opt.Some[uint64](1)
-	sc := &catalog.Schedule{ID: fakeSchedID, Cron: "* * * * *", TimeZone: "UTC", MaxSizeBytes: 64 << 20, Anchor: catalog.CommitTimeAt(ids.EpochMicros(1)), DeliveryPolicy: schedPolicy}
 	f.putObject(t, fakeStreamID, "s", s)
 	f.putObject(t, fakeConsumerID, "c", c)
-	f.putObject(t, fakeSchedID, "sc", sc)
 	f.columns[fakeStreamID] = streamCols
 	f.consStreams[fakeConsumerID] = fakeStreamID
-	f.consStreams[fakeSchedID] = fakeSchedID
 
 	ws := types.NominalOf(types.NominalTarget{ID: ids.ObjectID(fakeTenantType), Schema: catalog.PublicName, Name: "tk", IsTenant: true}, types.Of(types.String))
 	ts := catalog.NewStream(fakeTenStream)
@@ -305,7 +299,7 @@ func fakeTenantKey(t *testing.T, id string) tenant.Key {
 	return k
 }
 
-func encodeTestEvent(t *testing.T, cols []catalog.Column, payload []byte, tick bool) []byte {
+func encodeTestEvent(t *testing.T, cols []catalog.Column, payload []byte) []byte {
 	t.Helper()
 	var vals []types.Value
 	if payload != nil {
@@ -320,11 +314,8 @@ func encodeTestEvent(t *testing.T, cols []catalog.Column, payload []byte, tick b
 		}
 	}
 	ev := logentry.StreamEvent{
-		EventID:     [16]byte{1, 2, 3},
-		Payload:     logentry.NewEventBytes(buf),
-		HasTick:     tick,
-		ScheduledAt: 1_000_000,
-		Trigger:     TickManual,
+		EventID: [16]byte{1, 2, 3},
+		Payload: logentry.NewEventBytes(buf),
 	}
 	raw, err := logentry.EncodeStreamEvent(ev)
 	if err != nil {
@@ -337,7 +328,7 @@ func TestDeliveryDecodesAndSkipsMissingEvent(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fs := newFakeShards(t)
 		fs.events[fakeStreamID] = map[uint64][]byte{
-			2: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("ok"), false),
+			2: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("ok")),
 		}
 		delivered := false
 		fs.commitFn = func(_ context.Context, shardID ids.ShardID, op commitrequest.StreamOp, _ keyspace.Tenant, _ commitrequest.DiskFullPolicy) (commitrequest.Answer, error) {
@@ -404,7 +395,7 @@ func TestWorkerDetachBetweenCommitAndGive(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fs := newFakeShards(t)
 		fs.events[fakeStreamID] = map[uint64][]byte{
-			1: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("ev"), false),
+			1: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("ev")),
 		}
 		ex := backgroundtest.New(t, clock.Real{})
 		svc := New(Config{Shards: fs, Executor: ex, StopOnFailure: func(err error) { t.Errorf("stop: %v", err) }})
@@ -557,7 +548,7 @@ func TestDeliveryStreamEventErrorAbortsAndDetaches(t *testing.T) {
 		streamErr := errors.New("stream event read failed")
 		fs := newFakeShards(t)
 		fs.events[fakeStreamID] = map[uint64][]byte{
-			2: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("after"), false),
+			2: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("after")),
 		}
 		fs.streamErrFn = func(stream logentry.StreamID, pos uint64) error {
 			if stream == fakeStreamID && pos == 1 {
@@ -644,7 +635,7 @@ func TestEventTargetRejectsInvalidNameWithoutMetaView(t *testing.T) {
 	sh := &failOpenMetaShards{}
 	svc := New(Config{Shards: sh})
 	for _, bad := range []string{"", "BadUpper", "public.BadUpper", "a.b.c", "1bad"} {
-		_, err := svc.eventTarget(bad, catalog.KindConsumer, catalog.KindConsumer, catalog.KindQueue, catalog.KindSchedule)
+		_, err := svc.eventTarget(bad, catalog.KindConsumer, catalog.KindConsumer, catalog.KindQueue)
 		de, ok := errors.AsType[*dberr.Error](err)
 		if !ok || de.Reason() != reasons.ObjectNotFound {
 			t.Fatalf("eventTarget(%q) = %v, want OBJECT_NOT_FOUND", bad, err)
@@ -687,11 +678,6 @@ func TestDetachInvalidIsolatesNamesAndPreservesObjectType(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer wc.Close()
-		ws, err := svc.Subscribe(t.Context(), "sc", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer ws.Close()
 		wq, err := svc.Subscribe(t.Context(), "q", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatal(err)
@@ -742,8 +728,8 @@ func TestDetachInvalidIsolatesNamesAndPreservesObjectType(t *testing.T) {
 		if got, _ := de.Value(reasons.MetadataObjectName); got != "public.q" {
 			t.Errorf("wq objectName = %q, want %q", got, "public.q")
 		}
-		if wq2.Closed() || wc.Closed() || ws.Closed() {
-			t.Fatalf("unexpected closed worker: wq2=%v wc=%v ws=%v", wq2.Closed(), wc.Closed(), ws.Closed())
+		if wq2.Closed() || wc.Closed() {
+			t.Fatalf("unexpected closed worker: wq2=%v wc=%v", wq2.Closed(), wc.Closed())
 		}
 		if got := wq2.Info(); got != (SubscribeInfo{Target: "public.q2", MaxDeliver: 9}) {
 			t.Fatalf("wq2.Info() = %+v, want {public.q2 9}", got)
@@ -762,9 +748,8 @@ func TestDetachInvalidIsolatesNamesAndPreservesObjectType(t *testing.T) {
 		_ = v.Close()
 		fs.metaErrFn = nil
 
-		// Drop Consumer and Schedule and verify exact objectType metadata.
+		// Drop Consumer and verify exact objectType metadata.
 		delete(fs.metaKV, string(catalog.NameKey(fakeNSID, "c")))
-		delete(fs.metaKV, string(catalog.NameKey(fakeNSID, "sc")))
 		err = svc.DetachInvalid(func(id ids.ObjectID, kind catalog.ObjectKind, schema, object string) (bool, error) {
 			v, verr := fs.OpenMetaView()
 			if verr != nil {
@@ -782,7 +767,6 @@ func TestDetachInvalidIsolatesNamesAndPreservesObjectType(t *testing.T) {
 			wantName string
 		}{
 			{wc, catalog.ObjectConsumer, "public.c"},
-			{ws, catalog.ObjectSchedule, "public.sc"},
 		} {
 			_, err := tc.w.Next(t.Context())
 			de, ok := errors.AsType[*dberr.Error](err)

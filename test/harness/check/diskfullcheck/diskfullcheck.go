@@ -17,7 +17,6 @@ const (
 	SceneDiskFullRejected        = "disk_full_rejected"
 	SceneDiskFullResumed         = "disk_full_resumed"
 	SceneDiskFullReclaimAdmitted = "disk_full_reclaim_admitted"
-	SceneScheduleBlockedDiskFull = "schedule_blocked_disk_full"
 )
 
 // SceneNames lists the DISK_FULL scenes tracked by diskfullcheck.
@@ -25,7 +24,6 @@ var SceneNames = []string{
 	SceneDiskFullRejected,
 	SceneDiskFullResumed,
 	SceneDiskFullReclaimAdmitted,
-	SceneScheduleBlockedDiskFull,
 }
 
 const maxIdempotencyTTLSeconds int64 = 3600
@@ -214,7 +212,7 @@ func classifyOp(op history.Op) (exempt, hasWrite, parseOK bool) {
 		case *syntax.UnfenceTenant:
 			sawUnfence = true
 			sawDataWrite = true
-		case *syntax.DropSchema, *syntax.DropType, *syntax.DropTable, *syntax.DropStream, *syntax.DropQueue, *syntax.DropEvent, *syntax.DropConsumer, *syntax.DropSchedule:
+		case *syntax.DropSchema, *syntax.DropType, *syntax.DropTable, *syntax.DropStream, *syntax.DropQueue, *syntax.DropEvent, *syntax.DropConsumer:
 			sawCatalogDrop = true
 			sawDataWrite = true
 		default:

@@ -24,7 +24,6 @@ func TestCountAxes(t *testing.T) {
 		{"CANCEL ON s NAMED 'x'", true, true},
 		{"REDRIVE FROM dead_letters(c)", true, true},
 		{"DELETE FROM dead_letters(c)", true, true},
-		{"TRIGGER SCHEDULE sch", false, true},
 		{"TRUNCATE TABLE t", false, false},
 		{"ACK ON c 'r'", false, false},
 		{"FENCE TENANT", false, false},

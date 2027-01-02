@@ -193,7 +193,6 @@ var settleActions = statements.NewTable(statements.Cases[opt.Val[commitrequest.S
 	TruncateEvent:          opt.None[commitrequest.SettleAction](),
 	TruncateStream:         opt.None[commitrequest.SettleAction](),
 	TruncateQueue:          opt.None[commitrequest.SettleAction](),
-	TriggerSchedule:        opt.None[commitrequest.SettleAction](),
 	PurgeTenant:            opt.None[commitrequest.SettleAction](),
 	FenceTenant:            opt.None[commitrequest.SettleAction](),
 	UnfenceTenant:          opt.None[commitrequest.SettleAction](),
@@ -216,9 +215,6 @@ var settleActions = statements.NewTable(statements.Cases[opt.Val[commitrequest.S
 	CreateConsumer:         opt.None[commitrequest.SettleAction](),
 	AlterConsumer:          opt.None[commitrequest.SettleAction](),
 	DropConsumer:           opt.None[commitrequest.SettleAction](),
-	CreateSchedule:         opt.None[commitrequest.SettleAction](),
-	AlterSchedule:          opt.None[commitrequest.SettleAction](),
-	DropSchedule:           opt.None[commitrequest.SettleAction](),
 	CreateRole:             opt.None[commitrequest.SettleAction](),
 	DropRole:               opt.None[commitrequest.SettleAction](),
 	Grant:                  opt.None[commitrequest.SettleAction](),
@@ -237,8 +233,6 @@ var settleActions = statements.NewTable(statements.Cases[opt.Val[commitrequest.S
 	ResumeConsumer:         opt.None[commitrequest.SettleAction](),
 	PauseQueue:             opt.None[commitrequest.SettleAction](),
 	ResumeQueue:            opt.None[commitrequest.SettleAction](),
-	PauseSchedule:          opt.None[commitrequest.SettleAction](),
-	ResumeSchedule:         opt.None[commitrequest.SettleAction](),
 	PauseOutbox:            opt.None[commitrequest.SettleAction](),
 	ResumeOutbox:           opt.None[commitrequest.SettleAction](),
 	PauseBackground:        opt.None[commitrequest.SettleAction](),
@@ -308,8 +302,8 @@ func (d *consumerDML) takeDeadLetters(m *plan.DeadLetterMatch, redrive, keep boo
 	return n, rows, err
 }
 
-// deadLetterOwner returns the Consumer, the Queue, or the Schedule of the
-// DLQ d, as the transaction names it.
+// deadLetterOwner returns the Consumer or the Queue of the DLQ d, as the
+// transaction names it.
 func deadLetterOwner(d bind.DeadLetters) txn.DeadLetterOwner {
 	return txn.DeadLetterOwner{ID: d.ID, Stream: d.EventsObjectID, Kind: d.Kind, Name: d.Name, NameIdent: d.NameIdent}
 }

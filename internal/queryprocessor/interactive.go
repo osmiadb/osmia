@@ -118,7 +118,7 @@ func (p *Processor) Transaction(ctx context.Context, b Begin, run func(*Interact
 	}, run)
 }
 
-var errInteractiveDeferred = dberr.New(reasons.InvalidRequest, "RETURNING of EMIT, of INSERT INTO dead_letters(), or of TRIGGER SCHEDULE in an interactive transaction cannot read _seq, _emitted_at, _visible_at, _dead_lettered_at, _caused_by, or _scheduled_at without AT, whose values the commit gives; send the statement in ExecuteTx to read them")
+var errInteractiveDeferred = dberr.New(reasons.InvalidRequest, "RETURNING of EMIT or of INSERT INTO dead_letters() in an interactive transaction cannot read _seq, _emitted_at, _visible_at, _dead_lettered_at, or _caused_by, whose values the commit gives; send the statement in ExecuteTx to read them")
 
 func (p *Processor) interactiveDeps(h *inflight.Handle, targetShard ids.ShardID, tn tenant.Key, setWatermark, setStamp func(string), ta *tenantTxAccum) interactive.Deps[Step] {
 	return interactive.Deps[Step]{

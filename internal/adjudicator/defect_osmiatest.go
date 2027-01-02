@@ -29,48 +29,6 @@ func (s *consumerSettler) redeliverAcked(c *runConsumer, t *runCTenant, b consum
 	return kvstage.Ready(struct{}{})
 }
 
-// skipWhenFull counts the times of the firing f of the Schedule id up to
-// latest, count of them, as missed, with defectSkipsWhenBufferFull, when the
-// ticks that are not settled leave no room for a tick. fd is the firing of
-// the catalog.
-func (d *scheduleDecider) skipWhenFull(id ids.ObjectID, f *runFiring, fd ScheduleFiring, latest ids.EpochMicros, count uint64) {
-	d.skip(id, f, latest, count, 0)
-	d.putFiring(f)
-	d.leaveAfter(fd, latest)
-}
-
-// maxBacklogTicks bounds the ticks of one firing with
-// defectFiresOverdueBacklog.
-const maxBacklogTicks = 100
-
-// overdueTicks returns the times of the firing fd after base up to latest,
-// at most maxBacklogTicks of them, as the ticks of one firing with
-// defectFiresOverdueBacklog.
-func overdueTicks(fd ScheduleFiring, base, latest ids.EpochMicros) (times []ids.EpochMicros) {
-	for at := base; len(times) < maxBacklogTicks; {
-		next, ok := cronNext(fd.Cron, at)
-		if !ok || next > latest {
-			break
-		}
-		times, at = append(times, next), next
-	}
-	return times
-}
-
-// blockingTick makes the tick id with the sequence number seq, which TRIGGER
-// SCHEDULE or REDRIVE gave the Schedule sched, the last tick of its firing,
-// with defectRedriveOrManualBlocks. It returns Missing when the run does not
-// have what it needs.
-func (d *scheduleDecider) blockingTick(sched ids.ObjectID, id [16]byte, seq ids.StreamSeq) kvstage.Step[struct{}] {
-	f, ab, ok := d.firing(sched).Unwrap()
-	if !ok {
-		return ab.Into[struct{}]()
-	}
-	f.state.HasLastAutoTick, f.state.LastAutoTickID, f.state.LastAutoTickSeq = true, id, seq
-	d.putFiring(f)
-	return kvstage.Ready(struct{}{})
-}
-
 // receiverStamps holds the stamp of the last entry of the shard, for
 // defectSkipsHLCAdvance and defectAfterStampSkipsHLCAdvance: the one of the
 // last entry that the Journal took, or before the first, the one of the last

@@ -638,7 +638,7 @@ func argTypeOf(a sqltypes.Arg, nominal bool) argType {
 			text:    dberr.Sprintf("a value of a type that JSON holds: no Map with keys other than STRING, and no Struct with fields without names"),
 			lenient: true,
 		}
-	case sqltypes.ArgRuleConsumerOrQueue, sqltypes.ArgRuleConsumerOrQueueOrSchedule, sqltypes.ArgRuleStreamOrQueue:
+	case sqltypes.ArgRuleConsumerOrQueue, sqltypes.ArgRuleStreamOrQueue:
 		// The argument is a name, which the kernel of the function reads
 		// from the text of the call.
 		return argType{readWritten: func(syntax.Expr) (*Expr, error) { return nil, nil }}

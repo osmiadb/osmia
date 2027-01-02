@@ -19,12 +19,6 @@ type DeliveredTenant struct {
 	ID       string
 }
 
-// DeliveredTick holds the scheduled time and trigger of a tick of a Schedule.
-type DeliveredTick struct {
-	ScheduledAt time.Time
-	Trigger     logentry.TickTrigger
-}
-
 // Delivered is a delivery of an event to a worker.
 type Delivered struct {
 	Receipt   string
@@ -55,6 +49,4 @@ type Delivered struct {
 	OrderingKey string
 	AckWait     time.Duration
 	MaxDeliver  uint64
-	// Tick holds the scheduled time and trigger of a tick of a Schedule.
-	Tick opt.Val[DeliveredTick]
 }

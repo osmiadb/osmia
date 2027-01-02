@@ -54,7 +54,6 @@ func TestStepParamsCoreAndEdgeCases(t *testing.T) {
 		step("CREATE TABLE blobs (id INT64, payload BYTES, PRIMARY KEY (id))"),
 		step("CREATE STREAM ev (v INT64)"),
 		step("CREATE CONSUMER sub ON ev"),
-		step("CREATE SCHEDULE job_sched SET cron = '0 * * * *'"),
 	)
 	dec1, err := decimal.Parse("12.34")
 	if err != nil {
@@ -142,7 +141,7 @@ func TestStepParamsCoreAndEdgeCases(t *testing.T) {
 		t.Errorf("ORDER BY SWITCH DEFAULT via step_params = %v, want nil", err)
 	}
 
-	// 4. All 4 deferred column kinds + AT-omitted _scheduled_at rejected on dry_run = true (stepIndex 0)
+	// 4. All 4 deferred column kinds rejected on dry_run = true (stepIndex 0)
 	// and dry_run = false (stepIndex 1), while pre-commit _event_id / _receipt succeed.
 	for _, tc := range []struct {
 		name     string
@@ -155,7 +154,6 @@ func TestStepParamsCoreAndEdgeCases(t *testing.T) {
 		{"EMIT _visible_at", "EMIT INTO ev (v) VALUES (1) RETURNING _visible_at", "_visible_at", "TIMESTAMP"},
 		{"EMIT _caused_by", "EMIT INTO ev (v) VALUES (1) RETURNING _caused_by", "_caused_by", "Array(UUID)"},
 		{"DLQ _dead_lettered_at", "INSERT INTO dead_letters(sub) (v) VALUES (1) RETURNING _dead_lettered_at", "_dead_lettered_at", "TIMESTAMP"},
-		{"TRIGGER SCHEDULE _scheduled_at", "TRIGGER SCHEDULE job_sched RETURNING _scheduled_at", "_scheduled_at", "TIMESTAMP"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, _, err := l.ExecuteBatch(t.Context(), Batch{

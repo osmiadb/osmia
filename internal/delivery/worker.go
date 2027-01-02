@@ -13,7 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
-// Worker is a worker attached to a Consumer, Queue, or Schedule: the
+// Worker is a worker attached to a Consumer or Queue: the
 // deliveries for it, and its credits. Its methods are safe for concurrent use.
 type Worker struct {
 	s       *Service

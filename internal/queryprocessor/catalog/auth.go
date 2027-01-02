@@ -670,7 +670,6 @@ var privilegeSpecs = []privilegeSpec{
 	{authz.PrivConsume, targetMask(GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule)},
 	{authz.PrivRedrive, targetMask(GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule)},
 	{authz.PrivPause, targetMask(GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule)},
-	{authz.PrivTrigger, targetMask(GrantTargetSchedule)},
 }
 
 var (

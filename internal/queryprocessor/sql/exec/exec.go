@@ -54,7 +54,7 @@
 // and colgroup.go (groupExecutor), and sort.go (sortExecutor).
 // row_pipeline.go unifies DML input evaluation and ON ROW ERROR SKIP across
 // INSERT, UPSERT, EMIT, EMIT ASYNC, and INSERT INTO dead_letters().
-// write.go and upsert.go hold tableDML, stream.go and schedule_dml.go hold
+// write.go and upsert.go hold tableDML, stream.go holds
 // eventDML, consumer_dml.go and deadletters.go hold consumerDML, tenant.go
 // holds tenantAdmin, and ddlExecutor handles catalog DDL statements.
 // fenced_tenants.go checks the fences of the tenants that a read of every
@@ -125,9 +125,6 @@ type SchemaUseRecorder interface {
 	// UseQueue records that a statement used the definition of the Queue id,
 	// as UseTable does for a table.
 	UseQueue(id catalog.ObjectID, schema, object string, nameIdent dberr.Ident)
-	// UseSchedule records that a statement used the definition of the
-	// Schedule id, as UseTable does for a table.
-	UseSchedule(id catalog.ObjectID, schema, object string, nameIdent dberr.Ident)
 	// UseEvent records that a statement used the definition of EVENT log id.
 	UseEvent(id catalog.ObjectID, schema, object string, nameIdent dberr.Ident)
 	// UseLink records that a statement traversed or checked the LINK link of
@@ -181,7 +178,7 @@ type TableDMLContext interface {
 	Savepoint() (*txn.Savepoint, error)
 }
 
-// StreamStager stages Stream, Queue, and Schedule event mutations for commit.
+// StreamStager stages Stream and Queue event mutations for commit.
 type StreamStager interface {
 	// Emit adds the event e to the Stream or the Queue id, of the kind
 	// kind, whose name with its namespace is name, at the commit, to become
@@ -191,11 +188,6 @@ type StreamStager interface {
 	// name of the event conflicts and sch ignores the conflict. Emits
 	// returns the number of the events of the transaction.
 	Emit(id catalog.ObjectID, kind catalog.ObjectKind, name string, nameIdent dberr.Ident, e logentry.StreamEvent, sch commitrequest.Schedule, size int) (txn.Emitted, error)
-	// Trigger adds the tick e to the Schedule id, whose name with its
-	// namespace is name, at the commit, as Emit adds an event that becomes
-	// visible at the commit. atCommit says that the commit time is the
-	// scheduled time of the tick.
-	Trigger(id catalog.ObjectID, name string, nameIdent dberr.Ident, e logentry.StreamEvent, atCommit bool, size int) (txn.Emitted, error)
 	// EmitAsync adds the event e of an EMIT ASYNC INTO to the outbox of the
 	// shard at the commit, for the receiver dst and the target Stream or
 	// Queue id, of the kind kind, and whose name with its namespace is name.
@@ -323,11 +315,11 @@ type Result struct {
 	ReturnedRowIndices []uint32
 	// Deferred marks, for each entry of Columns, whether the column value is
 	// populated at commit time (such as _seq, _emitted_at, _visible_at,
-	// _caused_by, _dead_lettered_at, AT-omitted _scheduled_at, or expressions
-	// over them). It is nil when the statement has no RETURNING or its
-	// statement kind has no commit-deferred columns; event DML with RETURNING
-	// may set a non-nil slice whose entries are all false. Callers should use
-	// IsDeferred to check a column.
+	// _caused_by, _dead_lettered_at, or expressions over them). It is nil
+	// when the statement has no RETURNING or its statement kind has no
+	// commit-deferred columns; event DML with RETURNING may set a non-nil
+	// slice whose entries are all false. Callers should use IsDeferred to
+	// check a column.
 	Deferred []bool
 	// KilledJobs holds the IDs of active PendingDDL jobs returned by a
 	// DROP TABLE CASCADE or DROP SCHEMA CASCADE statement so the caller
@@ -749,7 +741,6 @@ func (queryOnly) UseTable(catalog.ObjectID, string, string, dberr.Ident)        
 func (queryOnly) UseType(catalog.ObjectID, string, string, dberr.Ident)                          {}
 func (queryOnly) UseStream(catalog.ObjectID, string, string, dberr.Ident)                        {}
 func (queryOnly) UseQueue(catalog.ObjectID, string, string, dberr.Ident)                         {}
-func (queryOnly) UseSchedule(catalog.ObjectID, string, string, dberr.Ident)                      {}
 func (queryOnly) UseEvent(catalog.ObjectID, string, string, dberr.Ident)                         {}
 func (queryOnly) UseLink(catalog.ObjectID, catalog.LinkID, string, string, dberr.Ident)          {}
 func (queryOnly) UseColumns(*catalog.Table, string, string, dberr.Ident, txn.ColumnUse)          {}
@@ -934,17 +925,15 @@ func useStreamColumns(tx SchemaUseRecorder, s bind.Stream, use txn.ColumnUse) {
 }
 
 // useDeadLetterColumns records that the statement uses the definition of
-// the object of the events of the Consumer, the Queue, or the Schedule d,
-// whose DLQ or unsettled events it reads or writes: the Stream of its
-// Consumer, or its Queue or Schedule, the columns of the events that it
-// reads, and the columns that use writes or computes.
+// the object of the events of the Consumer or the Queue d, whose DLQ or
+// unsettled events it reads or writes: the Stream of its Consumer, or its
+// Queue, the columns of the events that it reads, and the columns that use
+// writes or computes.
 func useDeadLetterColumns(tx SchemaUseRecorder, d *bind.EventOwner, use txn.ColumnUse) {
 	switch d.Kind {
 	case catalog.KindQueue:
 		tx.UseQueue(d.EventsObjectID, d.EventsSchema, d.EventsObject, d.EventsIdent)
-	case catalog.KindSchedule:
-		tx.UseSchedule(d.EventsObjectID, d.EventsSchema, d.EventsObject, d.EventsIdent)
-	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindConsumer, catalog.KindType, catalog.KindEvent:
+	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindConsumer, catalog.KindType, catalog.KindSchedule, catalog.KindEvent:
 		tx.UseStream(d.EventsObjectID, d.EventsSchema, d.EventsObject, d.EventsIdent)
 	}
 	use.Read = readEventColumns(&d.Events.ColumnSchema, d.Reads)
@@ -1161,8 +1150,6 @@ func execute(tx Txn, r *run, p plan.Plan, env *bind.Env) (Result, error) {
 		return newEventDML(tx, r).emit(p, env)
 	case *plan.Cancel:
 		return newEventDML(tx, r).cancel(p, env)
-	case *plan.TriggerSchedule:
-		return newEventDML(tx, r).triggerSchedule(p, env)
 	case *plan.Settle:
 		return Result{}, newConsumerDML(tx, r).settle(p, env)
 	case *plan.InsertDeadLetters:
@@ -1185,12 +1172,6 @@ func execute(tx Txn, r *run, p plan.Plan, env *bind.Env) (Result, error) {
 		return Result{}, ddl.AlterConsumer(tx, p.Full, p.Def)
 	case *plan.DropConsumer:
 		return Result{}, ddl.DropConsumer(tx, p.Namespace, p.Schema, p.Name, p.ID)
-	case *plan.CreateSchedule:
-		return ddlExecutor{tx: tx}.createSchedule(p)
-	case *plan.AlterSchedule:
-		return Result{}, ddl.AlterSchedule(tx, p.Full, p.Def)
-	case *plan.DropSchedule:
-		return Result{}, ddl.DropSchedule(tx, p.Namespace, p.Schema, p.Name, p.ID)
 	case *plan.Nothing:
 		return Result{}, nil
 	}

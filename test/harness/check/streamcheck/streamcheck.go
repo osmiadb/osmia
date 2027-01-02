@@ -479,8 +479,6 @@ func (sc *Checker) batchEventsWithSteps(env Env, i int) ([]wantEvent, []truncati
 				return nil, nil, nil, err
 			}
 			out = append(out, ws...)
-		case *syntax.TriggerSchedule:
-			out = append(out, wantEvent{Stream: s.Name.Name.Name, Tick: checkcore.TickTrigger(logentry.TickManual), Step: j})
 		case *syntax.TruncateStream:
 			t := truncation{step: j, stream: s.Stream.Name.Name}
 			if tn, ok := op.Request.Tenant.Get(); ok {
@@ -935,11 +933,9 @@ func (sc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 	sc.checkLimits(env, lsn, touched)
 	sc.checkNames(env, lsn, names)
 	if i < 0 {
-		// The automatic firing of a Schedule appends its cron ticks in an
-		// entry of its own (schedulecheck.go). The delivery of EMIT ASYNC
-		// INTO stores outbox events in entries of their own (outboxcheck.go),
-		// and the model of the objects of the changes keeps their values for
-		// the reads.
+		// The delivery of EMIT ASYNC INTO stores outbox events in entries of
+		// their own (outboxcheck.go), and the model of the objects of the
+		// changes keeps their values for the reads.
 		var altStored []*committedEvent
 		for _, ce := range appended {
 			if name := sc.names[ce.stream]; ce.delivered && checkcore.IsAlterEventsName(name) {

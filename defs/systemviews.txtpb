@@ -24,7 +24,7 @@ views {
   columns { name: "in_memory" type: "BOOL" description: "Whether the server started with `--in-memory`" }
   columns { name: "memory_limit_bytes" type: "UINT64" nullable: true description: "The memory limit of the Go runtime, in bytes. `NULL` when there is no limit" }
   columns { name: "outbox_paused" type: "BOOL" description: "Whether `PAUSE OUTBOX` paused the delivery of the events of `EMIT ASYNC INTO`" }
-  columns { name: "background_paused" type: "BOOL" description: "Whether `PAUSE BACKGROUND` or `--quiesce` paused the background work of the instance" }
+  columns { name: "background_paused" type: "BOOL" description: "Whether `PAUSE BACKGROUND`, `--quiesce`, `osmia restore`, or `osmia clone` paused the background work of the instance" }
 }
 views {
   name: "cluster"
@@ -359,46 +359,6 @@ views {
   columns { name: "last_error_reason" type: "STRING" nullable: true description: "The `reason` for which the last try of the delivery waits. `NULL` when the last try did not fail" }
 }
 views {
-  name: "schedules"
-  columns { name: "schema_name" type: "STRING" description: "The namespace" }
-  columns { name: "schedule_name" type: "STRING" description: "The name of the Schedule" }
-  columns { name: "cron" type: "STRING" description: "The setting `cron`" setting_group: SETTING_GROUP_FIRING }
-  columns { name: "time_zone" type: "STRING" description: "The setting `time_zone`" setting_group: SETTING_GROUP_FIRING }
-  columns { name: "max_bytes" type: "UINT64" description: "The setting `max_bytes`, in bytes" setting_group: SETTING_GROUP_CAPACITY byte_size: true }
-  columns { name: "max_delivering" type: "UINT64" description: "The setting `max_delivering`: the maximum unsettled ticks across `INFLIGHT`, `RETRY_WAITING`, and `DEFERRED`" setting_group: SETTING_GROUP_DELIVERY }
-  columns { name: "ack_wait" type: "INTERVAL" description: "The setting `ack_wait`" setting_group: SETTING_GROUP_DELIVERY }
-  columns { name: "max_deliver" type: "UINT64" description: "The setting `max_deliver`" setting_group: SETTING_GROUP_RETRY }
-  columns { name: "max_defer" type: "UINT64" description: "The setting `max_defer`" setting_group: SETTING_GROUP_RETRY }
-  columns { name: "retry_delay_min" type: "INTERVAL" description: "The setting `retry_delay_min`" setting_group: SETTING_GROUP_RETRY }
-  columns { name: "retry_delay_max" type: "INTERVAL" description: "The setting `retry_delay_max`" setting_group: SETTING_GROUP_RETRY }
-  columns { name: "dead_letter_max_age" type: "INTERVAL" nullable: true description: "The setting `dead_letter_max_age`. `NULL` when there is no limit" setting_group: SETTING_GROUP_DEAD_LETTER }
-  columns { name: "dead_letter_max_bytes" type: "UINT64" nullable: true description: "The setting `dead_letter_max_bytes`, in bytes. `NULL` when there is no limit" setting_group: SETTING_GROUP_DEAD_LETTER byte_size: true }
-}
-views {
-  name: "schedule_stats"
-  columns { name: "schema_name" type: "STRING" description: "The namespace" }
-  columns { name: "schedule_name" type: "STRING" description: "The name of the Schedule" }
-  columns { name: "state" type: "STRING" description: "`'ACTIVE'` (firing) or `'PAUSED'` (the automatic firing is paused)" }
-  columns { name: "paused_at" type: "TIMESTAMP" nullable: true description: "The time at which it was paused. `NULL` when it is not paused" }
-  columns { name: "next_at" type: "TIMESTAMP" nullable: true description: "The next scheduled time. A time in the past means that the tick waits, because it cannot be added. `NULL` when no scheduled time comes" }
-  columns { name: "blocked_reason" type: "STRING" nullable: true description: "Why the tick waits without being added: `'BUFFER_FULL'` or `'DISK_FULL'`. `NULL` when it does not wait" }
-  columns { name: "last_scheduled_at" type: "TIMESTAMP" nullable: true description: "The last scheduled time that the DB counted. `NULL` when it has counted none" }
-  columns { name: "skipped_count" type: "UINT64" description: "The total number of the scheduled times for which no tick was added" }
-  columns { name: "last_skip_reason" type: "STRING" nullable: true description: "Why no tick was added for the last skipped time: `'MISSED'` or `'STILL_RUNNING'`. `NULL` when no time was skipped" }
-  columns { name: "worker_count" type: "UINT64" description: "The number of the connected `Consume` streams" }
-  columns { name: "pending_count" type: "UINT64" description: "The number of the ticks that wait for a delivery" }
-  columns { name: "inflight_count" type: "UINT64" description: "The number of the ticks in process: `delivering_count + retry_waiting_count + deferred_count`" }
-  columns { name: "delivering_count" type: "UINT64" description: "The number of the ticks in delivery (`'INFLIGHT'`)" }
-  columns { name: "retry_waiting_count" type: "UINT64" description: "The number of the ticks that wait for a redelivery (`'RETRY_WAITING'`)" }
-  columns { name: "deferred_count" type: "UINT64" description: "The number of the ticks that a `DEFER` made wait (`'DEFERRED'`)" }
-  columns { name: "size_bytes" type: "UINT64" description: "The size of the ticks that are not settled, in bytes" }
-  columns { name: "utilization_pct" type: "FLOAT64" description: "The use relative to `max_bytes` (0 to 100)" }
-  columns { name: "oldest_pending_age" type: "INTERVAL" nullable: true description: "How long the oldest tick that waits for a delivery has waited. `NULL` when no tick waits" }
-  columns { name: "dead_letter_count" type: "UINT64" description: "The number of the ticks in the DLQ now" }
-  columns { name: "dead_letter_size_bytes" type: "UINT64" description: "The size of the DLQ now, in bytes" }
-  columns { name: "dead_letter_dropped_count" type: "UINT64" description: "The total number of the ticks that `dead_letter_max_age` or `dead_letter_max_bytes` removed from the DLQ" }
-}
-views {
   name: "jobs"
   columns { name: "id" type: "UUID" description: "The ID of the job" }
   columns { name: "kind" type: "STRING" description: "`'DDL'` or `'DML'`" }
@@ -491,7 +451,7 @@ views {
   columns { name: "scan_bytes" type: "UINT64" description: "The total number of bytes scanned by queries and transactions in the period" }
   columns { name: "write_bytes" type: "UINT64" description: "The total number of bytes written by committed transactions in the period" }
   columns { name: "emitted_event_count" type: "UINT64" description: "The number of events emitted by commits in the period" }
-  columns { name: "delivered_event_count" type: "UINT64" description: "The number of events delivered by Consumers, Queues, and Schedules in the period" }
+  columns { name: "delivered_event_count" type: "UINT64" description: "The number of events delivered by Consumers and Queues in the period" }
   columns { name: "settled_event_count" type: "UINT64" description: "The number of settlements applied by committed transactions in the period" }
 }
 views {
@@ -533,13 +493,13 @@ views {
   name: "grants"
   columns { name: "role_name" type: "STRING" description: "The role that has the privilege" }
   columns { name: "privilege" type: "STRING" description: "The privilege, as `GRANT` writes it (for example `'SELECT'`, `'CREATE SCHEMA'`, `'CROSS TENANT SELECT'`)" }
-  columns { name: "object_type" type: "STRING" nullable: true description: "`'SCHEMA'`, `'TYPE'`, `'TABLE'`, `'STREAM'`, `'QUEUE'`, `'CONSUMER'`, `'SCHEDULE'`, or `'EVENT'`. `NULL` for a privilege with no `ON`" }
+  columns { name: "object_type" type: "STRING" nullable: true description: "`'SCHEMA'`, `'TYPE'`, `'TABLE'`, `'STREAM'`, `'QUEUE'`, `'CONSUMER'`, or `'EVENT'`. `NULL` for a privilege with no `ON`" }
   columns { name: "schema_name" type: "STRING" nullable: true description: "The namespace of the object. `NULL` for a privilege with no `ON`" }
-  columns { name: "object_name" type: "STRING" nullable: true description: "The name of the type, the table, the Stream, the Queue, the Consumer, the Schedule, or the Event. `NULL` when `object_type` is `'SCHEMA'`, and for a privilege with no `ON`" }
+  columns { name: "object_name" type: "STRING" nullable: true description: "The name of the type, the table, the Stream, the Queue, the Consumer, or the Event. `NULL` when `object_type` is `'SCHEMA'`, and for a privilege with no `ON`" }
 }
 statements {
   name: "EXPLAIN"
-  columns { name: "object_type" type: "STRING" description: "The kind of the object that it reads: `'TABLE'`, `'EVENT'`, `'STREAM'`, `'QUEUE'`, `'CONSUMER'`, or `'SCHEDULE'`" }
+  columns { name: "object_type" type: "STRING" description: "The kind of the object that it reads: `'TABLE'`, `'EVENT'`, `'STREAM'`, `'QUEUE'`, or `'CONSUMER'`" }
   columns { name: "schema_name" type: "STRING" description: "The namespace of the object" }
   columns { name: "object_name" type: "STRING" description: "The name of the object" }
   columns { name: "key_type" type: "STRING" nullable: true description: "The kind of the key that it reads with: `'PRIMARY_KEY'`, `'UNIQUE'` (a unique constraint), or `'INDEX'` (an index) for a table, `'EVENT_SEQ'` for the events of a Stream or an Event, `'VISIBLE_AT'` for the scheduled events of a Stream or a Queue, `'DEAD_LETTERED_AT'` for the DLQ of a Consumer or a Queue, and `'ORDERING_KEY'`, `'DELIVERY_STATE'`, or `'EVENT_SEQ'` for the unsettled events of a Consumer or a Queue" }
@@ -643,3 +603,5 @@ retired: "schedule_stats.completed_size_bytes"
 retired: "on_delete_emits"
 retired: "columns.ttl_expr"
 retired: "columns.ttl_set_expr"
+retired: "schedules"
+retired: "schedule_stats"

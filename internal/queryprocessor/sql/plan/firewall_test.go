@@ -190,12 +190,6 @@ func TestExportedPlanStructsCarryNoBoundASTOrNested(t *testing.T) {
 		reflect.TypeFor[PlannedUniquePred](),
 		reflect.TypeFor[PlannedLinkExpr](),
 		reflect.TypeFor[CrossLinkOrderBy](),
-		// schedule_ddl.go
-		reflect.TypeFor[CreateSchedule](),
-		reflect.TypeFor[AlterSchedule](),
-		reflect.TypeFor[DropSchedule](),
-		// schedule_dml.go
-		reflect.TypeFor[TriggerSchedule](),
 		// event.go
 		reflect.TypeFor[EventScan](),
 		reflect.TypeFor[EventPage](),

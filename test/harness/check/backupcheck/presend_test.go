@@ -99,7 +99,6 @@ type preSendFixture struct {
 	tnMarkerTbl *catalog.Table
 	evStream    *catalog.Stream
 	obStream    *catalog.Stream
-	sched       *catalog.Schedule
 	catalogMuts []logentry.Mutation
 }
 
@@ -169,22 +168,6 @@ func newPreSendFixture(t *testing.T) preSendFixture {
 	obStream.Schema.TenantColumn = obG
 	obStream.Schema.TenantType = baseTypeID
 
-	sched := &catalog.Schedule{
-		ID:           16,
-		Cron:         "* * * * *",
-		TimeZone:     "UTC",
-		Anchor:       catalog.CommitTimeAt(ids.EpochMicrosOf(t0)),
-		MaxSizeBytes: 64 << 20,
-		DeliveryPolicy: catalog.DeliveryPolicy{
-			MaxInflight:   opt.Some[uint64](1),
-			AckWait:       workload.Micros(5 * time.Second),
-			MaxDeliver:    2,
-			MaxDefer:      10,
-			RetryDelayMin: workload.Micros(time.Second),
-			RetryDelayMax: workload.Micros(2 * time.Second),
-		},
-	}
-
 	catalogMuts := []logentry.Mutation{
 		mustDescPut(t, cfgTbl), mustNamePut(t, workload.BackupSharedTable, cfgTbl.Object()),
 		mustDescPut(t, outTbl), mustNamePut(t, workload.BackupTenantOutTable, outTbl.Object()),
@@ -192,7 +175,6 @@ func newPreSendFixture(t *testing.T) preSendFixture {
 		mustDescPut(t, tnMarkerTbl), mustNamePut(t, workload.TenantMarkerTable, tnMarkerTbl.Object()),
 		mustDescPut(t, evStream), mustNamePut(t, workload.BackupStream, evStream.Object()),
 		mustDescPut(t, obStream), mustNamePut(t, workload.BackupOutboxStream, obStream.Object()),
-		mustDescPut(t, sched), mustNamePut(t, workload.BackupSchedule, sched.Object()),
 	}
 
 	return preSendFixture{
@@ -208,7 +190,6 @@ func newPreSendFixture(t *testing.T) preSendFixture {
 		tnMarkerTbl: tnMarkerTbl,
 		evStream:    evStream,
 		obStream:    obStream,
-		sched:       sched,
 		catalogMuts: catalogMuts,
 	}
 }
@@ -219,7 +200,6 @@ type preSendFaults struct {
 	cfgLabel       string
 	evPayload      string
 	obPayload      string
-	omitTick       bool
 }
 
 func TestCheckPreSendCrashBeforeReplyCatchesCorruptedWAL(t *testing.T) {
@@ -272,13 +252,6 @@ func TestCheckPreSendCrashBeforeReplyCatchesCorruptedWAL(t *testing.T) {
 					Tenant: fx.src, DstTenant: fx.dst, Stream: workload.BackupOutboxStream, Payload: "ob-payload",
 				}},
 				Marker: opt.Some(int64(5003)),
-			},
-			{
-				Index: 4, Life: 0, Op: 4, EventIndex: 6, SentAt: fx.t0,
-				Action: history.BackupPreSendAction{Kind: history.BackupScheduleTrigger{
-					Schedule: workload.BackupSchedule,
-				}},
-				Marker: opt.Some(int64(5004)),
 			},
 		},
 	}
@@ -343,28 +316,12 @@ func TestCheckPreSendCrashBeforeReplyCatchesCorruptedWAL(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		tickBytes, err := logentry.EncodeStreamEvent(logentry.StreamEvent{
-			EventID:     [16]byte{3},
-			Seq:         1,
-			EmittedAt:   ids.EpochMicrosOf(fx.t0),
-			VisibleAt:   ids.EpochMicrosOf(fx.t0),
-			HasTick:     true,
-			ScheduledAt: fx.t0.UnixMicro(),
-			Trigger:     logentry.TickManual,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
 		globalMuts := []logentry.Mutation{
 			mustRowPut(t, fx.cfgTbl, []types.Value{types.Int64Value(1), types.Int64Value(99), types.StringValue(faults.cfgLabel)}),
 		}
 		if !faults.omitMarker5001 {
 			globalMuts = append(globalMuts, mustRowPut(t, fx.markerTbl, []types.Value{types.Int64Value(5001)}))
 		}
-		if !faults.omitTick {
-			globalMuts = append(globalMuts, logentry.StreamAppend{Stream: fx.sched.ID, Events: [][]byte{tickBytes}})
-		}
-		globalMuts = append(globalMuts, mustRowPut(t, fx.markerTbl, []types.Value{types.Int64Value(5004)}))
 		return []backupcheck.PreSendEntry{
 			{Shard: shardmap.MetaID, Time: backupfmt.UnixNanos(fx.t0.UnixNano()), Entry: logentry.Entry{LSN: 1, LeaderTime: ids.StampOf(fx.t0), Mutations: fx.catalogMuts}},
 			{Shard: shardmap.GlobalID, Time: backupfmt.UnixNanos(fx.t0.UnixNano()), Entry: logentry.Entry{LSN: 1, LeaderTime: ids.StampOf(fx.t0), Mutations: globalMuts}},
@@ -404,7 +361,6 @@ func TestCheckPreSendCrashBeforeReplyCatchesCorruptedWAL(t *testing.T) {
 		{"table_write", func(f *preSendFaults) { f.cfgLabel = "cfg-corrupted" }, "table_write"},
 		{"stream_emit", func(f *preSendFaults) { f.evPayload = "ev-corrupted" }, "stream_emit"},
 		{"outbox_emit", func(f *preSendFaults) { f.obPayload = "ob-corrupted" }, "outbox_emit"},
-		{"schedule_trigger", func(f *preSendFaults) { f.omitTick = true }, "schedule_trigger"},
 	} {
 		t.Run("corrupted_"+tc.name, func(t *testing.T) {
 			faults := clean
@@ -499,200 +455,6 @@ func TestCheckPreSendUnendedOpOutcomes(t *testing.T) {
 			if !slices.ContainsFunc(vs, func(v history.Violation) bool {
 				return v.Invariant == "OP-2" && strings.Contains(v.Message, tc.wantMsg)
 			}) {
-				t.Fatalf("violations = %+v, want OP-2 containing %q", vs, tc.wantMsg)
-			}
-		})
-	}
-}
-
-func TestCheckPreSendManualTriggerPerEntryPairing(t *testing.T) {
-	fx := newPreSendFixture(t)
-	encodeTick := func(id byte, seq ids.StreamSeq) []byte {
-		t.Helper()
-		b, err := logentry.EncodeStreamEvent(logentry.StreamEvent{
-			EventID:     [16]byte{id},
-			Seq:         seq,
-			EmittedAt:   ids.EpochMicrosOf(fx.t0),
-			VisibleAt:   ids.EpochMicrosOf(fx.t0),
-			HasTick:     true,
-			ScheduledAt: fx.t0.UnixMicro(),
-			Trigger:     logentry.TickManual,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return b
-	}
-	checkCase := func(t *testing.T, prefix history.BackupPrefix, globalEntries [][]logentry.Mutation) []history.Violation {
-		t.Helper()
-		entries := []backupcheck.PreSendEntry{
-			{Shard: shardmap.MetaID, Time: backupfmt.UnixNanos(fx.t0.UnixNano()), Entry: logentry.Entry{LSN: 1, LeaderTime: ids.StampOf(fx.t0), Mutations: fx.catalogMuts}},
-		}
-		for i, muts := range globalEntries {
-			entries = append(entries, backupcheck.PreSendEntry{
-				Shard: shardmap.GlobalID,
-				Time:  backupfmt.UnixNanos(fx.t0.UnixNano()),
-				Entry: logentry.Entry{LSN: logentry.LSN(i + 1), LeaderTime: ids.StampOf(fx.t0), Mutations: muts},
-			})
-		}
-		var f checkcore.Findings
-		if err := backupcheck.CheckPreSend(backupcheck.PreSendInput{
-			Prefix:   prefix,
-			Layout:   fx.layout,
-			Entries:  entries,
-			CutTime:  opt.Some(backupfmt.UnixNanos(fx.t0.UnixNano())),
-			Findings: &f,
-		}); err != nil {
-			t.Fatalf("CheckPreSend: %v", err)
-		}
-		return f.Violations()
-	}
-	twoTriggerPrefix := func(op1OK bool, op1Marker opt.Val[int64], op2OK bool, op2Marker opt.Val[int64]) history.BackupPrefix {
-		op0 := history.Op{ID: 0, Outcome: history.OK, Ended: 1}
-		if !op1OK {
-			op0 = history.Op{ID: 0, Outcome: history.Unknown, Ended: -1}
-		}
-		op1 := history.Op{ID: 1, Outcome: history.Unknown, Ended: -1}
-		var unended []int
-		if !op1OK {
-			unended = append(unended, 0)
-		}
-		if op2OK {
-			op1.Outcome = history.OK
-			op1.Ended = 3
-		} else {
-			unended = append(unended, 1)
-		}
-		return history.BackupPrefix{
-			Ops:        []history.Op{op0, op1},
-			UnendedOps: unended,
-			PreSendByOp: map[int][]history.BackupPreSendRecord{
-				0: {{
-					Index: 0, Life: 0, Op: 0, EventIndex: 0, SentAt: fx.t0,
-					Action: history.BackupPreSendAction{Kind: history.BackupScheduleTrigger{Schedule: workload.BackupSchedule}},
-					Marker: op1Marker,
-				}},
-				1: {{
-					Index: 1, Life: 0, Op: 1, EventIndex: 2, SentAt: fx.t0,
-					Action: history.BackupPreSendAction{Kind: history.BackupScheduleTrigger{Schedule: workload.BackupSchedule}},
-					Marker: op2Marker,
-				}},
-			},
-		}
-	}
-
-	tick1 := encodeTick(10, 1)
-	tick2 := encodeTick(11, 2)
-	entry1 := []logentry.Mutation{
-		logentry.StreamAppend{Stream: fx.sched.ID, Events: [][]byte{tick1}},
-		mustRowPut(t, fx.markerTbl, []types.Value{types.Int64Value(5004)}),
-	}
-
-	for _, tc := range []struct {
-		name      string
-		prefix    history.BackupPrefix
-		entries   [][]logentry.Mutation
-		wantCount int
-		wantMsg   string
-	}{
-		{
-			name:      "two_triggers_earlier_ok_second_unended_neither_present",
-			prefix:    twoTriggerPrefix(true, opt.Some(int64(5004)), false, opt.Some(int64(5005))),
-			entries:   [][]logentry.Mutation{entry1},
-			wantCount: 0,
-		},
-		{
-			name:   "two_triggers_earlier_ok_second_unended_marker_without_tick",
-			prefix: twoTriggerPrefix(true, opt.Some(int64(5004)), false, opt.Some(int64(5005))),
-			entries: [][]logentry.Mutation{
-				entry1,
-				{mustRowPut(t, fx.markerTbl, []types.Value{types.Int64Value(5005)})},
-			},
-			wantCount: 1,
-			wantMsg:   "pre-send op 1 schedule_trigger",
-		},
-		{
-			name:   "two_triggers_earlier_ok_second_ok_marker_without_tick",
-			prefix: twoTriggerPrefix(true, opt.Some(int64(5004)), true, opt.Some(int64(5005))),
-			entries: [][]logentry.Mutation{
-				entry1,
-				{mustRowPut(t, fx.markerTbl, []types.Value{types.Int64Value(5005)})},
-			},
-			wantCount: 1,
-			wantMsg:   "pre-send op 1 schedule_trigger",
-		},
-		{
-			name:   "two_triggers_earlier_ok_second_unended_tick_without_marker",
-			prefix: twoTriggerPrefix(true, opt.Some(int64(5004)), false, opt.Some(int64(5005))),
-			entries: [][]logentry.Mutation{
-				entry1,
-				{logentry.StreamAppend{Stream: fx.sched.ID, Events: [][]byte{tick2}}},
-			},
-			wantCount: 1,
-			wantMsg:   "without a marker",
-		},
-		{
-			name:      "two_triggers_earlier_ok_second_ok_markerless_neither_present",
-			prefix:    twoTriggerPrefix(true, opt.Some(int64(5004)), true, opt.None[int64]()),
-			entries:   [][]logentry.Mutation{entry1},
-			wantCount: 1,
-			wantMsg:   "pre-send op 1 schedule_trigger",
-		},
-		{
-			name:   "two_triggers_markerless_ok_does_not_mask_unended_marker_without_tick",
-			prefix: twoTriggerPrefix(false, opt.Some(int64(5004)), true, opt.None[int64]()),
-			entries: [][]logentry.Mutation{
-				{mustRowPut(t, fx.markerTbl, []types.Value{types.Int64Value(5004)})},
-				{logentry.StreamAppend{Stream: fx.sched.ID, Events: [][]byte{tick2}}},
-			},
-			wantCount: 1,
-			wantMsg:   "pre-send op 0 schedule_trigger",
-		},
-		{
-			name: "single_trigger_unended_tick_without_marker",
-			prefix: history.BackupPrefix{
-				Ops:        []history.Op{{ID: 0, Outcome: history.Unknown, Ended: -1}},
-				UnendedOps: []int{0},
-				PreSendByOp: map[int][]history.BackupPreSendRecord{
-					0: {{
-						Index: 0, Life: 0, Op: 0, EventIndex: 0, SentAt: fx.t0,
-						Action: history.BackupPreSendAction{Kind: history.BackupScheduleTrigger{Schedule: workload.BackupSchedule}},
-						Marker: opt.Some(int64(5004)),
-					}},
-				},
-			},
-			entries: [][]logentry.Mutation{
-				{logentry.StreamAppend{Stream: fx.sched.ID, Events: [][]byte{tick1}}},
-			},
-			wantCount: 1,
-			wantMsg:   "without a marker",
-		},
-		{
-			name: "single_trigger_unended_marker_without_tick",
-			prefix: history.BackupPrefix{
-				Ops:        []history.Op{{ID: 0, Outcome: history.Unknown, Ended: -1}},
-				UnendedOps: []int{0},
-				PreSendByOp: map[int][]history.BackupPreSendRecord{
-					0: {{
-						Index: 0, Life: 0, Op: 0, EventIndex: 0, SentAt: fx.t0,
-						Action: history.BackupPreSendAction{Kind: history.BackupScheduleTrigger{Schedule: workload.BackupSchedule}},
-						Marker: opt.Some(int64(5004)),
-					}},
-				},
-			},
-			entries: [][]logentry.Mutation{
-				{mustRowPut(t, fx.markerTbl, []types.Value{types.Int64Value(5004)})},
-			},
-			wantCount: 1,
-			wantMsg:   "pre-send op 0 schedule_trigger",
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			vs := checkCase(t, tc.prefix, tc.entries)
-			if len(vs) != tc.wantCount {
-				t.Fatalf("violations = %+v, want %d violation(s)", vs, tc.wantCount)
-			}
-			if tc.wantMsg != "" && (vs[0].Invariant != "OP-2" || !strings.Contains(vs[0].Message, tc.wantMsg)) {
 				t.Fatalf("violations = %+v, want OP-2 containing %q", vs, tc.wantMsg)
 			}
 		})

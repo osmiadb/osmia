@@ -516,7 +516,7 @@ func (p *Processor) runUncommitted(ctx context.Context, b *batchRun, targetShard
 // errDryRunDeferred is the failure of a statement of a dry run whose
 // RETURNING reads a value that only the commit gives. A dry run does not
 // commit, so it has no such value to return.
-var errDryRunDeferred = dberr.New(reasons.InvalidRequest, "RETURNING of EMIT, of INSERT INTO dead_letters(), or of TRIGGER SCHEDULE in a dry run cannot read _seq, _emitted_at, _visible_at, _dead_lettered_at, _caused_by, or _scheduled_at without AT, whose values the commit gives, and a dry run does not commit; leave them out of RETURNING")
+var errDryRunDeferred = dberr.New(reasons.InvalidRequest, "RETURNING of EMIT or of INSERT INTO dead_letters() in a dry run cannot read _seq, _emitted_at, _visible_at, _dead_lettered_at, or _caused_by, whose values the commit gives, and a dry run does not commit; leave them out of RETURNING")
 
 // isReadOnlyStatement reports whether parsed is a statement that a read-only
 // transaction runs: SELECT, or EXPLAIN of a SELECT.
@@ -1226,8 +1226,6 @@ func readsCommitted(p plan.Plan) bool {
 	case *plan.EmitEvent:
 		return slices.Contains(p.Deferred, true)
 	case *plan.InsertDeadLetters:
-		return slices.Contains(p.Deferred, true)
-	case *plan.TriggerSchedule:
 		return slices.Contains(p.Deferred, true)
 	}
 	return false

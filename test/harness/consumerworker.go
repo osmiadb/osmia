@@ -761,9 +761,6 @@ func (cw *consumerWorker) record(msg *osmiav1.DeliveredMessage) {
 		OrderingKey: msg.GetOrderingKey(), DeliverCount: msg.GetDeliverCount(), RedriveCount: msg.GetRedriveCount(),
 		AckWaitMicros: msg.GetAckWait().AsDuration().Microseconds(), MaxDeliver: msg.GetMaxDeliver(), Tag: check.PayloadTag(deliveredPayload(msg)),
 	}
-	if msg.GetTrigger() != "" {
-		d.Tag, d.Trigger, d.ScheduledAt = check.TickTag(msg.GetEventId()), msg.GetTrigger(), msg.GetScheduledAt().AsTime().UnixMicro()
-	}
 	cw.rec.consume(cw.client.auth.applyConsume(history.ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: history.ConsumeDelivery, Consumer: cw.consumer, Conn: cw.conn.n, Delivery: d, OneTenant: cw.oneTenant}))
 }
 

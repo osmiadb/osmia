@@ -1,7 +1,6 @@
 package node
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -18,12 +17,9 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
-	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
-	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
@@ -296,136 +292,6 @@ func TestPauseHoldsTheDeliveriesAndResumeWakesTheWorker(t *testing.T) {
 			d, err := w.Next(t.Context())
 			if err != nil || typeOf(d) != want {
 				t.Fatalf("the worker got %q, %v, want %q", typeOf(d), err, want)
-			}
-		}
-	})
-}
-
-// createSchedule creates the Schedule s with the name name in the namespace
-// public, and returns its ID.
-func createSchedule(t *testing.T, n *Node, name string, s catalog.Schedule) catalog.ObjectID {
-	t.Helper()
-	id, err := n.metaAdj.NewObjectID()
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.ID = catalog.ObjectID(id)
-	target, err := catalog.EncodeNameTarget(s.Object())
-	if err != nil {
-		t.Fatal(err)
-	}
-	desc, err := catalog.EncodeDescriptor(&s)
-	if err != nil {
-		t.Fatal(err)
-	}
-	changeCatalog(t, n, []logentry.Mutation{
-		logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, name), Value: target},
-		logentry.TablePut{Key: catalog.DescriptorKey(s.ID), Value: desc},
-	}, []commitrequest.Mark{{Key: catalog.IDCounterKey(), Prefix: catalog.IDCounterPrefix(), Value: commitrequest.HighestObjectID}})
-	return s.ID
-}
-
-// pausedScheduleDef returns a Schedule with the default settings whose
-// automatic firing PAUSE SCHEDULE stopped.
-func pausedScheduleDef() catalog.Schedule {
-	return catalog.Schedule{
-		Cron:           "0 9 * * *",
-		TimeZone:       "UTC",
-		MaxSizeBytes:   64 << 20,
-		PausedAt:       opt.Some[ids.EpochMicros](1),
-		Anchor:         catalog.CommitTimeAt(ids.EpochMicros(1)),
-		DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](1), AckWait: 300_000_000, MaxDeliver: 5, MaxDefer: 100, RetryDelayMin: 5_000_000, RetryDelayMax: 300_000_000},
-	}
-}
-
-// consumerSetOf returns the Consumers of the catalog of sh.
-func consumerSetOf(t *testing.T, n *Node, sh *shardUnit) *consumerupkeep.ConsumerSet {
-	t.Helper()
-	waitTestShardCatalogApplied(t, sh)
-	v, err := sh.machine.Views().View()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = v.Close() }()
-	set, err := n.consumerUpkeep.SetAt(sh.id, v)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return set
-}
-
-// A Schedule is a Queue of ticks of the Global Shard alone, whose
-// deliveries PAUSE SCHEDULE does not hold: a worker of a paused Schedule
-// gets its tick of TRIGGER SCHEDULE, with its scheduled time and its
-// trigger. The drop of the Schedule detaches its workers with
-// OBJECT_NOT_FOUND of the Schedule, and the sync of the catalog deletes its
-// ticks, their state, and the state of its automatic firing.
-func TestAScheduleDeliversItsTicksWhilePausedAndItsDropDeletesThem(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
-		id := createSchedule(t, n, "billing", pausedScheduleDef())
-		c, ok := consumerSetOf(t, n, n.global).Consumer(id)
-		if !ok || !c.IsQueue || !c.Limits.IsSchedule || c.Paused || c.Name.String() != "public.billing" {
-			t.Fatalf("the Global Shard has the Schedule as %+v, %v, want a Queue of ticks that is not paused", c, ok)
-		}
-		for _, sh := range n.dataShards {
-			if _, ok := consumerSetOf(t, n, sh).Consumer(id); ok != (sh == n.global) {
-				t.Errorf("the shard %q has the Schedule: %v, want it on the Global Shard alone", sh.id, ok)
-			}
-		}
-		if _, err := executeTx(n.leader, t.Context(), tenant.Key{}, []queryprocessor.Step{{SQL: "TRIGGER SCHEDULE billing"}}, nil, nil); err != nil {
-			t.Fatal(err)
-		}
-		state := streamkey.ScheduleStateKey(id)
-		sh := n.global
-		ans, err := sh.currentAdj().Commit(t.Context(), commitrequest.Request{
-			Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
-			Mutations:      []logentry.Mutation{logentry.TablePut{Key: state, Value: streamkey.EncodeScheduleState(streamkey.ScheduleState{})}},
-			DiskFullPolicy: commitrequest.DiskFullAllowInternal,
-		})
-		if err != nil || ans.Kind != commitrequest.Committed {
-			t.Fatalf("the write of the state of the automatic firing = %+v, %v", ans, err)
-		}
-		sh.currentAdj().Release(ans.Ticket)
-
-		w, err := n.Delivery().Subscribe(t.Context(), "billing", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {}))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer w.Close()
-		if err := w.AddCredits(2); err != nil {
-			t.Fatal(err)
-		}
-		n.o.Executor.RunUntilQuiet()
-		d, err := w.Next(t.Context())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if tk, ok := d.Tick.Get(); !ok || tk.Trigger != logentry.TickManual || !tk.ScheduledAt.Equal(d.EmittedAt) || d.Tenant.IsSome() || len(d.Columns) != 0 {
-			t.Fatalf("the delivery of the paused Schedule = %+v, want its tick of TRIGGER SCHEDULE at the commit time", d)
-		}
-		for name, span := range map[string]keyspace.Span{
-			"state": consumerkey.ConsumerStateGroupSpan(id), "automatic firing": {Start: state, End: append(bytes.Clone(state), 0)},
-		} {
-			if got := keysOf(t, n, span); got == 0 {
-				t.Fatalf("the Schedule has no keys of its %s before its drop", name)
-			}
-		}
-
-		changeCatalog(t, n, []logentry.Mutation{
-			logentry.TableDelete{Key: catalog.NameKey(catalog.PublicID, "billing")},
-			logentry.TableDelete{Key: catalog.DescriptorKey(id)},
-		}, nil)
-		_, err = w.Next(t.Context())
-		if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.ObjectNotFound || !hasValue(e, reasons.MetadataObjectType, catalog.ObjectSchedule) {
-			t.Fatalf("the worker of a dropped Schedule gets %v, want OBJECT_NOT_FOUND of the SCHEDULE", err)
-		}
-		for name, span := range map[string]keyspace.Span{
-			"events": streamkey.StreamEventGroupSpan(id), "counts": streamkey.StreamMetaGroupSpan(id),
-			"state": consumerkey.ConsumerStateGroupSpan(id), "automatic firing": {Start: state, End: append(bytes.Clone(state), 0)},
-		} {
-			if got := keysOf(t, n, span); got != 0 {
-				t.Errorf("after the drop of the Schedule its %s have %d keys, want none", name, got)
 			}
 		}
 	})

@@ -68,7 +68,7 @@ START JOB DELETE FROM audit_logs WHERE created_at < NOW() - 90d;
 
 ### 書ける文
 
-* 対象は、1 つのテーブル、または 1 つの [`TASK`](tasks.ja.md#利用者の文) である。Stream、[`EVENT`](events.ja.md)、Consumer、Queue、Schedule、および `dead_letters()` には使えない。
+* 対象は、1 つのテーブル、または 1 つの [`TASK`](tasks.ja.md#利用者の文) である。Stream、[`EVENT`](events.ja.md)、Consumer、Queue、および `dead_letters()` には使えない。
 * **`TASK` を対象とするジョブ：**
   * DDL ジョブとして `START JOB ALTER TASK <task> <操作>`（Meta Shard 宛て、`tenant` 省略）を、DML ジョブとして `START JOB [CROSS TENANT]` を付けた `UPDATE <task>`・終結済み行の `DELETE FROM <task>`・`INSERT INTO <task> ... SELECT ...`・および専用 3 文 `CANCEL TASK` / `REDRIVE TASK` / `DISMISS TASK` を登録できる（枠の排他と `system.jobs` の `object_type = 'TASK'` はテーブルと同じ規則に従い、必要な権限は各文の権限＋対象 `TASK` の `JOB` 権限である）。
   * `TASK` を対象とする DML ジョブの塊が稼働枠の上限（`BUFFER_FULL` または `TENANT_QUOTA_EXCEEDED`）または行状態の不整合（`DELETE` や `DISMISS TASK` での `INVALID_STATE` など）に当たった場合は、自動再試行で回し続けず、**その塊を適用しないままジョブを `'FAILED'` で止める**。容量や対象行を整理した後に `RESUME JOB` を送ると、止まった塊から再開する。

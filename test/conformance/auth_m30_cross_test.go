@@ -278,7 +278,7 @@ func TestAuthM30CrossRestoreQuiesceAndAuthSync(t *testing.T) {
 	if _, err := admin.db.ExecuteCatalogTx(t.Context(), &osmiav1.ExecuteCatalogTxRequest{
 		Statements: []*osmiav1.SqlStep{
 			sqlStep("CREATE TABLE items (id INT64, PRIMARY KEY (id))"),
-			sqlStep("CREATE SCHEDULE sch SET cron = '* * * * *'"),
+			sqlStep("CREATE QUEUE q_due (kind STRING)"),
 			sqlStep("CREATE ROLE r_ops"),
 			sqlStep("GRANT SELECT ON TABLE public.items TO r_ops"),
 			sqlStep("CREATE TOKEN tok_old SET role = 'r_ops', sha256 = '" + oldStaticDig + "'"),
@@ -287,7 +287,10 @@ func TestAuthM30CrossRestoreQuiesceAndAuthSync(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("source setup: %v", err)
 	}
-	admin.batch(t, sqlStep("INSERT INTO items (id) VALUES (1)"))
+	admin.batch(t,
+		sqlStep("INSERT INTO items (id) VALUES (1)"),
+		sqlStep("EMIT INTO q_due (kind) VALUES ('due') VISIBLE AFTER 5m"),
+	)
 	t0, err := time.Parse(time.RFC3339, clockStart)
 	if err != nil {
 		t.Fatal(err)
@@ -322,19 +325,21 @@ func TestAuthM30CrossRestoreQuiesceAndAuthSync(t *testing.T) {
 		t.Fatalf("expected startup JWKS fetch while quiesced (before=%d after=%d)", reqsBefore, srvOld.Requests())
 	}
 
-	// Advance clock across multiple cron minutes while quiesced; verify zero
-	// autonomous transitions after auth sync completes, then confirm the schedule
-	// fires once background work resumes.
-	readSchCounts := func() (pending, skipped uint64) {
-		rows := rAdmin.queryNotRecorded(t, "", "SELECT pending_count, skipped_count FROM system.schedule_stats WHERE schedule_name = 'sch'")
+	// Advance clock past VISIBLE AFTER while quiesced; verify the scheduled event
+	// stays scheduled after auth sync completes, then becomes visible once background work resumes.
+	readQueueCounts := func() (pending, scheduled uint64) {
+		rows := rAdmin.queryNotRecorded(t, "", "SELECT pending_count, scheduled_event_count FROM system.queue_stats WHERE queue_name = 'q_due'")
 		if len(rows) != 1 || len(rows[0].GetValues()) != 2 {
-			t.Fatalf("system.schedule_stats(sch) = %v, want 1 row with 2 columns", rows)
+			t.Fatalf("system.queue_stats(q_due) = %v, want 1 row with 2 columns", rows)
 		}
 		vs := rows[0].GetValues()
 		return vs[0].GetUint64Value(), vs[1].GetUint64Value()
 	}
-	basePending, baseSkipped := readSchCounts()
-	askR(`{"op":"clock","name":"` + faultOSClock + `","advance":"` + (5 * time.Minute).String() + `"}`)
+	basePending, baseScheduled := readQueueCounts()
+	if basePending != 0 || baseScheduled != 1 {
+		t.Fatalf("initial queue_stats(q_due) = (pending=%d, scheduled=%d), want (0, 1)", basePending, baseScheduled)
+	}
+	askR(`{"op":"clock","name":"` + faultOSClock + `","advance":"` + (6 * time.Minute).String() + `"}`)
 
 	// Replace non-admin tokens and issuers via osmia auth sync while still quiesced.
 	manifest := fmt.Sprintf(`version = 1
@@ -376,22 +381,22 @@ roles = ["r_ops"]
 	if rows := newBearerClient(t, rSrv, newJWT).queryNotRecorded(t, "", "SELECT id FROM items"); len(rows) != 1 {
 		t.Fatalf("new JWT SELECT returned %d rows, want 1", len(rows))
 	}
-	finalPending, finalSkipped := readSchCounts()
-	if finalPending != basePending || finalSkipped != baseSkipped {
-		t.Fatalf("schedule transitioned before RESUME BACKGROUND: before=(%d,%d) after=(%d,%d)", basePending, baseSkipped, finalPending, finalSkipped)
+	finalPending, finalScheduled := readQueueCounts()
+	if finalPending != basePending || finalScheduled != baseScheduled {
+		t.Fatalf("scheduled event promoted before RESUME BACKGROUND: before=(%d,%d) after=(%d,%d)", basePending, baseScheduled, finalPending, finalScheduled)
 	}
 
-	// Positive control: once background work resumes and the next cron minute
-	// passes, the schedule transitions autonomously.
+	// Positive control: once background work resumes, the overdue scheduled event
+	// becomes visible autonomously.
 	controlled(t, rAdmin, "RESUME BACKGROUND", true)
 	waitServerBackgroundPausedBearer(t, rSrv, rAdmin, adminTok, false)
 	askR(`{"op":"clock","name":"` + faultOSClock + `","advance":"` + time.Minute.String() + `"}`)
-	var resumedPending, resumedSkipped uint64
+	var resumedPending, resumedScheduled uint64
 	if !procrunner.Until(consumePatience, func() bool {
-		resumedPending, resumedSkipped = readSchCounts()
-		return resumedPending > basePending || resumedSkipped > baseSkipped
+		resumedPending, resumedScheduled = readQueueCounts()
+		return resumedPending == 1 && resumedScheduled == 0
 	}) {
-		t.Fatalf("schedule did not transition after RESUME BACKGROUND: base=(%d,%d) got=(%d,%d)", basePending, baseSkipped, resumedPending, resumedSkipped)
+		t.Fatalf("scheduled event did not become visible after RESUME BACKGROUND: got=(pending=%d, scheduled=%d)", resumedPending, resumedScheduled)
 	}
 }
 

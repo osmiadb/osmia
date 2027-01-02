@@ -66,12 +66,10 @@ type pauseStream struct{ life, worker, conn int }
 func (cc *Checker) checkPauses(env Env) {
 	controls := map[string][]history.ConsumeRecord{}
 	for _, rc := range env.Consumes {
-		// PAUSE SCHEDULE stops the firing alone, and not the deliveries: the
-		// checks of the Schedules check it (checkSchedulePauses). The
-		// controls of the outbox hold no delivery of a Consumer or a Queue
+		// The controls of the outbox hold no delivery of a Consumer or a Queue
 		// either: the checks of the outbox check them (outboxcheck.go).
 		// Instance-wide PAUSE/RESUME BACKGROUND is checked by quiescecheck.
-		if rc.Kind == history.ConsumeControl && rc.Control != nil && rc.Control.Kind != workload.KindSchedule && rc.Control.Kind != workload.KindOutbox && rc.Control.Kind != workload.KindBackground {
+		if rc.Kind == history.ConsumeControl && rc.Control != nil && rc.Control.Kind != workload.KindOutbox && rc.Control.Kind != workload.KindBackground {
 			controls[rc.Consumer] = append(controls[rc.Consumer], rc)
 		}
 	}

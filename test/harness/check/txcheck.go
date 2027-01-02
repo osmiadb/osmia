@@ -1,7 +1,6 @@
 package check
 
 import (
-	"bytes"
 	"fmt"
 	"maps"
 	"slices"
@@ -26,7 +25,6 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check/outboxcheck"
 	"github.com/osmiadb/osmia/test/harness/check/probecheck"
 	"github.com/osmiadb/osmia/test/harness/check/quiescecheck"
-	"github.com/osmiadb/osmia/test/harness/check/schedulecheck"
 	"github.com/osmiadb/osmia/test/harness/check/sharedcheck"
 	"github.com/osmiadb/osmia/test/harness/check/streamcheck"
 	"github.com/osmiadb/osmia/test/harness/check/tablecheck"
@@ -184,7 +182,6 @@ type TxChecker struct {
 	streams   streamcheck.Checker
 	consumers consumercheck.Checker
 	fences    fencecheck.Checker
-	schedules schedulecheck.Checker
 	outbox    *outboxcheck.Checker
 	quiesce   *quiescecheck.Checker
 	ttl       *ttlcheck.Checker
@@ -225,7 +222,6 @@ func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf ma
 		streams:                streamcheck.NewChecker(),
 		consumers:              consumercheck.NewChecker(),
 		fences:                 fencecheck.NewChecker(layout),
-		schedules:              schedulecheck.NewChecker(),
 		quiesce:                quiescecheck.NewChecker(consumes),
 	}
 	c.idem.Index().TenantLayout = layout
@@ -338,7 +334,6 @@ func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf ma
 	}
 	c.streams.CheckExtends(c.streamEnv())
 	c.consumers.CheckEnds(c.consumerEnv())
-	c.schedules.CheckEnds(c.scheduleEnv())
 	c.consumers.CheckReads(c.consumerEnv())
 	c.consumers.CountScenes(c.consumerEnv())
 	diskfullcheck.ValidateWindows(c.windows, &c.findings)
@@ -457,21 +452,7 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit, localOf map[logentry.LSN]loge
 	if d.Sync {
 		// The entry that catches a Data Shard up with a version of the
 		// catalog of Meta, which the checks of the catalog check
-		// (CheckCatalogSync). The checks of the Schedules and OP-4
-		// (quiescecheck) read it.
-		ctrl, err := entryControlState(e)
-		if err != nil {
-			return err
-		}
-		if err := c.schedules.Apply(c.scheduleEnv(), cm.LSN, -1, schedulecheck.ApplyChanges{
-			SchedState:     ch.SchedState,
-			ScheduleNames:  ch.ScheduleNames,
-			Schedules:      ch.Schedules,
-			DroppedObjects: ch.DroppedObjects,
-			ControlState:   ctrl,
-		}); err != nil {
-			return err
-		}
+		// (CheckCatalogSync). OP-4 (quiescecheck) reads it.
 		if c.ttl != nil {
 			if err := c.ttl.Observe(c.shardOrGlobal(cm.LSN), ttlEntry, true); err != nil {
 				return err
@@ -728,19 +709,6 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit, localOf map[logentry.LSN]loge
 	}); err != nil {
 		return err
 	}
-	ctrl, err := entryControlState(e)
-	if err != nil {
-		return err
-	}
-	if err := c.schedules.Apply(c.scheduleEnv(), cm.LSN, batch, schedulecheck.ApplyChanges{
-		SchedState:     ch.SchedState,
-		ScheduleNames:  ch.ScheduleNames,
-		Schedules:      ch.Schedules,
-		DroppedObjects: ch.DroppedObjects,
-		ControlState:   ctrl,
-	}); err != nil {
-		return err
-	}
 	c.fences.Apply(c.historyIndex(), c.idem.Index(), &c.findings, cm.LSN, batch, ch.Fences, ch.Ranges)
 	qOrigin := quiescecheck.OriginAutonomous
 	if batch >= 0 || (isJobEntry && jobCommit.IsClientOp()) || isDMLClientCtrl {
@@ -990,25 +958,4 @@ func purgedTenantWithoutLaterEmit(op history.Op, stmts []syntax.Statement) (stri
 		return "", false
 	}
 	return tn, true
-}
-
-func entryControlState(e logentry.Entry) (opt.Val[catalog.ControlState], error) {
-	var out opt.Val[catalog.ControlState]
-	for _, m := range e.Mutations {
-		switch m := m.(type) {
-		case logentry.TablePut:
-			if bytes.Equal(m.Key, keyspace.ControlStateKey()) {
-				st, err := catalog.DecodeControlState(m.Value)
-				if err != nil {
-					return opt.None[catalog.ControlState](), err
-				}
-				out = opt.Some(st)
-			}
-		case logentry.TableDelete:
-			if bytes.Equal(m.Key, keyspace.ControlStateKey()) {
-				out = opt.Some(catalog.ControlState{})
-			}
-		}
-	}
-	return out, nil
 }

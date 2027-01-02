@@ -146,7 +146,6 @@ func TestAuthCheckRPCOracleMatchesServer(t *testing.T) {
 			{Sql: "CREATE STREAM s (kind STRING)"},
 			{Sql: "CREATE CONSUMER c ON s"},
 			{Sql: "CREATE QUEUE q (kind STRING)"},
-			{Sql: "CREATE SCHEDULE sc SET cron = '0 * * * *'"},
 			{Sql: "CREATE STREAM ts (tn tk_s, kind STRING) TENANT KEY (tn)"},
 			{Sql: "CREATE CONSUMER tc ON ts"},
 			{Sql: "CREATE ROLE r_pause"},

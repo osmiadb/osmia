@@ -410,8 +410,7 @@ func NormalizeAuditDDL(parsed *Parsed) NormalizedSQL {
 		*CreateEvent, *AlterEvent, *DropEvent,
 		*CreateStream, *AlterStream, *DropStream,
 		*CreateQueue, *AlterQueue, *DropQueue,
-		*CreateConsumer, *AlterConsumer, *DropConsumer,
-		*CreateSchedule, *AlterSchedule, *DropSchedule:
+		*CreateConsumer, *AlterConsumer, *DropConsumer:
 		return formatAuditDDLTokens(parsed)
 	default:
 		return StatementShape(parsed)
@@ -493,11 +492,6 @@ func formatGrantDDL(verb, dir string, spec GrantSpec) string {
 			}
 		case ConsumerGrantTarget:
 			b.WriteString(" ON CONSUMER ")
-			if tgt.Name != nil {
-				b.WriteString(FormatObjectName(tgt.Name))
-			}
-		case ScheduleGrantTarget:
-			b.WriteString(" ON SCHEDULE ")
 			if tgt.Name != nil {
 				b.WriteString(FormatObjectName(tgt.Name))
 			}

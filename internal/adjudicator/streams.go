@@ -654,7 +654,6 @@ type streamDecider struct {
 	leave       func(DeadlineKind, ids.EpochMicros)
 	leaveExpiry func(commitrequest.StreamLimits, ids.EpochMicros)
 	setMore     func(bool)
-	sch         streamScheduleHooks
 
 	streams []*runStream
 	byID    map[logentry.StreamID]*runStream

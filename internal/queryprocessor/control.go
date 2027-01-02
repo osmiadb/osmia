@@ -48,16 +48,10 @@ type ControlResult struct {
 // the Global Shard for an object without TENANT KEY, and also every other
 // Data Shard for an object with it. The shards decide the deliveries with
 // the definition of their catalog version, so no shard delivers an event of
-// a paused object after Control returns. PAUSE and RESUME of a Schedule do
-// the same for its automatic firing, on the Global Shard: PAUSE SCHEDULE
-// writes the commit time as its paused time, and the sync of the catalog
-// counts the times that passed before it and that no tick took, in the
-// same entry; RESUME SCHEDULE writes the commit time as its anchor, so the
-// firing counts no time of the pause. A statement that finds the object
+// a paused object after Control returns. A statement that finds the object
 // in the state that it asks for writes nothing, still waits for the shards,
 // and reports Changed false: a retry of an interrupted call returns only
-// when the state holds on every shard, and a RESUME of a Schedule that runs
-// keeps its anchor.
+// when the state holds on every shard.
 //
 // PAUSE OUTBOX and RESUME OUTBOX change the state of the operational
 // controls in the catalog of the Meta Shard, and then wait until every Data
@@ -134,12 +128,12 @@ func (p *Processor) Control(ctx context.Context, sql string, params ParamMap, ca
 	case *syntax.KillWatch:
 		action = controlKillWatch{id: s.ID}
 	case *syntax.PauseTarget:
-		if s.Object != syntax.ControlConsumer && s.Object != syntax.ControlQueue && s.Object != syntax.ControlSchedule {
+		if s.Object != syntax.ControlConsumer && s.Object != syntax.ControlQueue {
 			return ControlResult{}, dberr.NewMsg(reasons.Unimplemented, dberr.Sprintf("this server does not run %s", dberr.IdentOf(parsed.Statement.Kind())))
 		}
 		action = controlPauseTarget{object: s.Object, name: s.Name}
 	case *syntax.ResumeTarget:
-		if s.Object != syntax.ControlConsumer && s.Object != syntax.ControlQueue && s.Object != syntax.ControlSchedule {
+		if s.Object != syntax.ControlConsumer && s.Object != syntax.ControlQueue {
 			return ControlResult{}, dberr.NewMsg(reasons.Unimplemented, dberr.Sprintf("this server does not run %s", dberr.IdentOf(parsed.Statement.Kind())))
 		}
 		action = controlResumeTarget{object: s.Object, name: s.Name}
@@ -556,9 +550,8 @@ func (p *Processor) allDataShards() []ids.ShardID {
 	return shards
 }
 
-// pauseTarget is PAUSE or RESUME of a Consumer, a Queue, or a Schedule: the
-// kind of the object, its name, and whether it pauses (true) or resumes
-// (false).
+// pauseTarget is PAUSE or RESUME of a Consumer or a Queue: the kind of the
+// object, its name, and whether it pauses (true) or resumes (false).
 type pauseTarget struct {
 	object syntax.ControlObject
 	name   *syntax.ObjectName
@@ -643,17 +636,7 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, class bind
 			q.PausedAt = opt.None[ids.EpochMicros]()
 		}
 		next = q
-	case *catalog.Schedule:
-		paused = d.PausedAt.IsSome()
-		s := d.Clone()
-		if !pause {
-			s.PausedAt = opt.None[ids.EpochMicros]()
-			if !defectOn(defectResumeKeepsAnchor) {
-				s.Anchor = catalog.PendingCommitTime()
-			}
-		}
-		next = s
-	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Stream, *catalog.Event:
+	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Stream, *catalog.Schedule, *catalog.Event:
 		kind := controlObjectKind(t.object)
 		return ControlResult{}, nil, 0, abort(tx, fmt.Errorf("the name of the %s %d names no definition of a %s", kind, d.Object().ID, kind))
 	}
@@ -687,9 +670,7 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, class bind
 		tk = idempotency.PrivTargetConsumer
 	case catalog.KindQueue:
 		tk = idempotency.PrivTargetQueue
-	case catalog.KindSchedule:
-		tk = idempotency.PrivTargetSchedule
-	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindType, catalog.KindEvent:
+	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindType, catalog.KindSchedule, catalog.KindEvent:
 		return ControlResult{}, nil, 0, abort(tx, dberr.Internal(errors.New("control target has an unsupported object kind")))
 	}
 	privs := []idempotency.PrivilegeEntry{idempotency.ObjectPrivilege(tk, authz.PrivPause, nsTarget.ID, d.Object().ID)}
@@ -719,8 +700,7 @@ type catalogMutator interface {
 // of the catalog on it, as a DDL statement checks a definition that it
 // changes. When pause is true, def holds no paused time yet and
 // paused_at_micros is filled at commit time; when pause is false, any pending
-// commit time on def (such as Schedule.Anchor on RESUME SCHEDULE) is filled at
-// commit time.
+// commit time on def is filled at commit time.
 func putPaused(tx catalogMutator, def catalog.Descriptor, full dberr.Ident, pause bool) error {
 	var (
 		tmpl  commitrequest.ValueTemplate
@@ -783,8 +763,6 @@ func controlObjectWord(obj syntax.ControlObject) dberr.Msg {
 		return dberr.Sprintf("CONSUMER")
 	case syntax.ControlQueue:
 		return dberr.Sprintf("QUEUE")
-	case syntax.ControlSchedule:
-		return dberr.Sprintf("SCHEDULE")
 	default:
 		panic(fmt.Sprintf("unknown control object %d", obj))
 	}
@@ -796,17 +774,15 @@ func controlObjectKind(obj syntax.ControlObject) catalog.ObjectKind {
 		return catalog.KindConsumer
 	case syntax.ControlQueue:
 		return catalog.KindQueue
-	case syntax.ControlSchedule:
-		return catalog.KindSchedule
 	default:
 		panic(fmt.Sprintf("unknown control object %d", obj))
 	}
 }
 
-// controlTarget returns the definition of the object of t, a Consumer, a
-// Queue, or a Schedule, and its name with its namespace, which it reads
-// through get. It returns OBJECT_NOT_FOUND when the namespace or the object
-// does not exist, also when the name names an object of another kind.
+// controlTarget returns the definition of the object of t, a Consumer or a
+// Queue, and its name with its namespace, which it reads through get. It
+// returns OBJECT_NOT_FOUND when the namespace or the object does not exist,
+// also when the name names an object of another kind.
 func controlTarget(get catalog.Get, t pauseTarget) (catalog.Descriptor, dberr.Ident, error) {
 	ns := catalog.PublicID
 	var nsIdent dberr.Ident
@@ -840,8 +816,8 @@ func controlTarget(get catalog.Get, t pauseTarget) (catalog.Descriptor, dberr.Id
 		return nil, dberr.Ident{}, fmt.Errorf("the name of the %s %d names no definition of a %s", kind, target.ID, kind)
 	}
 	switch d.(type) {
-	case *catalog.Consumer, *catalog.Queue, *catalog.Schedule:
-	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Stream, *catalog.Event:
+	case *catalog.Consumer, *catalog.Queue:
+	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Stream, *catalog.Schedule, *catalog.Event:
 		return nil, dberr.Ident{}, fmt.Errorf("the name of the %s %d names no definition of a %s", kind, target.ID, kind)
 	default:
 		return nil, dberr.Ident{}, fmt.Errorf("the name of the %s %d names no definition of a %s", kind, target.ID, kind)

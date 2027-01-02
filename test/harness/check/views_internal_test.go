@@ -18,7 +18,6 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/check/consumercheck"
 	"github.com/osmiadb/osmia/test/harness/check/fencecheck"
-	"github.com/osmiadb/osmia/test/harness/check/schedulecheck"
 	"github.com/osmiadb/osmia/test/harness/check/streamcheck"
 	"github.com/osmiadb/osmia/test/harness/check/tablecheck"
 	"github.com/osmiadb/osmia/test/harness/check/txmodel"
@@ -204,7 +203,6 @@ func TestConsumerAndModelViewAdapters(t *testing.T) {
 	cc := consumercheck.NewChecker()
 	sc := streamcheck.NewChecker()
 	fc := fencecheck.NewChecker(sqlmodel.DefaultTenantLayout())
-	sch := schedulecheck.NewChecker()
 	var f checkcore.Findings
 	dlqKey, err := consumerkey.ConsumerDLQKey(cid, keyspace.NoTenant(), ids.EpochMicros(40), eid)
 	if err != nil {
@@ -334,32 +332,15 @@ func TestConsumerAndModelViewAdapters(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	schenv := schedulecheck.Env{History: &checkcore.HistoryIndex{ShardOf: map[logentry.LSN]ids.ShardID{41: shardmap.MetaID}}, Idem: &checkcore.IdempotencyIndex{}, Findings: &f}
-	if err := sch.Apply(schenv, 41, -1, schedulecheck.ApplyChanges{
-		ScheduleNames: map[string]catalog.ObjectID{"sch1": 400},
-		Schedules:     map[catalog.ObjectID]*catalog.Schedule{400: {ID: 400, Cron: "* * * * *"}},
-	}); err != nil {
-		t.Fatal(err)
-	}
 	c := &TxChecker{
 		model:     m,
 		streams:   sc,
 		consumers: cc,
-		schedules: sch,
 	}
 	var ev checkcore.EventSchemaView = eventSchemaView{c: c}
 	st, ok := ev.StreamTable("s1")
 	if !ok || st.ID != 300 {
 		t.Fatalf("StreamTable = %+v, %t; want ID=300", st, ok)
-	}
-	sd, ok := ev.ScheduleDef(400)
-	if !ok || sd.Cron != "* * * * *" {
-		t.Fatalf("ScheduleDef = %+v, %t; want Cron=* * * * *", sd, ok)
-	}
-	sd.Cron = "mutated"
-	sd2, ok := ev.ScheduleDef(400)
-	if !ok || sd2.Cron != "* * * * *" {
-		t.Fatal("mutating ScheduleDef return value mutated schedulecheck.Checker state")
 	}
 	if _, ok := ev.QueueDef(999); ok {
 		t.Fatal("QueueDef(999) returned ok=true")

@@ -49,7 +49,7 @@ func TestTenantStatsAuthModesAndAll14Columns(t *testing.T) {
 		"CREATE CONSUMER ts.ev_c ON ts.ev SET max_deliver = 3, ack_wait = 1s, retry_delay_min = 1ms, retry_delay_max = 1ms",
 		"CREATE QUEUE ts.jobs (org ts.org_id, kind STRING) TENANT KEY (org) SET max_deliver = 3, ack_wait = 1s",
 		"CREATE STREAM ts.global_ev (kind STRING)",
-		"CREATE SCHEDULE ts.tick SET cron = '* * * * *', time_zone = 'UTC', max_deliver = 2",
+		"CREATE QUEUE ts.g_q (kind STRING) SET max_deliver = 2",
 	))
 
 	key, jwk := makeSigningJWK("ts-kid")
@@ -213,17 +213,17 @@ func TestTenantStatsAuthModesAndAll14Columns(t *testing.T) {
 		t.Fatalf("expected TX_CONFLICT on interactive commit, got %v", commitErr)
 	}
 
-	// Global workload: TRIGGER SCHEDULE + CROSS TENANT query attribution to Global (NULL, NULL, FALSE).
+	// Global workload: queue EMIT/Consume/ACK + CROSS TENANT query attribution to Global (NULL, NULL, FALSE).
 	if _, err := e.admin.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{
-		Steps: []*osmiav1.SqlStep{sqlStep("TRIGGER SCHEDULE ts.tick")},
+		Steps: []*osmiav1.SqlStep{sqlStep("EMIT INTO ts.g_q (kind) VALUES ('g1')")},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	scs := e.admin.consume(t, "ts.tick")
+	scs := e.admin.consume(t, "ts.g_q")
 	scs.credit(t, 1)
 	sev := scs.take(t, 1)
 	if _, err := e.admin.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{
-		Steps: []*osmiav1.SqlStep{sqlStep(fmt.Sprintf("ACK ON ts.tick '%s'", sev[0].GetReceipt()))},
+		Steps: []*osmiav1.SqlStep{sqlStep(fmt.Sprintf("ACK ON ts.g_q '%s'", sev[0].GetReceipt()))},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -320,7 +320,7 @@ func TestTenantStatsAuthModesAndAll14Columns(t *testing.T) {
 	}
 }
 
-func TestTenantStatsPurgeNonRevivalAutoScheduleAndRestartRetention(t *testing.T) {
+func TestTenantStatsPurgeNonRevivalAndRestartRetention(t *testing.T) {
 	parallel(t)
 	dir := t.TempDir()
 	s, ask := startStatsControlledServer(t, dir)
@@ -328,7 +328,7 @@ func TestTenantStatsPurgeNonRevivalAutoScheduleAndRestartRetention(t *testing.T)
 	cl.execDDL(t,
 		sqlStep("CREATE TENANT TYPE pt AS STRING"),
 		sqlStep("CREATE TABLE pt_items (tn pt, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
-		sqlStep("CREATE SCHEDULE auto_tick SET cron = '* * * * *', time_zone = 'UTC', max_deliver = 2"),
+		sqlStep("CREATE QUEUE due_q (kind STRING)"),
 	)
 	tkPurge := &osmiav1.TenantKey{Type: "public.pt", Id: "gone"}
 	tkKeep := &osmiav1.TenantKey{Type: "public.pt", Id: "keep"}
@@ -345,8 +345,13 @@ func TestTenantStatsPurgeNonRevivalAutoScheduleAndRestartRetention(t *testing.T)
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := cl.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{
+		Steps: []*osmiav1.SqlStep{sqlStep("EMIT INTO due_q (kind) VALUES ('due') VISIBLE AFTER 1m")},
+	}); err != nil {
+		t.Fatal(err)
+	}
 
-	// Advance clock across a minute boundary so auto_tick fires and tenant_stats flushes.
+	// Advance clock until due_q promotes and tenant_stats flushes.
 	if !procrunner.Until(processLimit, func() bool {
 		ask(`{"op":"clock","name":"` + faultOSClock + `","advance":"` + (30 * time.Second).String() + `"}`)
 		n, _ := ask(`{"op":"scene","name":"tenant_stats_flushed"}`)["count"].(float64)
@@ -354,9 +359,13 @@ func TestTenantStatsPurgeNonRevivalAutoScheduleAndRestartRetention(t *testing.T)
 	}) {
 		t.Fatal("tenant_stats_flushed scene did not fire")
 	}
-	cl.waitSchedule(t, "auto_tick", []string{"pending_count"}, func(v []*osmiav1.Value) bool {
-		return v[0].GetUint64Value() >= 1
-	})
+	if !procrunner.Until(consumePatience, func() bool {
+		ask(`{"op":"clock","name":"` + faultOSClock + `","advance":"` + (30 * time.Second).String() + `"}`)
+		rows := cl.queryNotRecorded(t, "", "SELECT pending_count FROM system.queue_stats WHERE queue_name = 'due_q'")
+		return len(rows) == 1 && rows[0].GetValues()[0].GetUint64Value() == 1
+	}) {
+		t.Fatal("due_q scheduled event did not become visible")
+	}
 
 	// Open an interactive tx on a PRE-PURGE snapshot, run PURGE TENANT, then finish
 	// the pre-purge interactive tx -> purged tenant MUST NOT revive!
@@ -381,7 +390,7 @@ func TestTenantStatsPurgeNonRevivalAutoScheduleAndRestartRetention(t *testing.T)
 		return isValNull(r["tenant_type"]) && isValNull(r["tenant"]) && !r["is_other"].GetBoolValue()
 	})
 	if nGlobal == 0 || global["emitted_event_count"] < 1 {
-		t.Fatalf("auto-schedule firing did not increment Global emitted_event_count: %+v (n=%d)", global, nGlobal)
+		t.Fatalf("global queue emit did not increment Global emitted_event_count: %+v (n=%d)", global, nGlobal)
 	}
 
 	// Fresh post-purge operation MUST record normally!

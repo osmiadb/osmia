@@ -243,22 +243,6 @@ func (w *walker) stmt(s Statement) {
 		w.expr(n.Where)
 		w.expr(n.Limit)
 		w.selectItems(n.Returning)
-	case *CreateSchedule:
-		if n == nil || !w.visit(n) {
-			return
-		}
-		w.settings(n.Settings)
-	case *AlterSchedule:
-		if n == nil || !w.visit(n) {
-			return
-		}
-		w.settings(n.Settings)
-	case *TriggerSchedule:
-		if n == nil || !w.visit(n) {
-			return
-		}
-		w.expr(n.Time)
-		w.selectItems(n.Returning)
 	case *FenceTenant:
 		if n == nil || !w.visit(n) {
 			return
@@ -332,10 +316,6 @@ func (w *walker) stmt(s Statement) {
 			w.visit(n)
 		}
 	case *PauseBackground:
-		if n != nil {
-			w.visit(n)
-		}
-	case *DropSchedule:
 		if n != nil {
 			w.visit(n)
 		}

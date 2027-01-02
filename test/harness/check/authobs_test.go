@@ -424,8 +424,6 @@ func TestBuildAuthObsSchemaTargetsMidWindowExpiryAndThreeWayPrivs(t *testing.T) 
 		{"drop_queue", "DROP QUEUE public.q"},
 		{"alter_consumer", "ALTER CONSUMER public.c SET ack_wait = 10s"},
 		{"drop_consumer", "DROP CONSUMER public.c"},
-		{"alter_schedule", "ALTER SCHEDULE public.sc SET cron = '* * * * *'"},
-		{"drop_schedule", "DROP SCHEDULE public.sc"},
 	} {
 		if obs[3].TokenLive != true {
 			t.Fatal("expected op 3 token live")

@@ -24,7 +24,6 @@ import (
 type causedByCatalog struct {
 	stream   *catalog.Stream
 	consumer *catalog.Consumer
-	schedule *catalog.Schedule
 }
 
 func (c causedByCatalog) Name(catalog.ObjectID, string) (catalog.NameTarget, bool, error) {
@@ -37,8 +36,6 @@ func (c causedByCatalog) Descriptor(id catalog.ObjectID) (catalog.Descriptor, bo
 		return c.stream, true, nil
 	case c.consumer.ID:
 		return c.consumer, true, nil
-	case c.schedule.ID:
-		return c.schedule, true, nil
 	default:
 		return nil, false, nil
 	}
@@ -50,7 +47,6 @@ func newCausedByFixture(t *testing.T) (*Tx, causedByCatalog, keyspace.Tenant, De
 	cat := causedByCatalog{
 		stream:   catalog.NewStream(3),
 		consumer: &catalog.Consumer{ID: 9, Stream: 3},
-		schedule: &catalog.Schedule{ID: 4},
 	}
 	tx := New(newSnapshot(7), &counter{}, request(t))
 	owner := DeadLetterOwner{ID: 9, Stream: 3, Kind: catalog.KindConsumer, Name: "public.c", NameIdent: qualifiedIdent("public.c")}
@@ -103,9 +99,6 @@ func TestCausedByOrderIndependenceActionFilterAndDedup(t *testing.T) {
 		tx, cat, kt, owner := newCausedByFixture(t)
 		emitAll := func() {
 			if _, err := tx.Emit(3, catalog.KindStream, "public.s", qualifiedIdent("public.s"), logentry.StreamEvent{EventID: [16]byte{0x11}}, commitrequest.Schedule{}, 10); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := tx.Trigger(4, "public.sch", qualifiedIdent("public.sch"), logentry.StreamEvent{EventID: [16]byte{0x12}, HasTick: true}, false, 10); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := tx.EmitAsync(3, catalog.KindStream, "public.s", qualifiedIdent("public.s"), nameIdent("schema", "public"), nameIdent("object", "s"), kt, logentry.StreamEvent{EventID: [16]byte{0x13}, Payload: logentry.NewEventBytes([]byte("p"))}); err != nil {
@@ -182,7 +175,7 @@ func TestCausedByOrderIndependenceActionFilterAndDedup(t *testing.T) {
 		}
 		callErr, matched := ec.Match(commitrequest.EmitCompletionCases[error]{
 			Results: func(fn func(context.Context, commitrequest.AssignedEmits) error) error {
-				return fn(t.Context(), commitrequest.AssignedEmits{CommitPos: commitrequest.CommitPos{}, Emits: []commitrequest.AssignedEmit{{Seq: 1}, {Seq: 2}, {Seq: 3}, {Seq: 4}}})
+				return fn(t.Context(), commitrequest.AssignedEmits{CommitPos: commitrequest.CommitPos{}, Emits: []commitrequest.AssignedEmit{{Seq: 1}, {Seq: 2}, {Seq: 3}}})
 			},
 			Record: func(commitrequest.Mark, func(context.Context, commitrequest.AssignedEmits) ([]byte, error)) error {
 				return errors.New("unexpected CompleteEmitRecord variant")
@@ -194,8 +187,8 @@ func TestCausedByOrderIndependenceActionFilterAndDedup(t *testing.T) {
 		if &finCausedBy[0] != &derived[0] {
 			t.Fatalf("CompleteEmits callback received a different caused_by backing array than buildStreamOps")
 		}
-		if got := tx.Account().Writes() - tx.events.bytes; got != int64(len(want)*4*causedByWireBytes) {
-			t.Fatalf("caused_by delta = %d, want %d (events.bytes must hold base bytes only)", got, len(want)*4*causedByWireBytes)
+		if got := tx.Account().Writes() - tx.events.bytes; got != int64(len(want)*3*causedByWireBytes) {
+			t.Fatalf("caused_by delta = %d, want %d (events.bytes must hold base bytes only)", got, len(want)*3*causedByWireBytes)
 		}
 		var checked int
 		for _, op := range ops {
@@ -217,8 +210,8 @@ func TestCausedByOrderIndependenceActionFilterAndDedup(t *testing.T) {
 				}
 			}
 		}
-		if checked != 4 {
-			t.Fatalf("checked %d emit ops, want 4", checked)
+		if checked != 3 {
+			t.Fatalf("checked %d emit ops, want 3", checked)
 		}
 		// Underlying op structs in tx.events.ops must remain unmutated.
 		for _, op := range tx.events.ops {
@@ -268,9 +261,6 @@ func TestCausedBySavepointRollback(t *testing.T) {
 			t.Fatal(err)
 		}
 		if _, err := tx.Emit(3, catalog.KindStream, "public.s", qualifiedIdent("public.s"), logentry.StreamEvent{EventID: [16]byte{0x11}}, commitrequest.Schedule{}, 10); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := tx.Trigger(4, "public.sch", qualifiedIdent("public.sch"), logentry.StreamEvent{EventID: [16]byte{0x12}, HasTick: true}, false, 10); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := tx.EmitAsync(3, catalog.KindStream, "public.s", qualifiedIdent("public.s"), nameIdent("schema", "public"), nameIdent("object", "s"), kt, logentry.StreamEvent{EventID: [16]byte{0x13}, Payload: logentry.NewEventBytes([]byte("p"))}); err != nil {
@@ -483,20 +473,12 @@ func TestCausedByWritesMaxQuadraticAccounting(t *testing.T) {
 		}
 		extra := int64(settled * causedByWireBytes)
 
-		before := tx.Account().Writes()
-		if _, err := tx.Trigger(4, "public.sch", qualifiedIdent("public.sch"), logentry.StreamEvent{EventID: [16]byte{0x21}, HasTick: true}, false, 12); err != nil {
-			t.Fatal(err)
-		}
-		if got := tx.Account().Writes() - before; got != 12+extra {
-			t.Fatalf("Trigger charged %d, want %d", got, 12+extra)
-		}
-
 		dlqOp := commitrequest.ConsumerInsertDLQ{Stream: 3, Consumer: 9, Event: logentry.StreamEvent{EventID: [16]byte{0x22}, HasTenant: true, TenantTypeID: typestest.TenantTypeID, Tenant: "acme"}}
 		dlqBase, err := dlqOp.MaxWrites()
 		if err != nil {
 			t.Fatal(err)
 		}
-		before = tx.Account().Writes()
+		before := tx.Account().Writes()
 		if _, err := tx.InsertDeadLetter(owner, dlqOp); err != nil {
 			t.Fatal(err)
 		}

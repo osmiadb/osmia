@@ -383,17 +383,6 @@ func TestCheckRowWritesAuthPositive(t *testing.T) {
 			},
 		},
 		{
-			name: "drop_granted_schedule",
-			modelMut: func(m *Model) {
-				seedAuth(t, m, 2,
-					testRolePut(t, "r1"),
-					testGrantPut(t, "r1", authz.PrivTrigger, catalog.GrantTargetSchedule, "public", "sc1"),
-				)
-			},
-			sqls: []string{"DROP SCHEDULE sc1"},
-			auth: []AuthWrite{testGrantDelete(t, "r1", authz.PrivTrigger, catalog.GrantTargetSchedule, "public", "sc1")},
-		},
-		{
 			name:     "rename_granted_table",
 			modelMut: seedR1GrantA,
 			sqls:     []string{"ALTER TABLE a RENAME TO a2"},

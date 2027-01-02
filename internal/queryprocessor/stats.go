@@ -28,7 +28,7 @@ import (
 type SnapshotOrigin struct{ LSN logentry.LSN }
 
 // CommitOrigin identifies the commit LSN of a commit-triggered event
-// (Consumer/Queue/Schedule delivery or automatic Schedule firing).
+// (Consumer/Queue delivery).
 type CommitOrigin struct{ LSN logentry.LSN }
 
 // StatsRecorder records completed SQL statement executions and tenant workload

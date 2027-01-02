@@ -338,36 +338,6 @@ func TestWorkCatalogCommitFillsSinglePutPerKey(t *testing.T) {
 		})
 	})
 
-	t.Run("create_schedule", func(t *testing.T) {
-		workmeter.Check(t, "schedule descriptor puts", sizes, workmeter.Proportional{Factor: 10}, func(n int) uint64 {
-			e := newEnv(t, true)
-			p := e.start(t, &fixedClock{t0})
-			start := len(e.log.entries)
-			for i := range n {
-				sql := fmt.Sprintf("CREATE SCHEDULE sc_%d SET cron = '0 9 * * *'", i)
-				if _, _, err := p.ExecuteCatalogTx(t.Context(), []Step{step(sql)}, nil, nil); err != nil {
-					t.Fatalf("%s (%d/%d): %v", sql, i, n, err)
-				}
-			}
-			got := countTablePutsSince(t, e.log, start, func(key, value []byte) bool {
-				id, err := catalog.DecodeDescriptorKey(key)
-				if err != nil {
-					return false
-				}
-				d, err := catalog.DecodeDescriptor(id, value)
-				if err != nil {
-					t.Fatalf("DecodeDescriptor(%d): %v", id, err)
-				}
-				_, ok := d.(*catalog.Schedule)
-				return ok
-			})
-			if got != uint64(n) {
-				t.Fatalf("schedule descriptor TablePuts for %d CREATE SCHEDULE = %d, want %d", n, got, n)
-			}
-			return got
-		})
-	})
-
 	t.Run("create_consumer_start_at_timestamp", func(t *testing.T) {
 		workmeter.Check(t, "consumer descriptor puts", sizes, workmeter.Proportional{Factor: 10}, func(n int) uint64 {
 			e := newEnv(t, true)

@@ -461,10 +461,6 @@ var authStatementTable = statements.NewTable(statements.Cases[authStmtSpec]{
 		grants: []string{"GRANT TRUNCATE ON QUEUE s1.q1 TO %s"},
 		runSQL: func(*testing.T, *authMatrixEnv) string { return "TRUNCATE QUEUE s1.q1" },
 	},
-	TriggerSchedule: stmtTxSpec{
-		grants: []string{"GRANT TRIGGER ON SCHEDULE s1.sc1 TO %s"},
-		runSQL: func(*testing.T, *authMatrixEnv) string { return "TRIGGER SCHEDULE s1.sc1" },
-	},
 	PurgeTenant: stmtTxSpec{
 		grants: []string{"GRANT PURGE ON TENANT TYPE tk_string TO %s"},
 		extraDenials: [][]string{
@@ -630,26 +626,6 @@ var authStatementTable = statements.NewTable(statements.Cases[authStmtSpec]{
 			return "DROP CONSUMER " + n, nil
 		},
 	},
-	CreateSchedule: stmtCatalogSpec{
-		grants: []string{"GRANT CREATE ON SCHEMA s1 TO %s"},
-		runSQL: func(_ *testing.T, e *authMatrixEnv) (string, func()) {
-			return "CREATE SCHEDULE s1." + e.nextName("sh") + " SET cron = '0 * * * *'", nil
-		},
-	},
-	AlterSchedule: stmtCatalogSpec{
-		grants: []string{"GRANT ALTER ON SCHEMA s1 TO %s"},
-		runSQL: func(*testing.T, *authMatrixEnv) (string, func()) {
-			return "ALTER SCHEDULE s1.sc1 SET cron = '30 * * * *'", nil
-		},
-	},
-	DropSchedule: stmtCatalogSpec{
-		grants: []string{"GRANT DROP ON SCHEMA s1 TO %s"},
-		runSQL: func(t *testing.T, e *authMatrixEnv) (string, func()) {
-			n := "s1." + e.nextName("dsh")
-			assertOK(t, "setup "+n, execCatalogErr(t, e.admin, "CREATE SCHEDULE "+n+" SET cron = '0 * * * *'"))
-			return "DROP SCHEDULE " + n, nil
-		},
-	},
 	CreateRole: stmtCatalogSpec{
 		adminOnly: true,
 		runSQL: func(_ *testing.T, e *authMatrixEnv) (string, func()) {
@@ -791,14 +767,6 @@ var authStatementTable = statements.NewTable(statements.Cases[authStmtSpec]{
 		grants: []string{"GRANT PAUSE ON QUEUE s1.q1 TO %s"},
 		runSQL: func(*testing.T, *authMatrixEnv) string { return "RESUME QUEUE s1.q1" },
 	},
-	PauseSchedule: stmtControlSpec{
-		grants: []string{"GRANT PAUSE ON SCHEDULE s1.sc1 TO %s"},
-		runSQL: func(*testing.T, *authMatrixEnv) string { return "PAUSE SCHEDULE s1.sc1" },
-	},
-	ResumeSchedule: stmtControlSpec{
-		grants: []string{"GRANT PAUSE ON SCHEDULE s1.sc1 TO %s"},
-		runSQL: func(*testing.T, *authMatrixEnv) string { return "RESUME SCHEDULE s1.sc1" },
-	},
 	PauseOutbox: stmtControlSpec{
 		adminOnly: true,
 		runSQL:    func(*testing.T, *authMatrixEnv) string { return "PAUSE OUTBOX" },
@@ -925,8 +893,6 @@ var authMatrixViews = systemviews.NewTable(systemviews.Cases[authMatrixViewSpec]
 	ConsumerStats:    authMatrixViewSpec{built: true, category: "2", mode2: true},
 	ConsumerTenants:  authMatrixViewSpec{built: true, category: "3A", mode1: true, mode3: true},
 	Outbox:           authMatrixViewSpec{built: true, category: "3B", mode3: true},
-	Schedules:        authMatrixViewSpec{built: true, category: "1A", mode2: true},
-	ScheduleStats:    authMatrixViewSpec{built: true, category: "2", mode2: true},
 	Jobs:             authMatrixViewSpec{built: true, category: "4", mode1: true, mode2: true, mode3: true},
 	Queries:          authMatrixViewSpec{built: true, category: "2", mode2: true},
 	Watches:          authMatrixViewSpec{built: true, category: "2", mode2: true},
@@ -1297,8 +1263,8 @@ func assertEndpointCoverage(t *testing.T) {
 func TestAuthPrivilegeMatrixStatements(t *testing.T) {
 	parallel(t)
 	allStmts := statements.All()
-	if len(allStmts) != 76 {
-		t.Fatalf("statements.All() returned %d kinds, want 76", len(allStmts))
+	if len(allStmts) != 70 {
+		t.Fatalf("statements.All() returned %d kinds, want 70", len(allStmts))
 	}
 	assertEndpointCoverage(t)
 	e := newAuthMatrixEnv(t, false)
@@ -1318,7 +1284,6 @@ func TestAuthPrivilegeMatrixStatements(t *testing.T) {
 		"CREATE STREAM s2.ev2 (kind STRING)",
 		"CREATE QUEUE s1.q1 (kind STRING, payload BYTES) SET ack_wait = 10s, max_deliver = 3",
 		"CREATE CONSUMER s1.c1 ON s1.ev SET ack_wait = 10s, max_deliver = 3",
-		"CREATE SCHEDULE s1.sc1 SET cron = '0 * * * *', ack_wait = 10s, max_deliver = 3",
 		"CREATE ROLE r_admin_tgt",
 		"CREATE TOKEN t_admin_tgt SET role = 'r_admin_tgt', sha256 = '"+tokHex+"'",
 	); err != nil {
@@ -1392,7 +1357,6 @@ func TestAuthPrivilegeMatrixCatalogAndAuthDDL(t *testing.T) {
 		"DROP STREAM IF EXISTS s1.missing",
 		"DROP QUEUE IF EXISTS s1.missing",
 		"DROP CONSUMER IF EXISTS s1.missing",
-		"DROP SCHEDULE IF EXISTS s1.missing",
 	} {
 		assertPermDenied(t, "noPriv "+stmt, execCatalogErr(t, noPriv, stmt))
 	}
@@ -1474,7 +1438,7 @@ func TestAuthPrivilegeMatrixTableDMLAndLinks(t *testing.T) {
 	assertOK(t, "ordAll projection o.p.(g.(id))", drainQueryErr(t, ordAll, &osmiav1.QueryRequest{Sql: "SELECT o.p.(g.(id)) FROM orders AS o"}))
 }
 
-func TestAuthPrivilegeMatrixStreamsConsumersSchedules(t *testing.T) {
+func TestAuthPrivilegeMatrixStreamsAndConsumers(t *testing.T) {
 	parallel(t)
 	e := newAuthMatrixEnv(t, false)
 	if err := execCatalogErr(t, e.admin,
@@ -1482,7 +1446,6 @@ func TestAuthPrivilegeMatrixStreamsConsumersSchedules(t *testing.T) {
 		"CREATE STREAM s (kind STRING, payload BYTES)",
 		"CREATE QUEUE q (kind STRING, payload BYTES) SET ack_wait = 10s, max_deliver = 3",
 		"CREATE CONSUMER c ON s SET ack_wait = 10s, max_deliver = 3",
-		"CREATE SCHEDULE sc SET cron = '0 * * * *', ack_wait = 10s, max_deliver = 3",
 		"CREATE STREAM ts (tn tk_string, kind STRING, payload BYTES) TENANT KEY (tn)",
 	); err != nil {
 		t.Fatalf("setup events: %v", err)
@@ -1490,10 +1453,10 @@ func TestAuthPrivilegeMatrixStreamsConsumersSchedules(t *testing.T) {
 
 	emitter := e.newRoleClient(t, "emit", "GRANT EMIT ON STREAM public.s TO %s", "GRANT EMIT ON QUEUE public.q TO %s")
 	asyncEmit := e.newRoleClient(t, "async", "GRANT EMIT ASYNC ON STREAM public.ts TO %s", "GRANT ANY TENANT ON TENANT TYPE tk_string TO %s")
-	consumer := e.newRoleClient(t, "cons", "GRANT CONSUME ON CONSUMER public.c TO %s", "GRANT CONSUME ON QUEUE public.q TO %s", "GRANT CONSUME ON SCHEDULE public.sc TO %s")
+	consumer := e.newRoleClient(t, "cons", "GRANT CONSUME ON CONSUMER public.c TO %s", "GRANT CONSUME ON QUEUE public.q TO %s")
 	dlqIns := e.newRoleClient(t, "dli", "GRANT INSERT ON CONSUMER public.c TO %s", "GRANT INSERT ON QUEUE public.q TO %s")
-	dlqRed := e.newRoleClient(t, "dlr", "GRANT REDRIVE ON CONSUMER public.c TO %s", "GRANT REDRIVE ON QUEUE public.q TO %s", "GRANT REDRIVE ON SCHEDULE public.sc TO %s")
-	dlqDel := e.newRoleClient(t, "dld", "GRANT DELETE ON CONSUMER public.c TO %s", "GRANT DELETE ON QUEUE public.q TO %s", "GRANT DELETE ON SCHEDULE public.sc TO %s")
+	dlqRed := e.newRoleClient(t, "dlr", "GRANT REDRIVE ON CONSUMER public.c TO %s", "GRANT REDRIVE ON QUEUE public.q TO %s")
+	dlqDel := e.newRoleClient(t, "dld", "GRANT DELETE ON CONSUMER public.c TO %s", "GRANT DELETE ON QUEUE public.q TO %s")
 	noPriv := e.newRoleClient(t, "np")
 
 	// Queue EMIT denial and success.
@@ -1505,11 +1468,11 @@ func TestAuthPrivilegeMatrixStreamsConsumersSchedules(t *testing.T) {
 	assertOK(t, "asyncEmit EMIT ASYNC", execTxErrTenant(t, asyncEmit, tenantKey("t1"), "", "EMIT ASYNC INTO ts (tn, kind, payload) VALUES ('t2', 'x', X'01')"))
 
 	// Unauthorized Consume sends zero frames.
-	for _, target := range []string{"c", "q", "sc"} {
+	for _, target := range []string{"c", "q"} {
 		assertConsumeDeniedZeroFrames(t, "emitter", emitter, target, connect.CodePermissionDenied)
 	}
 
-	// ACK, NAK, DEFER, TERM positive + denial on Consumer, Queue, and Schedule.
+	// ACK, NAK, DEFER, TERM positive + denial on Consumer and Queue.
 	for _, tgt := range []struct {
 		name string
 		seed func() string
@@ -1519,9 +1482,6 @@ func TestAuthPrivilegeMatrixStreamsConsumersSchedules(t *testing.T) {
 		}},
 		{"q", func() string {
 			return buildDeliveryReceipt(t, e, "EMIT INTO q (kind, payload) VALUES ('k', X'01')", "q")
-		}},
-		{"sc", func() string {
-			return buildDeliveryReceipt(t, e, "TRIGGER SCHEDULE sc", "sc")
 		}},
 	} {
 		for _, op := range []struct {
@@ -1540,12 +1500,12 @@ func TestAuthPrivilegeMatrixStreamsConsumersSchedules(t *testing.T) {
 		}
 	}
 
-	// DLQ INSERT (Consumer, Queue) and REDRIVE / DELETE (Consumer, Queue, Schedule).
+	// DLQ INSERT, REDRIVE, and DELETE (Consumer, Queue).
 	for _, target := range []string{"c", "q"} {
 		assertPermDenied(t, "noPriv INSERT dead_letters("+target+")", execTxErr(t, noPriv, "INSERT INTO dead_letters("+target+") (kind, payload) VALUES ('d', X'01')"))
 		assertOK(t, "dlqIns INSERT dead_letters("+target+")", execTxErr(t, dlqIns, "INSERT INTO dead_letters("+target+") (kind, payload) VALUES ('d', X'01')"))
 	}
-	for _, target := range []string{"c", "q", "sc"} {
+	for _, target := range []string{"c", "q"} {
 		assertPermDenied(t, "dlqIns REDRIVE dead_letters("+target+")", execTxErr(t, dlqIns, "REDRIVE FROM dead_letters("+target+")"))
 		assertOK(t, "dlqRed REDRIVE dead_letters("+target+")", execTxErr(t, dlqRed, "REDRIVE FROM dead_letters("+target+")"))
 		assertPermDenied(t, "dlqRed DELETE dead_letters("+target+")", execTxErr(t, dlqRed, "DELETE FROM dead_letters("+target+")"))
@@ -1628,8 +1588,8 @@ func TestAuthPrivilegeMatrixSystemViewsTN3(t *testing.T) {
 			}
 		})
 	}
-	if builtCount != 37 {
-		t.Errorf("authMatrixViews reports %d built views, want 37", builtCount)
+	if builtCount != 35 {
+		t.Errorf("authMatrixViews reports %d built views, want 35", builtCount)
 	}
 }
 

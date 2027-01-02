@@ -635,7 +635,6 @@ func TestAuthJWTScopeMatrixUnboundDenialsAndReplay(t *testing.T) {
 		"CREATE STREAM rp_s (kind STRING)",
 		"CREATE CONSUMER rp_c ON rp_s",
 		"CREATE QUEUE rp_q (kind STRING)",
-		"CREATE SCHEDULE rp_sc SET cron = '0 * * * *'",
 		"CREATE STREAM rp_ts (tn tk_string, kind STRING) TENANT KEY (tn)",
 		"CREATE CONSUMER rp_tc ON rp_ts",
 	); err != nil {
@@ -665,8 +664,6 @@ func TestAuthJWTScopeMatrixUnboundDenialsAndReplay(t *testing.T) {
 		statements.ResumeConsumer:   {"RESUME CONSUMER rp_c"},
 		statements.PauseQueue:       {"PAUSE QUEUE rp_q"},
 		statements.ResumeQueue:      {"RESUME QUEUE rp_q"},
-		statements.PauseSchedule:    {"PAUSE SCHEDULE rp_sc"},
-		statements.ResumeSchedule:   {"RESUME SCHEDULE rp_sc"},
 		statements.PauseOutbox:      {"PAUSE OUTBOX"},
 		statements.ResumeOutbox:     {"RESUME OUTBOX"},
 		statements.PauseBackground:  {"PAUSE BACKGROUND"},

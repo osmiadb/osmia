@@ -32,9 +32,6 @@ import (
 // LSN is the position of an entry in the log of a shard.
 type LSN = logentry.LSN
 
-// TickManual is the trigger of a tick that TRIGGER SCHEDULE emits.
-const TickManual = logentry.TickManual
-
 // maxDeliverBatch is the most events of one request of the deliveries.
 const maxDeliverBatch = 256
 
@@ -123,8 +120,8 @@ type Config struct {
 	OnClientWrite func() error
 }
 
-// Service holds the subscriptions of the Consumers, Queues, and Schedules of
-// a node and serves Subscribe and Extend.
+// Service holds the subscriptions of the Consumers and Queues of a node and
+// serves Subscribe and Extend.
 type Service struct {
 	shards ShardAccess
 	// dispatchers holds the dispatchers of the subscriptions, and those that
@@ -136,11 +133,10 @@ type Service struct {
 	onClientWrite func() error
 
 	mu sync.Mutex
-	// subs holds the subscriptions of each Consumer, Queue, or Schedule with
-	// workers, keyed by its qualified name and the tenant of its workers (the
-	// zero Key for workers of every tenant). An object with no subscription
-	// has no entry. remove takes a subscription out, and retires its
-	// dispatcher.
+	// subs holds the subscriptions of each Consumer or Queue with workers,
+	// keyed by its qualified name and the tenant of its workers (the zero
+	// Key for workers of every tenant). An object with no subscription has
+	// no entry. remove takes a subscription out, and retires its dispatcher.
 	subs map[ids.ObjectID]map[subKey]*subscription
 	// ctx ends when Stop stops the service.
 	ctx    context.Context
@@ -318,8 +314,7 @@ func (s *Service) Ready(shardID ids.ShardID, consumers []ids.ObjectID) {
 	}
 }
 
-// Workers returns the number of workers connected to the Consumer, Queue, or
-// Schedule id.
+// Workers returns the number of workers connected to the Consumer or Queue id.
 func (s *Service) Workers(id catalog.ObjectID) uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -339,8 +334,8 @@ func (s *Service) SubscriptionCount() int {
 }
 
 // SubscriptionValid reports whether schema.object in the catalog read by get
-// still resolves to (kind, id) with a matching Consumer, Queue, or Schedule
-// descriptor. A catalog read error is returned instead of reporting absence.
+// still resolves to (kind, id) with a matching Consumer or Queue descriptor.
+// A catalog read error is returned instead of reporting absence.
 func SubscriptionValid(get func([]byte) ([]byte, bool, error), id catalog.ObjectID, kind catalog.ObjectKind, schema, object string) (bool, error) {
 	valid, _, err := subscriptionState(get, id, kind, schema, object)
 	return valid, err
@@ -373,9 +368,7 @@ func descriptorMaxDeliver(d catalog.Descriptor, kind catalog.ObjectKind) (uint64
 		return d.MaxDeliver, kind == catalog.KindConsumer
 	case *catalog.Queue:
 		return d.MaxDeliver, kind == catalog.KindQueue
-	case *catalog.Schedule:
-		return d.MaxDeliver, kind == catalog.KindSchedule
-	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Stream, *catalog.Event:
+	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Stream, *catalog.Schedule, *catalog.Event:
 		return 0, false
 	default:
 		return 0, false
@@ -443,7 +436,7 @@ func (s *Service) newWorker(onEvict func(error)) *Worker {
 // rejects attachment when w was already failed before attach acquired s.mu.
 // After the service stopped, w is marked closed.
 func (s *Service) attach(w *Worker, id ids.ObjectID, stream logentry.StreamID, kind catalog.ObjectKind, schema, object string, nameIdent dberr.Ident, tn tenant.Key, hasTenant bool, maxDeliver uint64) error {
-	shards, err := s.eventShards(tn, kind == catalog.KindSchedule, hasTenant)
+	shards, err := s.eventShards(tn, hasTenant)
 	if err != nil {
 		return err
 	}
@@ -561,7 +554,7 @@ func (q *shardQueue) reset() {
 	q.len = 0
 }
 
-// subscription is a Consumer, Queue, or Schedule with workers, bound to one
+// subscription is a Consumer or Queue with workers, bound to one
 // qualified name and tenant (or every tenant when tenant is zero). Each shard
 // that can hold its events owns a dispatcher task so a slow or failing shard
 // does not stall delivery on another shard when unreserved credits remain.
@@ -662,7 +655,7 @@ func (s *Service) Subscribe(ctx context.Context, name string, tn tenant.Key, min
 	if err := s.shards.CatchUpCatalog(ctx, minCatalog); err != nil {
 		return nil, err
 	}
-	t, err := s.eventTarget(name, catalog.KindConsumer, catalog.KindConsumer, catalog.KindQueue, catalog.KindSchedule)
+	t, err := s.eventTarget(name, catalog.KindConsumer, catalog.KindConsumer, catalog.KindQueue)
 	if err != nil {
 		return nil, err
 	}
@@ -694,7 +687,7 @@ func (s *Service) Subscribe(ctx context.Context, name string, tn tenant.Key, min
 			return nil, err
 		}
 	}
-	shards, err := s.eventShards(tn, t.kind == catalog.KindSchedule, hasTenant)
+	shards, err := s.eventShards(tn, hasTenant)
 	if err != nil {
 		return nil, err
 	}
@@ -773,11 +766,11 @@ func (s *Service) Subscribe(ctx context.Context, name string, tn tenant.Key, min
 }
 
 // eventShards returns the Data Shards that can hold events for a worker of tn:
-// the Global Shard for a Schedule or a non-tenant target, the owning shard for
+// the Global Shard for a non-tenant target, the owning shard for
 // a single-tenant worker, and the tenant Data Shards (excluding the Global
 // Shard) for a multi-tenant wildcard worker.
-func (s *Service) eventShards(tn tenant.Key, schedule, hasTenant bool) ([]ids.ShardID, error) {
-	if schedule || !hasTenant {
+func (s *Service) eventShards(tn tenant.Key, hasTenant bool) ([]ids.ShardID, error) {
+	if !hasTenant {
 		return []ids.ShardID{s.shards.GlobalShard()}, nil
 	}
 	if _, has := tn.Get(); !has {
@@ -821,8 +814,8 @@ func (s *Service) revalidate(id catalog.ObjectID, kind catalog.ObjectKind, schem
 	return valid, maxDeliver, err
 }
 
-// eventTarget is a Consumer, a Queue, a Stream, or a Schedule that a request
-// names, as the catalog of Meta has it.
+// eventTarget is a Consumer, a Queue, or a Stream that a request names, as
+// the catalog of Meta has it.
 type eventTarget struct {
 	kind catalog.ObjectKind
 	// id is the object ID of the target, and stream the object ID of its
@@ -835,7 +828,7 @@ type eventTarget struct {
 	// schema is the definition of the events of the target, which says
 	// the partition of its events.
 	schema *catalog.EventSchema
-	// maxDeliver is the max_deliver policy of a Consumer, Queue, or Schedule.
+	// maxDeliver is the max_deliver policy of a Consumer or Queue.
 	maxDeliver uint64
 	// version is Meta's catalog version at the read.
 	version logentry.LSN
@@ -901,7 +894,7 @@ func (s *Service) eventTarget(name string, notFound catalog.ObjectKind, kinds ..
 		return eventTarget{}, err
 	}
 	if !found {
-		return eventTarget{}, fmt.Errorf("the name of the object %d names no definition of a consumer, a queue, a stream, or a schedule", target.ID)
+		return eventTarget{}, fmt.Errorf("the name of the object %d names no definition of a consumer, a queue, or a stream", target.ID)
 	}
 	out := eventTarget{kind: target.Kind, id: target.ID, stream: target.ID, schemaName: schema, objectName: object, qualified: qualified, version: v.CatalogVersion()}
 	switch d := d.(type) {
@@ -920,12 +913,9 @@ func (s *Service) eventTarget(name string, notFound catalog.ObjectKind, kinds ..
 	case *catalog.Stream:
 		out.schema = &d.Schema
 		return out, nil
-	case *catalog.Schedule:
-		out.schema, out.maxDeliver = d.Events(), d.MaxDeliver
-		return out, nil
-	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Event:
+	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Schedule, *catalog.Event:
 	}
-	return eventTarget{}, fmt.Errorf("the name of the object %d names no definition of a consumer, a queue, a stream, or a schedule", target.ID)
+	return eventTarget{}, fmt.Errorf("the name of the object %d names no definition of a consumer, a queue, or a stream", target.ID)
 }
 
 func (sub *subscription) credits() uint64 {
@@ -937,7 +927,7 @@ func (sub *subscription) credits() uint64 {
 }
 
 func (sub *subscription) shards() ([]ids.ShardID, error) {
-	return sub.s.eventShards(sub.tenant, sub.kind == catalog.KindSchedule, sub.hasTenant)
+	return sub.s.eventShards(sub.tenant, sub.hasTenant)
 }
 
 func (sub *subscription) reads(shardID ids.ShardID) bool {
@@ -1181,10 +1171,6 @@ func (sub *subscription) deliver(ctx context.Context, sd *shardDispatcher, limit
 		if tenantID, hasTenant := d.Tenant.ID(); hasTenant {
 			tenant = opt.Some(DeliveredTenant{TypeID: d.Tenant.TypeID(), TypeName: typeName, ID: tenantID})
 		}
-		tick := opt.None[DeliveredTick]()
-		if ev.HasTick {
-			tick = opt.Some(DeliveredTick{ScheduledAt: time.UnixMicro(ev.ScheduledAt).UTC(), Trigger: ev.Trigger})
-		}
 		orderingKey, _ := d.OrderingKey.Get()
 		out = append(out, Delivered{
 			Receipt: d.Receipt, EventID: d.EventID, Seq: d.Seq, EmittedAt: d.EmittedAt.Time(),
@@ -1192,7 +1178,6 @@ func (sub *subscription) deliver(ctx context.Context, sd *shardDispatcher, limit
 			DeliverCount: d.DeliverCount, DeferCount: d.DeferCount, RedriveCount: d.RedriveCount,
 			Headers: ev.Headers, Columns: cols, Values: values, CausedBy: ev.CausedBy,
 			OrderingKey: orderingKey, AckWait: time.Duration(d.AckWaitMicros) * time.Microsecond, MaxDeliver: d.MaxDeliver,
-			Tick: tick,
 		})
 	}
 	if err := v.Close(); err != nil {

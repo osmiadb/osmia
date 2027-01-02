@@ -652,20 +652,19 @@ func (b binder) deadLetters(name *syntax.ObjectName, pos int) (*DeadLetters, err
 	return &DeadLetters{EventOwner: *owner}, nil
 }
 
-// eventOwner returns the Consumer, the Queue, or the Schedule name, written
-// at the offset pos, as the statement reads its DLQ or its unsettled
-// events: of the tenant of the transaction, of the events with no tenant
-// for a request without a tenant, or of every tenant for a CROSS TENANT
-// query, whose target the object is. The statement uses the definition of
-// the object. A request out of the partition of the events fails with
-// INVALID_REQUEST: a Schedule takes no tenant and no CROSS TENANT.
+// eventOwner returns the Consumer or the Queue name, written at the offset
+// pos, as the statement reads its DLQ or its unsettled events: of the tenant
+// of the transaction, of the events with no tenant for a request without a
+// tenant, or of every tenant for a CROSS TENANT query, whose target the
+// object is. The statement uses the definition of the object. A request out
+// of the partition of the events fails with INVALID_REQUEST.
 func (b binder) eventOwner(name *syntax.ObjectName, pos int) (*EventOwner, error) {
 	target, nsName, found, err := lookupObject(name, b.s.cfg.catalog.Uses)
 	if err != nil {
 		return nil, typerule.At(err, pos)
 	}
 	full := nsName + "." + name.Name.Name
-	if !found || (target.Kind != catalog.KindConsumer && target.Kind != catalog.KindQueue && target.Kind != catalog.KindSchedule) {
+	if !found || (target.Kind != catalog.KindConsumer && target.Kind != catalog.KindQueue) {
 		return nil, typerule.At(catalog.NotFound(catalog.ObjectConsumer, dberr.Qualified(nameIdent("schema", nsName), dberr.IdentOf(name.Name))), pos)
 	}
 	d, found, err := b.s.cfg.catalog.Uses.Descriptor(target.ID)
@@ -673,7 +672,7 @@ func (b binder) eventOwner(name *syntax.ObjectName, pos int) (*EventOwner, error
 		return nil, err
 	}
 	if !found {
-		return nil, fmt.Errorf("the name of the object %d names no definition of a consumer, a queue, or a schedule with events", target.ID)
+		return nil, fmt.Errorf("the name of the object %d names no definition of a consumer or a queue with events", target.ID)
 	}
 	dl := catalog.DeadLetters{Kind: target.Kind, ID: target.ID, EventsObjectID: target.ID}
 	var events *catalog.EventSchema
@@ -690,16 +689,14 @@ func (b binder) eventOwner(name *syntax.ObjectName, pos int) (*EventOwner, error
 		}
 	case *catalog.Queue:
 		events = &d.Schema
-	case *catalog.Schedule:
-		events = d.Events()
-	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Stream, *catalog.Event:
+	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Stream, *catalog.Schedule, *catalog.Event:
 	}
 	if events == nil {
-		return nil, fmt.Errorf("the name of the object %d names no definition of a consumer, a queue, or a schedule with events", target.ID)
+		return nil, fmt.Errorf("the name of the object %d names no definition of a consumer or a queue with events", target.ID)
 	}
 	dl.Events = events
 	kind := catalog.KindStream
-	if target.Kind == catalog.KindQueue || target.Kind == catalog.KindSchedule {
+	if target.Kind == catalog.KindQueue {
 		kind = target.Kind
 	}
 	across, err := b.checkEventsAccess(catalog.StreamRef{Kind: kind, ID: dl.EventsObjectID, Events: events, Name: full, NameIdent: qualifiedIdent(full)})

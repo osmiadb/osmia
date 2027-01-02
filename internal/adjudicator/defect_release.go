@@ -18,17 +18,6 @@ func (*consumerSettler) redeliverAcked(*runConsumer, *runCTenant, consumerkey.Co
 	return kvstage.Missing[struct{}]()
 }
 
-func (*scheduleDecider) skipWhenFull(ids.ObjectID, *runFiring, ScheduleFiring, ids.EpochMicros, uint64) {
-}
-
-func overdueTicks(ScheduleFiring, ids.EpochMicros, ids.EpochMicros) (times []ids.EpochMicros) {
-	return nil
-}
-
-func (*scheduleDecider) blockingTick(ids.ObjectID, [16]byte, ids.StreamSeq) kvstage.Step[struct{}] {
-	return kvstage.Missing[struct{}]()
-}
-
 type receiverStamps struct{}
 
 func newReceiverStamps(opt.Val[ids.Stamp]) receiverStamps { return receiverStamps{} }

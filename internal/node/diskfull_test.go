@@ -55,10 +55,10 @@ func newTestDiskFS(avail uint64) *testDiskFS {
 	return d
 }
 
-// TestDueScheduleDuringDiskFullDoesNotStarveTenantStreamReclaim verifies that
-// a due Schedule on the Global Shard does not abort the transition pass with
-// DISK_FULL and starve max_age reclamation on shards 1..8.
-func TestDueScheduleDuringDiskFullDoesNotStarveTenantStreamReclaim(t *testing.T) {
+// TestDueQueuePromotionDuringDiskFullDoesNotStarveTenantStreamReclaim verifies
+// that a due scheduled event on the Global Shard does not abort the transition
+// pass with DISK_FULL and starve max_age reclamation on shards 1..8.
+func TestDueQueuePromotionDuringDiskFullDoesNotStarveTenantStreamReclaim(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		vc := clock.NewVirtual(clock.Real{})
 		disk := newTestDiskFS(1 << 40)
@@ -67,9 +67,10 @@ func TestDueScheduleDuringDiskFullDoesNotStarveTenantStreamReclaim(t *testing.T)
 
 		mustSQL(t, n,
 			"CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING",
-			"CREATE SCHEDULE tick SET cron = '* * * * *'",
+			"CREATE QUEUE due_q (id INT64)",
 			"CREATE STREAM events (tn tk_string, kind STRING) TENANT KEY (tn) SET max_age = 10s",
 		)
+		mustSQL(t, n, "EMIT INTO due_q (id) VALUES (1) VISIBLE AFTER 1m")
 		ver, err := n.router.MetaCatalogVersion(t.Context())
 		if err != nil {
 			t.Fatal(err)
@@ -127,7 +128,21 @@ func TestDueScheduleDuringDiskFullDoesNotStarveTenantStreamReclaim(t *testing.T)
 			t.Fatal(err)
 		}
 		if got := readStream(t, sh, streamID).stats.VisibleCount; got != 0 {
-			t.Fatalf("after DISK_FULL transition pass with due schedule, shard %q visible events = %d, want 0", sh.id, got)
+			t.Fatalf("after DISK_FULL transition pass with due queue event, shard %q visible events = %d, want 0", sh.id, got)
+		}
+		dueQID := publicObjectID(t, n, "due_q")
+		if got := readStream(t, n.global, dueQID).stats; got.ScheduledCount != 1 || got.VisibleCount != 0 {
+			t.Fatalf("due queue event promoted while DISK_FULL: scheduled=%d visible=%d, want 1, 0", got.ScheduledCount, got.VisibleCount)
+		}
+		disk.avail.Store(uint64(n.diskMon.StopBytes()) + (1 << 30))
+		if err := n.RefreshDiskSpace(); err != nil {
+			t.Fatal(err)
+		}
+		if err := n.AdvanceTransitions(t.Context(), vc.WallNow().Time()); err != nil {
+			t.Fatal(err)
+		}
+		if got := readStream(t, n.global, dueQID).stats; got.ScheduledCount != 0 || got.VisibleCount != 1 {
+			t.Fatalf("due queue event did not promote after space recovered: scheduled=%d visible=%d, want 0, 1", got.ScheduledCount, got.VisibleCount)
 		}
 	})
 }

@@ -786,8 +786,6 @@ func grantTargetFromSyntax(t syntax.GrantTarget) (authGrantTarget, error) {
 		return authGrantTarget{kind: catalog.GrantTargetQueue, schema: schemaOf(t.Name), object: t.Name.Name.Name}, nil
 	case syntax.ConsumerGrantTarget:
 		return authGrantTarget{kind: catalog.GrantTargetConsumer, schema: schemaOf(t.Name), object: t.Name.Name.Name}, nil
-	case syntax.ScheduleGrantTarget:
-		return authGrantTarget{kind: catalog.GrantTargetSchedule, schema: schemaOf(t.Name), object: t.Name.Name.Name}, nil
 	default:
 		return authGrantTarget{}, fmt.Errorf("unexpected grant target %T", t)
 	}

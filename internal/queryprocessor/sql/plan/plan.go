@@ -13,10 +13,9 @@ import (
 // Plan is the plan of a statement: *Select, *Explain, *Insert, *Update,
 // *Delete, *TruncateTable, *SetAutoIncrement, *PurgeTenant, *FenceTenant, *UnfenceTenant,
 // *CreateSchema, *DropSchema, *CreateTable, *AlterTable, *DropTable, *CreateStream, *AlterStream,
-// *DropStream, *TruncateStream, *Emit, *Cancel, *TriggerSchedule, *Settle,
+// *DropStream, *TruncateStream, *Emit, *Cancel, *Settle,
 // *InsertDeadLetters, *Redrive, *DeleteDeadLetters,
-// *CreateConsumer, *AlterConsumer, *DropConsumer, *CreateSchedule,
-// *AlterSchedule, *DropSchedule, or *Nothing.
+// *CreateConsumer, *AlterConsumer, *DropConsumer, or *Nothing.
 type Plan interface {
 	planned()
 	subplans() Subplans
@@ -497,9 +496,6 @@ func build(s bind.Statement, b *builder) Plan {
 		Cancel: func(s *bind.Cancel) Plan {
 			return &Cancel{Subplans: b.nested(s.Nested), Target: s.Target, Receipt: s.Receipt.AsOptEval(), Name: s.Name.AsOptEval()}
 		},
-		TriggerSchedule: func(s *bind.TriggerSchedule) Plan {
-			return &TriggerSchedule{Subplans: b.nested(s.Nested), Schedule: s.Schedule, At: s.At.AsOptEval(), Returning: returningOf(s.Returning), Deferred: s.Deferred}
-		},
 		Settle: func(s *bind.Settle) Plan {
 			return &Settle{Subplans: b.nested(s.Nested), Action: s.Action, Target: s.Target, Receipt: s.Receipt.AsEval(), Delay: s.Delay.AsOptEval(), Reason: s.Reason.AsOptEval()}
 		},
@@ -534,9 +530,6 @@ func build(s bind.Statement, b *builder) Plan {
 		CreateConsumer:    func(s *bind.CreateConsumer) Plan { return &CreateConsumer{*s} },
 		AlterConsumer:     func(s *bind.AlterConsumer) Plan { return &AlterConsumer{*s} },
 		DropConsumer:      func(s *bind.DropConsumer) Plan { return &DropConsumer{*s} },
-		CreateSchedule:    func(s *bind.CreateSchedule) Plan { return &CreateSchedule{*s} },
-		AlterSchedule:     func(s *bind.AlterSchedule) Plan { return &AlterSchedule{*s} },
-		DropSchedule:      func(s *bind.DropSchedule) Plan { return &DropSchedule{*s} },
 		CreateRole:        func(s *bind.CreateRole) Plan { return &CreateRole{*s} },
 		DropRole:          func(s *bind.DropRole) Plan { return &DropRole{*s} },
 		GrantRole:         func(s *bind.GrantRole) Plan { return &GrantRole{*s} },

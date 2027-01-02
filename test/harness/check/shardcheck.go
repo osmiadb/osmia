@@ -12,7 +12,6 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/check/outboxcheck"
 	"github.com/osmiadb/osmia/test/harness/check/quiescecheck"
-	"github.com/osmiadb/osmia/test/harness/check/schedulecheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -1111,13 +1110,9 @@ func BuildEpochCommits(frames []commitlog.FrameEntry) (commits []history.Commit,
 		}
 		if e.CatalogVersion > shardCatalog[fe.ShardID] {
 			shardCatalog[fe.ShardID] = e.CatalogVersion
-			if (fe.ShardID == shardmap.GlobalID && schedulecheck.ChangesSchedules(e)) || quiescecheck.ChangesControlState(e) {
-				// The Global Shard fires the Schedules of its own copy of the
-				// catalog, and the entry that catches it up counts the
-				// scheduled times of a rule that the change ends: the checks
-				// of the Schedules read it (schedulecheck.go). Every Data
-				// Shard sync entry that changes control_state is kept so OP-4
-				// (quiescecheck.go) tracks per-shard pause/resume in LSN order.
+			if quiescecheck.ChangesControlState(e) {
+				// Every Data Shard sync entry that changes control_state is kept
+				// so OP-4 (quiescecheck.go) tracks per-shard pause/resume in LSN order.
 				dataItems = append(dataItems, tagged{epoch: e.CatalogVersion, order: idx, fe: fe, sync: true})
 			}
 			continue

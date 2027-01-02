@@ -469,7 +469,6 @@ func shortRunSceneProblems(servers, all check.Scenes) []string {
 		{servers, harness.LimitProbeSceneNames, "the probes of the limits did not happen in the runs of the fixed seeds on a server"},
 		{servers, check.UnsettledSceneNames, "the probes of the unsettled events did not happen in the runs of the fixed seeds on a server"},
 		{servers, check.SkipSceneNames, "ON ROW ERROR SKIP did not happen in the runs of the fixed seeds on a server"},
-		{all, slices.Concat(check.ScheduleSceneNames, harness.ScheduleRefusalSceneNames), "the Schedules did not happen in the runs of the faults of the fixed seeds"},
 		{all, slices.Concat(check.OutboxSceneNames, harness.OutboxRefusalSceneNames), "the outboxes did not happen in the runs of the faults of the fixed seeds"},
 	}
 	for _, c := range checks {

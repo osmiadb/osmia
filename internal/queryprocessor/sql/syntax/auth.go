@@ -42,9 +42,6 @@ type QueueGrantTarget struct{ Name *ObjectName }
 // ConsumerGrantTarget targets ON CONSUMER <name>.
 type ConsumerGrantTarget struct{ Name *ObjectName }
 
-// ScheduleGrantTarget targets ON SCHEDULE <name>.
-type ScheduleGrantTarget struct{ Name *ObjectName }
-
 // EventGrantTarget targets ON EVENT <name>.
 type EventGrantTarget struct{ Name *ObjectName }
 
@@ -55,7 +52,6 @@ func (TableGrantTarget) grantTarget()      {}
 func (StreamGrantTarget) grantTarget()     {}
 func (QueueGrantTarget) grantTarget()      {}
 func (ConsumerGrantTarget) grantTarget()   {}
-func (ScheduleGrantTarget) grantTarget()   {}
 func (EventGrantTarget) grantTarget()      {}
 
 // GrantSpec is the sealed clause shared by GRANT and REVOKE.
@@ -240,7 +236,6 @@ var singlePrivilegeWords = map[string]bool{
 	"CONSUME":   true,
 	"REDRIVE":   true,
 	"PAUSE":     true,
-	"TRIGGER":   true,
 }
 
 func parseGrantSpec(p *parser, revoke bool) GrantSpec {
@@ -341,12 +336,10 @@ func parseGrantTarget(p *parser) GrantTarget {
 		return QueueGrantTarget{Name: p.objectName("the name of a queue")}
 	case p.acceptKeyword("CONSUMER"):
 		return ConsumerGrantTarget{Name: p.objectName("the name of a consumer")}
-	case p.acceptKeyword("SCHEDULE"):
-		return ScheduleGrantTarget{Name: p.objectName("the name of a schedule")}
 	case p.acceptKeyword("EVENT"):
 		return EventGrantTarget{Name: p.objectName("the name of an event")}
 	}
-	p.unexpected("SCHEMA, TENANT TYPE, TABLE, STREAM, QUEUE, CONSUMER, SCHEDULE, or EVENT")
+	p.unexpected("SCHEMA, TENANT TYPE, TABLE, STREAM, QUEUE, CONSUMER, or EVENT")
 	return InstanceGrantTarget{}
 }
 

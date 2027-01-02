@@ -33,7 +33,6 @@ type BackupPreSendActionCases[R any] struct {
 	EventEmit       func(BackupEventEmit) R
 	SharedReadWrite func(BackupSharedReadWrite) R
 	OutboxEmit      func(BackupOutboxEmit) R
-	ScheduleTrigger func(BackupScheduleTrigger) R
 }
 
 const (
@@ -42,7 +41,6 @@ const (
 	preSendKindEventEmit       = "event_emit"
 	preSendKindSharedReadWrite = "shared_read_write"
 	preSendKindOutboxEmit      = "outbox_emit"
-	preSendKindScheduleTrigger = "schedule_trigger"
 )
 
 // BackupTableWrite records a pre-send table insert or upsert. Tenant is None
@@ -87,17 +85,11 @@ type BackupOutboxEmit struct {
 	Payload   string `json:"payload"`
 }
 
-// BackupScheduleTrigger records a pre-send manual TRIGGER SCHEDULE request.
-type BackupScheduleTrigger struct {
-	Schedule string `json:"schedule"`
-}
-
 func (BackupTableWrite) backupPreSendActionKind()      {}
 func (BackupStreamEmit) backupPreSendActionKind()      {}
 func (BackupEventEmit) backupPreSendActionKind()       {}
 func (BackupSharedReadWrite) backupPreSendActionKind() {}
 func (BackupOutboxEmit) backupPreSendActionKind()      {}
-func (BackupScheduleTrigger) backupPreSendActionKind() {}
 
 // BackupPreSendAction wraps one sealed pre-send action shape.
 type BackupPreSendAction struct {
@@ -117,8 +109,6 @@ func (a BackupPreSendAction) Match[R any](c BackupPreSendActionCases[R]) R {
 		return c.SharedReadWrite(k)
 	case BackupOutboxEmit:
 		return c.OutboxEmit(k)
-	case BackupScheduleTrigger:
-		return c.ScheduleTrigger(k)
 	default:
 		panic(fmt.Sprintf("history: unexpected BackupPreSendActionKind %T", a.Kind))
 	}
@@ -135,7 +125,6 @@ func (a BackupPreSendAction) KindName() string {
 		EventEmit:       func(BackupEventEmit) string { return preSendKindEventEmit },
 		SharedReadWrite: func(BackupSharedReadWrite) string { return preSendKindSharedReadWrite },
 		OutboxEmit:      func(BackupOutboxEmit) string { return preSendKindOutboxEmit },
-		ScheduleTrigger: func(BackupScheduleTrigger) string { return preSendKindScheduleTrigger },
 	})
 }
 
@@ -178,12 +167,6 @@ func (a BackupPreSendAction) Validate() error {
 			}
 			return nil
 		},
-		ScheduleTrigger: func(tr BackupScheduleTrigger) error {
-			if tr.Schedule == "" {
-				return errors.New("schedule_trigger pre-send action has empty schedule")
-			}
-			return nil
-		},
 	})
 }
 
@@ -210,11 +193,6 @@ type sharedReadWriteWire struct {
 type outboxEmitWire struct {
 	Kind string `json:"kind"`
 	BackupOutboxEmit
-}
-
-type scheduleTriggerWire struct {
-	Kind string `json:"kind"`
-	BackupScheduleTrigger
 }
 
 // MarshalJSON encodes a as a tagged JSON object.
@@ -246,11 +224,6 @@ func (a BackupPreSendAction) MarshalJSON() ([]byte, error) {
 		OutboxEmit: func(ob BackupOutboxEmit) func() ([]byte, error) {
 			return func() ([]byte, error) {
 				return json.Marshal(outboxEmitWire{Kind: preSendKindOutboxEmit, BackupOutboxEmit: ob}, json.Deterministic(true))
-			}
-		},
-		ScheduleTrigger: func(tr BackupScheduleTrigger) func() ([]byte, error) {
-			return func() ([]byte, error) {
-				return json.Marshal(scheduleTriggerWire{Kind: preSendKindScheduleTrigger, BackupScheduleTrigger: tr}, json.Deterministic(true))
 			}
 		},
 	})()
@@ -296,12 +269,6 @@ func (a *BackupPreSendAction) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		a.Kind = w.BackupOutboxEmit
-	case preSendKindScheduleTrigger:
-		var w scheduleTriggerWire
-		if err := json.Unmarshal(data, &w, json.RejectUnknownMembers(true)); err != nil {
-			return err
-		}
-		a.Kind = w.BackupScheduleTrigger
 	default:
 		return fmt.Errorf("backup pre-send action has kind %q", head.Kind)
 	}

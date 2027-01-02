@@ -682,7 +682,7 @@ func TestRestore65Shards(t *testing.T) {
 	}
 }
 
-func TestRestoreScheduleAndConsumerRecovery(t *testing.T) {
+func TestRestorePausedAndActiveConsumerRecovery(t *testing.T) {
 	parallel(t)
 
 	bdir := t.TempDir()
@@ -699,15 +699,15 @@ func TestRestoreScheduleAndConsumerRecovery(t *testing.T) {
 		sqlStep("CREATE STREAM ev_s (body STRING)"),
 		sqlStep("CREATE CONSUMER c_paused ON ev_s"),
 		sqlStep("CREATE CONSUMER c_active ON ev_s"),
-		sqlStep("CREATE SCHEDULE sc_active SET cron = '* * * * *', ack_wait = 1h"),
-		sqlStep("CREATE SCHEDULE sc_paused SET cron = '* * * * *'"),
+		sqlStep("CREATE QUEUE q_due (body STRING)"),
 	)
 	controlled(t, cl, "PAUSE CONSUMER c_paused", true)
-	controlled(t, cl, "PAUSE SCHEDULE sc_paused", true)
-	cl.batch(t, sqlStep("EMIT INTO ev_s (body) VALUES ('before-cut')"))
+	cl.batch(t,
+		sqlStep("EMIT INTO ev_s (body) VALUES ('before-cut')"),
+		sqlStep("EMIT INTO q_due (body) VALUES ('due-after-cut') VISIBLE AFTER 2m"),
+	)
 	waitBackupReady(t, cl)
 	clk.step(time.Minute + time.Second)
-	cl.waitSchedule(t, "sc_active", []string{"pending_count"}, func(v []*osmiav1.Value) bool { return v[0].GetUint64Value() == 1 })
 	waitRestorablePast(t, cl, t0.Add(time.Minute))
 	if code := s.stop(t); code != 0 {
 		t.Fatalf("source server exit = %d, want 0", code)
@@ -724,9 +724,14 @@ func TestRestoreScheduleAndConsumerRecovery(t *testing.T) {
 		if got := querySingleString(t, c, "SELECT state FROM system.consumer_stats WHERE consumer_name = 'c_paused'"); got != "PAUSED" {
 			t.Fatalf("c_paused state = %q, want PAUSED", got)
 		}
-		if got := querySingleString(t, c, "SELECT state FROM system.schedule_stats WHERE schedule_name = 'sc_paused'"); got != "PAUSED" {
-			t.Fatalf("sc_paused state = %q, want PAUSED", got)
+	}
+	readQueue := func(c *client) (pending, scheduled uint64) {
+		rows := c.queryNotRecorded(t, "", "SELECT pending_count, scheduled_event_count FROM system.queue_stats WHERE queue_name = 'q_due'")
+		if len(rows) != 1 || len(rows[0].GetValues()) != 2 {
+			t.Fatalf("system.queue_stats(q_due) = %v, want 1 row with 2 columns", rows)
 		}
+		vs := rows[0].GetValues()
+		return vs[0].GetUint64Value(), vs[1].GetUint64Value()
 	}
 
 	rs, rask := startBackupServer(t, rdir, "file://"+t.TempDir(), nil, nil, true)
@@ -736,24 +741,24 @@ func TestRestoreScheduleAndConsumerRecovery(t *testing.T) {
 	waitServerBackgroundPaused(t, rs, rcl, true)
 
 	// The restored database holds an event that c_active has not received and
-	// a tick of sc_active that no worker has received.
+	// a scheduled event in q_due that is not yet visible.
 	events := rcl.consume(t, "c_active")
 	events.awaitSubscribed(t)
 	events.credit(t, 1)
-	ticks := rcl.consume(t, "sc_active")
-	ticks.awaitSubscribed(t)
-	ticks.credit(t, 1)
-	scheduleUnchanged := func() bool {
-		v := rcl.scheduleStat(t, "sc_active", "pending_count", "skipped_count")
-		return v[0].GetUint64Value() == 1 && v[1].GetUint64Value() == 0
+	due := rcl.consume(t, "q_due")
+	due.awaitSubscribed(t)
+	due.credit(t, 1)
+	queueUnchanged := func() bool {
+		p, sc := readQueue(rcl)
+		return p == 0 && sc == 1
 	}
 
-	// While background_paused = TRUE, the clock passes the 00:02 tick, and
-	// nothing is delivered, fired, or skipped.
+	// While background_paused = TRUE, the clock passes the VISIBLE AFTER time,
+	// and nothing is delivered or promoted.
 	rclk.step(150 * time.Second)
 	events.quiet(t)
-	ticks.quiet(t)
-	procrunner.AssertQuietFor(t, time.Second, "sc_active transitioned while restore is paused", scheduleUnchanged)
+	due.quiet(t)
+	procrunner.AssertQuietFor(t, time.Second, "q_due promoted while restore is paused", queueUnchanged)
 
 	controlled(t, rcl, "RESUME BACKGROUND", true)
 	waitServerBackgroundPaused(t, rs, rcl, false)
@@ -761,38 +766,12 @@ func TestRestoreScheduleAndConsumerRecovery(t *testing.T) {
 	if got := event.GetValues()[0].GetStringValue(); got != "before-cut" {
 		t.Fatalf("c_active received %q after RESUME BACKGROUND, want before-cut", got)
 	}
-	tick := ticks.next(t)
-	if got := tick.GetScheduledAt().AsTime(); !got.Equal(t0.Add(time.Minute)) {
-		t.Fatalf("sc_active delivered the tick of %s after RESUME BACKGROUND, want the tick before the cut", got)
-	}
 	rcl.settleOK(t, ackAction(event.GetReceipt()))
-	procrunner.AssertQuietFor(t, time.Second, "sc_active counted a tick that passed during the pause", func() bool {
-		return rcl.scheduleStat(t, "sc_active", "skipped_count")[0].GetUint64Value() == 0
-	})
-
-	// The 00:03 tick is the first one after RESUME BACKGROUND. The tick before
-	// the cut is unsettled, so overlap = SKIP skips it, and it is the only skip.
-	rclk.step(time.Minute)
-	v := rcl.waitSchedule(t, "sc_active", []string{"last_scheduled_at", "skipped_count", "last_skip_reason"}, func(v []*osmiav1.Value) bool {
-		return atOf(v[0]).Equal(t0.Add(3 * time.Minute))
-	})
-	if v[1].GetUint64Value() != 1 || v[2].GetStringValue() != "STILL_RUNNING" {
-		t.Fatalf("sc_active skipped_count, last_skip_reason = %d, %q at 00:03, want 1, STILL_RUNNING", v[1].GetUint64Value(), v[2].GetStringValue())
+	dueMsg := due.next(t)
+	if got := dueMsg.GetValues()[0].GetStringValue(); got != "due-after-cut" {
+		t.Fatalf("q_due received %q after RESUME BACKGROUND, want due-after-cut", got)
 	}
-
-	// With that tick settled, the 00:04 tick fires.
-	rcl.settleOK(t, ackAction(tick.GetReceipt()))
-	ticks.credit(t, 1)
-	rclk.step(time.Minute)
-	if got := ticks.next(t).GetScheduledAt().AsTime(); !got.Equal(t0.Add(4 * time.Minute)) {
-		t.Fatalf("sc_active delivered the tick of %s, want 00:04", got)
-	}
-	if got := rcl.scheduleStat(t, "sc_active", "skipped_count")[0].GetUint64Value(); got != 1 {
-		t.Fatalf("sc_active skipped_count = %d after the 00:04 tick, want 1", got)
-	}
-	if got := rcl.scheduleStat(t, "sc_paused", "pending_count")[0].GetUint64Value(); got != 0 {
-		t.Fatalf("sc_paused pending_count = %d after restore, want 0", got)
-	}
+	rcl.settleOK(t, ackAction(dueMsg.GetReceipt()))
 	if code := rs.stop(t); code != 0 {
 		t.Fatalf("restored server exit = %d, want 0", code)
 	}

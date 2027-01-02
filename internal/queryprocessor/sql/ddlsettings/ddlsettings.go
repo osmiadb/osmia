@@ -429,8 +429,6 @@ func objectMsg(object string) dberr.Msg {
 		return dberr.Sprintf("queue")
 	case "consumer":
 		return dberr.Sprintf("consumer")
-	case "schedule":
-		return dberr.Sprintf("schedule")
 	case "token":
 		return dberr.Sprintf("token")
 	case "token issuer":
@@ -479,10 +477,6 @@ func settingMsg(name string) dberr.Msg {
 		return dberr.Sprintf("dead_letter_max_bytes")
 	case "dead_letter_max_bytes_per_tenant":
 		return dberr.Sprintf("dead_letter_max_bytes_per_tenant")
-	case "cron":
-		return dberr.Sprintf("cron")
-	case "time_zone":
-		return dberr.Sprintf("time_zone")
 	case "role":
 		return dberr.Sprintf("role")
 	case "sha256":

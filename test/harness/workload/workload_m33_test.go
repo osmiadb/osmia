@@ -18,7 +18,7 @@ func TestM33CompletedAndStatsLoadsDeterminismAndStructure(t *testing.T) {
 	if !reflect.DeepEqual(c1, c2) {
 		t.Fatal("NewCompletedLoad is not deterministic for identical seeds")
 	}
-	var sawSettle, sawAsync, sawSchedule bool
+	var sawSettle, sawAsync bool
 	for i, step := range c1 {
 		if len(step.Steps) == 0 {
 			t.Fatalf("completed step %d has no SQL steps", i)
@@ -49,12 +49,6 @@ func TestM33CompletedAndStatsLoadsDeterminismAndStructure(t *testing.T) {
 			if !strings.HasPrefix(step.Steps[j].SQL, wantPrefix) {
 				t.Fatalf("completed step %d.%d SQL %q does not match settlement %+v", i, j, step.Steps[j].SQL, cs)
 			}
-			if cs.Target == "m33_sched" {
-				sawSchedule = true
-				if cs.Tenant != "" || step.Tenant != "" {
-					t.Fatalf("schedule step %d carried tenant %q / %q, want empty", i, step.Tenant, cs.Tenant)
-				}
-			}
 		}
 		emitSQL := step.Steps[len(step.Steps)-1].SQL
 		em := step.CausalEmits[0]
@@ -69,8 +63,8 @@ func TestM33CompletedAndStatsLoadsDeterminismAndStructure(t *testing.T) {
 			}
 		}
 	}
-	if !sawSettle || !sawAsync || !sawSchedule {
-		t.Fatalf("completed load coverage: settle=%t async=%t schedule=%t", sawSettle, sawAsync, sawSchedule)
+	if !sawSettle || !sawAsync {
+		t.Fatalf("completed load coverage: settle=%t async=%t", sawSettle, sawAsync)
 	}
 
 	// Verify custom real deliveries are consumed verbatim without fabrication.

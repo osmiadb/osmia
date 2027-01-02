@@ -38,7 +38,6 @@ type CompletedLoadConfig struct {
 	Seed       uint64
 	Consumer   string
 	Queue      string
-	Schedule   string
 	Stream     string
 	Tenants    []string
 	Deliveries []CompletedDelivery
@@ -57,10 +56,6 @@ func NewCompletedLoad(cfg CompletedLoadConfig) []CompletedLoadStep {
 	if queue == "" {
 		queue = "m33_q"
 	}
-	schedule := cfg.Schedule
-	if schedule == "" {
-		schedule = "m33_sched"
-	}
 	stream := cfg.Stream
 	if stream == "" {
 		stream = CwFanStream
@@ -75,7 +70,7 @@ func NewCompletedLoad(cfg CompletedLoadConfig) []CompletedLoadStep {
 	}
 	rng := rand.New(rand.NewPCG(cfg.Seed, 0x26_c0_4d))
 	settleActions := []string{history.SettleAck, history.SettleNak, history.SettleDefer, history.SettleTerm}
-	targets := []string{consumer, queue, schedule}
+	targets := []string{consumer, queue}
 
 	pool := slices.Clone(cfg.Deliveries)
 	pickDelivery := func(target, tenant string, nextUUID func() string, seq uint64) CompletedDelivery {
@@ -103,11 +98,7 @@ func NewCompletedLoad(cfg CompletedLoadConfig) []CompletedLoadStep {
 	for i := range n {
 		tn := tenants[rng.IntN(len(tenants))]
 		target := targets[rng.IntN(len(targets))]
-		// Schedules are global and carry no tenant.
 		stepTenant := tn
-		if target == schedule {
-			stepTenant = ""
-		}
 		d1 := pickDelivery(target, stepTenant, nextUUID, seq)
 		d2 := pickDelivery(target, stepTenant, nextUUID, seq)
 		a1 := settleActions[rng.IntN(len(settleActions))]
@@ -139,9 +130,7 @@ func NewCompletedLoad(cfg CompletedLoadConfig) []CompletedLoadStep {
 		}
 		var emit history.CausalEmit
 		var emitSQL string
-		// Use EMIT ASYNC when targeting a global schedule so tenant-keyed
-		// streams receive an explicit destination tenant.
-		if stepTenant == "" || rng.IntN(2) == 1 {
+		if rng.IntN(2) == 1 {
 			dst := tenants[rng.IntN(len(tenants))]
 			emit = history.CausalEmit{Kind: history.CausalEmitOutbox, Target: stream, Tenant: dst}
 			emitSQL = fmt.Sprintf("EMIT ASYNC INTO %s (g, type, payload) VALUES ('%s', 'm33', x'02')", stream, dst)

@@ -329,7 +329,7 @@ func TestEachSystemViewAnswersInTheModesOfItsKind(t *testing.T) {
 			for _, v := range []systemviews.View{
 				systemviews.Schemas, systemviews.Types, systemviews.Tables, systemviews.TableStats, systemviews.Columns,
 				systemviews.Constraints, systemviews.Links, systemviews.Indexes, systemviews.Events, systemviews.EventStats, systemviews.Streams, systemviews.StreamStats,
-				systemviews.Queues, systemviews.QueueStats, systemviews.Consumers, systemviews.ConsumerStats, systemviews.Schedules,
+				systemviews.Queues, systemviews.QueueStats, systemviews.Consumers, systemviews.ConsumerStats,
 				systemviews.Server, systemviews.Queries, systemviews.Watches, systemviews.StatementStats, systemviews.TableTenants, systemviews.EventTenants, systemviews.StreamTenants, systemviews.QueueTenants, systemviews.ConsumerTenants,
 				systemviews.TenantFences, systemviews.Outbox, systemviews.TenantStats,
 			} {

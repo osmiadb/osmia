@@ -504,11 +504,6 @@ func (d *consumerDLQ) redrive(op commitrequest.ConsumerRedrive) kvstage.Step[str
 				if _, ab, ok := d.core.str.queueEnter(c.def.Stream, t.tenant, rec.Event).Unwrap(); !ok {
 					return ab.Into[struct{}]()
 				}
-				if c.def.Limits.IsSchedule && defectOn(defectRedriveOrManualBlocks) {
-					if _, ab, ok := d.core.sch.blockingTick(c.id, it.id, rec.Event.Seq).Unwrap(); !ok {
-						return ab.Into[struct{}]()
-					}
-				}
 			} else {
 				marker, err := consumerkey.ConsumerRedrivePosKey(c.id, t.tenant, rec.Event.Pos)
 				if err != nil {

@@ -765,7 +765,6 @@ func TestAuthorizePrivilegeValidatesBeforeAdminShortcut(t *testing.T) {
 	eventsName := mustObjName(t, "stream", "events")
 	jobsName := mustObjName(t, "queue", "jobs")
 	c1Name := mustObjName(t, "consumer", "c1")
-	s1Name := mustObjName(t, "schedule", "s1")
 	tablesView := mustObjName(t, "system view", "tables")
 	upperView := mustQuotedName(t, "Tables")
 
@@ -809,7 +808,6 @@ func TestAuthorizePrivilegeValidatesBeforeAdminShortcut(t *testing.T) {
 		{Privilege: authz.PrivEmit, Target: authz.StreamTarget(publicName, eventsName)},
 		{Privilege: authz.PrivConsume, Target: authz.QueueTarget(publicName, jobsName)},
 		{Privilege: authz.PrivConsume, Target: authz.ConsumerTarget(publicName, c1Name)},
-		{Privilege: authz.PrivPause, Target: authz.ScheduleTarget(publicName, s1Name)},
 		{Privilege: authz.PrivSelect, Target: authz.SystemViewTarget(tablesView)},
 	}
 	entry := authz.TokenEntry{ID: 651, Name: tokName, Role: writer, Generation: 1, CreatedAt: now.Add(-time.Hour)}

@@ -382,8 +382,8 @@ func (b binder) streamSource(name *syntax.TableName, sc *scope) (Source, error) 
 }
 
 // bareEvents fails with INVALID_REQUEST for the item name of FROM, which
-// names a Queue, a Consumer, or a Schedule, of the kind kind: their events
-// have a state of delivery, which the table functions of the object read.
+// names a Queue or a Consumer, of the kind kind: their events have a state
+// of delivery, which the table functions of the object read.
 func bareEvents(name *syntax.TableName, kind catalog.ObjectKind, c catalog.Reader) error {
 	_, nsName, _, err := lookupObject(name.Name, c)
 	if err != nil {
@@ -394,9 +394,7 @@ func bareEvents(name *syntax.TableName, kind catalog.ObjectKind, c catalog.Reade
 	switch kind {
 	case catalog.KindConsumer:
 		objectType = objConsumer
-	case catalog.KindSchedule:
-		objectType = objSchedule
-	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindType, catalog.KindQueue, catalog.KindEvent:
+	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindType, catalog.KindQueue, catalog.KindSchedule, catalog.KindEvent:
 	}
 	fullID := qualifiedIdent(full)
 	shortID := dberr.IdentOf(name.Name.Name)
@@ -597,9 +595,6 @@ var committedColumns = []int{catalog.SeqColumn, catalog.EmittedAtColumn, catalog
 // The value of a literal of a tuple of VALUES of a statement with ON ROW
 // ERROR SKIP that fails fails its row, and not the statement.
 func (b binder) bindEmit(s *syntax.Emit) (Statement, error) {
-	if err := b.noScheduleEvents(s.Stream, "EMIT"); err != nil {
-		return nil, err
-	}
 	if target, _, found, err := lookupObject(s.Stream, b.s.cfg.catalog.Uses); err == nil && found && target.Kind == catalog.KindEvent {
 		if s.Async {
 			return nil, dberr.NewMsg(reasons.InvalidRequest,
@@ -904,9 +899,6 @@ func headersType() types.Type { return catalog.EventSystemColumns()[catalog.Head
 // The target is a Stream or a Queue whose events are in the partition of
 // the transaction. The receipt and the name take STRING.
 func (b binder) bindCancel(s *syntax.Cancel) (Statement, error) {
-	if err := b.noScheduleEvents(s.Target, "CANCEL"); err != nil {
-		return nil, err
-	}
 	if err := b.noEventLog(s.Target, "CANCEL"); err != nil {
 		return nil, err
 	}

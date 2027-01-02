@@ -37,8 +37,8 @@ func holdStep(t *testing.T) *heldStep {
 	t.Helper()
 	fs := newFakeShards(t)
 	fs.events[fakeStreamID] = map[uint64][]byte{
-		1: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("one"), false),
-		2: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("two"), false),
+		1: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("one")),
+		2: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("two")),
 	}
 	h := &heldStep{ex: background.New(background.Options{Clock: clock.Real{}}), release: make(chan struct{})}
 	entered := make(chan struct{})

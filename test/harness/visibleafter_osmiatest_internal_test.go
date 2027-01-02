@@ -11,7 +11,6 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
-	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
 func TestVisibleAfterKillFiresWithoutSchedule(t *testing.T) {
@@ -52,9 +51,10 @@ func TestVisibleAfterKillFiresWithoutSchedule(t *testing.T) {
 
 func assertNoScheduleHistory(t *testing.T, res *Result) {
 	t.Helper()
+	const kindSchedule = "SCHEDULE"
 	for _, c := range res.Consumes {
-		if c.Control != nil && c.Control.Kind == workload.KindSchedule {
-			t.Fatalf("unexpected %s control record: %+v", workload.KindSchedule, c.Control)
+		if c.Control != nil && c.Control.Kind == kindSchedule {
+			t.Fatalf("unexpected %s control record: %+v", kindSchedule, c.Control)
 		}
 	}
 	for _, ev := range res.History {
@@ -62,20 +62,20 @@ func assertNoScheduleHistory(t *testing.T, res *Result) {
 			InvokeEntry: func(history.InvokeEntryEvent) struct{} { return struct{}{} },
 			InvokeRequest: func(k history.InvokeRequestEvent) struct{} {
 				if ctrl, isCtrl := k.Request.Control(); isCtrl {
-					if slices.Contains(strings.Fields(strings.ToUpper(ctrl.SQL)), workload.KindSchedule) {
-						t.Fatalf("unexpected %s control request in history: %+v", workload.KindSchedule, ctrl)
+					if slices.Contains(strings.Fields(strings.ToUpper(ctrl.SQL)), kindSchedule) {
+						t.Fatalf("unexpected %s control request in history: %+v", kindSchedule, ctrl)
 					}
 				}
 				for _, st := range k.Request.Steps() {
-					if slices.Contains(strings.Fields(strings.ToUpper(st.SQL)), workload.KindSchedule) {
-						t.Fatalf("unexpected %s statement in history: %q", workload.KindSchedule, st.SQL)
+					if slices.Contains(strings.Fields(strings.ToUpper(st.SQL)), kindSchedule) {
+						t.Fatalf("unexpected %s statement in history: %q", kindSchedule, st.SQL)
 					}
 				}
 				return struct{}{}
 			},
 			Step: func(k history.StepEvent) struct{} {
-				if slices.Contains(strings.Fields(strings.ToUpper(k.Step.SQL)), workload.KindSchedule) {
-					t.Fatalf("unexpected %s step in history: %q", workload.KindSchedule, k.Step.SQL)
+				if slices.Contains(strings.Fields(strings.ToUpper(k.Step.SQL)), kindSchedule) {
+					t.Fatalf("unexpected %s step in history: %q", kindSchedule, k.Step.SQL)
 				}
 				return struct{}{}
 			},

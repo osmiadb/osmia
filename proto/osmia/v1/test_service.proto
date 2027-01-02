@@ -91,7 +91,7 @@ message CommitUnknownInjection {
 // target existence, per-object privilege, or fence checks.
 message ExtendBlockInjection {
   oneof target {
-    string delivery = 1;  // Consumer, Queue, or Schedule name (unqualified defaults to public).
+    string delivery = 1;  // Consumer or Queue name (unqualified defaults to public).
     string scheduled = 2; // Stream or Queue name (unqualified defaults to public).
   }
 }

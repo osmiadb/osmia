@@ -156,7 +156,6 @@ func TestStatementsAllClassificationCoverage(t *testing.T) {
 		step("CREATE STREAM s (id INT64)"),
 		step("CREATE CONSUMER c ON s"),
 		step("CREATE QUEUE q (id INT64)"),
-		step("CREATE SCHEDULE sc SET cron = '0 * * * *'"),
 		step("CREATE ROLE r1"),
 		step("CREATE ROLE r2"),
 		step("CREATE TOKEN tok1 SET role = 'r1', sha256 = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'"),
@@ -214,7 +213,6 @@ func TestStatementsAllClassificationCoverage(t *testing.T) {
 		TruncateEvent:          stmtCase{mode: modeBind, sql: "TRUNCATE EVENT ev_ex", want: bind.DiskFullAdmitClient},
 		TruncateStream:         stmtCase{mode: modeBind, sql: "TRUNCATE STREAM s", want: bind.DiskFullAdmitClient},
 		TruncateQueue:          stmtCase{mode: modeBind, sql: "TRUNCATE QUEUE q", want: bind.DiskFullAdmitClient},
-		TriggerSchedule:        stmtCase{mode: modeBind, sql: "TRIGGER SCHEDULE sc", want: bind.DiskFullRejectClient},
 		PurgeTenant:            stmtCase{mode: modeBind, sql: "PURGE TENANT", tenant: true, want: bind.DiskFullAdmitPurge},
 		FenceTenant:            stmtCase{mode: modeBind, sql: "FENCE TENANT", tenant: true, want: bind.DiskFullAdmitFence},
 		UnfenceTenant:          stmtCase{mode: modeBind, sql: "UNFENCE TENANT", tenant: true, want: bind.DiskFullAdmitUnfence},
@@ -237,9 +235,6 @@ func TestStatementsAllClassificationCoverage(t *testing.T) {
 		CreateConsumer:         stmtCase{mode: modeBind, sql: "CREATE CONSUMER c_new ON s", want: bind.DiskFullRejectClient},
 		AlterConsumer:          stmtCase{mode: modeBind, sql: "ALTER CONSUMER c SET max_deliver = 7", want: bind.DiskFullRejectClient},
 		DropConsumer:           stmtCase{mode: modeBind, sql: "DROP CONSUMER c", want: bind.DiskFullAdmitCatalogDrop},
-		CreateSchedule:         stmtCase{mode: modeBind, sql: "CREATE SCHEDULE sc_new SET cron = '0 * * * *'", want: bind.DiskFullRejectClient},
-		AlterSchedule:          stmtCase{mode: modeBind, sql: "ALTER SCHEDULE sc SET max_deliver = 7", want: bind.DiskFullRejectClient},
-		DropSchedule:           stmtCase{mode: modeBind, sql: "DROP SCHEDULE sc", want: bind.DiskFullAdmitCatalogDrop},
 		CreateRole:             stmtCase{mode: modeBind, sql: "CREATE ROLE r_new", want: bind.DiskFullRejectClient},
 		DropRole:               stmtCase{mode: modeBind, sql: "DROP ROLE r2", want: bind.DiskFullRejectClient},
 		Grant:                  stmtCase{mode: modeBind, sql: "GRANT r1 TO r2", want: bind.DiskFullRejectClient},
@@ -258,8 +253,6 @@ func TestStatementsAllClassificationCoverage(t *testing.T) {
 		ResumeConsumer:         stmtCase{mode: modeControl, action: controlResumeTarget{object: syntax.ControlConsumer}, want: bind.DiskFullRejectClient},
 		PauseQueue:             stmtCase{mode: modeControl, action: controlPauseTarget{object: syntax.ControlQueue}, want: bind.DiskFullAdmitClient},
 		ResumeQueue:            stmtCase{mode: modeControl, action: controlResumeTarget{object: syntax.ControlQueue}, want: bind.DiskFullRejectClient},
-		PauseSchedule:          stmtCase{mode: modeControl, action: controlPauseTarget{object: syntax.ControlSchedule}, want: bind.DiskFullAdmitClient},
-		ResumeSchedule:         stmtCase{mode: modeControl, action: controlResumeTarget{object: syntax.ControlSchedule}, want: bind.DiskFullRejectClient},
 		PauseOutbox:            stmtCase{mode: modeControl, action: controlPauseOutbox{}, want: bind.DiskFullAdmitClient},
 		ResumeOutbox:           stmtCase{mode: modeControl, action: controlResumeOutbox{}, want: bind.DiskFullRejectClient},
 		PauseBackground:        stmtCase{mode: modeControl, action: controlPauseBackground{}, want: bind.DiskFullAdmitClient},
@@ -328,14 +321,12 @@ func TestStatementsAllClassificationCoverage(t *testing.T) {
 		{"CREATE STREAM IF NOT EXISTS s (id INT64)", bind.DiskFullRejectClient},
 		{"CREATE QUEUE IF NOT EXISTS q (id INT64)", bind.DiskFullRejectClient},
 		{"CREATE CONSUMER IF NOT EXISTS c ON s", bind.DiskFullRejectClient},
-		{"CREATE SCHEDULE IF NOT EXISTS sc SET cron = '0 * * * *'", bind.DiskFullRejectClient},
 		{"DROP SCHEMA IF EXISTS no_such_schema", bind.DiskFullAdmitCatalogDrop},
 		{"DROP TYPE IF EXISTS no_such_type", bind.DiskFullAdmitCatalogDrop},
 		{"DROP TABLE IF EXISTS no_such_table", bind.DiskFullAdmitCatalogDrop},
 		{"DROP STREAM IF EXISTS no_such_stream", bind.DiskFullAdmitCatalogDrop},
 		{"DROP QUEUE IF EXISTS no_such_queue", bind.DiskFullAdmitCatalogDrop},
 		{"DROP CONSUMER IF EXISTS no_such_consumer", bind.DiskFullAdmitCatalogDrop},
-		{"DROP SCHEDULE IF EXISTS no_such_schedule", bind.DiskFullAdmitCatalogDrop},
 	} {
 		parsed, perr := syntax.Parse(tc.sql)
 		if perr != nil {
@@ -366,7 +357,6 @@ func TestDiskFullAdmissionMatrix(t *testing.T) {
 		step("CREATE STREAM s (id INT64)"),
 		step("CREATE CONSUMER c ON s"),
 		step("CREATE QUEUE q (id INT64)"),
-		step("CREATE SCHEDULE sc SET cron = '0 * * * *'"),
 		step("CREATE ROLE r1"),
 		step("CREATE ROLE r2"),
 		step("CREATE TOKEN tok1 SET role = 'r1', sha256 = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'"),
@@ -483,7 +473,6 @@ func TestDiskFullAdmissionMatrix(t *testing.T) {
 		"UPDATE t SET v = v WHERE id = 1",
 		"DELETE FROM t AS a WHERE a.id = 1 ORDER BY a.id LIMIT 1",
 		"EMIT INTO s (id) VALUES (1)",
-		"TRIGGER SCHEDULE sc",
 	} {
 		_, err := execData(p, t, tenant.Key{}, fencetoken.Digest{}, nil, step(sql))
 		wantDiskFullReason(t, sql, err, reasons.DiskFull)
@@ -551,7 +540,6 @@ func TestDiskFullAdmissionMatrix(t *testing.T) {
 	}{
 		{"RESUME CONSUMER c", "RESUME CONSUMER public.c"},
 		{"RESUME QUEUE q", "RESUME QUEUE public.q"},
-		{"RESUME SCHEDULE sc", "RESUME SCHEDULE public.sc"},
 	} {
 		_, err := p.Control(t.Context(), tc.sql, nil, internalcap.MintLoopbackControl())
 		wantDiskFullReason(t, "no-op "+tc.sql, err, reasons.DiskFull)

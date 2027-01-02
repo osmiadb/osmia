@@ -380,10 +380,6 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *txmodel.EntryChang
 	}
 	createdConsumers := b.CreatedConsumers()
 	consumercheck.CheckDefs(&c.consumers, createdConsumers, b.AlteredConsumers(), ch.ConsumerNames, ch.Consumers, ch.StreamNames, add)
-	createdSchedule, err := c.schedules.CheckDefs(leaderTime, c.model.ScheduleID, ch.ScheduleNames, ch.Schedules, ch.DroppedObjects, stmts, add)
-	if err != nil {
-		return out, fmt.Errorf("operation %d: %w", op.ID, err)
-	}
 	for _, id := range slices.Sorted(maps.Keys(ch.Streams)) {
 		d := ch.Streams[id]
 		if !slices.Contains(slices.Collect(maps.Values(ch.StreamNames)), id) && !consumercheck.AttachesConsumer(createdConsumers, d) && !c.ddl.Owns(id) {
@@ -434,7 +430,7 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *txmodel.EntryChang
 			add("TX-2", "writes the descriptor of the EVENT %d, which no statement of the batch creates or changes", id)
 		}
 	}
-	if ch.Counter && !createdSchedule && !b.HasCreatedToken() && !b.HasCreatedRole() && len(created)+len(createdTypes)+len(createdStreams)+len(createdQueues)+len(createdEventLogs)+len(createdConsumers)+len(evBatch.Created()) == 0 {
+	if ch.Counter && !b.HasCreatedToken() && !b.HasCreatedRole() && len(created)+len(createdTypes)+len(createdStreams)+len(createdQueues)+len(createdEventLogs)+len(createdConsumers)+len(evBatch.Created()) == 0 {
 		add("TX-2", "writes the id_counter, and no statement of the batch creates a table, a type, a Stream, a token, or a role")
 	}
 	if ch.System {

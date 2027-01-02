@@ -2,7 +2,7 @@
 
 `Queue` は、「1 回だけ実行すべき仕事（ジョブ・コマンド・他テナント軸への更新指令）」のための 1 オブジェクト完結の競合ワークキューである。型付きスキーマ・単一の競合消費状態（待機・配信中・再配信待ち・先送り待ち）・専用 DLQ を 1 つのオブジェクト名で一体として持ち、`ACK` または DLQ 移行が確定した時点でイベント本体を即座に回収する。
 
-Table・Stream・Queue・Schedule の役割分担と使い分けは[オブジェクトと名前空間](objects.ja.md#streamconsumerqueueschedule)に、イベントの構造・`EMIT`・`EMIT ASYNC INTO`・時刻指定イベント・`CANCEL` は[Stream](streams.ja.md)に、配信状態・`receipt`・公平配信・順序キー・決着・DLQ は[Consumer](consumers.ja.md)に、DDL の設定項目の書き方とオンライン変更は[スキーマの変更](schema-changes.ja.md#ddl-の設定項目の書き方)にある。
+Table・Stream・Queue の役割分担と使い分けは[オブジェクトと名前空間](objects.ja.md#streamconsumerqueue)に、イベントの構造・`EMIT`・`EMIT ASYNC INTO`・時刻指定イベント・`CANCEL` は[Stream](streams.ja.md)に、配信状態・`receipt`・公平配信・順序キー・決着・DLQ は[Consumer](consumers.ja.md)に、DDL の設定項目の書き方とオンライン変更は[スキーマの変更](schema-changes.ja.md#ddl-の設定項目の書き方)にある。
 
 ## `CREATE QUEUE`
 

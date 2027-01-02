@@ -21,8 +21,7 @@ import (
 )
 
 // A transaction keeps its operations on the Streams until its commit, in the
-// order of its statements: the events of EMIT and the ticks of TRIGGER
-// SCHEDULE, the scheduled events that CANCEL deletes, the settlements of
+// order of its statements: the events of EMIT, the scheduled events that CANCEL deletes, the settlements of
 // ACK, NAK, and TERM, the events that REDRIVE moves, DELETE FROM
 // dead_letters() deletes, and INSERT INTO dead_letters() puts in a DLQ, the
 // deletions of TRUNCATE STREAM, and the deletions of PURGE TENANT in each
@@ -124,14 +123,13 @@ type eventOp interface {
 }
 
 type opEmit struct {
-	stream       catalog.ObjectID
-	name         string
-	nameIdent    dberr.Ident
-	objectKind   catalog.ObjectKind
-	event        logentry.StreamEvent
-	schedule     commitrequest.Schedule
-	def          catalog.Descriptor
-	tickAtCommit bool
+	stream     catalog.ObjectID
+	name       string
+	nameIdent  dberr.Ident
+	objectKind catalog.ObjectKind
+	event      logentry.StreamEvent
+	schedule   commitrequest.Schedule
+	def        catalog.Descriptor
 }
 
 type opEmitAsync struct {
@@ -298,7 +296,7 @@ type DrainEmitAsync struct {
 	Src keyspace.Tenant
 }
 
-// DrainEmit projects an EMIT or TRIGGER SCHEDULE operation with whether the
+// DrainEmit projects an EMIT operation with whether the
 // event may still be scheduled at commit pre-evaluated against the transaction
 // time.
 type DrainEmit struct {
@@ -563,23 +561,6 @@ func (t *Tx) Emit(id catalog.ObjectID, kind catalog.ObjectKind, name string, nam
 	return Emitted{Index: t.events.emits - 1, Receipt: receipt}, nil
 }
 
-// Trigger adds the tick e to the Schedule id, whose name with its namespace
-// is name, at the commit of t, as Emit adds an event that becomes visible
-// at the commit. atCommit says that the scheduled time of the tick is the
-// commit time, which the Adjudicator sets. size is the size of the tick
-// that the writes of t count, as for Emit. The tick reads nothing, so it
-// conflicts with nothing: the Adjudicator checks max_bytes at the commit.
-func (t *Tx) Trigger(id catalog.ObjectID, name string, nameIdent dberr.Ident, e logentry.StreamEvent, atCommit bool, size int) (Emitted, error) {
-	if !e.HasTick {
-		return Emitted{}, fmt.Errorf("a TRIGGER SCHEDULE of the schedule %d adds an event that is no tick", id)
-	}
-	if err := t.events.chargeEmit(t.acct, size); err != nil {
-		return Emitted{}, err
-	}
-	t.events.ops = append(t.events.ops, &opEmit{stream: id, name: name, nameIdent: nameIdent, objectKind: catalog.KindSchedule, event: e, tickAtCommit: atCommit})
-	return Emitted{Index: t.events.emits - 1}, nil
-}
-
 // mayBeScheduled reports whether an event with the schedule sch can still be
 // scheduled at the commit of t: whether its visible_at can be after the
 // commit time. The commit time is not before the transaction time.
@@ -840,13 +821,6 @@ func (t *Tx) UseQueue(id catalog.ObjectID, schema, object string, nameIdent dber
 	useObject(t, id, catalog.ReadName{ObjectType: catalog.ObjectQueue, Schema: schema, Object: object, FullIdent: nameIdent})
 }
 
-// UseSchedule records that a statement of t used the definition of the
-// Schedule id, as UseStream does for a Stream. The conflict names the
-// Schedule.
-func (t *Tx) UseSchedule(id catalog.ObjectID, schema, object string, nameIdent dberr.Ident) {
-	useObject(t, id, catalog.ReadName{ObjectType: catalog.ObjectSchedule, Schema: schema, Object: object, FullIdent: nameIdent})
-}
-
 // StreamEvent returns the bytes of the event at the position pos of the
 // Stream of key, a key of an index of the Stream, at the snapshot of t. The
 // writes of t hold no event, so the event is the one at the snapshot. It
@@ -917,7 +891,7 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader, version logentry.LSN, 
 			if op.event.HasName && sch.NameConflict == commitrequest.NameConflictIgnore {
 				sch.NameConflict = commitrequest.NameConflictInvariant
 			}
-			ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(op.stream), Name: op.nameIdent, Limits: l.limits, Event: withCausedBy(op.event, causedBy), Schedule: sch, TickAtCommit: op.tickAtCommit})
+			ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(op.stream), Name: op.nameIdent, Limits: l.limits, Event: withCausedBy(op.event, causedBy), Schedule: sch})
 			order = append(order, commitrequest.DomainLegacyStream)
 			legacyEmit = true
 			return nil

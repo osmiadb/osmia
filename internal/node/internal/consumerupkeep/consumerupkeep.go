@@ -668,7 +668,7 @@ func (r *Runner) RunSchedules(ctx context.Context, sh streamupkeep.Shard, v *sta
 	}
 	for _, id := range set.schedules {
 		c := set.consumers[id]
-		if c.Firing.Paused && !defectOn(defectScheduleFiresWhilePaused) {
+		if c.Firing.Paused {
 			continue
 		}
 		st, err := readScheduleState(v, id)
@@ -678,10 +678,10 @@ func (r *Runner) RunSchedules(ctx context.Context, sh streamupkeep.Shard, v *sta
 		next, reset, ok := c.Firing.NextAt(st, set.ScheduleResumeMicros(), now)
 		switch {
 		case !ok:
-		case next > now && !reset && !defectOn(defectScheduleFiresBeforeScheduledAt):
+		case next > now && !reset:
 			p.Pend(next)
 		default:
-			if r.isDiskFull() && !reset && st.BlockedReason == streamkey.BlockedDiskFull && !defectOn(defectScheduleSkipsWhenDiskFull) {
+			if r.isDiskFull() && !reset && st.BlockedReason == streamkey.BlockedDiskFull {
 				continue
 			}
 			if w := (streamupkeep.Work{Kind: streamupkeep.ScheduleFireWork, ID: id}); !p.Finished(w) {

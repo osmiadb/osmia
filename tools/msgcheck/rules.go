@@ -120,6 +120,8 @@ func isSafeCall(fn *types.Func) bool {
 			return k.name == "LiteralText" && (fn.Name() == "Len" || fn.Name() == "IsEmpty")
 		case moduleInternal + "format/keyspace":
 			return k.name == "FenceCaller" && (fn.Name() == "TokenName" || fn.Name() == "IssuerName")
+		case moduleInternal + "format/keyspace/eventkey":
+			return (k.name == "EventTenantStats" || k.name == "EventShardStats") && fn.Name() == "Events"
 		case moduleInternal + "format/keyspace/streamkey":
 			return (k.name == "StreamTenantStats" || k.name == "StreamShardStats") && fn.Name() == "Events"
 		case moduleInternal + "format/logentry":

@@ -20,11 +20,11 @@
 //     Adjudicator entry Ticket and the per-shard sync gate are released, and
 //     cannot fail an already-committed catalog sync.
 //   - Reset drops deltas up to the installed Meta snapshot version and raises
-//     baseVersion, schedules, drops, and controlState to that version so
-//     lagging Data Shards catch up via catalog.Diff.
-//   - RecordDelta tracks controlState alongside schedules and drops; New seeds
-//     controlState from BaseVersion so lagging Data Shards catch up on
-//     ControlState autonomously after restart or leader takeover.
+//     baseVersion, schedules, drops, controlState, and events to that version
+//     so lagging Data Shards catch up via catalog.Diff.
+//   - RecordDelta tracks controlState and events alongside schedules and
+//     drops; New seeds controlState and events from BaseVersion so lagging
+//     Data Shards catch up autonomously after restart or leader takeover.
 //   - MetaAdjudicator serializes catalog-changing commits and Alone runs on
 //     Meta through ddlGate, waiting for every Data Shard to apply V_k before
 //     Meta commits V_{k+1}.
@@ -41,6 +41,7 @@ import (
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace/eventkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -177,6 +178,11 @@ type Syncer struct {
 	// pause/resume changes propagate even if a caller cancels after Meta
 	// commits.
 	controlState logentry.LSN
+	// events is the last catalog version that modified a *catalog.Event
+	// descriptor or ControlState (0x23), or a version at or after it
+	// (initialized to BaseVersion): event upkeep catches lagging Data Shards
+	// up to this version even when no EMIT or read arrives on the shard.
+	events logentry.LSN
 }
 
 // DeltaEffects summarizes which background sync passes a recorded Meta catalog
@@ -185,6 +191,7 @@ type DeltaEffects struct {
 	Schedules    bool
 	Drops        bool
 	ControlState bool
+	Events       bool
 }
 
 // New constructs a Syncer rooted at cfg.BaseVersion.
@@ -207,6 +214,7 @@ func New(cfg Config) *Syncer {
 		onDroppedTables: cfg.OnDroppedTables,
 		baseVersion:     cfg.BaseVersion,
 		controlState:    cfg.BaseVersion,
+		events:          cfg.BaseVersion,
 	}
 }
 
@@ -234,12 +242,14 @@ func (s *Syncer) RecordDelta(version logentry.LSN, leaderTime opt.Val[ids.Stamp]
 				if bytes.Equal(m.Key, keys.ControlState.Tag()) {
 					effects.Schedules = true
 					effects.ControlState = true
+					effects.Events = true
 				}
-				put, err := putsSchedule(m)
+				isSchedule, isEvent, err := descriptorFlags(m)
 				if err != nil {
 					return DeltaEffects{}, err
 				}
-				effects.Schedules = effects.Schedules || put
+				effects.Schedules = effects.Schedules || isSchedule
+				effects.Events = effects.Events || isEvent
 			}
 		case logentry.TableDelete:
 			if logentry.ChangesCatalog(m) {
@@ -247,6 +257,7 @@ func (s *Syncer) RecordDelta(version logentry.LSN, leaderTime opt.Val[ids.Stamp]
 				if bytes.Equal(m.Key, keys.ControlState.Tag()) {
 					effects.Schedules = true
 					effects.ControlState = true
+					effects.Events = true
 				}
 				drop, err := s.droppedObject(m.Key)
 				if err != nil {
@@ -280,26 +291,37 @@ func (s *Syncer) RecordDelta(version logentry.LSN, leaderTime opt.Val[ids.Stamp]
 	if effects.ControlState {
 		s.controlState = max(s.controlState, version)
 	}
+	if effects.Events {
+		s.events = max(s.events, version)
+	}
 	return effects, nil
 }
 
-// putsSchedule reports whether m puts a Schedule descriptor. It decodes the
-// full descriptor so RecordDelta rejects corrupt or invalid payloads before
-// Meta applies the entry.
-func putsSchedule(m logentry.TablePut) (bool, error) {
+// descriptorFlags decodes m when it puts a descriptor key so RecordDelta
+// rejects corrupt or invalid payloads before Meta applies the entry and
+// classifies Schedule and Event descriptors in one pass.
+func descriptorFlags(m logentry.TablePut) (isSchedule, isEvent bool, err error) {
 	if !bytes.HasPrefix(m.Key, keys.Descriptor.Tag()) {
-		return false, nil
+		return false, false, nil
 	}
 	id, err := catalog.DecodeDescriptorKey(m.Key)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	d, err := catalog.DecodeDescriptor(id, m.Value)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
-	_, ok := d.(*catalog.Schedule)
-	return ok, nil
+	switch d.(type) {
+	case *catalog.Schedule:
+		return true, false, nil
+	case *catalog.Event:
+		return false, true, nil
+	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Stream, *catalog.Queue, *catalog.Consumer:
+		return false, false, nil
+	default:
+		return false, false, nil
+	}
 }
 
 func deletesScheduleState(m logentry.Mutation) bool {
@@ -330,6 +352,14 @@ func (s *Syncer) ControlStateVersion() logentry.LSN {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.controlState
+}
+
+// EventVersion returns the catalog version that every Data Shard needs to
+// apply EVENT descriptor and ControlState (0x23) changes from Meta.
+func (s *Syncer) EventVersion() logentry.LSN {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.events
 }
 
 func (s *Syncer) droppedObject(key []byte) ([]logentry.Mutation, error) {
@@ -385,6 +415,7 @@ func (s *Syncer) Reset(version logentry.LSN) {
 	s.schedules = max(s.schedules, version)
 	s.drops = max(s.drops, version)
 	s.controlState = max(s.controlState, version)
+	s.events = max(s.events, version)
 }
 
 // LagVersions returns the number of committed Meta catalog versions after
@@ -880,6 +911,9 @@ func mayTriggerRetirement(mutations []logentry.Mutation) bool {
 			}
 		case logentry.TablePut:
 			if _, err := streamkey.DecodeStreamDiffPendingKey(m.Key); err == nil {
+				return true
+			}
+			if _, err := eventkey.DecodeEventDiffPendingKey(m.Key); err == nil {
 				return true
 			}
 		}

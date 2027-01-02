@@ -11,12 +11,14 @@ import (
 	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/eventlog"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/kvstage"
 	"github.com/osmiadb/osmia/internal/node/internal/catsync"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
@@ -269,6 +271,7 @@ func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
 	}
 	if sh != n.meta {
 		shID := sh.id
+		c.Extensions = []kvstage.DomainExtension{eventlog.NewDecider()}
 		c.Consumers = opt.Some(adjudicator.ConsumersConfig{
 			Source:  n.consumerUpkeep.Source(shID),
 			Ready:   func(consumers []ids.ObjectID) { n.consumers.Ready(shID, consumers) },
@@ -360,6 +363,8 @@ func (n *Node) watchLeadership(ctx context.Context, sh *shardUnit) (retErr error
 			n.outbox.Reset(sh.id)
 			n.streamUpkeep.WakeTransitions()
 			n.streamUpkeep.WakeRetirement()
+			n.eventUpkeep.WakeTransitions()
+			n.eventUpkeep.WakeRetirement()
 			n.removal.Wake()
 			n.outbox.WakeShard(sh.id)
 			n.jobs.WakeShard(sh.id, true)
@@ -595,6 +600,7 @@ func (a shardAdjudicator) Commit(ctx context.Context, req commitrequest.Request)
 		ans, err = a.termAdjudicator.Commit(ctx, req)
 	}
 	a.n.streamUpkeep.WakeForCommit(a.sh.id, req, ans, err)
+	a.n.eventUpkeep.WakeForCommit(a.sh.id, req, ans, err)
 	a.n.outboxGate.InvalidateCommit(req, ans, err)
 	return ans, err
 }
@@ -636,6 +642,7 @@ func (r shardAlone) Commit(ctx context.Context, req commitrequest.Request) (comm
 		ans, err = r.Alone.Commit(ctx, req)
 	}
 	r.a.n.streamUpkeep.WakeForCommit(r.a.sh.id, req, ans, err)
+	r.a.n.eventUpkeep.WakeForCommit(r.a.sh.id, req, ans, err)
 	r.a.n.outboxGate.InvalidateCommit(req, ans, err)
 	return ans, err
 }

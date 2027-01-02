@@ -254,6 +254,11 @@ type EventTenantStats struct {
 	MaxStampLead    ids.DurationMicros
 }
 
+// Events returns the event count and charged byte count of s.
+func (s EventTenantStats) Events() (count, bytes uint64) {
+	return s.Count, s.Bytes
+}
+
 // EncodeEventTenantStats encodes s into its canonical 48-byte representation.
 func EncodeEventTenantStats(s EventTenantStats) []byte {
 	v := make([]byte, 0, EventTenantStatsValueSize)
@@ -342,6 +347,11 @@ type EventShardStats struct {
 	NextSeq ids.StreamSeq
 	Count   uint64
 	Bytes   uint64
+}
+
+// Events returns the event count and charged byte count of s.
+func (s EventShardStats) Events() (count, bytes uint64) {
+	return s.Count, s.Bytes
 }
 
 // EncodeEventShardStats encodes s into its canonical 24-byte representation.

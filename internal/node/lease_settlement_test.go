@@ -296,8 +296,11 @@ func TestNodeDropKillUnknownWiringAndWakeJobLease(t *testing.T) {
 			}
 			tenantSh := n.byID[shRef.ID()]
 
-			// Stop streamUpkeep so autonomous ControlState sync cannot mask Meta/local wakes.
+			// Stop streamUpkeep and eventUpkeep so autonomous ControlState sync cannot mask Meta/local wakes.
 			if err := n.streamUpkeep.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := n.eventUpkeep.Close(); err != nil {
 				t.Fatal(err)
 			}
 			// Initial clean settlement.

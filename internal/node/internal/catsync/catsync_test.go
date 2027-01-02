@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace/eventkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -117,8 +118,8 @@ func TestThePutOfADefinitionIsNoWriteOfTheSync(t *testing.T) {
 	if _, err := isDefinition(bad); err == nil || !strings.Contains(err.Error(), "object 9") {
 		t.Errorf("isDefinition on corrupt descriptor = %v, want error naming object 9", err)
 	}
-	if _, err := putsSchedule(bad); err == nil || !strings.Contains(err.Error(), "object 9") {
-		t.Errorf("putsSchedule on corrupt descriptor = %v, want error naming object 9", err)
+	if _, _, err := descriptorFlags(bad); err == nil || !strings.Contains(err.Error(), "object 9") {
+		t.Errorf("descriptorFlags on corrupt descriptor = %v, want error naming object 9", err)
 	}
 	for _, tc := range []struct {
 		name  string
@@ -128,19 +129,19 @@ func TestThePutOfADefinitionIsNoWriteOfTheSync(t *testing.T) {
 		{"key version zero", []byte{0x12, 0x00}},
 	} {
 		put := logentry.TablePut{Key: catalog.DescriptorKey(9), Value: tc.value}
-		if _, err := putsSchedule(put); err == nil || !strings.Contains(err.Error(), "object 9") {
-			t.Errorf("putsSchedule(%s) = %v, want error naming object 9", tc.name, err)
+		if _, _, err := descriptorFlags(put); err == nil || !strings.Contains(err.Error(), "object 9") {
+			t.Errorf("descriptorFlags(%s) = %v, want error naming object 9", tc.name, err)
 		}
 		// isDefinition peeks only the outer kind; RecordDelta validates the full descriptor first.
 		if got, err := isDefinition(put); err != nil || !got {
 			t.Errorf("isDefinition(%s) = (%v, %v), want (true, nil)", tc.name, got, err)
 		}
 	}
-	if got, err := putsSchedule(logentry.TablePut{Key: catalog.DescriptorKey(14), Value: encode(testSchedule(14))}); err != nil || !got {
-		t.Errorf("putsSchedule(schedule) = (%v, %v), want (true, nil)", got, err)
+	if isSched, isEv, err := descriptorFlags(logentry.TablePut{Key: catalog.DescriptorKey(14), Value: encode(testSchedule(14))}); err != nil || !isSched || isEv {
+		t.Errorf("descriptorFlags(schedule) = (%v, %v, %v), want (true, false, nil)", isSched, isEv, err)
 	}
-	if got, err := putsSchedule(logentry.TablePut{Key: catalog.DescriptorKey(9), Value: encode(def)}); err != nil || got {
-		t.Errorf("putsSchedule(table) = (%v, %v), want (false, nil)", got, err)
+	if isSched, isEv, err := descriptorFlags(logentry.TablePut{Key: catalog.DescriptorKey(9), Value: encode(def)}); err != nil || isSched || isEv {
+		t.Errorf("descriptorFlags(table) = (%v, %v, %v), want (false, false, nil)", isSched, isEv, err)
 	}
 }
 
@@ -1038,4 +1039,52 @@ func TestRecordDeltaAndWakeUnpausedForBackgroundControl(t *testing.T) {
 			t.Fatalf("after RESUME BACKGROUND: wokeTrans=%d wokeOutbox=%d ready=%v, want 1 1 [2 4 7]", wokeTrans, wokeOutbox, ready)
 		}
 	})
+}
+
+func TestRecordDeltaTracksEventVersionAndBaseVersionSeed(t *testing.T) {
+	seeded := New(Config{
+		BaseVersion:     11,
+		Meta:            MetaShard{View: nil, WaitApplied: nil, WaitCatalogApplied: nil, CatalogVersion: nil},
+		DataShards:      nil,
+		WakeTransitions: func() {},
+		WakeRetirement:  func() {},
+		WakeOutboxRetry: func() {},
+		ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+		OnDroppedTables: nil,
+	})
+	if got := seeded.EventVersion(); got != 11 {
+		t.Fatalf("seeded EventVersion = %d, want 11", got)
+	}
+	evRaw, err := catalog.EncodeDescriptor(catalog.NewEvent(44))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eff, err := seeded.RecordDelta(15, opt.None[ids.Stamp](), []logentry.Mutation{
+		logentry.TablePut{Key: catalog.DescriptorKey(44), Value: evRaw},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !eff.Events || eff.Schedules || eff.Drops || seeded.EventVersion() != 15 {
+		t.Fatalf("RecordDelta(event) = (%+v, eventVer=%d), want Events=true ver=15", eff, seeded.EventVersion())
+	}
+	seeded.Reset(19)
+	if got := seeded.EventVersion(); got != 19 {
+		t.Fatalf("EventVersion after Reset(19) = %d, want 19", got)
+	}
+	ctrlRaw, err := catalog.EncodeControlState(catalog.ControlState{BackgroundPaused: true, BackgroundPausedAtMicros: opt.Some(ids.EpochMicros(10))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eff, err = seeded.RecordDelta(21, opt.None[ids.Stamp](), []logentry.Mutation{
+		logentry.TablePut{Key: append([]byte(nil), keys.ControlState.Tag()...), Value: ctrlRaw},
+	})
+	if err != nil || !eff.Events || !eff.ControlState || seeded.EventVersion() != 21 {
+		t.Fatalf("RecordDelta(control_state) = (%+v, %v, eventVer=%d), want Events=true ControlState=true ver=21", eff, err, seeded.EventVersion())
+	}
+	if !mayTriggerRetirement([]logentry.Mutation{
+		logentry.TablePut{Key: eventkey.EventDiffPendingKey(44), Value: eventkey.EncodeEventDiffPending(eventkey.EventDiffPending{NeedsPass: true})},
+	}) {
+		t.Fatal("mayTriggerRetirement returned false for EventDiffPendingKey")
+	}
 }

@@ -204,6 +204,7 @@ import (
 	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
 	"github.com/osmiadb/osmia/internal/node/internal/dbid"
 	"github.com/osmiadb/osmia/internal/node/internal/diskmon"
+	"github.com/osmiadb/osmia/internal/node/internal/eventupkeep"
 	"github.com/osmiadb/osmia/internal/node/internal/jobrunner"
 	"github.com/osmiadb/osmia/internal/node/internal/jwks"
 	"github.com/osmiadb/osmia/internal/node/internal/nodemetrics"
@@ -431,6 +432,7 @@ type Node struct {
 	metricsCol     *nodemetrics.Collector
 	checkpointer   *checkpointer.Checkpointer
 	streamUpkeep   *streamupkeep.Runner
+	eventUpkeep    *eventupkeep.Runner
 	consumerUpkeep *consumerupkeep.Runner
 	jobs           *jobrunner.Runner
 	tableTTL       *tablettl.Runner
@@ -866,6 +868,8 @@ func (n *Node) AdvanceTransitions(_ context.Context, _ time.Time) error {
 	n.streamUpkeep.WakeTransitions()
 	n.streamUpkeep.WakeRetirement()
 	n.streamUpkeep.WakeErase()
+	n.eventUpkeep.WakeTransitions()
+	n.eventUpkeep.WakeRetirement()
 	n.columnar.Wake()
 	n.outbox.WakeRetry()
 	for _, sh := range n.shards {
@@ -1014,8 +1018,11 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 		}
 		shID := sh.id
 		proc, err := queryprocessor.Start(ctx, queryprocessor.Config{
-			Ref:           ref,
-			Storage:       expiringViews{stateViews: stateViews{sh.machine.Views()}, wake: func() { n.streamUpkeep.WakeIfDue(shID) }},
+			Ref: ref,
+			Storage: expiringViews{stateViews: stateViews{sh.machine.Views()}, wake: func() {
+				n.streamUpkeep.WakeIfDue(shID)
+				n.eventUpkeep.WakeIfDue(shID)
+			}},
 			Journal:       sh.log,
 			Adjudicator:   shardAdjudicator{termAdjudicator{n: n, sh: sh}},
 			Clock:         n.o.Clock,
@@ -1058,6 +1065,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 	n.removal = n.o.Executor.Register("idempotency removal", background.Maintenance, r.Step, n.stopOnFailure)
 	n.removal.Wake()
 	n.streamUpkeep.Start()
+	n.eventUpkeep.Start()
 	n.jobs.Start(jobRunnerConfig(n, metaProc))
 	n.tableTTL.Start(tableTTLConfig(n, metaProc))
 	n.outbox.Register()
@@ -1132,7 +1140,7 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 		}
 	}
 	if n.leader != nil {
-		err = errors.Join(err, closeTask("idempotency removal", n.removal), n.streamUpkeep.Close(), n.outbox.Close(), n.consumers.Stop(), closeJobs(n.jobs), closeTableTTL(n.tableTTL))
+		err = errors.Join(err, closeTask("idempotency removal", n.removal), n.streamUpkeep.Close(), n.eventUpkeep.Close(), n.outbox.Close(), n.consumers.Stop(), closeJobs(n.jobs), closeTableTTL(n.tableTTL))
 		if derr := n.leader.Drain(ctx); derr != nil {
 			err = errors.Join(err, fmt.Errorf("wait for the transactions and the queries of the leader: %w", derr))
 		}

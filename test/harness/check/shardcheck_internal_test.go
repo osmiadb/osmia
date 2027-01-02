@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/eventkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -994,5 +995,94 @@ func TestCheckCatalogSyncDMLDropKills(t *testing.T) {
 		if vs := check(tc.shard, tc.mut); len(vs) != 1 || vs[0].Invariant != "SH-3" {
 			t.Errorf("%s: got %v, want 1 SH-3 violation", tc.name, vs)
 		}
+	}
+}
+
+func TestShardCheckEventPlacementAndMergeShardLayers(t *testing.T) {
+	sm := shardmap.Default()
+	smRaw, err := shardmap.Marshal(sm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const (
+		evID       ids.ObjectID = 77
+		tenantType              = ids.TenantTypeID(100)
+	)
+	tn := keyspace.ForTenant(tenantType, "alpha")
+	owner := sm.ShardForTenant(tenantType, "alpha")
+	wrongShard := shardmap.GlobalID
+	if owner == wrongShard {
+		wrongShard = shardmap.DefaultDataShardIDs()[0]
+	}
+	tenantEntryKey, err := eventkey.EventBySeqKey(evID, tn, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	globalEntryKey, err := eventkey.EventBySeqKey(evID, keyspace.NoTenant(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaStatsKey := eventkey.EventShardStatsKey(evID)
+
+	baseLayers := func() map[ids.ShardID]history.Model {
+		return map[ids.ShardID]history.Model{
+			shardmap.MetaID:   {Tables: map[string]string{string(keyspace.ShardMapKey()): string(smRaw)}},
+			shardmap.GlobalID: {Tables: map[string]string{}},
+		}
+	}
+
+	okLayers := baseLayers()
+	okLayers[owner] = history.Model{Tables: map[string]string{
+		string(tenantEntryKey): "v",
+		string(metaStatsKey):   "s1",
+	}}
+	okLayers[shardmap.GlobalID].Tables[string(globalEntryKey)] = "g"
+	okLayers[shardmap.GlobalID].Tables[string(metaStatsKey)] = "s0"
+	if vs := CheckShardPlacement(okLayers, nil); len(vs) != 0 {
+		t.Fatalf("valid EVENT placement violations = %+v, want none", vs)
+	}
+	if _, vs := MergeShardLayers(okLayers); len(vs) != 0 {
+		t.Fatalf("MergeShardLayers with EventMeta on two shards = %+v, want no collision", vs)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		shard ids.ShardID
+		key   []byte
+	}{
+		{"tenant event_entry on wrong shard", wrongShard, tenantEntryKey},
+		{"tenant event_entry on meta", shardmap.MetaID, tenantEntryKey},
+		{"global event_entry on non-global", shardmap.DefaultDataShardIDs()[0], globalEntryKey},
+		{"event_meta on meta", shardmap.MetaID, metaStatsKey},
+		{"malformed event_entry", owner, []byte{0x2e, 0x01}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			layers := baseLayers()
+			m := layers[tc.shard]
+			if m.Tables == nil {
+				m.Tables = map[string]string{}
+			}
+			m.Tables[string(tc.key)] = "x"
+			layers[tc.shard] = m
+			vs := CheckShardPlacement(layers, nil)
+			if len(vs) != 1 || vs[0].Invariant != "SH-1" {
+				t.Fatalf("%s: violations = %+v, want 1 SH-1", tc.name, vs)
+			}
+		})
+	}
+
+	evDesc, err := catalog.EncodeDescriptor(catalog.NewEvent(evID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dropLayers := baseLayers()
+	dropLayers[shardmap.GlobalID].Tables[string(catalog.DescriptorKey(evID))] = string(evDesc)
+	dropLayers[shardmap.GlobalID].Tables[string(globalEntryKey)] = "stale"
+	merged, vs := MergeShardLayers(dropLayers)
+	if len(vs) != 0 {
+		t.Fatalf("pending DROP EVENT MergeShardLayers violations = %+v, want none", vs)
+	}
+	if _, leaked := merged.Tables[string(globalEntryKey)]; leaked {
+		t.Fatal("pending DROP EVENT leaked 0x2e key into merged model")
 	}
 }

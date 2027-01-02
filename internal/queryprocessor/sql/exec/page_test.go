@@ -174,6 +174,7 @@ func (m *pageTestTxn) UseType(catalog.ObjectID, string, string, dberr.Ident)    
 func (m *pageTestTxn) UseStream(catalog.ObjectID, string, string, dberr.Ident)   {}
 func (m *pageTestTxn) UseQueue(catalog.ObjectID, string, string, dberr.Ident)    {}
 func (m *pageTestTxn) UseSchedule(catalog.ObjectID, string, string, dberr.Ident) {}
+func (m *pageTestTxn) UseEvent(catalog.ObjectID, string, string, dberr.Ident)    {}
 func (m *pageTestTxn) StreamEvent([]byte, uint64) ([]byte, error)                { return nil, nil }
 func (m *pageTestTxn) StreamEventAt(logentry.StreamID, []byte, uint64) ([]byte, error) {
 	return nil, nil
@@ -199,7 +200,11 @@ func (m *pageTestTxn) TakeDeadLetters(txn.DeadLetterOwner, bool) (*txn.DeadLette
 func (m *pageTestTxn) InsertDeadLetter(txn.DeadLetterOwner, commitrequest.ConsumerInsertDLQ) (int, error) {
 	return 0, errors.New("the transaction of the test puts no event in a DLQ")
 }
-func (m *pageTestTxn) Emits() int                                                       { return 0 }
+func (m *pageTestTxn) Emits() int { return 0 }
+func (m *pageTestTxn) EmitEvent(catalog.ObjectID, string, dberr.Ident, logentry.StreamEvent, int) (txn.Emitted, error) {
+	return txn.Emitted{}, nil
+}
+func (m *pageTestTxn) TruncateEvent(catalog.ObjectID, string, dberr.Ident, tenant.Key)  {}
 func (m *pageTestTxn) TruncateStream(catalog.ObjectID, string, dberr.Ident, tenant.Key) {}
 func (m *pageTestTxn) TruncateQueue(catalog.ObjectID, string, dberr.Ident, tenant.Key)  {}
 func (m *pageTestTxn) CheckLive() error                                                 { return nil }
@@ -255,6 +260,8 @@ func (m *pageTestTxn) UseColumns(*catalog.Table, string, string, dberr.Ident, tx
 func (m *pageTestTxn) UseStreamColumns(catalog.StreamRef, string, string, dberr.Ident, txn.ColumnUse) {
 }
 func (m *pageTestTxn) UseDeadLettersColumns(catalog.DeadLetters, string, string, dberr.Ident, txn.ColumnUse) {
+}
+func (m *pageTestTxn) UseEventColumns(catalog.EventRef, string, string, dberr.Ident, txn.ColumnUse) {
 }
 func (m *pageTestTxn) DeleteRanges(txn.Ranges) error   { return nil }
 func (m *pageTestTxn) Tenant() tenant.Key              { return m.tenant }

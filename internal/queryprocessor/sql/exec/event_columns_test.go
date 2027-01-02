@@ -6,12 +6,14 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // eventsCatalog is a catalog in a test with the table public.p (code STRING,
@@ -84,8 +86,15 @@ func newEventsCatalog(t *testing.T, kind catalog.ObjectKind) eventsCatalog {
 		t.Fatal(err)
 	}
 	events := catalog.EventSchema{ColumnSchema: catalog.ColumnSchema{Columns: ev.Columns, MaxColumnID: ev.MaxColumnID, MaxLinkID: ev.MaxLinkID, Links: ev.Links}}
-	if kind == catalog.KindQueue {
+	switch kind {
+	case catalog.KindQueue:
 		return eventsCatalog{p: p, events: &catalog.Queue{ID: 7, Schema: events}}
+	case catalog.KindEvent:
+		evObj := catalog.NewEvent(7)
+		evObj.Columns = ev.Columns
+		evObj.MaxColumnID = ev.MaxColumnID
+		return eventsCatalog{p: p, events: evObj}
+	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindConsumer, catalog.KindType, catalog.KindSchedule:
 	}
 	s := catalog.NewStream(7)
 	s.Schema = events
@@ -101,13 +110,19 @@ type usedEvents struct {
 	Txn
 	use   txn.ColumnUse
 	links []string
+	types []string
 	// defs counts the uses of the definition of public.ev.
 	defs int
 }
 
-func (u *usedEvents) UseTable(catalog.ObjectID, string, string, dberr.Ident)    {}
-func (u *usedEvents) UseType(catalog.ObjectID, string, string, dberr.Ident)     {}
+func (u *usedEvents) UseTable(catalog.ObjectID, string, string, dberr.Ident) {}
+func (u *usedEvents) UseType(_ catalog.ObjectID, schema, name string, _ dberr.Ident) {
+	u.types = append(u.types, schema+"."+name)
+}
 func (u *usedEvents) UseSchedule(catalog.ObjectID, string, string, dberr.Ident) {}
+func (u *usedEvents) UseEvent(id catalog.ObjectID, schema, object string, _ dberr.Ident) {
+	u.useDef(id, schema, object)
+}
 func (u *usedEvents) UseStream(id catalog.ObjectID, schema, object string, _ dberr.Ident) {
 	u.useDef(id, schema, object)
 }
@@ -130,17 +145,20 @@ func (u *usedEvents) useDef(id catalog.ObjectID, schema, object string) {
 
 func (u *usedEvents) UseColumns(*catalog.Table, string, string, dberr.Ident, txn.ColumnUse) {}
 func (u *usedEvents) UseStreamColumns(ref catalog.StreamRef, schema, object string, _ dberr.Ident, use txn.ColumnUse) {
-	u.recordEventColumns(ref.ID, ref.Events, schema, object, use)
+	u.recordEventColumns(ref.ID, ref.Events.Columns, schema, object, use)
 }
 func (u *usedEvents) UseDeadLettersColumns(dl catalog.DeadLetters, schema, object string, _ dberr.Ident, use txn.ColumnUse) {
-	u.recordEventColumns(dl.EventsObjectID, dl.Events, schema, object, use)
+	u.recordEventColumns(dl.EventsObjectID, dl.Events.Columns, schema, object, use)
+}
+func (u *usedEvents) UseEventColumns(ref catalog.EventRef, schema, object string, _ dberr.Ident, use txn.ColumnUse) {
+	u.recordEventColumns(ref.ID, ref.Def.Columns, schema, object, use)
 }
 
-func (u *usedEvents) recordEventColumns(id catalog.ObjectID, events *catalog.EventSchema, schema, object string, use txn.ColumnUse) {
+func (u *usedEvents) recordEventColumns(id catalog.ObjectID, cols []catalog.Column, schema, object string, use txn.ColumnUse) {
 	if id != 7 {
 		return
 	}
-	if schema != "public" || object != "ev" || len(events.Columns) != 5 {
+	if schema != "public" || object != "ev" || len(cols) != 5 {
 		panic("the statement used the columns of another object than public.ev")
 	}
 	u.use.Read = append(u.use.Read, use.Read...)
@@ -164,7 +182,7 @@ func (u *usedEvents) recordEventColumns(id catalog.ObjectID, events *catalog.Eve
 // it runs.
 func TestAStatementUsesTheColumnsOfTheEventsThatItNames(t *testing.T) {
 	type ids = []catalog.ColumnID
-	for _, kind := range []catalog.ObjectKind{catalog.KindStream, catalog.KindQueue} {
+	for _, kind := range []catalog.ObjectKind{catalog.KindStream, catalog.KindQueue, catalog.KindEvent} {
 		dlq := "ev"
 		if kind == catalog.KindStream {
 			dlq = "w"
@@ -174,24 +192,33 @@ func TestAStatementUsesTheColumnsOfTheEventsThatItNames(t *testing.T) {
 			use    txn.ColumnUse
 			links  []string
 			stream bool
+			event  bool
+			legacy bool
 		}{
 			{sql: "SELECT e FROM ev", use: txn.ColumnUse{Read: ids{3}}, stream: true},
 			{sql: "SELECT * FROM ev", use: txn.ColumnUse{Read: ids{1, 2, 3, 4, 5}}, stream: true},
 			{sql: "SELECT count(*) FROM ev", use: txn.ColumnUse{}, stream: true},
-			{sql: "SELECT k FROM scheduled_events(ev) WHERE e = 1", use: txn.ColumnUse{Read: ids{1, 3}}},
-			{sql: "SELECT _receipt FROM scheduled_events(ev)", use: txn.ColumnUse{}},
-			{sql: "SELECT ev.pl.name FROM scheduled_events(ev)", use: txn.ColumnUse{Read: ids{5}}, links: []string{"public.ev.pl"}},
-			{sql: "SELECT e FROM dead_letters(" + dlq + ")", use: txn.ColumnUse{Read: ids{3}}},
-			{sql: "SELECT * FROM dead_letters(" + dlq + ")", use: txn.ColumnUse{Read: ids{1, 2, 3, 4, 5}}},
+			{sql: "SELECT k FROM scheduled_events(ev) WHERE e = 1", use: txn.ColumnUse{Read: ids{1, 3}}, legacy: true},
+			{sql: "SELECT _receipt FROM scheduled_events(ev)", use: txn.ColumnUse{}, legacy: true},
+			{sql: "SELECT ev.pl.name FROM scheduled_events(ev)", use: txn.ColumnUse{Read: ids{5}}, links: []string{"public.ev.pl"}, legacy: true},
+			{sql: "SELECT e FROM dead_letters(" + dlq + ")", use: txn.ColumnUse{Read: ids{3}}, legacy: true},
+			{sql: "SELECT * FROM dead_letters(" + dlq + ")", use: txn.ColumnUse{Read: ids{1, 2, 3, 4, 5}}, legacy: true},
 			{sql: "EMIT INTO ev (k) VALUES (1)", use: txn.ColumnUse{Read: ids{1}, Written: ids{1}, Defaults: ids{2, 3, 5}, Generated: ids{4}}},
 			{sql: "EMIT INTO ev (k, e) VALUES (1, 2) RETURNING e", use: txn.ColumnUse{Read: ids{1, 3}, Written: ids{1, 3}, Defaults: ids{2, 5}, Generated: ids{4}}},
-			{sql: "EMIT INTO ev (k, code) VALUES (s.k, s.code) FROM scheduled_events(ev) AS s", use: txn.ColumnUse{Read: ids{1, 1, 5}, Written: ids{1, 5}, Defaults: ids{2, 3}, Generated: ids{4}}},
-			{sql: "REDRIVE FROM dead_letters(" + dlq + ") WHERE e IS NULL", use: txn.ColumnUse{Read: ids{3}}},
-			{sql: "DELETE FROM dead_letters(" + dlq + ") WHERE k = 1 RETURNING e", use: txn.ColumnUse{Read: ids{1, 3}}},
-			{sql: "INSERT INTO dead_letters(" + dlq + ") (k, _deliver_count) VALUES (1, 2)", use: txn.ColumnUse{Read: ids{1}, Written: ids{1}, Defaults: ids{2, 3, 5}, Generated: ids{4}}},
-			{sql: "INSERT INTO dead_letters(" + dlq + ") (k, e) VALUES (1, 2) RETURNING e, _dead_letter_reason", use: txn.ColumnUse{Read: ids{1, 3}, Written: ids{1, 3}, Defaults: ids{2, 5}, Generated: ids{4}}},
+			{sql: "EMIT INTO ev (k, code) VALUES (s.k, s.code) FROM scheduled_events(ev) AS s", use: txn.ColumnUse{Read: ids{1, 1, 5}, Written: ids{1, 5}, Defaults: ids{2, 3}, Generated: ids{4}}, legacy: true},
+			{sql: "EMIT INTO ev (k, e, _headers) VALUES (1, 2, MAP['a' => 'b']) RETURNING e, _headers", use: txn.ColumnUse{Read: ids{1, 3}, Written: ids{1, 3}, Defaults: ids{2, 5}, Generated: ids{4}}, event: true},
+			{sql: "REDRIVE FROM dead_letters(" + dlq + ") WHERE e IS NULL", use: txn.ColumnUse{Read: ids{3}}, legacy: true},
+			{sql: "DELETE FROM dead_letters(" + dlq + ") WHERE k = 1 RETURNING e", use: txn.ColumnUse{Read: ids{1, 3}}, legacy: true},
+			{sql: "INSERT INTO dead_letters(" + dlq + ") (k, _deliver_count) VALUES (1, 2)", use: txn.ColumnUse{Read: ids{1}, Written: ids{1}, Defaults: ids{2, 3, 5}, Generated: ids{4}}, legacy: true},
+			{sql: "INSERT INTO dead_letters(" + dlq + ") (k, e) VALUES (1, 2) RETURNING e, _dead_letter_reason", use: txn.ColumnUse{Read: ids{1, 3}, Written: ids{1, 3}, Defaults: ids{2, 5}, Generated: ids{4}}, legacy: true},
 		} {
 			if c.stream && kind != catalog.KindStream {
+				continue
+			}
+			if c.legacy && kind == catalog.KindEvent {
+				continue
+			}
+			if c.event && kind != catalog.KindEvent {
 				continue
 			}
 			u := &usedEvents{}
@@ -223,4 +250,27 @@ func bindEventsPlan(t *testing.T, c eventsCatalog, sql string) plan.Plan {
 		t.Fatalf("bind %q: %v", sql, err)
 	}
 	return plan.Build(s.Statement)
+}
+
+func TestExplainEmitEventRecordsColumnAndNominalTypeUses(t *testing.T) {
+	cat := newEventsCatalog(t, catalog.KindEvent)
+	ev := cat.events.(*catalog.Event)
+	nom := types.NominalOf(types.NominalTarget{ID: 42, Schema: "public", Name: "tag"}, types.Of(types.String))
+	ev.Columns = slices.Clone(ev.Columns)
+	ev.Columns[1].Type = nom
+	ev.Columns[1].Default = &catalog.Expression{SQL: "'x'"}
+
+	u := &usedEvents{}
+	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	p := bindEventsPlan(t, cat, "EXPLAIN EMIT INTO ev (k, e) VALUES (1, 2) RETURNING e").(*plan.Explain)
+	if _, err := explain(u, acct, p); err != nil {
+		t.Fatalf("explain: %v", err)
+	}
+	slices.Sort(u.use.Read)
+	if !slices.Equal(u.use.Read, []catalog.ColumnID{1, 3}) || !slices.Equal(u.use.Written, []catalog.ColumnID{1, 3}) || !slices.Equal(u.use.Defaults, []catalog.ColumnID{2, 5}) || !slices.Equal(u.use.Generated, []catalog.ColumnID{4}) {
+		t.Fatalf("EXPLAIN EMIT INTO ev uses = %+v, want Read=[1 3] Written=[1 3] Defaults=[2 5] Generated=[4]", u.use)
+	}
+	if !slices.Contains(u.types, "public.tag") {
+		t.Fatalf("EXPLAIN EMIT INTO ev recorded nominal types = %v, want public.tag", u.types)
+	}
 }

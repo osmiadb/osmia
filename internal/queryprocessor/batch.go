@@ -1223,6 +1223,8 @@ func readsCommitted(p plan.Plan) bool {
 	switch p := p.(type) {
 	case *plan.Emit:
 		return slices.Contains(p.Deferred, true)
+	case *plan.EmitEvent:
+		return slices.Contains(p.Deferred, true)
 	case *plan.InsertDeadLetters:
 		return slices.Contains(p.Deferred, true)
 	case *plan.TriggerSchedule:

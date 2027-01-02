@@ -180,6 +180,8 @@ func conflictRead(r txn.Conflicted) (dberr.Msg, bool) {
 		return dberr.Sprintf("the read of the dead letters of the consumer %s", name), true
 	case catalog.ObjectQueue:
 		return dberr.Sprintf("the definition of the queue %s", name), true
+	case catalog.ObjectEvent:
+		return dberr.Sprintf("the definition of the event %s", name), true
 	case catalog.ObjectStream:
 		stream := dberr.Sprintf("the stream %s", name)
 		switch {

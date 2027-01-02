@@ -26,6 +26,7 @@ func (u *usedColumns) UseType(catalog.ObjectID, string, string, dberr.Ident)    
 func (u *usedColumns) UseStream(catalog.ObjectID, string, string, dberr.Ident)               {}
 func (u *usedColumns) UseQueue(catalog.ObjectID, string, string, dberr.Ident)                {}
 func (u *usedColumns) UseSchedule(catalog.ObjectID, string, string, dberr.Ident)             {}
+func (u *usedColumns) UseEvent(catalog.ObjectID, string, string, dberr.Ident)                {}
 func (u *usedColumns) UseLink(catalog.ObjectID, catalog.LinkID, string, string, dberr.Ident) {}
 func (u *usedColumns) DeferDDLCheck(func(catalog.Reader) error)                              {}
 
@@ -41,6 +42,8 @@ func (u *usedColumns) UseColumns(def *catalog.Table, schema, object string, _ db
 func (u *usedColumns) UseStreamColumns(catalog.StreamRef, string, string, dberr.Ident, txn.ColumnUse) {
 }
 func (u *usedColumns) UseDeadLettersColumns(catalog.DeadLetters, string, string, dberr.Ident, txn.ColumnUse) {
+}
+func (u *usedColumns) UseEventColumns(catalog.EventRef, string, string, dberr.Ident, txn.ColumnUse) {
 }
 
 // A statement records the columns of its table that it reads: the columns

@@ -77,6 +77,10 @@ func (*changeRecorder) Event(_ *catalog.EventSchema, _ catalog.StreamRef, e loge
 	return e, nil
 }
 
+func (*changeRecorder) EventLog(_ *catalog.Event, _ catalog.EventRef, e logentry.StreamEvent) (logentry.StreamEvent, error) {
+	return e, nil
+}
+
 // withoutColumn returns the definition of the table id with the n INT64
 // columns of definition, without the column of the ID col, as after DROP
 // COLUMN.
@@ -597,6 +601,9 @@ func (*stepEchoBuilder) Truncation(*catalog.Table, *catalog.Table) error {
 	return nil
 }
 func (*stepEchoBuilder) Event(_ *catalog.EventSchema, _ catalog.StreamRef, e logentry.StreamEvent) (logentry.StreamEvent, error) {
+	return e, nil
+}
+func (*stepEchoBuilder) EventLog(_ *catalog.Event, _ catalog.EventRef, e logentry.StreamEvent) (logentry.StreamEvent, error) {
 	return e, nil
 }
 

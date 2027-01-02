@@ -97,6 +97,7 @@ func (e *eventTxBuffer) chargeEmit(acct *account.Transaction, baseSize int) erro
 	}
 	e.bytes += int64(baseSize)
 	e.emits++
+	e.causedEmits++
 	return nil
 }
 
@@ -129,11 +130,13 @@ func collectCausedBy(ops []eventOp, capacity int) [][16]byte {
 			out = append(out, id)
 			return struct{}{}
 		},
-		truncate:  func(opTruncate) struct{} { return struct{}{} },
-		purge:     func(opPurge) struct{} { return struct{}{} },
-		redrive:   func(*opRedrive) struct{} { return struct{}{} },
-		deleteDLQ: func(*opDeleteDLQ) struct{} { return struct{}{} },
-		insertDLQ: func(*opInsertDLQ) struct{} { return struct{}{} },
+		truncate:      func(opTruncate) struct{} { return struct{}{} },
+		purge:         func(opPurge) struct{} { return struct{}{} },
+		redrive:       func(*opRedrive) struct{} { return struct{}{} },
+		deleteDLQ:     func(*opDeleteDLQ) struct{} { return struct{}{} },
+		insertDLQ:     func(*opInsertDLQ) struct{} { return struct{}{} },
+		eventEmit:     func(*opEventEmit) struct{} { return struct{}{} },
+		eventTruncate: func(opEventTruncate) struct{} { return struct{}{} },
 	}
 	for _, op := range ops {
 		matchEventOp(op, cases)
@@ -149,15 +152,17 @@ func collectCausedBy(ops []eventOp, capacity int) [][16]byte {
 func countCausedEmits(ops []eventOp) int {
 	n := 0
 	cases := eventOpCases[struct{}]{
-		emit:      func(*opEmit) struct{} { n++; return struct{}{} },
-		emitAsync: func(*opEmitAsync) struct{} { n++; return struct{}{} },
-		cancel:    func(opCancel) struct{} { return struct{}{} },
-		settle:    func(opSettle) struct{} { return struct{}{} },
-		truncate:  func(opTruncate) struct{} { return struct{}{} },
-		purge:     func(opPurge) struct{} { return struct{}{} },
-		redrive:   func(*opRedrive) struct{} { return struct{}{} },
-		deleteDLQ: func(*opDeleteDLQ) struct{} { return struct{}{} },
-		insertDLQ: func(*opInsertDLQ) struct{} { n++; return struct{}{} },
+		emit:          func(*opEmit) struct{} { n++; return struct{}{} },
+		emitAsync:     func(*opEmitAsync) struct{} { n++; return struct{}{} },
+		cancel:        func(opCancel) struct{} { return struct{}{} },
+		settle:        func(opSettle) struct{} { return struct{}{} },
+		truncate:      func(opTruncate) struct{} { return struct{}{} },
+		purge:         func(opPurge) struct{} { return struct{}{} },
+		redrive:       func(*opRedrive) struct{} { return struct{}{} },
+		deleteDLQ:     func(*opDeleteDLQ) struct{} { return struct{}{} },
+		insertDLQ:     func(*opInsertDLQ) struct{} { n++; return struct{}{} },
+		eventEmit:     func(*opEventEmit) struct{} { return struct{}{} },
+		eventTruncate: func(opEventTruncate) struct{} { return struct{}{} },
 	}
 	for _, op := range ops {
 		matchEventOp(op, cases)

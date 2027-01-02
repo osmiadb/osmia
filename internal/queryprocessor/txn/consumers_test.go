@@ -69,7 +69,7 @@ func TestTheSettlementsOfATransaction(t *testing.T) {
 	if err := tx.Recount(); err != nil {
 		t.Error(err)
 	}
-	ops, _, err := tx.buildStreamOps(tx.snaps.PostStep(), singleStream{catalog.NewStream(3)}, 0, nil)
+	ops, _, _, _, err := tx.buildStreamOps(tx.snaps.PostStep(), singleStream{catalog.NewStream(3)}, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

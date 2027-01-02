@@ -56,6 +56,8 @@ func ClassifyStatement(s Statement) DiskFullClass {
 		CreateEvent:       func(*CreateEvent) DiskFullClass { return DiskFullRejectClient },
 		AlterEvent:        func(*AlterEvent) DiskFullClass { return DiskFullRejectClient },
 		DropEvent:         func(*DropEvent) DiskFullClass { return DiskFullAdmitCatalogDrop },
+		TruncateEvent:     func(*TruncateEvent) DiskFullClass { return DiskFullAdmitClient },
+		EmitEvent:         func(*EmitEvent) DiskFullClass { return DiskFullRejectClient },
 		CreateStream:      func(*CreateStream) DiskFullClass { return DiskFullRejectClient },
 		AlterStream:       func(*AlterStream) DiskFullClass { return DiskFullRejectClient },
 		DropStream:        func(*DropStream) DiskFullClass { return DiskFullAdmitCatalogDrop },

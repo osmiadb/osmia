@@ -545,6 +545,9 @@ func dumpTo(b *strings.Builder, n any) {
 		for _, row := range n.Values {
 			items = append(items, "(values "+dumpList(exprs(row))+")")
 		}
+		if n.Query != nil {
+			items = append(items, n.Query)
+		}
 		if n.OrderingKey != nil {
 			items = append(items, "(ordering-key "+dump(n.OrderingKey)+")")
 		}

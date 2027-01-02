@@ -158,6 +158,11 @@ type Builder interface {
 	// does not have, and with SIZE_LIMIT_EXCEEDED when the event grows over
 	// the limit of an event.
 	Event(old *catalog.EventSchema, s catalog.StreamRef, e logentry.StreamEvent) (logentry.StreamEvent, error)
+	// EventLog returns the event e of EVENT log s, whose typed columns old
+	// built, built again with s.Def. It fails with ErrNewRule when s.Def has a
+	// CHECK constraint that old does not have, and with SIZE_LIMIT_EXCEEDED
+	// when the event grows over the limit of an event.
+	EventLog(old *catalog.Event, s catalog.EventRef, e logentry.StreamEvent) (logentry.StreamEvent, error)
 }
 
 // ErrNewRule is the failure of a Builder for a definition with a rule that
@@ -186,6 +191,8 @@ func (e DefinitionChanged) Error() string {
 		kind = "stream"
 	case catalog.ObjectQueue:
 		kind = "queue"
+	case catalog.ObjectEvent:
+		kind = "event"
 	}
 	return fmt.Sprintf("the definition of the %s %s.%s changed after the snapshot of the transaction in a way that its commit cannot follow without reads", kind, n.Schema, n.Object)
 }
@@ -594,6 +601,16 @@ type withColumns struct {
 	written *columnsWritten
 }
 
+func columnsOfDesc(d catalog.Descriptor) ([]catalog.Column, bool) {
+	if cs, ok := catalog.ColumnSchemaOf(d); ok {
+		return cs.Columns, true
+	}
+	if ev, ok := d.(*catalog.Event); ok {
+		return ev.Columns, true
+	}
+	return nil, false
+}
+
 // Check returns the error of the condition of the object, and else
 // OBJECT_NOT_FOUND for the first column that the definition of the object
 // in state does not have.
@@ -608,12 +625,12 @@ func (c withColumns) Check(state State) error {
 	if !found {
 		return nil
 	}
-	cs, ok := catalog.ColumnSchemaOf(d)
+	cols, ok := columnsOfDesc(d)
 	if !ok {
 		return nil
 	}
 	for i, id := range c.written.columns {
-		if _, has := cs.ColumnIndex(id); !has {
+		if _, has := columnIndex(cols, id); !has {
 			return catalog.NotFound(catalog.ObjectColumn, dberr.Qualified(c.written.objectIdent, c.written.idents[i]))
 		}
 	}
@@ -652,15 +669,15 @@ func (t *Tx) changedUse(c catalog.Reader) (Conflicted, bool, error) {
 		if !found {
 			continue
 		}
-		cs, ok := catalog.ColumnSchemaOf(d)
+		cols, ok := columnsOfDesc(d)
 		if !ok {
 			continue
 		}
-		pos, has := cs.ColumnIndex(u.column.ID)
+		pos, has := columnIndex(cols, u.column.ID)
 		if !has && u.part != byName {
 			continue
 		}
-		if !has || !kept && u.changed(cs.Columns[pos]) {
+		if !has || !kept && u.changed(cols[pos]) {
 			return t.definitionRead(u.table, u.step), true, nil
 		}
 	}

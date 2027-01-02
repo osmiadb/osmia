@@ -211,7 +211,7 @@ func TestStatementsAllClassificationCoverage(t *testing.T) {
 		InsertIntoDeadLetters:  stmtCase{mode: modeBind, sql: "INSERT INTO dead_letters(c) (id, _deliver_count) VALUES (1, 1)", want: bind.DiskFullRejectClient},
 		RedriveFromDeadLetters: stmtCase{mode: modeBind, sql: "REDRIVE FROM dead_letters(c) LIMIT 1", want: bind.DiskFullRejectClient},
 		DeleteFromDeadLetters:  stmtCase{mode: modeBind, sql: "DELETE FROM dead_letters(c) LIMIT 1", want: bind.DiskFullRejectClient},
-		TruncateEvent:          stmtCase{mode: modeUnimplemented},
+		TruncateEvent:          stmtCase{mode: modeBind, sql: "TRUNCATE EVENT ev_ex", want: bind.DiskFullAdmitClient},
 		TruncateStream:         stmtCase{mode: modeBind, sql: "TRUNCATE STREAM s", want: bind.DiskFullAdmitClient},
 		TruncateQueue:          stmtCase{mode: modeBind, sql: "TRUNCATE QUEUE q", want: bind.DiskFullAdmitClient},
 		TriggerSchedule:        stmtCase{mode: modeBind, sql: "TRIGGER SCHEDULE sc", want: bind.DiskFullRejectClient},

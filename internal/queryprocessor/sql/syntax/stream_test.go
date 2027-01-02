@@ -114,6 +114,18 @@ func TestStreamStatements(t *testing.T) {
 			"EMIT INTO row (error) VALUES (skip) VISIBLE AT t NAMED row ON ROW ERROR SKIP",
 			"(emit row (columns error) (values skip) (visible-at t (named row)) on-row-error-skip)",
 		},
+		{
+			"EMIT INTO billing.ev (a, b, _headers) SELECT o.a, o.b, MAP['k' => 'v'] FROM billing.orders AS o ORDER BY o.a RETURNING _event_id, _seq",
+			"(emit billing.ev (columns a b _headers) (query (select [o.a, o.b, (map (=> 'k' 'v'))] (from (billing.orders as o))) (order-by o.a)) (returning [_event_id, _seq]))",
+		},
+		{
+			"EMIT INTO billing.ev (a) WITH src AS (SELECT 1 AS a) SELECT a FROM src ON ROW ERROR SKIP",
+			"(emit billing.ev (columns a) (query (with src (query (select [1 as a]))) (select [a] (from src))) on-row-error-skip)",
+		},
+		{
+			"EMIT INTO billing.ev (a) (SELECT o.a FROM billing.orders AS o ORDER BY o.a)",
+			"(emit billing.ev (columns a) (query (select [o.a] (from (billing.orders as o))) (order-by o.a)))",
+		},
 
 		// CANCEL.
 		{"CANCEL ON orders.payment_timers RECEIPT $receipt", "(cancel (on orders.payment_timers) (receipt $receipt))"},
@@ -208,7 +220,10 @@ func TestStreamStatementErrors(t *testing.T) {
 		{"EMIT INTO s PAYLOAD p", "PAYLOAD", "expected the end of the statement, found a name"},
 		{"EMIT INTO s VALUES (1)", "VALUES", "expected the list of the columns that the EMIT writes, found a name; an EMIT with VALUES names its columns after the name of the stream"},
 		{"EMIT INTO s (a) VALUES", "", "expected '(', found the end of the statement"},
-		{"EMIT INTO s (a)", "", "expected VALUES, found the end of the statement"},
+		{"EMIT INTO s (a)", "", "expected VALUES or a query, found the end of the statement"},
+		{"EMIT INTO s SELECT 1", "SELECT", "expected the list of the columns that the EMIT writes, found a reserved word; an EMIT with a query names its columns after the name of the target"},
+		{"EMIT INTO s (SELECT 1)", "(", "expected the list of the columns that the EMIT writes, found '('; an EMIT with a query names its columns after the name of the target"},
+		{"EMIT INTO s (a) (SELECT 1) FROM u", "FROM", "expected the end of the statement, found a reserved word"},
 		{"EMIT INTO s ORDERING k", "k", "expected KEY, found a name"},
 		{"EMIT INTO s TENANT t", "TENANT", "expected the end of the statement, found a name"},
 		{"EMIT INTO s HEADERS", "", "expected an expression, found the end of the statement"},

@@ -110,7 +110,7 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 		cat = catalog.Get(writesOver{t: t, state: s}.Get)
 	}
 	var causedBy [][16]byte
-	if req.StreamOps, causedBy, err = t.buildStreamOps(s, cat, logentry.LSN(req.BaseCatalogVersion), nil); err != nil {
+	if req.StreamOps, req.DomainOps, req.EmitOrder, causedBy, err = t.buildStreamOps(s, cat, logentry.LSN(req.BaseCatalogVersion), nil); err != nil {
 		return commitrequest.Request{}, nil, err
 	}
 	if err := t.addRecord(&req, causedBy); err != nil {
@@ -263,11 +263,13 @@ func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version, 
 	if rec, ok := t.idem.mark.Get(); ok {
 		req.Writes = append(req.Writes, commitrequest.Point(rec.Key))
 	}
-	ops, _, err := t.buildStreamOps(view, c, v.Version(), b)
+	ops, domainOps, emitOrder, _, err := t.buildStreamOps(view, c, v.Version(), b)
 	if err != nil {
 		return commitrequest.Request{}, err
 	}
 	req.StreamOps = ops
+	req.DomainOps = domainOps
+	req.EmitOrder = emitOrder
 	req.BaseCatalogVersion = ids.CatalogVersion(v.Version())
 	return req, nil
 }

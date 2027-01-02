@@ -166,3 +166,56 @@ func TestBuilderChecksTheValuesOfAnEventBuiltAgain(t *testing.T) {
 		})
 	}
 }
+
+func TestBuilderEventLogRebuildsWithoutStreamRef(t *testing.T) {
+	oldSchema, defSchema := rebuiltEvents(t, types.Of(types.String), types.StringValue("origin"))
+	oldEv := &catalog.Event{ID: 7, Columns: oldSchema.Columns, MaxColumnID: oldSchema.MaxColumnID, Checks: oldSchema.Checks}
+	defEv := &catalog.Event{ID: 7, Columns: defSchema.Columns, MaxColumnID: defSchema.MaxColumnID, Checks: defSchema.Checks}
+	payload, err := codec.EncodeEventColumns(oldEv.Columns, []types.Value{types.Int64Value(3), types.Null(), types.Null()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := catalog.EventRef{ID: 7, Def: defEv, Name: "public.ev", NameIdent: identOf("public", "ev")}
+	b := Builder{Default: func(*catalog.Table, catalog.Column) (types.Value, error) { return types.StringValue("v"), nil }}
+
+	got, err := b.EventLog(oldEv, ref, logentry.StreamEvent{Headers: []logentry.StreamHeader{{Name: "x-trace", Value: logentry.NewEventText("1")}}, Payload: logentry.NewEventBytes(payload)})
+	if err != nil {
+		t.Fatalf("EventLog valid: %v", err)
+	}
+	vals := decodeAll(t, defEv.Columns, got.Payload.Bytes())
+	if vals[0].AsInt64() != 3 || vals[2].AsString() != "v" {
+		t.Fatalf("EventLog values = %v, want [3 NULL v]", vals)
+	}
+
+	// Rejects non-[a-z0-9_-] header key with INVALID_VALUE via codec.CheckHeaders.
+	_, err = b.EventLog(oldEv, ref, logentry.StreamEvent{Headers: []logentry.StreamHeader{{Name: "X-Trace.ID", Value: logentry.NewEventText("1")}}, Payload: logentry.NewEventBytes(payload)})
+	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.InvalidValue {
+		t.Fatalf("EventLog invalid header key = %v, want INVALID_VALUE", err)
+	}
+
+	// Rejects new CHECK constraint with txn.ErrNewRule.
+	defWithCheck := defEv.Clone()
+	defWithCheck.Checks = append(defWithCheck.Checks, catalog.Check{ID: 1, Name: "x_ok", Condition: catalog.Expression{SQL: "x <> ''"}})
+	refCheck := ref
+	refCheck.Def = defWithCheck
+	if _, err := b.EventLog(oldEv, refCheck, logentry.StreamEvent{Payload: logentry.NewEventBytes(payload)}); !errors.Is(err, txn.ErrNewRule) {
+		t.Fatalf("EventLog new CHECK = %v, want txn.ErrNewRule", err)
+	}
+
+	// Attributes NOT_NULL_VIOLATION to objectType EVENT.
+	defNoDef := defEv.Clone()
+	defNoDef.Columns = slices.Clone(defNoDef.Columns)
+	defNoDef.Columns[len(defNoDef.Columns)-1].Default = nil
+	refNoDef := ref
+	refNoDef.Def = defNoDef
+	nullB := Builder{Default: func(*catalog.Table, catalog.Column) (types.Value, error) { return types.Null(), nil }}
+	_, err = nullB.EventLog(oldEv, refNoDef, logentry.StreamEvent{Payload: logentry.NewEventBytes(payload)})
+	e, ok := errors.AsType[*dberr.Error](err)
+	if !ok || e.Reason() != reasons.NotNullViolation {
+		t.Fatalf("EventLog NULL without default = %v, want NOT_NULL_VIOLATION", err)
+	}
+	md := errMetadata(t, e)
+	if md[reasons.MetadataObjectType.Name()] != catalog.ObjectEvent || md[reasons.MetadataObjectName.Name()] != "public.ev" || md[reasons.MetadataColumn.Name()] != "x" {
+		t.Errorf("EventLog NOT_NULL_VIOLATION metadata = %v, want EVENT public.ev x", md)
+	}
+}

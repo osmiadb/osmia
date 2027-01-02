@@ -101,6 +101,14 @@ func (shapes) Event(old *catalog.EventSchema, s catalog.StreamRef, e logentry.St
 	return e, nil
 }
 
+func (shapes) EventLog(old *catalog.Event, s catalog.EventRef, e logentry.StreamEvent) (logentry.StreamEvent, error) {
+	if len(s.Def.Checks) > len(old.Checks) {
+		return logentry.StreamEvent{}, ErrNewRule
+	}
+	e.Payload = logentry.NewEventBytes(fmt.Appendf(nil, "columns=%d", len(s.Def.Columns)))
+	return e, nil
+}
+
 // tableOf returns the definition of the table with the ID id and n INT64
 // columns, as definition encodes it.
 func tableOf(t *testing.T, id catalog.ObjectID, n int) *catalog.Table {
@@ -405,6 +413,7 @@ func TestDefinitionChangedNamesTheKindOfTheObject(t *testing.T) {
 		catalog.ObjectTable:       "table",
 		catalog.ObjectStream:      "stream",
 		catalog.ObjectQueue:       "queue",
+		catalog.ObjectEvent:       "event",
 		catalog.ObjectNominalType: "type",
 		catalog.ObjectLink:        "link",
 	} {

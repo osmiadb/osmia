@@ -36,9 +36,9 @@ func (t *Tx) Recount() error {
 	if writes != t.acct.Writes() || reads != t.acct.ReadRecord() {
 		return fmt.Errorf("the account counts %d bytes of writes and %d bytes of the record of the reads, and the content has %d and %d bytes", t.acct.Writes(), t.acct.ReadRecord(), writes, reads)
 	}
-	if len(settled) != len(t.events.caused.settledSeen) || emits != t.events.emits {
-		return fmt.Errorf("caused_by tracker has settledSeen=%d emits=%d, want %d %d",
-			len(t.events.caused.settledSeen), t.events.emits, len(settled), emits)
+	if len(settled) != len(t.events.caused.settledSeen) || emits != t.events.causedEmits {
+		return fmt.Errorf("caused_by tracker has settledSeen=%d causedEmits=%d, want %d %d",
+			len(t.events.caused.settledSeen), t.events.causedEmits, len(settled), emits)
 	}
 	for _, id := range settled {
 		if _, ok := t.events.caused.settledSeen[id]; !ok {

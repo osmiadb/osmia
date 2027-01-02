@@ -128,6 +128,8 @@ type SchemaUseRecorder interface {
 	// UseSchedule records that a statement used the definition of the
 	// Schedule id, as UseTable does for a table.
 	UseSchedule(id catalog.ObjectID, schema, object string, nameIdent dberr.Ident)
+	// UseEvent records that a statement used the definition of EVENT log id.
+	UseEvent(id catalog.ObjectID, schema, object string, nameIdent dberr.Ident)
 	// UseLink records that a statement traversed or checked the LINK link of
 	// table, a table, a Stream, or a Queue, whose name with its namespace is
 	// tableName, and whose link name is linkName.
@@ -148,6 +150,9 @@ type SchemaUseRecorder interface {
 	// events of dl, whose event object's namespace and name are schema and
 	// object, as UseColumns does for a table.
 	UseDeadLettersColumns(dl catalog.DeadLetters, schema, object string, objectIdent dberr.Ident, use txn.ColumnUse)
+	// UseEventColumns records the columns read, written, defaulted, and
+	// generated on EVENT log ref.
+	UseEventColumns(ref catalog.EventRef, schema, object string, objectIdent dberr.Ident, use txn.ColumnUse)
 }
 
 // CounterAllocator allocates and raises AUTO_INCREMENT counter values on the
@@ -255,6 +260,7 @@ type Txn interface {
 	Catalog() catalog.Reader
 	SchemaUseRecorder
 	TableDMLContext
+	EventLogStager
 	StreamStager
 	ConsumerDMLContext
 	CatalogDDLContext
@@ -739,11 +745,13 @@ func (queryOnly) UseType(catalog.ObjectID, string, string, dberr.Ident)         
 func (queryOnly) UseStream(catalog.ObjectID, string, string, dberr.Ident)                        {}
 func (queryOnly) UseQueue(catalog.ObjectID, string, string, dberr.Ident)                         {}
 func (queryOnly) UseSchedule(catalog.ObjectID, string, string, dberr.Ident)                      {}
+func (queryOnly) UseEvent(catalog.ObjectID, string, string, dberr.Ident)                         {}
 func (queryOnly) UseLink(catalog.ObjectID, catalog.LinkID, string, string, dberr.Ident)          {}
 func (queryOnly) UseColumns(*catalog.Table, string, string, dberr.Ident, txn.ColumnUse)          {}
 func (queryOnly) UseStreamColumns(catalog.StreamRef, string, string, dberr.Ident, txn.ColumnUse) {}
 func (queryOnly) UseDeadLettersColumns(catalog.DeadLetters, string, string, dberr.Ident, txn.ColumnUse) {
 }
+func (queryOnly) UseEventColumns(catalog.EventRef, string, string, dberr.Ident, txn.ColumnUse) {}
 
 // transactionTime returns the transaction time of tx, to the microsecond
 // of a TIMESTAMP.
@@ -771,7 +779,7 @@ func useTables(tx SchemaUseRecorder, p plan.Plan) {
 	}
 	for _, s := range plan.StreamScans(p) {
 		useEvents(tx, s.Stream)
-		useStreamColumns(tx, s.Stream, txn.ColumnUse{Read: readEventColumns(s.Stream.Events, s.Stream.Reads)})
+		useStreamColumns(tx, s.Stream, txn.ColumnUse{Read: readEventColumns(&s.Stream.Events.ColumnSchema, s.Stream.Reads)})
 	}
 	useOwnerScans(tx, p)
 	for _, path := range plan.Paths(p) {
@@ -849,11 +857,22 @@ func useTables(tx SchemaUseRecorder, p plan.Plan) {
 		s := p.Stream
 		events := &s.Events.ColumnSchema
 		useStreamColumns(tx, s, txn.ColumnUse{
-			Read:      readEventColumns(s.Events, s.Reads),
+			Read:      readEventColumns(events, s.Reads),
 			Written:   columnIDs(events, p.Targets),
 			Defaults:  leftOut(events, p.Targets),
 			Generated: generatedIDs(events, p.Generated),
 		})
+	case *plan.EmitEvent:
+		ev := p.Event
+		cs := ev.Def.ColumnSchema()
+		use := txn.ColumnUse{
+			Read:      readEventColumns(&cs, ev.Reads),
+			Written:   columnIDs(&cs, p.Targets),
+			Defaults:  leftOut(&cs, p.Targets),
+			Generated: generatedIDs(&cs, p.Generated),
+		}
+		tx.UseEventColumns(ev.EventRef, ev.Schema, ev.Object, ev.NameIdent, use)
+		useColumnsUseNominalTypes(tx, cs.Columns, use)
 	case *plan.Redrive:
 		useDeadLetterColumns(tx, &p.Source.EventOwner, txn.ColumnUse{})
 	case *plan.DeleteDeadLetters:
@@ -915,7 +934,7 @@ func useDeadLetterColumns(tx SchemaUseRecorder, d *bind.EventOwner, use txn.Colu
 	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindConsumer, catalog.KindType, catalog.KindEvent:
 		tx.UseStream(d.EventsObjectID, d.EventsSchema, d.EventsObject, d.EventsIdent)
 	}
-	use.Read = readEventColumns(d.Events, d.Reads)
+	use.Read = readEventColumns(&d.Events.ColumnSchema, d.Reads)
 	tx.UseDeadLettersColumns(d.DeadLetters, d.EventsSchema, d.EventsObject, d.EventsIdent, use)
 	useColumnsUseNominalTypes(tx, d.Events.Columns, use)
 }
@@ -1017,22 +1036,17 @@ func readColumns(t bind.Table) []catalog.ColumnID {
 	return columnIDs(&t.Def.ColumnSchema, pos)
 }
 
-// readEventColumns returns the IDs of the columns of events that the
-// statement reads, whose positions are in reads: each column, when reads
-// is nil.
-func readEventColumns(events *catalog.EventSchema, reads *bind.ColumnSet) []catalog.ColumnID {
+// readEventColumns returns the IDs of the columns of cs that the statement
+// reads, whose positions are in reads: each column, when reads is nil.
+func readEventColumns(cs *catalog.ColumnSchema, reads *bind.ColumnSet) []catalog.ColumnID {
 	pos := reads.Positions()
 	if pos == nil {
-		pos = make([]int, len(events.Columns))
+		pos = make([]int, len(cs.Columns))
 		for i := range pos {
 			pos[i] = i
 		}
 	}
-	ids := make([]catalog.ColumnID, len(pos))
-	for i, at := range pos {
-		ids[i] = events.Columns[at].ID
-	}
-	return ids
+	return columnIDs(cs, pos)
 }
 
 // columnIDs returns the IDs of the columns of def at the positions pos.
@@ -1111,6 +1125,10 @@ func execute(tx Txn, r *run, p plan.Plan, env *bind.Env) (Result, error) {
 		return ddlExecutor{tx: tx}.alterEvent(p, env)
 	case *plan.DropEvent:
 		return Result{}, ddl.DropEvent(tx, p.Namespace, p.Name, p.Full, p.ID)
+	case *plan.TruncateEvent:
+		return newEventLogDML(tx, r).truncateEvent(p)
+	case *plan.EmitEvent:
+		return newEventLogDML(tx, r).emit(p, env)
 	case *plan.CreateStream:
 		return ddlExecutor{tx: tx}.createStream(p)
 	case *plan.AlterStream:

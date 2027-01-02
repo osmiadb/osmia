@@ -841,7 +841,29 @@ func (r *rebuildReader) HasTruncated(catalog.ObjectID, tenant.Key) bool {
 // NOT_NULL_VIOLATION. It fails with SIZE_LIMIT_EXCEEDED when the event
 // grows over the limit of an event.
 func (b Builder) Event(old *catalog.EventSchema, s catalog.StreamRef, e logentry.StreamEvent) (logentry.StreamEvent, error) {
-	def := s.Events
+	return b.rebuildEvent(s.ID, old.ColumnSchema, s.Events.ColumnSchema, e,
+		func(values []types.Value) error { return codec.CheckEventColumns(s, values) },
+		func(size int) error { return codec.CheckEventSize(s, size) },
+	)
+}
+
+// EventLog builds the typed columns of the event e of EVENT log s again with
+// s.Def, following the same rebuild rules as Event while attributing errors to
+// objectType EVENT.
+func (b Builder) EventLog(old *catalog.Event, s catalog.EventRef, e logentry.StreamEvent) (logentry.StreamEvent, error) {
+	return b.rebuildEvent(s.ID, old.ColumnSchema(), s.Def.ColumnSchema(), e,
+		func(values []types.Value) error { return codec.CheckEventLogColumns(s, values) },
+		func(size int) error { return codec.CheckEventLogSize(s, size) },
+	)
+}
+
+func (b Builder) rebuildEvent(
+	id catalog.ObjectID,
+	old, def catalog.ColumnSchema,
+	e logentry.StreamEvent,
+	checkCols func([]types.Value) error,
+	checkSize func(int) error,
+) (logentry.StreamEvent, error) {
 	for _, c := range def.Checks {
 		if !slices.ContainsFunc(old.Checks, func(o catalog.Check) bool { return o.ID == c.ID }) {
 			return logentry.StreamEvent{}, txn.ErrNewRule
@@ -857,7 +879,7 @@ func (b Builder) Event(old *catalog.EventSchema, s catalog.StreamRef, e logentry
 			continue
 		}
 		if t == nil {
-			t = catalog.NewTable(s.ID)
+			t = catalog.NewTable(id)
 			t.Columns = def.Columns
 		}
 		v, err := b.Default(t, c)
@@ -866,7 +888,7 @@ func (b Builder) Event(old *catalog.EventSchema, s catalog.StreamRef, e logentry
 		}
 		values[pos] = v
 	}
-	if err := codec.CheckEventColumns(s, values); err != nil {
+	if err := checkCols(values); err != nil {
 		return logentry.StreamEvent{}, err
 	}
 	payload, err := codec.EncodeEventColumns(def.Columns, values)
@@ -877,7 +899,7 @@ func (b Builder) Event(old *catalog.EventSchema, s catalog.StreamRef, e logentry
 	if err != nil {
 		return logentry.StreamEvent{}, err
 	}
-	if err := codec.CheckEventSize(s, len(payload)+headerBytes); err != nil {
+	if err := checkSize(len(payload) + headerBytes); err != nil {
 		return logentry.StreamEvent{}, err
 	}
 	e.Payload = logentry.NewEventBytes(payload)

@@ -56,7 +56,7 @@ func (t *Tx) Settle(s commitrequest.ConsumerSettle) error {
 	if err != nil {
 		return err
 	}
-	if err := t.events.caused.chargeSettle(t.acct, t.sp, s, size, t.events.emits); err != nil {
+	if err := t.events.caused.chargeSettle(t.acct, t.sp, s, size, t.events.causedEmits); err != nil {
 		return err
 	}
 	t.events.bytes += int64(size)

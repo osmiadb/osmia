@@ -31,6 +31,10 @@ func explain(tx SchemaUseRecorder, acct *account.Statement, p *plan.Explain) (Re
 		tx.UseTable(of.Table.Def.ID, of.Table.Schema, of.Table.Object, of.Table.NameIdent)
 	case *plan.Emit:
 		useEvents(tx, of.Stream)
+	case *plan.EmitEvent:
+		tx.UseEvent(of.Event.ID, of.Event.Schema, of.Event.Object, of.Event.NameIdent)
+	case *plan.TruncateEvent:
+		tx.UseEvent(of.Event.ID, of.Event.Schema, of.Event.Object, of.Event.NameIdent)
 	case *plan.Cancel:
 		useTarget(tx, of.Target)
 	case *plan.TriggerSchedule:

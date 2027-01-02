@@ -108,6 +108,9 @@ func (b binder) bindDropOutbox(s *syntax.DropOutbox) (*DropOutbox, error) {
 	if s.On == nil {
 		return out, nil
 	}
+	if err := b.noEventLog(s.On, "DROP OUTBOX"); err != nil {
+		return nil, err
+	}
 	target, err := b.asyncTarget(s.On, catalog.ObjectStream, catalog.KindStream, catalog.KindQueue)
 	if err != nil {
 		return nil, err

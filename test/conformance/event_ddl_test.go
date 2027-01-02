@@ -92,12 +92,28 @@ func TestEventDDLAndSystemViews(t *testing.T) {
 				{"CREATE EVENT ev_empty_set SET", failure{code: connect.CodeInvalidArgument, reason: "SQL_SYNTAX", metadata: map[string]string{"sqlOffset": "29"}}},
 				{"CREATE EVENT ev_shared (id INT64, SHARED)", sqlSyntaxAt("CREATE EVENT ev_shared (id INT64, SHARED)", ")")},
 				{"DROP EVENT billing.ev_global CASCADE", sqlSyntaxAt("DROP EVENT billing.ev_global CASCADE", "CASCADE")},
-				// CREATE CONSUMER ... ON <event> is strictly rejected.
+				// CREATE CONSUMER ... ON <event> is rejected when the consumer does not exist,
+				// and succeeds as a no-op with IF NOT EXISTS when the name already exists.
 				{"CREATE CONSUMER c_bad ON billing.ev_global", invalidRequest},
 				{"CREATE CONSUMER c_bad2 ON billing.order_paid", invalidRequest},
+				{"CREATE CONSUMER IF NOT EXISTS c_bad3 ON billing.ev_global", invalidRequest},
 			} {
 				cl.execDDLFails(t, tc.want, sqlStep(tc.sql))
 			}
+			cl.execDDL(t, sqlStep("CREATE CONSUMER IF NOT EXISTS ev_empty ON billing.ev_global"))
+
+			// Nominal type dependency protection across CREATE EVENT, RENAME TO, and DROP EVENT.
+			cl.execDDL(t, sqlSteps(
+				"CREATE TYPE billing.ev_tag_t AS STRING",
+				"CREATE EVENT billing.ev_typed (tag billing.ev_tag_t)",
+			)...)
+			cl.execDDLFails(t, dependentsExist("COLUMN", "billing.ev_typed.tag"), sqlStep("DROP TYPE billing.ev_tag_t"))
+			cl.execDDL(t, sqlStep("ALTER EVENT billing.ev_typed RENAME TO ev_typed_v2"))
+			cl.execDDLFails(t, dependentsExist("COLUMN", "billing.ev_typed_v2.tag"), sqlStep("DROP TYPE billing.ev_tag_t"))
+			cl.execDDL(t, sqlSteps(
+				"DROP EVENT billing.ev_typed_v2",
+				"DROP TYPE billing.ev_tag_t",
+			)...)
 
 			// ALTER EVENT supports settings updates and immediate online schema changes,
 			// and rejects ADD LINK / DROP LINK / non-event features.
@@ -109,6 +125,13 @@ func TestEventDDLAndSystemViews(t *testing.T) {
 				"ALTER EVENT billing.ev_global ALTER COLUMN doubled DROP EXPRESSION",
 				"ALTER EVENT billing.ev_global RENAME COLUMN note TO memo",
 				"ALTER EVENT billing.ev_global ADD CONSTRAINT chk_extra CHECK (extra IS NULL OR extra <> '')",
+			)...)
+			chkAfterAdd := cl.queryRows(t, "SELECT object_type, object_name, constraint_type, check_expr FROM system.constraints WHERE schema_name = 'billing' AND object_type = 'EVENT' AND object_name = 'ev_global' ORDER BY constraint_name")
+			wantEventRows(t, "system.constraints after ADD CONSTRAINT", chkAfterAdd, []*osmiav1.Row{
+				values(stringValue("EVENT"), stringValue("ev_global"), stringValue("CHECK"), stringValue("amount >= 0")),
+				values(stringValue("EVENT"), stringValue("ev_global"), stringValue("CHECK"), stringValue("extra IS NULL OR extra <> ''")),
+			})
+			cl.execDDL(t, sqlSteps(
 				"ALTER EVENT billing.ev_global DROP CONSTRAINT chk_extra",
 				"ALTER EVENT billing.ev_global DROP COLUMN memo",
 				"ALTER EVENT billing.ev_global RENAME TO ev_global_v2",
@@ -117,6 +140,30 @@ func TestEventDDLAndSystemViews(t *testing.T) {
 				"ALTER EVENT billing.ev_global_v2 ALTER COLUMN s RENAME FIELD b TO c",
 				"ALTER EVENT billing.ev_global_v2 ALTER COLUMN s DROP FIELD c",
 			)...)
+			evAfterAlter := cl.queryRows(t, "SELECT schema_name, event_name, scope, CAST(max_age AS Nullable(STRING)), max_bytes, max_bytes_per_tenant FROM system.events WHERE schema_name = 'billing' ORDER BY event_name")
+			wantEventRows(t, "system.events after ALTER EVENT", evAfterAlter, []*osmiav1.Row{
+				values(stringValue("billing"), stringValue("ev_global_v2"), stringValue("GLOBAL"), nullValue(), uint64Value(1<<20), nullValue()),
+				values(stringValue("billing"), stringValue("order_paid"), stringValue("TENANT"), stringValue("30d"), uint64Value(10<<20), uint64Value(1<<20)),
+			})
+			colsAfterAlter := cl.queryRows(t, "SELECT object_name, column_name, data_type, is_nullable, default_expr, generated_expr FROM system.columns WHERE schema_name = 'billing' AND object_type = 'EVENT' AND object_name = 'ev_global_v2' ORDER BY ordinal_position")
+			wantEventRows(t, "system.columns after ALTER EVENT", colsAfterAlter, []*osmiav1.Row{
+				values(stringValue("ev_global_v2"), stringValue("price"), stringValue("INT64"), boolValue(false), stringValue("5"), nullValue()),
+				values(stringValue("ev_global_v2"), stringValue("amount"), stringValue("INT64"), boolValue(false), stringValue("10"), nullValue()),
+				values(stringValue("ev_global_v2"), stringValue("doubled"), stringValue("INT64"), boolValue(false), nullValue(), nullValue()),
+				values(stringValue("ev_global_v2"), stringValue("extra"), stringValue("Nullable(STRING)"), boolValue(true), nullValue(), nullValue()),
+				values(stringValue("ev_global_v2"), stringValue("s"), stringValue("Nullable(Struct(a INT64))"), boolValue(true), nullValue(), nullValue()),
+			})
+			chkAfterDrop := cl.queryRows(t, "SELECT object_type, object_name, constraint_type, check_expr FROM system.constraints WHERE schema_name = 'billing' AND object_type = 'EVENT' AND object_name = 'ev_global_v2' ORDER BY constraint_name")
+			wantEventRows(t, "system.constraints after DROP CONSTRAINT and RENAME TO", chkAfterDrop, []*osmiav1.Row{
+				values(stringValue("EVENT"), stringValue("ev_global_v2"), stringValue("CHECK"), stringValue("amount >= 0")),
+			})
+			// ADD CHECK fails with CHECK_VIOLATION on an OriginDefault and rejects pre-existing columns.
+			cl.execDDLFails(t,
+				failure{code: connect.CodeFailedPrecondition, reason: "CHECK_VIOLATION", metadata: map[string]string{"objectType": "EVENT", "objectName": "billing.order_paid", "constraint": "chk_flag"}},
+				sqlStep("ALTER EVENT billing.order_paid ADD COLUMN flag INT64 DEFAULT 1"),
+				sqlStep("ALTER EVENT billing.order_paid ADD CONSTRAINT chk_flag CHECK (flag > 10)"),
+			)
+			cl.execDDLFails(t, invalidRequest, sqlStep("ALTER EVENT billing.order_paid ADD CONSTRAINT chk_old CHECK (amount > 1)"))
 			for _, tc := range []struct {
 				sql  string
 				want failure
@@ -193,17 +240,44 @@ func TestEventPrivilegesAndDropRevocation(t *testing.T) {
 			t.Errorf("%s = %v (code %s), want InvalidArgument", rev, rerr, connect.CodeOf(rerr))
 		}
 	}
-	// CREATE CONSUMER ... ON <event> fails with INVALID_REQUEST even without SUBSCRIBE privilege.
+	// CREATE CONSUMER ... ON <event> fails with INVALID_REQUEST even without SUBSCRIBE privilege,
+	// while IF NOT EXISTS on an existing consumer name succeeds as a no-op.
+	if err := execCatalogErr(t, admin,
+		"CREATE STREAM evs.st_src (k INT64)",
+		"CREATE CONSUMER evs.existing_c ON evs.st_src",
+	); err != nil {
+		t.Fatalf("consumer setup: %v", err)
+	}
 	noSub := createRoleWithToken(t, s, admin, "r_ev_create", "tok_ev_create", "GRANT CREATE ON SCHEMA evs TO r_ev_create")
+	if err := execCatalogErr(t, noSub, "CREATE CONSUMER IF NOT EXISTS evs.existing_c ON evs.ev1"); err != nil {
+		t.Fatalf("CREATE CONSUMER IF NOT EXISTS existing ON EVENT without SUBSCRIBE = %v, want nil", err)
+	}
+	if err := execCatalogErr(t, noSub, "CREATE CONSUMER IF NOT EXISTS evs.new_c ON evs.ev1"); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("CREATE CONSUMER IF NOT EXISTS new ON EVENT without SUBSCRIBE = %v, want InvalidArgument", err)
+	}
 	if err := execCatalogErr(t, noSub, "CREATE CONSUMER evs.bad_c ON evs.ev1"); connect.CodeOf(err) != connect.CodeInvalidArgument {
 		t.Fatalf("CREATE CONSUMER ON EVENT without SUBSCRIBE = %v, want InvalidArgument", err)
 	}
-	// DROP EVENT revokes object grants so recreating the same name inherits none.
+	// ALTER EVENT ... RENAME TO moves object grants to the new name; recreating the old name inherits none.
 	if err := execCatalogErr(t, admin,
-		"DROP EVENT evs.ev1",
+		"ALTER EVENT evs.ev1 RENAME TO ev1_renamed",
 		"CREATE EVENT evs.ev1 (kind STRING)",
 	); err != nil {
-		t.Fatalf("drop/recreate ev1: %v", err)
+		t.Fatalf("rename/recreate ev1: %v", err)
+	}
+	afterRename := admin.queryRows(t, "SELECT role_name, privilege, object_type, schema_name, object_name FROM system.grants WHERE role_name = 'r_ev' ORDER BY object_name, privilege")
+	wantEventRows(t, "system.grants after RENAME TO", afterRename, []*osmiav1.Row{
+		values(stringValue("r_ev"), stringValue("EMIT"), stringValue("EVENT"), stringValue("evs"), stringValue("ev1_renamed")),
+		values(stringValue("r_ev"), stringValue("SELECT"), stringValue("EVENT"), stringValue("evs"), stringValue("ev1_renamed")),
+		values(stringValue("r_ev"), stringValue("TRUNCATE"), stringValue("EVENT"), stringValue("evs"), stringValue("ev1_renamed")),
+		values(stringValue("r_ev"), stringValue("SELECT"), stringValue("EVENT"), stringValue("evs"), stringValue("ev2")),
+	})
+	// DROP EVENT revokes object grants so recreating the same name inherits none.
+	if err := execCatalogErr(t, admin,
+		"DROP EVENT evs.ev1_renamed",
+		"CREATE EVENT evs.ev1_renamed (kind STRING)",
+	); err != nil {
+		t.Fatalf("drop/recreate ev1_renamed: %v", err)
 	}
 	afterDrop := admin.queryRows(t, "SELECT role_name, privilege, object_type, schema_name, object_name FROM system.grants WHERE role_name = 'r_ev' ORDER BY object_name, privilege")
 	wantEventRows(t, "system.grants after DROP EVENT", afterDrop, []*osmiav1.Row{

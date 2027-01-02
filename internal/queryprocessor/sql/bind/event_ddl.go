@@ -60,6 +60,27 @@ func applyColumnSchemaToEvent(ev *catalog.Event, cs *catalog.ColumnSchema) error
 	return nil
 }
 
+// syncedObject brings a.object in sync with a.def and returns it.
+// For an EVENT, a.def holds a detached ColumnSchema copy of a.object.
+func (a *alteration) syncedObject() (catalog.Descriptor, error) {
+	err := catalog.MatchDescriptor(a.object, catalog.DescriptorCases[error]{
+		Namespace:   func(*catalog.Namespace) error { return nil },
+		NominalType: func(*catalog.NominalType) error { return nil },
+		Table:       func(*catalog.Table) error { return nil },
+		Stream:      func(*catalog.Stream) error { return nil },
+		Queue:       func(*catalog.Queue) error { return nil },
+		Consumer:    func(*catalog.Consumer) error { return nil },
+		Schedule:    func(*catalog.Schedule) error { return nil },
+		Event: func(ev *catalog.Event) error {
+			return applyColumnSchemaToEvent(ev, a.def.columns())
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return a.object, nil
+}
+
 // CreateEvent is a bound CREATE EVENT statement for a new object name.
 type CreateEvent struct {
 	Namespace  catalog.ObjectID
@@ -247,7 +268,7 @@ func (b ddlBinder) bindAlterEvent(s *syntax.AlterEvent) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := applyColumnSchemaToEvent(def, cs); err != nil {
+	if _, err := a.syncedObject(); err != nil {
 		return nil, err
 	}
 	out.Origin, out.Rename = a.origin, a.rename

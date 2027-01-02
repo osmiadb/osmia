@@ -43,7 +43,7 @@ func (d ddlExecutor) alterEvents(p *plan.AlterStream, env *bind.Env) (Result, er
 		if !ok {
 			return Result{}, fmt.Errorf("the ALTER of the events of %s holds the definition of a %s", p.Full, def.Object().Kind)
 		}
-		if err := checkOrigin(p.Kind, p.Full, p.FullIdent, p.OriginCheck, e.Columns, env); err != nil {
+		if err := checkOrigin(p.Kind, p.FullIdent, p.OriginCheck, e.Columns, env); err != nil {
 			return Result{}, err
 		}
 	}
@@ -81,7 +81,7 @@ func (d ddlExecutor) alterEvent(p *plan.AlterEvent, env *bind.Env) (Result, erro
 			return Result{}, err
 		}
 	}
-	if err := checkOrigin(catalog.KindEvent, p.Full, p.FullIdent, p.OriginCheck, def.Columns, env); err != nil {
+	if err := checkOrigin(catalog.KindEvent, p.FullIdent, p.OriginCheck, def.Columns, env); err != nil {
 		return Result{}, err
 	}
 	full := p.Full
@@ -100,7 +100,7 @@ func (d ddlExecutor) alterEvent(p *plan.AlterEvent, env *bind.Env) (Result, erro
 
 // checkOrigin checks ck against the OriginDefault values of cols. A condition
 // that evaluates to FALSE fails with CHECK_VIOLATION.
-func checkOrigin(kind catalog.ObjectKind, _ string, fullIdent dberr.Ident, ck *bind.OriginCheck, cols []catalog.Column, env *bind.Env) error {
+func checkOrigin(kind catalog.ObjectKind, fullIdent dberr.Ident, ck *bind.OriginCheck, cols []catalog.Column, env *bind.Env) error {
 	if ck == nil {
 		return nil
 	}

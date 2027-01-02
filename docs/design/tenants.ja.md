@@ -377,7 +377,7 @@ COMMIT;
 * **書き込み：** `TENANT KEY` テーブルの強制リンク検査は、書く行と同じテナントの中で指す行を探す。他のテナントにだけある主キーの値は、エラー（`REFERENCE_VIOLATION`）とする。
 * **たどる読み取り：** `TENANT KEY` を宣言したオブジェクトの行・イベントから `TENANT(T)` テーブルへのリンクをたどると、常にその行・イベントと同じテナントの中で対象を読む（[リンクをたどる](expressions.ja.md#リンクをたどる)）。そのため、`CROSS TENANT` クエリでリンクをたどっても、テナントをまたいで別のテナントの行につながることはない。TN-1（[不変条件](architecture.ja.md#不変条件)）は、この構造で守られる。
 * `PURGE TENANT` は、リンクを確かめない。リンクが `PURGE TENANT` を止めることはない。強制リンクは 1 つのテナントの中に閉じており、テナントの外の行がテナントの中の行を指すことはないためである。
-* **[`EVENT`](events.ja.md) と [`TASK`](tasks.ja.md) の区画配置と他区画との連携：** `EVENT` と `TASK` も `TENANT KEY (<列>)` の有無によって各 Tenant Shard または Global Shard の単一区画に属し、既定の非強制 `LINK` のみを持てる（`TENANT(T) → TENANT(T)`、`TENANT(T) → SHARED`、`GLOBAL → GLOBAL`、`GLOBAL → SHARED` が可であり、`ENFORCED` は不可）。`TASK` を使って異なるテナントや Global Shard と連携するときは、仕事を自区画の `TASK` に置いてワーカーが相手区画へ冪等に書きに行く（[シャードを跨ぐ仕事](tasks.ja.md#シャードを跨ぐ仕事)）。
+* **[`EVENT`](events.ja.md) と [`TASK`](tasks.ja.md) の区画配置と他区画との連携：** `EVENT` と `TASK` も `TENANT KEY (<列>)` の有無によって各 Tenant Shard または Global Shard の単一区画に属する。`TASK` は既定の非強制 `LINK` のみを持てる（`TENANT(T) → TENANT(T)`、`TENANT(T) → SHARED`、`GLOBAL → GLOBAL`、`GLOBAL → SHARED` が可であり、`ENFORCED` は不可）。`TASK` を使って異なるテナントや Global Shard と連携するときは、仕事を自区画の `TASK` に置いてワーカーが相手区画へ冪等に書きに行く（[シャードを跨ぐ仕事](tasks.ja.md#シャードを跨ぐ仕事)）。
 
 ## `TRUNCATE` と `PURGE`
 

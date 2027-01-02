@@ -123,8 +123,7 @@ func checkEventLinkName(name *syntax.Ident, kind catalog.ObjectKind) error {
 // noEventElement returns the INVALID_REQUEST error of what, an element of a
 // table that the events of the object full of the kind kind do not have.
 func noEventElement(what dberr.Msg, full string, kind catalog.ObjectKind) error {
-	word := objectKindWord(kind)
-	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the %s %s has %s, which the events of a %s do not have: an event is written once and has no key", word, qualifiedIdent(full), what, word))
+	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the %s %s has %s, which the events of %s do not have: an event is written once and has no key", objectKindWord(kind), qualifiedIdent(full), what, objectKindWithArticle(kind)))
 }
 
 // AlterStream is an ALTER STREAM or an ALTER QUEUE of an object that
@@ -281,15 +280,14 @@ func (b ddlBinder) bindAlterEvents(kind catalog.ObjectKind, s *syntax.AlterEvent
 }
 
 // refuseEvent fails with INVALID_REQUEST when the action of s is one that
-// ALTER STREAM and ALTER QUEUE do not take on the object full of the kind
-// kind: what names the unsupported feature.
+// ALTER STREAM, ALTER QUEUE, and ALTER EVENT do not take on the object full
+// of the kind kind: what names the unsupported feature.
 func refuseEvent(s *syntax.SchemaAlteration, full string, kind catalog.ObjectKind, what dberr.Msg) error {
-	word := objectKindWord(kind)
-	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("ALTER %s ... %s of the %s %s: the events of a %s have no %s", objectKindUpper(kind), alterActionMsg(s.Action), word, qualifiedIdent(full), word, what))
+	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("ALTER %s ... %s of the %s %s: the events of %s have no %s", objectKindUpper(kind), alterActionMsg(s.Action), objectKindWord(kind), qualifiedIdent(full), objectKindWithArticle(kind), what))
 }
 
 // addEventCheck binds ADD [CONSTRAINT <name>] CHECK (<condition>) into a,
-// which alters the events of a Stream or a Queue. On an object that
+// which alters the events of a Stream, a Queue, or an Event. On an object that
 // the transaction created, which has no event, the constraint is added as
 // CREATE would add it. On an object that existed before, the condition
 // reads only columns that the transaction added, whose values in each event
@@ -326,8 +324,8 @@ func (b ddlBinder) addEventCheck(s *syntax.SchemaAlteration, a *alteration) (*Or
 			continue
 		}
 		if hasCol(col.ID) {
-			word := objectKindWord(a.kind)
-			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the CHECK constraint %s of the %s %s reads the column %s, which the events that are there have, and the events do not change to be checked; a CHECK constraint added to a %s that has events reads only columns that the same transaction added", dberr.IdentOf(def.Checks[len(def.Checks)-1]), word, qualifiedIdent(a.full), dberr.IdentOf(col), word))
+			withArticle := objectKindWithArticle(a.kind)
+			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the CHECK constraint %s of the %s %s reads the column %s, which the events that are there have, and the events do not change to be checked; a CHECK constraint added to %s that has events reads only columns that the same transaction added", dberr.IdentOf(def.Checks[len(def.Checks)-1]), objectKindWord(a.kind), qualifiedIdent(a.full), dberr.IdentOf(col), withArticle))
 		}
 		out.Columns = append(out.Columns, pos)
 	}

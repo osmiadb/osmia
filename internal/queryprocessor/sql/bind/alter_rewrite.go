@@ -259,7 +259,11 @@ func (c changedObjects) Descriptor(id catalog.ObjectID) (catalog.Descriptor, boo
 // error of the bind, such as a name that now names both the table and a
 // column.
 func (b ddlBinder) checkKept(a *alteration, full string) error {
-	defs := []catalog.Descriptor{a.object}
+	obj, err := a.syncedObject()
+	if err != nil {
+		return err
+	}
+	defs := []catalog.Descriptor{obj}
 	for _, p := range a.peers {
 		defs = append(defs, p.Def)
 	}

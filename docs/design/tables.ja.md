@@ -169,7 +169,7 @@ CREATE TABLE employees (
 
 ### リンクの検査
 
-以下の書き込み時・削除時の検査は、**`TABLE` どうしの強制リンク（`LINK ... ENFORCED`）にのみ適用**する（`ENFORCED` を付けない既定の `LINK` は書き込み・削除の検査を行わない。また、[`EVENT`](events.ja.md) と [`TASK`](tasks.ja.md) は既定の `LINK` のみを宣言でき、`ENFORCED` を付けると台帳に行が残る間親を消せなくなるため `INVALID_REQUEST` とする。親が消えたら仕事を打ち切る指定は [`TASK` の `CANCEL IF ABSENT`](tasks.ja.md#親がないときcancel-if-absent) で書く）。
+以下の書き込み時・削除時の検査は、**`TABLE` どうしの強制リンク（`LINK ... ENFORCED`）にのみ適用**する（`ENFORCED` を付けない既定の `LINK` は書き込み・削除の検査を行わない。また、[`TASK`](tasks.ja.md) は既定の `LINK` のみを宣言でき、`ENFORCED` を付けると台帳に行が残る間親を消せなくなるため `INVALID_REQUEST` とする。親が消えたら仕事を打ち切る指定は [`TASK` の `CANCEL IF ABSENT`](tasks.ja.md#親がないときcancel-if-absent) で書く）。
 
 * **部分 `NULL` と存在強制：**
   * リンクの構成列のうち **1 つでも `NULL` があれば**、そのリンクは未設定とみなし、対象テーブルの存在検査を行わない。

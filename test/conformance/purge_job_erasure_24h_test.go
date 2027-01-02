@@ -42,19 +42,20 @@ const (
 	purgeJobDoneRows       = 3
 	purgeJobSweptRows      = 3
 	purgeJobSmallPadBytes  = 256
-	// 700 inline 12 KiB rows (~8.2 MiB) in pj_pad_nbr push table_row (0x01)
-	// past DataFileSizeTarget (16 MiB) so level 6 splits inside 0x0108, keeping
-	// the first .data file (all baseMarkers) at 5 slices <= DataFileSlicesMax.
-	purgeJobSplitPadRows = 700
-	// 1,600 inline 12 KiB outbox_payload (0x20) events (~18.8 MiB) emitted
-	// under PAUSE OUTBOX live directly in KV .data files (below the 16 KiB
-	// LargeValueThreshold) and push the second level 6 .data file past
-	// DataFileSizeTarget so level 6 splits inside 0x20 (between 0x1f and 0x21).
-	// The third .data file starts at 0x20 and spans 0x20 (two slices across
-	// the emit-hour boundary), 0x21, 0x25, 0x28, and 0x2a (6 slices <=
-	// DataFileSlicesMax = 8), keeping 0x28, 0x2a, and 0x2b on disk until
-	// RewriteStartAge (12h).
-	purgeJobOutboxPadEvents = 1600
+	// 5,000 rows in pj_pad_nbr (a TENANT KEY table created last, holding the
+	// highest table ID) with 3,600-byte primary keys (< KeyMaxBytes = 4096)
+	// write ~18.2 MiB into both table_row (0x01) and row_id_map (0x19),
+	// exceeding DataFileSizeTarget (16 MiB) in each range. Level 6 splits inside
+	// 0x01 (keeping the first .data file with all baseMarkers at <=
+	// DataFileSlicesMax) and again inside 0x19 (sorting after earlier tables'
+	// 0x02, 0x18, and 0x19 spans), so the trailing .data file starts in
+	// pj_pad_nbr's 0x19 values and spans only 0x19..0x2b (<= DataFileSlicesMax
+	// = 8), keeping 0x28, 0x2a, and 0x2b on disk until RewriteStartAge (12h).
+	// The level 6 .data file that spans from pj_pad_nbr's 0x01 rows into 0x19
+	// also holds purged canaries. It exceeds DataFileSlicesMax after purge, so
+	// RowFileSlices rewrites it before RewriteStartAge.
+	purgeJobSplitPadRows    = 5000
+	purgeJobSplitPadPKBytes = 3600
 	purgeJobKeepBatchRows   = 24
 	purgeJobRewriteStart    = 12 * time.Hour
 	purgeJobPreRewriteHold  = 11 * time.Hour
@@ -174,38 +175,25 @@ func seedNeighborKeepRows(t *testing.T, cl *client, tn, prefix, sentinel string,
 
 func seedInlineDataSplitRows(t *testing.T, cl *client, tn, sentinel string) {
 	t.Helper()
-	// Keep payload strictly under 16 KiB so it stays inline in .data SST files.
-	pad := sentinel + strings.Repeat("s", purgeJobInlinePadBytes-len(sentinel))
-	for start := 0; start < purgeJobSplitPadRows; start += 32 {
-		end := min(start+32, purgeJobSplitPadRows)
+	// Embed sentinel inside the 3,600-byte primary key (< KeyMaxBytes = 4096)
+	// so each row writes it inline into both table_row (0x01) keys and
+	// row_id_map (0x19) values, keeping neighbor co-location across both splits.
+	tailLen := purgeJobSplitPadPKBytes - len(fmt.Sprintf("Z-PAD-%05d-%s-", 0, sentinel))
+	if tailLen <= 0 {
+		t.Fatalf("sentinel %q leaves no room in %d-byte PK", sentinel, purgeJobSplitPadPKBytes)
+	}
+	tail := strings.Repeat("k", tailLen)
+	for start := 0; start < purgeJobSplitPadRows; start += 64 {
+		end := min(start+64, purgeJobSplitPadRows)
 		steps := make([]*osmiav1.SqlStep, 0, end-start)
 		for i := start; i < end; i++ {
+			pk := fmt.Sprintf("Z-PAD-%05d-%s-%s", i, sentinel, tail)
 			steps = append(steps, sqlStep(
-				"INSERT INTO pj_pad_nbr (id, note, pad) VALUES ($p1, 'pad', $p2)",
-				stringValue(fmt.Sprintf("Z-PAD-%04d", i)), stringValue(pad),
+				"INSERT INTO pj_pad_nbr (id, note, pad) VALUES ($p1, 'pad', 'p')",
+				stringValue(pk),
 			))
 		}
 		cl.batchIn(t, tn, steps...)
-	}
-}
-
-func seedInlineOutboxSplitEvents(t *testing.T, cl *client, tn, sentinel string) {
-	t.Helper()
-	// Keep event body strictly under 16 KiB so outbox_payload (0x20) stays
-	// inline in KV .data SST files and splits level 6 between 0x1f and 0x21,
-	// leaving the third .data file (holding 0x28/0x2a/0x2b) at 6 slices <=
-	// DataFileSlicesMax (8).
-	body := sentinel + strings.Repeat("v", purgeJobInlinePadBytes-len(sentinel))
-	for start := 0; start < purgeJobOutboxPadEvents; start += 32 {
-		end := min(start+32, purgeJobOutboxPadEvents)
-		steps := make([]*osmiav1.SqlStep, 0, end-start)
-		for range end - start {
-			steps = append(steps, sqlStep(
-				"EMIT ASYNC INTO pj_pad_out_s (body) VALUES ($p1)",
-				stringValue(body),
-			))
-		}
-		cl.emitIn(t, tn, steps...)
 	}
 }
 
@@ -264,12 +252,15 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 
 	// Phase 1: Create schema with default storage thresholds. Separate tables
 	// hold active single-tenant DML, cross-tenant UPDATE, cross-tenant DELETE,
-	// and online DDL jobs. pj_pad_nbr (0x0108) and pj_pad_out_s (outbox_payload
-	// 0x20, held under PAUSE OUTBOX) hold inline neighbor payloads below 16 KiB
-	// so level 6 splits into three .data files around 16 MiB and both files
-	// holding purged canaries or job keys stay at or below DataFileSlicesMax
-	// (8) after purge (5 and 6 slices), isolating the RangeDeleted rewrite at
-	// RewriteStartAge (12h).
+	// and online DDL jobs. pj_pad_nbr (a TENANT KEY table created last, with
+	// INDEX (note)) populates both table_row (0x01) and row_id_map (0x19) with
+	// 3,600-byte neighbor primary keys past DataFileSizeTarget (16 MiB),
+	// splitting level 6 so the first and trailing .data files, which together
+	// hold all baseMarkers and the 0x28, 0x2a, and 0x2b job keys, stay at or
+	// below DataFileSlicesMax (8) slices after purge and keep them for the
+	// RangeDeleted rewrite at RewriteStartAge (12h). The level 6 file that
+	// spans from pj_pad_nbr's 0x01 rows into 0x19 also holds purged canaries,
+	// exceeds DataFileSlicesMax, and is rewritten early by RowFileSlices.
 	s0 := startScaleServerAt(t, dir, false, scaleCapNone{}, base)
 	s0.cl.execDDL(t,
 		sqlStep(createTKString),
@@ -277,8 +268,7 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 		sqlStep("CREATE TABLE pj_ct (tn tk_string, id STRING, kind STRING, flag INT64, note STRING, pad STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
 		sqlStep("CREATE TABLE pj_ct_pause (tn tk_string, id STRING, kind STRING, flag INT64, note STRING, pad STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
 		sqlStep("CREATE TABLE pj_ddl (tn tk_string, id STRING, kind STRING, flag INT64, note STRING, pad STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
-		sqlStep("CREATE TABLE pj_pad_nbr (tn tk_string, id STRING, note STRING, pad STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
-		sqlStep("CREATE STREAM pj_pad_out_s (body STRING)"),
+		sqlStep("CREATE TABLE pj_pad_nbr (tn tk_string, id STRING, note STRING, pad STRING, PRIMARY KEY (id), INDEX (note)) TENANT KEY (tn)"),
 	)
 	probeTok := fenceToken("pj-probe")
 	if got := s0.cl.executeTx(t, &osmiav1.ExecuteTxRequest{
@@ -531,14 +521,13 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 		t.Fatalf("pj_ddl processed_rows after PAUSE = %d, want 1..%d", ddlProcessed, purgeJobDDLRows-1)
 	}
 
-	// Populate pj_pad_nbr (0x0108) and pj_pad_out_s (0x20, held under PAUSE
-	// OUTBOX) with inline neighbor payloads so level 6 splits into three .data
-	// files: file 1 holds 0x0104..0x0108 (5 slices <= 8), file 2 holds 0x0108..
-	// 0x20 with no purged markers or job keys, and file 3 holds 0x20..0x2b (6
-	// slices <= 8).
-	controlled(t, s1.cl, "PAUSE OUTBOX", true)
+	// Populate pj_pad_nbr with 3,600-byte neighbor primary keys so writes push
+	// both table_row (0x01) and row_id_map (0x19) past DataFileSizeTarget (16
+	// MiB), keeping the first and trailing level 6 .data files (holding
+	// baseMarkers and 0x28/0x2a/0x2b) at <= DataFileSlicesMax (8) slices after
+	// purge. The level 6 file between them that spans 0x01 into 0x19 also holds
+	// purged canaries, exceeds that limit, and RowFileSlices rewrites it early.
 	seedInlineDataSplitRows(t, s1.cl, neighbor, nbrSentinel)
-	seedInlineOutboxSplitEvents(t, s1.cl, neighbor, nbrSentinel)
 
 	// Periodic checkpoint flushes memtables and WAL before restart.
 	s1.clk.step(30 * time.Minute)
@@ -698,21 +687,28 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 		t.Fatalf("expected checkpoint and osmia_storage_deleted_data_files > 0 at %s after PURGE TENANT (scene=%v start=%v delFiles=%v)",
 			purgeJobPreRewriteHold, s3.scene(t, sceneCheckpointWritten), cp3, gauge(t, s3.s, "osmia_storage_deleted_data_files"))
 	}
+	t.Logf("after PURGE TENANT initial check: extraSlices=%v delFiles=%v",
+		gauge(t, s3.s, "osmia_storage_extra_slices"), gauge(t, s3.s, "osmia_storage_deleted_data_files"))
 	procrunner.WaitWallClockAdvance(t, scaleWaitInterval)
 	preRewriteScan := scanStorageRoots(t, dir, true, toByteSlices(baseMarkers), ".data")
-	if got := preRewriteScan.foundMarkerCount(rootKV); got != len(baseMarkers) {
+	keptBase := preRewriteScan.foundMarkerCount(rootKV)
+	if keptBase != len(baseMarkers) {
 		t.Fatalf("at %s after PURGE TENANT (< %s), KV .data kept only %d/%d purged canaries (extraSlices=%v); ordinary compaction dropped them early",
-			purgeJobPreRewriteHold, purgeJobRewriteStart, got, len(baseMarkers), gauge(t, s3.s, "osmia_storage_extra_slices"))
+			purgeJobPreRewriteHold, purgeJobRewriteStart, keptBase, len(baseMarkers), gauge(t, s3.s, "osmia_storage_extra_slices"))
 	}
 	jobKeyPrefs := [][]byte{
 		tenantKeyPrefix(0x28, typeID, purgedTenant),
 		tenantKeyPrefix(0x2a, typeID, purgedTenant),
 		tenantKeyPrefix(0x2b, typeID, purgedTenant),
 	}
-	if got := scanStorageRoots(t, dir, true, jobKeyPrefs, ".data").foundMarkerCount(rootKV); got != len(jobKeyPrefs) {
+	keptPrefs := scanStorageRoots(t, dir, true, jobKeyPrefs, ".data").foundMarkerCount(rootKV)
+	if keptPrefs != len(jobKeyPrefs) {
 		t.Fatalf("at %s after PURGE TENANT (< %s), KV .data kept only %d/%d job key prefixes",
-			purgeJobPreRewriteHold, purgeJobRewriteStart, got, len(jobKeyPrefs))
+			purgeJobPreRewriteHold, purgeJobRewriteStart, keptPrefs, len(jobKeyPrefs))
 	}
+	t.Logf("11h pre-rewrite retention ok: baseMarkers=%d/%d jobKeyPrefs=%d/%d extraSlices=%v delFiles=%v",
+		keptBase, len(baseMarkers), keptPrefs, len(jobKeyPrefs),
+		gauge(t, s3.s, "osmia_storage_extra_slices"), gauge(t, s3.s, "osmia_storage_deleted_data_files"))
 
 	allCanaryBytes := toByteSlices(allCanaries)
 	stepCap := purgeAt.Add(purgeJobUptimeLimit - 5*time.Minute)

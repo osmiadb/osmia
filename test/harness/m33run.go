@@ -629,7 +629,31 @@ func m33WaitScenePast(ctl *control, name string, before uint64, stepFn func() er
 	return fmt.Errorf("scene %q did not advance past %d", name, before)
 }
 
-func runM33SceneSuite(ctx context.Context, d *scheduleDrive) error {
+// statsDrive drives the M33 query-cancellation, slot-bypass, and statistics
+// scenes against a frozen-clock server process without CREATE SCHEDULE state.
+type statsDrive struct {
+	p      *workload.Planner
+	s      scriptServer
+	client *serverClient
+	now    time.Time
+}
+
+func (d *statsDrive) send(ctx context.Context, op workload.TxOp) (history.Outcome, string, *history.Response, error) {
+	return d.client.sendOp(ctx, 0, d.s.worker, op, "", d.s.rec)
+}
+
+func (d *statsDrive) move(delta time.Duration) error {
+	if delta <= 0 {
+		return nil
+	}
+	if _, err := d.s.ctl.do(controlRequest{Op: "clock", Name: testport.OsClock, Advance: delta.String()}); err != nil {
+		return fmt.Errorf("move the clock of the server forward by %s: %w", delta, err)
+	}
+	d.now = d.now.Add(delta)
+	return nil
+}
+
+func runM33SceneSuite(ctx context.Context, d *statsDrive) error {
 	if !testport.Enabled {
 		return nil
 	}
@@ -651,7 +675,7 @@ func runM33SceneSuite(ctx context.Context, d *scheduleDrive) error {
 	return runM33SlotBypassScene(ctx, d)
 }
 
-func runM33StatsOverflowAndFlushScenes(ctx context.Context, d *scheduleDrive) error {
+func runM33StatsOverflowAndFlushScenes(ctx context.Context, d *statsDrive) error {
 	stmtOvBefore, err := m33SceneCount(d.s.ctl, testport.StatementStatsOverflowOther)
 	if err != nil {
 		return err
@@ -714,7 +738,7 @@ func runM33StatsOverflowAndFlushScenes(ctx context.Context, d *scheduleDrive) er
 	return m33WaitScenePast(d.s.ctl, testport.TenantStatsFlushed, tenantFlBefore, adv)
 }
 
-func runM33KillScene(ctx context.Context, d *scheduleDrive) error {
+func runM33KillScene(ctx context.Context, d *statsDrive) error {
 	killBefore, err := m33SceneCount(d.s.ctl, testport.QueryKilled)
 	if err != nil {
 		return err
@@ -845,7 +869,7 @@ func runM33KillScene(ctx context.Context, d *scheduleDrive) error {
 	return m33WaitScenePast(d.s.ctl, testport.QueryKilled, killBefore, nil)
 }
 
-func runM33SlotBypassScene(ctx context.Context, d *scheduleDrive) error {
+func runM33SlotBypassScene(ctx context.Context, d *statsDrive) error {
 	bypassBefore, err := m33SceneCount(d.s.ctl, testport.QuerySlotBypassed)
 	if err != nil {
 		return err

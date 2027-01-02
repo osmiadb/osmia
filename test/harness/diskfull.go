@@ -12,6 +12,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -250,6 +252,7 @@ func hasConfirmedFullWindow(windows []history.DiskSpaceWindow) bool {
 const (
 	diskFullMidLoadVariant = iota
 	diskFullScheduleVariant
+	diskFullStatsVariant
 )
 
 func diskFullFaultRun(variant int) func(context.Context, string, Seed, []string) (*Result, int, error) {
@@ -263,6 +266,8 @@ func diskFullFaultRun(variant int) func(context.Context, string, Seed, []string)
 			run = planDiskFullMidLoad(s, defects, true)
 		case diskFullScheduleVariant:
 			run = scheduleRun(s, scheduleDiskFull, false, 0, defects)
+		case diskFullStatsVariant:
+			run = planDiskFullStats(s, defects)
 		default:
 			return nil, 0, fmt.Errorf("unknown disk-full variant %d", variant)
 		}
@@ -275,6 +280,67 @@ func diskFullFaultRun(variant int) func(context.Context, string, Seed, []string)
 			injected = 1
 		}
 		return res, injected, nil
+	}
+}
+
+// planDiskFullStats builds FaultDiskFull variant 2: a frozen-clock life that
+// verifies a confirmed disk-full write rejection and post-recovery commit,
+// runs runM33SceneSuite via *statsDrive when no defect switches are active,
+// and exits cleanly via SIGTERM.
+func planDiskFullStats(s Seed, defects []string) serverRun {
+	var planner *workload.Planner
+	start := clock.Real{}.WallNow().Time().Truncate(time.Minute).Add(10 * time.Second)
+	return serverRun{
+		seed:    s,
+		defects: defects,
+		lives: []serverLife{
+			{load: true, small: true, bootClock: clockAt{at: start}, control: true},
+			{small: true, bootClock: clockAt{at: start.Add(15 * time.Minute)}},
+		},
+		script: func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
+			planner = p
+			return nil
+		},
+		drive: func(ctx context.Context, srv scriptServer) error {
+			cl, err := newServerClient(srv.addr, history.EntryGRPC, srv.auth)
+			if err != nil {
+				return err
+			}
+			defer cl.close()
+			stopBytes, err := readDiskWriteStopBytes(ctx, srv.addr, srv.auth)
+			if err != nil {
+				return err
+			}
+			var sc diskSpaceController
+			winIdx, err := sc.setFull(srv.ctl, srv.rec, 0, stopBytes/2, stopBytes)
+			if err != nil {
+				return err
+			}
+			rejEnd, _, rejErr := cl.sendOpEnd(ctx, 0, srv.worker, workload.ExecuteTxOp("", planner.Marked(nil)...), "", srv.rec)
+			clearErr := sc.clearToHigh(srv.ctl, srv.rec, winIdx, stopBytes)
+			if err := errors.Join(rejErr, clearErr); err != nil {
+				return err
+			}
+			if len(defects) == 0 {
+				rejReason, _ := rejEnd.Reason.Get()
+				if rejEnd.Outcome != history.Fail || rejReason != reasons.DiskFull.Reason() {
+					return fmt.Errorf("write during disk-full window ended with outcome=%s reason=%q, want %s/%s", rejEnd.Outcome, rejReason, history.Fail, reasons.DiskFull.Reason())
+				}
+			}
+			resEnd, _, resErr := cl.sendOpEnd(ctx, 0, srv.worker, workload.ExecuteTxOp("", planner.Marked(nil)...), "", srv.rec)
+			if resErr != nil {
+				return resErr
+			}
+			if len(defects) == 0 && resEnd.Outcome != history.OK {
+				resReason, _ := resEnd.Reason.Get()
+				return fmt.Errorf("post-recovery write ended with outcome=%s reason=%q, want %s", resEnd.Outcome, resReason, history.OK)
+			}
+			if len(defects) > 0 {
+				return nil
+			}
+			drv := &statsDrive{p: planner, s: srv, client: cl, now: start}
+			return runM33SceneSuite(ctx, drv)
+		},
 	}
 }
 

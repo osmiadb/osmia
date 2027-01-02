@@ -22,7 +22,7 @@
 
 位置づけ：規範
 
-* テーブルの論理的な状態の唯一の正は KV Store である。主キーの参照、ユニーク制約、強制リンクの検査、OCC の競合の判定は、すべて KV Store だけを使う。`.cpart` は、KV Store の確定済みの行から決定論的に作る読み取り用の投影であり、失っても KV Store から作り直せる。
+* テーブルの論理的な状態の唯一の正は KV Store である。主キーの参照、ユニーク制約、[外部キー制約（`FOREIGN KEY`）](tables.ja.md#外部キー制約foreign-key)および強制リンクの検査、OCC の競合の判定は、すべて KV Store だけを使う。`.cpart` は、KV Store の確定済みの行から決定論的に作る読み取り用の投影であり、失っても KV Store から作り直せる。
 * 永続性は Journal（シャードの Raft ログ＋ノード共有 CommitLog）が担う。Columnar Store は独自の WAL を持たない。
 * Columnar Store の状態（有効な `.cpart` の一覧、封印済みの水位、削除と変更の印）を変えるのは、そのシャードの State Machine の持ち主の 1 つの goroutine だけである。持ち主は、この変更をエントリの適用と直列に行う（[責務と、その境界](architecture.ja.md#責務とその境界)）。読み取りは、複数の goroutine（およびフォロワー／Read-only Learner の `Query`）が同時に行う。
 * `.cpart` のファイルは、バックグラウンドの封印と書き直しのステップが、State Machine の不変の読み取りの視点（`View`）だけを読んで、非同期に作る。作った `.cpart` は、持ち主が有効にするまで、読み取りに使わない。

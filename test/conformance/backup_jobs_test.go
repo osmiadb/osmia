@@ -105,25 +105,19 @@ func TestBackupJobsRestoreAndClone(t *testing.T) {
 	if r := runCLI(t, []string{"restore", "--from", "file://" + frozenBdir, "--data-dir", restoreDir}, nil, ""); r.code != 0 {
 		t.Fatalf("osmia restore exit = %d, stderr = %q", r.code, r.stderr)
 	}
-	quiesceDir := filepath.Join(t.TempDir(), "restore-quiesce")
-	if r := runCLI(t, []string{"restore", "--from", "file://" + frozenBdir, "--quiesce", "--data-dir", quiesceDir}, nil, ""); r.code != 0 {
-		t.Fatalf("osmia restore --quiesce exit = %d, stderr = %q", r.code, r.stderr)
-	}
 
 	cases := []struct {
-		name     string
-		dataDir  string
-		quiesced bool
+		name    string
+		dataDir string
 	}{
-		{name: "restore", dataDir: restoreDir, quiesced: false},
-		{name: "restore_quiesce", dataDir: quiesceDir, quiesced: true},
-		{name: "clone", dataDir: cloneDir, quiesced: true},
+		{name: "restore", dataDir: restoreDir},
+		{name: "clone", dataDir: cloneDir},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			rs := awaitServer(t, startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", tc.dataDir}, nil))
 			rcl := newClient(t, rs, entryGRPC)
-			waitServerBackgroundPaused(t, rs, rcl, tc.quiesced)
+			waitServerBackgroundPaused(t, rs, rcl, true)
 
 			assertIndexAbsent := func(phase string) {
 				t.Helper()
@@ -159,12 +153,10 @@ func TestBackupJobsRestoreAndClone(t *testing.T) {
 				}
 			}
 
-			if tc.quiesced {
-				controlled(t, rcl, "RESUME BACKGROUND", true)
-				waitServerBackgroundPaused(t, rs, rcl, false)
-				// After RESUME BACKGROUND, the job must remain PAUSED until RESUME JOB.
-				assertIndexAbsent("background resumed before RESUME JOB")
-			}
+			controlled(t, rcl, "RESUME BACKGROUND", true)
+			waitServerBackgroundPaused(t, rs, rcl, false)
+			// After RESUME BACKGROUND, the job must remain PAUSED until RESUME JOB.
+			assertIndexAbsent("background resumed before RESUME JOB")
 
 			if resumeRes, resumeOut := control(rcl, "RESUME JOB '"+jobID+"'"); resumeOut.code != 0 || resumeRes.GetState() != "RUNNING" || !resumeRes.GetChanged() {
 				t.Fatalf("RESUME JOB = (%+v, %+v), want state=RUNNING changed=true", resumeRes, resumeOut)

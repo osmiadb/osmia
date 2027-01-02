@@ -78,41 +78,42 @@ var CompletionSceneNames = []string{
 
 // FixupMode is the oracle's independent sealed representation of pre-start
 // identity, quiesce, and auth-clearing mutations.
+//
+//sumtype:decl
 type FixupMode interface {
 	backupCheckFixup()
 }
 
 // ModeRestore expects Meta's database_id (0x24) rewritten to the 40-byte
-// ids.DatabaseHistory and the two-pass
-// job and lease reconciliation applied across Data Shards and Meta: active 0x2a
-// DML jobs referencing missing tables or surviving Meta DMLReservations are
-// killed (deleting
-// 0x2a and 0x2b subkeys 0x01/0x02 while keeping 0x03, writing KILLED to 0x28 or
-// Global 0x06), surviving RUNNING/FAILED 0x2a jobs are paused (leaving PAUSED
-// untouched), unfinished Meta 0x06 jobs and matching 0x08 PendingDDL and
-// DMLReservation headers are paused (or killed when a cross-tenant DML job
-// misses a table, deleting 0x2b subkey 0x01 while keeping 0x03 and excluding
-// its cleared reservation from the Data-Shard kill check), and Meta 0x29
-// table_job_lease keys are reconciled to the surviving 0x2a jobs.
-type ModeRestore struct{}
-
-// ModeRestoreQuiesced expects the same two-pass job and lease reconciliation as
-// ModeRestore and background_paused = true persisted on Meta's control_state
-// (0x23).
-type ModeRestoreQuiesced struct {
+// ids.DatabaseHistory, stamp_signing_key (0x2d) rotated, background_paused =
+// true persisted on Meta's control_state (0x23) (preserving an existing
+// background_paused_at_micros when already paused), and the two-pass job and
+// lease reconciliation applied across Data Shards and Meta: active 0x2a DML
+// jobs referencing missing tables or surviving Meta DMLReservations are killed
+// (deleting 0x2a and 0x2b subkeys 0x01/0x02 while keeping 0x03, writing KILLED
+// to 0x28 or Global 0x06), surviving RUNNING/FAILED 0x2a jobs are paused
+// (leaving PAUSED untouched), unfinished Meta 0x06 jobs and matching 0x08
+// PendingDDL and DMLReservation headers are paused (or killed when a
+// cross-tenant DML job misses a table, deleting 0x2b subkey 0x01 while keeping
+// 0x03 and excluding its cleared reservation from the Data-Shard kill check),
+// and Meta 0x29 table_job_lease keys are reconciled to the surviving 0x2a jobs.
+//
+//exhaustruct:enforce
+type ModeRestore struct {
 	PausedAt ids.EpochMicros
 }
 
 // ModeClone expects the same two-pass job and lease reconciliation and
-// control_state quiescing as ModeRestoreQuiesced, plus 0x0f/0x10/0x11
-// range-deleted across Meta, Global, and all tenant shards.
+// control_state quiescing as ModeRestore, plus 0x0f/0x10/0x11 range-deleted
+// across Meta, Global, and all tenant shards.
+//
+//exhaustruct:enforce
 type ModeClone struct {
 	PausedAt ids.EpochMicros
 }
 
-func (ModeRestore) backupCheckFixup()         {}
-func (ModeRestoreQuiesced) backupCheckFixup() {}
-func (ModeClone) backupCheckFixup()           {}
+func (ModeRestore) backupCheckFixup() {}
+func (ModeClone) backupCheckFixup()   {}
 
 const ltLanes = 1024
 
@@ -558,10 +559,11 @@ func CheckRestore(in Input) (retErr error) {
 	}
 	switch in.Mode.(type) {
 	case ModeRestore:
-	case ModeRestoreQuiesced:
 		in.Findings.RecordScene(SceneRestoreQuiesced, 1)
 	case ModeClone:
 		in.Findings.RecordScene(SceneRestoreClone, 1)
+	default:
+		in.Findings.AddViolation("OP-2", "unknown fixup mode %T", in.Mode)
 	}
 	if len(finalTenants) > 64 {
 		in.Findings.RecordScene(SceneRestoreOver64Shards, 1)

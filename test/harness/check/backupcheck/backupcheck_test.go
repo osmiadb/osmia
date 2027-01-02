@@ -326,7 +326,7 @@ func materializeRestored(t *testing.T, objs map[string][]byte, sm shardmap.Map, 
 				logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: rawKey[:]},
 			)
 			switch md := mode.(type) {
-			case backupcheck.ModeRestoreQuiesced:
+			case backupcheck.ModeRestore:
 				enc, err := catalog.EncodeControlState(catalog.ControlState{
 					BackgroundPaused:         true,
 					BackgroundPausedAtMicros: opt.Some(md.PausedAt),
@@ -395,6 +395,8 @@ func materializeRestored(t *testing.T, objs map[string][]byte, sm shardmap.Map, 
 	return fsys, dir
 }
 
+const testRestorePausedAt ids.EpochMicros = 1700000000000000
+
 func TestCheckRestoreAndFalsifiability(t *testing.T) {
 	oldID := testDBID(t, "019512ef-0000-7000-8000-000000000001")
 	newID := testDBID(t, "019512ef-0000-7000-8000-000000000002")
@@ -404,10 +406,10 @@ func TestCheckRestoreAndFalsifiability(t *testing.T) {
 	objs := buildSynthArchive(t, oldID, sm, nil, tBase, tSafe)
 
 	t.Run("valid_restore", func(t *testing.T) {
-		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, nil, 0)
+		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, nil, 0)
 		f := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
-			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{}, Findings: f,
+			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, Findings: f,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -417,7 +419,7 @@ func TestCheckRestoreAndFalsifiability(t *testing.T) {
 	})
 
 	t.Run("unexpected_extra_key_fails_OP2", func(t *testing.T) {
-		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
+		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
 			if sid != shardmap.GlobalID {
 				return
 			}
@@ -434,7 +436,7 @@ func TestCheckRestoreAndFalsifiability(t *testing.T) {
 		}, 0)
 		f := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
-			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{}, Findings: f,
+			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, Findings: f,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -444,10 +446,10 @@ func TestCheckRestoreAndFalsifiability(t *testing.T) {
 	})
 
 	t.Run("pre_fixup_seed_lsn_fails_OP2", func(t *testing.T) {
-		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, nil, 1)
+		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, nil, 1)
 		f := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
-			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{}, Findings: f,
+			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, Findings: f,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -457,7 +459,7 @@ func TestCheckRestoreAndFalsifiability(t *testing.T) {
 	})
 
 	t.Run("forbidden_aux_file_fails_OP2", func(t *testing.T) {
-		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, nil, 0)
+		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, nil, 0)
 		fh, err := fsys.Create(filepath.Join(dir, "uptime"))
 		if err != nil {
 			t.Fatal(err)
@@ -467,7 +469,7 @@ func TestCheckRestoreAndFalsifiability(t *testing.T) {
 		}
 		f := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
-			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{}, Findings: f,
+			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, Findings: f,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -546,7 +548,7 @@ func TestCheckRestoreOutboxCausalAndOver64Shards(t *testing.T) {
 		}},
 	}
 	objs := buildSynthArchive(t, oldID, sm, extra, tBase, tSafe)
-	fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
+	fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
 		if sid == shardmap.DataShardID(1) {
 			enc, err := logentry.EncodeEntry(extra[sid][0].entry)
 			if err != nil {
@@ -560,7 +562,7 @@ func TestCheckRestoreOutboxCausalAndOver64Shards(t *testing.T) {
 
 	f := checkcore.NewFindings(nil, nil)
 	if err := backupcheck.CheckRestore(backupcheck.Input{
-		ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(tCut), NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{}, Findings: f,
+		ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(tCut), NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, Findings: f,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -605,7 +607,7 @@ func TestCheckRestoreOutboxCausalAndOver64Shards(t *testing.T) {
 			}},
 		}
 		refObjs := buildSynthArchive(t, oldID, sm, refExtra, tBase, tSafe)
-		refFS, refDir := materializeRestored(t, refObjs, sm, newID, backupcheck.ModeRestore{}, func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
+		refFS, refDir := materializeRestored(t, refObjs, sm, newID, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
 			if sid == shardmap.GlobalID || sid == shardmap.DataShardID(1) {
 				enc, err := logentry.EncodeEntry(refExtra[sid][0].entry)
 				if err != nil {
@@ -618,7 +620,7 @@ func TestCheckRestoreOutboxCausalAndOver64Shards(t *testing.T) {
 		}, 0)
 		cf := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
-			ArchiveObjects: refObjs, RestoredFS: refFS, RestoredDir: refDir, Target: opt.Some(tCut), NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{}, Findings: cf,
+			ArchiveObjects: refObjs, RestoredFS: refFS, RestoredDir: refDir, Target: opt.Some(tCut), NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, Findings: cf,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -632,10 +634,10 @@ func TestCheckRestoreOutboxCausalAndOver64Shards(t *testing.T) {
 		}
 
 		// A corrupted restored shard must not record SceneRestorePITR or SceneRestoreRefLSNAndOutbox.
-		badFS, badDir := materializeRestored(t, refObjs, sm, newID, backupcheck.ModeRestore{}, nil, 0)
+		badFS, badDir := materializeRestored(t, refObjs, sm, newID, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, nil, 0)
 		bf := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
-			ArchiveObjects: refObjs, RestoredFS: badFS, RestoredDir: badDir, Target: opt.Some(tCut), NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{}, Findings: bf,
+			ArchiveObjects: refObjs, RestoredFS: badFS, RestoredDir: badDir, Target: opt.Some(tCut), NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, Findings: bf,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -671,7 +673,7 @@ func TestCheckRestoreOutboxCausalAndOver64Shards(t *testing.T) {
 			}},
 		}
 		badObjs := buildSynthArchive(t, oldID, sm, badExtra, tBase, tSafe)
-		badFS, badDir := materializeRestored(t, badObjs, sm, newID, backupcheck.ModeRestore{}, func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
+		badFS, badDir := materializeRestored(t, badObjs, sm, newID, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
 			if sid == shardmap.DataShardID(2) {
 				enc, err := logentry.EncodeEntry(badExtra[sid][0].entry)
 				if err != nil {
@@ -684,7 +686,7 @@ func TestCheckRestoreOutboxCausalAndOver64Shards(t *testing.T) {
 		}, 0)
 		bf := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
-			ArchiveObjects: badObjs, RestoredFS: badFS, RestoredDir: badDir, Target: opt.Some(tCut), NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{}, Findings: bf,
+			ArchiveObjects: badObjs, RestoredFS: badFS, RestoredDir: badDir, Target: opt.Some(tCut), NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, Findings: bf,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -705,6 +707,28 @@ func joinedViolations(f *checkcore.Findings) string {
 		b.WriteString(v.Message)
 	}
 	return b.String()
+}
+
+func mutateMetaKey(t *testing.T, mut logentry.Mutation) func(vfs.FS, string, ids.ShardID, *statemachine.Machine) {
+	t.Helper()
+	return func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
+		if sid != shardmap.MetaID {
+			return
+		}
+		next := m.AppliedLSN() + 1
+		last, _ := m.LeaderTime().Get()
+		enc, eerr := logentry.EncodeEntry(logentry.Entry{
+			LSN:        next,
+			LeaderTime: last.Add(ids.DurationMicrosOf(time.Second)),
+			Mutations:  []logentry.Mutation{mut},
+		})
+		if eerr != nil {
+			t.Fatal(eerr)
+		}
+		if eerr := m.Apply(next, enc); eerr != nil {
+			t.Fatal(eerr)
+		}
+	}
 }
 
 func TestCheckRestoreModesAndMediaDigests(t *testing.T) {
@@ -734,8 +758,8 @@ func TestCheckRestoreModesAndMediaDigests(t *testing.T) {
 	}
 	objs := buildSynthArchiveWith(t, oldID, sm, baseMut, nil, nil, tBase, tSafe)
 
-	t.Run("mode_restore_quiesced_valid_and_falsify", func(t *testing.T) {
-		mode := backupcheck.ModeRestoreQuiesced{PausedAt: pausedAt}
+	t.Run("mode_restore_paused_valid_and_falsify", func(t *testing.T) {
+		mode := backupcheck.ModeRestore{PausedAt: pausedAt}
 		fsys, dir := materializeRestored(t, objs, sm, newID, mode, nil, 0)
 		f := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
@@ -750,7 +774,12 @@ func TestCheckRestoreModesAndMediaDigests(t *testing.T) {
 			t.Fatalf("expected %s recorded", backupcheck.SceneRestoreQuiesced)
 		}
 
-		badFS, badDir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, nil, 0)
+		// Falsify OP-2 when restored Meta is unpaused.
+		unpausedCtrl, err := catalog.EncodeControlState(catalog.ControlState{BackgroundPaused: false})
+		if err != nil {
+			t.Fatal(err)
+		}
+		badFS, badDir := materializeRestored(t, objs, sm, newID, mode, mutateMetaKey(t, logentry.TablePut{Key: keyspace.ControlStateKey(), Value: unpausedCtrl}), 0)
 		bf := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
 			ArchiveObjects: objs, RestoredFS: badFS, RestoredDir: badDir, NewHistory: testHistoryFromDBID(t, newID, 1), Mode: mode, Findings: bf,
@@ -758,7 +787,58 @@ func TestCheckRestoreModesAndMediaDigests(t *testing.T) {
 			t.Fatal(err)
 		}
 		if len(bf.Violations()) == 0 {
-			t.Fatal("expected OP-2 violation when ModeRestoreQuiesced sees unpaused Meta")
+			t.Fatal("expected OP-2 violation when ModeRestore sees unpaused Meta")
+		}
+
+		// Falsify OP-2 when restored Meta has a mismatched BackgroundPausedAtMicros.
+		wrongFS, wrongDir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{PausedAt: pausedAt + 1}, nil, 0)
+		wf := checkcore.NewFindings(nil, nil)
+		if err := backupcheck.CheckRestore(backupcheck.Input{
+			ArchiveObjects: objs, RestoredFS: wrongFS, RestoredDir: wrongDir, NewHistory: testHistoryFromDBID(t, newID, 1), Mode: mode, Findings: wf,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(wf.Violations()) == 0 {
+			t.Fatal("expected OP-2 violation when ModeRestore sees wrong paused_at")
+		}
+
+		// Preserve an already-paused archive's BackgroundPausedAtMicros.
+		earlier := pausedAt - 500
+		prePausedCtrl, err := catalog.EncodeControlState(catalog.ControlState{
+			BackgroundPaused:         true,
+			BackgroundPausedAtMicros: opt.Some(earlier),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		preObjs := buildSynthArchiveWith(t, oldID, sm, map[ids.ShardID][]logentry.Mutation{
+			shardmap.MetaID: {logentry.TablePut{Key: keyspace.ControlStateKey(), Value: prePausedCtrl}},
+		}, nil, nil, tBase, tSafe)
+		preFS, preDir := materializeRestored(t, preObjs, sm, newID, backupcheck.ModeRestore{PausedAt: earlier}, nil, 0)
+		pf := checkcore.NewFindings(nil, nil)
+		if err := backupcheck.CheckRestore(backupcheck.Input{
+			ArchiveObjects: preObjs, RestoredFS: preFS, RestoredDir: preDir, NewHistory: testHistoryFromDBID(t, newID, 1), Mode: mode, Findings: pf,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if vs := pf.Violations(); len(vs) != 0 {
+			t.Fatalf("unexpected violations preserving archived paused_at: %+v", vs)
+		}
+
+		// Typed-nil FixupMode values fail closed.
+		for _, badMode := range []backupcheck.FixupMode{
+			(*backupcheck.ModeRestore)(nil),
+			(*backupcheck.ModeClone)(nil),
+		} {
+			tf := checkcore.NewFindings(nil, nil)
+			if err := backupcheck.CheckRestore(backupcheck.Input{
+				ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, NewHistory: testHistoryFromDBID(t, newID, 1), Mode: badMode, Findings: tf,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(joinedViolations(tf), "unknown fixup mode") {
+				t.Fatalf("typed-nil %T violations = %q, want unknown fixup mode", badMode, joinedViolations(tf))
+			}
 		}
 	})
 
@@ -808,7 +888,7 @@ func TestCheckRestoreModesAndMediaDigests(t *testing.T) {
 	})
 
 	t.Run("stream_lthash_mismatch", func(t *testing.T) {
-		badFS, badDir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
+		badFS, badDir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
 			if sid != shardmap.DataShardID(1) {
 				return
 			}
@@ -827,7 +907,7 @@ func TestCheckRestoreModesAndMediaDigests(t *testing.T) {
 		}, 0)
 		bf := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
-			ArchiveObjects: objs, RestoredFS: badFS, RestoredDir: badDir, NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{}, Findings: bf,
+			ArchiveObjects: objs, RestoredFS: badFS, RestoredDir: badDir, NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, Findings: bf,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -898,7 +978,7 @@ func TestCheckRestoreModesAndMediaDigests(t *testing.T) {
 		}, nil, tBase, tSafe)
 
 		// Corrupt .cpart bytes -> sha256 mismatch.
-		badFS, badDir := materializeRestored(t, colObjs, sm, newID, backupcheck.ModeRestore{}, nil, 0)
+		badFS, badDir := materializeRestored(t, colObjs, sm, newID, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, nil, 0)
 		cpartPath := filepath.Join(badDir, "shards", string(shardmap.DataShardID(1)), "columnar", hex.EncodeToString(partHash[:])+".cpart")
 		fh, err := badFS.OpenReadWrite(cpartPath)
 		if err != nil {
@@ -919,7 +999,7 @@ func TestCheckRestoreModesAndMediaDigests(t *testing.T) {
 		}
 		bf := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
-			ArchiveObjects: colObjs, RestoredFS: badFS, RestoredDir: badDir, NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{}, Findings: bf,
+			ArchiveObjects: colObjs, RestoredFS: badFS, RestoredDir: badDir, NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, Findings: bf,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -928,7 +1008,7 @@ func TestCheckRestoreModesAndMediaDigests(t *testing.T) {
 		}
 
 		// Delete ColumnarPart metadata key in restored shard -> columnar parts LtHash mismatch.
-		badFS2, badDir2 := materializeRestored(t, colObjs, sm, newID, backupcheck.ModeRestore{}, func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
+		badFS2, badDir2 := materializeRestored(t, colObjs, sm, newID, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
 			if sid != shardmap.DataShardID(1) {
 				return
 			}
@@ -947,7 +1027,7 @@ func TestCheckRestoreModesAndMediaDigests(t *testing.T) {
 		}, 0)
 		bf2 := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
-			ArchiveObjects: colObjs, RestoredFS: badFS2, RestoredDir: badDir2, NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{}, Findings: bf2,
+			ArchiveObjects: colObjs, RestoredFS: badFS2, RestoredDir: badDir2, NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, Findings: bf2,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -1036,10 +1116,10 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 			}},
 		}
 		objs := buildSynthArchive(t, oldID, sm, extra, tBase, tSafe)
-		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, nil, 0)
+		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, nil, 0)
 		f := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
-			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(tCut), NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{}, Findings: f,
+			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(tCut), NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, Findings: f,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -1067,10 +1147,10 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 		}
 		objs := buildSynthArchive(t, oldID, sm, extra, tBase, tSafe)
 		// Omit shard_1's outbox entry from restored state.
-		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, nil, 0)
+		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, nil, 0)
 		f := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
-			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(tCut), NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{}, Findings: f,
+			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(tCut), NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, Findings: f,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -1088,7 +1168,7 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 			},
 		}
 		objs := buildSynthArchiveWith(t, oldID, sm, baseMut, nil, nil, tBase, tSafe)
-		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
+		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
 			if sid != shardmap.DataShardID(1) {
 				return
 			}
@@ -1107,7 +1187,7 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 		}, 0)
 		f := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
-			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(tCut), NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{}, Findings: f,
+			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(tCut), NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, Findings: f,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -1141,7 +1221,7 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 			}},
 		}
 		objs := buildSynthArchive(t, oldID, sm, extra, tBase, tSafe)
-		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
+		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
 			if sid != shardmap.DataShardID(2) {
 				return
 			}
@@ -1155,7 +1235,7 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 		}, 0)
 		f := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
-			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(tCut), NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{}, Findings: f,
+			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(tCut), NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, Findings: f,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -1187,7 +1267,7 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 		}
 		objs := buildSynthArchive(t, oldID, sm, extra, tBase, tSafe)
 		// Restore only 0x1f without its paired 0x20 payload.
-		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
+		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
 			if sid != shardmap.DataShardID(1) {
 				return
 			}
@@ -1204,7 +1284,7 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 		}, 0)
 		f := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
-			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(tCut), NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{}, Findings: f,
+			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(tCut), NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, Findings: f,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -1242,7 +1322,7 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 			}},
 		}
 		objs := buildSynthArchive(t, oldID, sm, extra, tBase, tSafe)
-		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
+		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
 			if sid != shardmap.DataShardID(2) {
 				return
 			}
@@ -1259,7 +1339,7 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 		}, 0)
 		f := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
-			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(tCut), NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{}, Findings: f,
+			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(tCut), NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, Findings: f,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -1289,10 +1369,10 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 			shardmap.DataShardID(2): {logentry.TablePut{Key: inboxKey, Value: inboxVal}},
 		}
 		objs := buildSynthArchiveWith(t, oldID, sm, baseMut, nil, nil, tBase10, tSafe)
-		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, nil, 0)
+		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, nil, 0)
 		f := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
-			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(tBase10 + backupfmt.UnixNanos(2*time.Second)), NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{}, Findings: f,
+			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(tBase10 + backupfmt.UnixNanos(2*time.Second)), NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, Findings: f,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -1325,7 +1405,7 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 		b, hist, cid1, state := buildSynthArchiveBuilder(t, oldID, sm, nil, nil, extra, tBase, tSafe)
 		objs := b.Objects()
 		// Materialize the valid restored state from base0 before adding base1.
-		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, nil, 0)
+		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, nil, 0)
 
 		// Publish base1 at 20s on shard_1 containing the microsecond-truncated
 		// EmittedAtMicros (10s) of the event emitted at 10s+500ns.
@@ -1408,7 +1488,7 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 
 		f := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
-			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(tCutSub), NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{}, Findings: f,
+			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(tCutSub), NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, Findings: f,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -1460,7 +1540,7 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
+				fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
 					if sid != shardmap.DataShardID(1) {
 						return
 					}
@@ -1480,7 +1560,7 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 				}, 0)
 				f := checkcore.NewFindings(nil, nil)
 				if err := backupcheck.CheckRestore(backupcheck.Input{
-					ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(tCut), NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{}, Findings: f,
+					ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(tCut), NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, Findings: f,
 				}); err != nil {
 					t.Fatal(err)
 				}
@@ -1510,7 +1590,7 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 		}
 		objs := buildSynthArchive(t, oldID, sm, extra, tBase, tSafe)
 		// Restore only 0x20 without its live 0x1f entry.
-		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
+		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
 			if sid != shardmap.DataShardID(1) {
 				return
 			}
@@ -1527,7 +1607,7 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 		}, 0)
 		f := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
-			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(tCut), NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{}, Findings: f,
+			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(tCut), NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, Findings: f,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -1773,7 +1853,7 @@ func TestCheckRestoreJobsAndFalsifiability(t *testing.T) {
 					logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: rawKey[:]},
 				)
 				switch md := mode.(type) {
-				case backupcheck.ModeRestoreQuiesced:
+				case backupcheck.ModeRestore:
 					enc, err := catalog.EncodeControlState(catalog.ControlState{BackgroundPaused: true, BackgroundPausedAtMicros: opt.Some(md.PausedAt)})
 					if err != nil {
 						t.Fatal(err)
@@ -1874,8 +1954,7 @@ func TestCheckRestoreJobsAndFalsifiability(t *testing.T) {
 		name string
 		mode backupcheck.FixupMode
 	}{
-		{"mode_restore", backupcheck.ModeRestore{}},
-		{"mode_restore_quiesced", backupcheck.ModeRestoreQuiesced{PausedAt: pausedAt}},
+		{"mode_restore", backupcheck.ModeRestore{PausedAt: pausedAt}},
 		{"mode_clone", backupcheck.ModeClone{PausedAt: pausedAt}},
 	} {
 		t.Run("valid_"+tc.name, func(t *testing.T) {
@@ -2027,10 +2106,10 @@ func TestCheckRestoreJobsAndFalsifiability(t *testing.T) {
 	}
 	for _, tc := range badCases {
 		t.Run("falsify_"+tc.name, func(t *testing.T) {
-			fsys, dir := buildRestored(t, backupcheck.ModeRestore{}, tc.extraMeta, tc.extraData, tc.splitMeta)
+			fsys, dir := buildRestored(t, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, tc.extraMeta, tc.extraData, tc.splitMeta)
 			f := checkcore.NewFindings(nil, nil)
 			if err := backupcheck.CheckRestore(backupcheck.Input{
-				ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{}, Findings: f,
+				ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, Findings: f,
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -2049,10 +2128,10 @@ func TestCheckRestoreJobsAndFalsifiability(t *testing.T) {
 				logentry.TablePut{Key: keyspace.JobKey(strayJob.ID), Value: []byte{0xff}}),
 		}
 		corruptObjs := buildSynthArchiveWith(t, oldID, sm, corruptMut, nil, nil, tBase, tSafe)
-		fsys, dir := buildRestored(t, backupcheck.ModeRestore{}, validJobMuts, nil, false)
+		fsys, dir := buildRestored(t, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, validJobMuts, nil, false)
 		f := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
-			ArchiveObjects: corruptObjs, RestoredFS: fsys, RestoredDir: dir, NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{}, Findings: f,
+			ArchiveObjects: corruptObjs, RestoredFS: fsys, RestoredDir: dir, NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, Findings: f,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -2204,14 +2283,14 @@ func TestCheckRestoreDatabaseHistoryChecks(t *testing.T) {
 			if tc.metaBytes != nil {
 				mut = putMetaDBID(tc.metaBytes)
 			}
-			fsys, dir := materializeRestored(t, tc.archObjs, sm, newID, backupcheck.ModeRestore{}, mut, 0)
+			fsys, dir := materializeRestored(t, tc.archObjs, sm, newID, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, mut, 0)
 			f := checkcore.NewFindings(nil, nil)
 			if err := backupcheck.CheckRestore(backupcheck.Input{
 				ArchiveObjects: tc.archObjs,
 				RestoredFS:     fsys,
 				RestoredDir:    dir,
 				NewHistory:     tc.inHist,
-				Mode:           backupcheck.ModeRestore{},
+				Mode:           backupcheck.ModeRestore{PausedAt: testRestorePausedAt},
 				Findings:       f,
 			}); err != nil {
 				t.Fatal(err)
@@ -2253,27 +2332,6 @@ func TestCheckRestoreValidatesSigningKeyRotation(t *testing.T) {
 			}},
 		}, tBase, tSafe)
 	}
-	mutateMetaKey := func(mut logentry.Mutation) func(vfs.FS, string, ids.ShardID, *statemachine.Machine) {
-		return func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
-			if sid != shardmap.MetaID {
-				return
-			}
-			next := m.AppliedLSN() + 1
-			last, _ := m.LeaderTime().Get()
-			enc, eerr := logentry.EncodeEntry(logentry.Entry{
-				LSN:        next,
-				LeaderTime: last.Add(ids.DurationMicrosOf(time.Second)),
-				Mutations:  []logentry.Mutation{mut},
-			})
-			if eerr != nil {
-				t.Fatal(eerr)
-			}
-			if eerr := m.Apply(next, enc); eerr != nil {
-				t.Fatal(eerr)
-			}
-		}
-	}
-
 	for _, tc := range []struct {
 		name       string
 		archObjs   map[string][]byte
@@ -2322,16 +2380,16 @@ func TestCheckRestoreValidatesSigningKeyRotation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var mut func(vfs.FS, string, ids.ShardID, *statemachine.Machine)
 			if tc.restMut != nil {
-				mut = mutateMetaKey(tc.restMut)
+				mut = mutateMetaKey(t, tc.restMut)
 			}
-			fsys, dir := materializeRestored(t, tc.archObjs, sm, newID, backupcheck.ModeRestore{}, mut, 0)
+			fsys, dir := materializeRestored(t, tc.archObjs, sm, newID, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, mut, 0)
 			f := checkcore.NewFindings(nil, nil)
 			if err := backupcheck.CheckRestore(backupcheck.Input{
 				ArchiveObjects: tc.archObjs,
 				RestoredFS:     fsys,
 				RestoredDir:    dir,
 				NewHistory:     newHist,
-				Mode:           backupcheck.ModeRestore{},
+				Mode:           backupcheck.ModeRestore{PausedAt: testRestorePausedAt},
 				Findings:       f,
 			}); err != nil {
 				t.Fatal(err)
@@ -2388,10 +2446,10 @@ func TestCheckRestoreR1Guards(t *testing.T) {
 				break
 			}
 		}
-		fsys, dir := materializeRestored(t, buildSynthArchive(t, oldID, sm, nil, tBase, tSafe), sm, newID, backupcheck.ModeRestore{}, nil, 0)
+		fsys, dir := materializeRestored(t, buildSynthArchive(t, oldID, sm, nil, tBase, tSafe), sm, newID, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, nil, 0)
 		f := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
-			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, NewHistory: newHist, Mode: backupcheck.ModeRestore{}, Findings: f,
+			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, NewHistory: newHist, Mode: backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, Findings: f,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -2402,10 +2460,10 @@ func TestCheckRestoreR1Guards(t *testing.T) {
 
 	t.Run("out_of_range_target_rejected_C5", func(t *testing.T) {
 		objs := buildSynthArchive(t, oldID, sm, nil, tBase, tSafe)
-		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, nil, 0)
+		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, nil, 0)
 		f := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
-			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(tSafe + 1), NewHistory: newHist, Mode: backupcheck.ModeRestore{}, Findings: f,
+			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(tSafe + 1), NewHistory: newHist, Mode: backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, Findings: f,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -2460,10 +2518,10 @@ func TestCheckRestoreR1Guards(t *testing.T) {
 			t.Fatal(err)
 		}
 		objs := b.Objects()
-		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, nil, 0)
+		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, nil, 0)
 		f := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
-			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, NewHistory: newHist, Mode: backupcheck.ModeRestore{}, Findings: f,
+			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, NewHistory: newHist, Mode: backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, Findings: f,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -2504,12 +2562,12 @@ func TestCheckRestoreR1Guards(t *testing.T) {
 				}
 			}
 		}
-		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, applyEntries, 0)
+		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, applyEntries, 0)
 		// Force target t2 (between t1 and tSafe): Global LSN 2 is after t2 yet required by tenant RefLSN=2,
 		// so enforcing the ref_lsn floor produces zero violations (and dropping it fails OP-2).
 		f := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
-			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(t2), NewHistory: newHist, Mode: backupcheck.ModeRestore{}, Findings: f,
+			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(t2), NewHistory: newHist, Mode: backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, Findings: f,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -2573,10 +2631,10 @@ func TestCheckRestoreR1Guards(t *testing.T) {
 					}
 				}
 			}
-			fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, apply, 0)
+			fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, apply, 0)
 			f := checkcore.NewFindings(nil, nil)
 			if err := backupcheck.CheckRestore(backupcheck.Input{
-				ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(target), NewHistory: newHist, Mode: backupcheck.ModeRestore{}, Findings: f,
+				ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(target), NewHistory: newHist, Mode: backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, Findings: f,
 			}); err != nil {
 				t.Fatal(err)
 			}

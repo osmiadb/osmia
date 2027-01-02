@@ -150,8 +150,7 @@ func TestApplyPreStartFixupPausesRunningJobs(t *testing.T) {
 		wantDataLSN    logentry.LSN
 		wantDataCatVer logentry.LSN
 	}{
-		{name: "restore", mode: FixupRestore{}, wantDataLSN: 1, wantDataCatVer: 1},
-		{name: "restore_quiesced", mode: FixupRestoreQuiesced{PausedAt: pausedAt}, wantDataLSN: 1, wantDataCatVer: 1},
+		{name: "restore", mode: FixupRestore{PausedAt: pausedAt}, wantDataLSN: 1, wantDataCatVer: 1},
 		{name: "clone", mode: FixupClone{PausedAt: pausedAt}, wantDataLSN: 2, wantDataCatVer: 1},
 	}
 	for _, tc := range modes {
@@ -278,7 +277,7 @@ func TestApplyPreStartFixupPausesRunningJobs(t *testing.T) {
 		mem, allShards := stageDB(t, []logentry.Mutation{
 			logentry.TablePut{Key: keyspace.JobKey(exh.ID), Value: rawExh},
 		})
-		if _, err := ApplyPreStartFixup(mem, "/stage", allShards, testHistoryFromDBID(t, newID, 1), FixupRestore{}, farFuture); err == nil || !strings.Contains(err.Error(), "stop_seq exhausted") {
+		if _, err := ApplyPreStartFixup(mem, "/stage", allShards, testHistoryFromDBID(t, newID, 1), FixupRestore{PausedAt: pausedAt}, farFuture); err == nil || !strings.Contains(err.Error(), "stop_seq exhausted") {
 			t.Fatalf("err = %v, want stop_seq exhausted", err)
 		}
 	})
@@ -292,7 +291,7 @@ func TestApplyPreStartFixupPausesRunningJobs(t *testing.T) {
 			logentry.TablePut{Key: keyspace.DescriptorKey(tblSharedID), Value: descMis},
 			logentry.TablePut{Key: keyspace.JobKey(mis.ID), Value: rawMis},
 		})
-		if _, err := ApplyPreStartFixup(mem, "/stage", allShards, testHistoryFromDBID(t, newID, 1), FixupRestore{}, farFuture); err == nil || !strings.Contains(err.Error(), "disagrees") {
+		if _, err := ApplyPreStartFixup(mem, "/stage", allShards, testHistoryFromDBID(t, newID, 1), FixupRestore{PausedAt: pausedAt}, farFuture); err == nil || !strings.Contains(err.Error(), "disagrees") {
 			t.Fatalf("err = %v, want stop_seq mismatch error", err)
 		}
 	})
@@ -307,7 +306,7 @@ func TestApplyPreStartFixupPausesRunningJobs(t *testing.T) {
 			logentry.TablePut{Key: keyspace.DescriptorKey(tblSharedID), Value: nsBytes},
 			logentry.TablePut{Key: keyspace.JobKey(bad.ID), Value: rawBad},
 		})
-		if _, err := ApplyPreStartFixup(mem, "/stage", allShards, testHistoryFromDBID(t, newID, 1), FixupRestore{}, farFuture); err == nil || !strings.Contains(err.Error(), "want *catalog.Table") {
+		if _, err := ApplyPreStartFixup(mem, "/stage", allShards, testHistoryFromDBID(t, newID, 1), FixupRestore{PausedAt: pausedAt}, farFuture); err == nil || !strings.Contains(err.Error(), "want *catalog.Table") {
 			t.Fatalf("err = %v, want non-table descriptor error", err)
 		}
 	})
@@ -320,7 +319,7 @@ func TestApplyPreStartFixupPausesRunningJobs(t *testing.T) {
 		mem, allShards := stageDB(t, []logentry.Mutation{
 			logentry.TablePut{Key: keyspace.JobKey(jid), Value: []byte{0xff}},
 		})
-		if _, err := ApplyPreStartFixup(mem, "/stage", allShards, testHistoryFromDBID(t, newID, 1), FixupRestore{}, farFuture); err == nil || !strings.Contains(err.Error(), "decode job "+jid.String()) {
+		if _, err := ApplyPreStartFixup(mem, "/stage", allShards, testHistoryFromDBID(t, newID, 1), FixupRestore{PausedAt: pausedAt}, farFuture); err == nil || !strings.Contains(err.Error(), "decode job "+jid.String()) {
 			t.Fatalf("err = %v, want job decode error", err)
 		}
 	})
@@ -331,7 +330,7 @@ func TestApplyPreStartFixupPausesRunningJobs(t *testing.T) {
 		mem, allShards := stageDB(t, []logentry.Mutation{
 			logentry.TablePut{Key: keyspace.JobKey(otherID), Value: raw},
 		})
-		if _, err := ApplyPreStartFixup(mem, "/stage", allShards, testHistoryFromDBID(t, newID, 1), FixupRestore{}, farFuture); err == nil || !strings.Contains(err.Error(), "does not match record ID") {
+		if _, err := ApplyPreStartFixup(mem, "/stage", allShards, testHistoryFromDBID(t, newID, 1), FixupRestore{PausedAt: pausedAt}, farFuture); err == nil || !strings.Contains(err.Error(), "does not match record ID") {
 			t.Fatalf("err = %v, want key/record ID mismatch", err)
 		}
 	})
@@ -356,7 +355,7 @@ func TestApplyPreStartFixupPausesRunningJobs(t *testing.T) {
 			logentry.TablePut{Key: keyspace.JobKey(k.ID), Value: rawK},
 			logentry.TablePut{Key: keyspace.JobKey(f.ID), Value: rawF},
 		})
-		if _, err := ApplyPreStartFixup(mem, "/stage", allShards, testHistoryFromDBID(t, newID, 1), FixupRestore{}, farFuture); err != nil {
+		if _, err := ApplyPreStartFixup(mem, "/stage", allShards, testHistoryFromDBID(t, newID, 1), FixupRestore{PausedAt: pausedAt}, farFuture); err != nil {
 			t.Fatalf("ApplyPreStartFixup returned error on non-running DDL jobs referencing non-table descriptor: %v", err)
 		}
 	})

@@ -286,6 +286,8 @@ type BackupPreSendRecord struct {
 }
 
 // RestoreModeKind is the sealed set of pre-start restore fixup modes.
+//
+//sumtype:decl
 type RestoreModeKind interface {
 	restoreModeKind()
 }
@@ -294,36 +296,34 @@ type RestoreModeKind interface {
 //
 //exhaustruct:enforce
 type RestoreModeCases[R any] struct {
-	Plain    func(RestoreModePlain) R
-	Quiesced func(RestoreModeQuiesced) R
-	Clone    func(RestoreModeClone) R
+	Restore func(RestoreModeRestore) R
+	Clone   func(RestoreModeClone) R
 }
 
 const (
-	restoreModeKindPlain    = "restore"
-	restoreModeKindQuiesced = "quiesced"
-	restoreModeKindClone    = "clone"
+	restoreModeKindRestore = "restore"
+	restoreModeKindClone   = "clone"
 )
 
-// RestoreModePlain rewrites only Meta's database_id.
-type RestoreModePlain struct{}
-
-// RestoreModeQuiesced rewrites Meta's database_id and sets background_paused.
+// RestoreModeRestore rewrites Meta's database_id and sets background_paused.
 // PausedAt is present for published restores and absent for refused restores.
-type RestoreModeQuiesced struct {
+//
+//exhaustruct:enforce
+type RestoreModeRestore struct {
 	PausedAt opt.Val[ids.EpochMicros] `json:"paused_at,omitzero"`
 }
 
 // RestoreModeClone rewrites Meta's database_id, sets background_paused, and
 // clears auth keys across all shards. PausedAt is present for published
 // restores and absent for refused restores.
+//
+//exhaustruct:enforce
 type RestoreModeClone struct {
 	PausedAt opt.Val[ids.EpochMicros] `json:"paused_at,omitzero"`
 }
 
-func (RestoreModePlain) restoreModeKind()    {}
-func (RestoreModeQuiesced) restoreModeKind() {}
-func (RestoreModeClone) restoreModeKind()    {}
+func (RestoreModeRestore) restoreModeKind() {}
+func (RestoreModeClone) restoreModeKind()   {}
 
 // RestoreMode wraps one sealed restore fixup mode.
 type RestoreMode struct {
@@ -333,10 +333,8 @@ type RestoreMode struct {
 // Match runs the case in c matching m.Kind.
 func (m RestoreMode) Match[R any](c RestoreModeCases[R]) R {
 	switch k := m.Kind.(type) {
-	case RestoreModePlain:
-		return c.Plain(k)
-	case RestoreModeQuiesced:
-		return c.Quiesced(k)
+	case RestoreModeRestore:
+		return c.Restore(k)
 	case RestoreModeClone:
 		return c.Clone(k)
 	default:
@@ -344,16 +342,14 @@ func (m RestoreMode) Match[R any](c RestoreModeCases[R]) R {
 	}
 }
 
-// Validate checks that m holds a non-nil variant.
+// Validate checks that m holds a concrete RestoreModeKind value.
 func (m RestoreMode) Validate() error {
-	if m.Kind == nil {
-		return errors.New("restore observation mode has no kind")
+	switch m.Kind.(type) {
+	case RestoreModeRestore, RestoreModeClone:
+		return nil
+	default:
+		return fmt.Errorf("restore observation mode has invalid kind %T", m.Kind)
 	}
-	return nil
-}
-
-type restoreModePlainWire struct {
-	Kind string `json:"kind"`
 }
 
 type restoreModePausedWire struct {
@@ -367,14 +363,9 @@ func (m RestoreMode) MarshalJSON() ([]byte, error) {
 		return nil, err
 	}
 	return m.Match(RestoreModeCases[func() ([]byte, error)]{
-		Plain: func(RestoreModePlain) func() ([]byte, error) {
+		Restore: func(r RestoreModeRestore) func() ([]byte, error) {
 			return func() ([]byte, error) {
-				return json.Marshal(restoreModePlainWire{Kind: restoreModeKindPlain}, json.Deterministic(true))
-			}
-		},
-		Quiesced: func(q RestoreModeQuiesced) func() ([]byte, error) {
-			return func() ([]byte, error) {
-				return json.Marshal(restoreModePausedWire{Kind: restoreModeKindQuiesced, PausedAt: q.PausedAt}, json.Deterministic(true))
+				return json.Marshal(restoreModePausedWire{Kind: restoreModeKindRestore, PausedAt: r.PausedAt}, json.Deterministic(true))
 			}
 		},
 		Clone: func(c RestoreModeClone) func() ([]byte, error) {
@@ -395,19 +386,12 @@ func (m *RestoreMode) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	switch head.Kind {
-	case restoreModeKindPlain:
-		var w restoreModePlainWire
-		if err := json.Unmarshal(data, &w, json.RejectUnknownMembers(true)); err != nil {
-			return err
-		}
-		m.Kind = RestoreModePlain{}
-		return nil
-	case restoreModeKindQuiesced:
+	case restoreModeKindRestore:
 		var w restoreModePausedWire
 		if err := json.Unmarshal(data, &w, json.RejectUnknownMembers(true)); err != nil {
 			return err
 		}
-		m.Kind = RestoreModeQuiesced{PausedAt: w.PausedAt}
+		m.Kind = RestoreModeRestore{PausedAt: w.PausedAt}
 		return nil
 	case restoreModeKindClone:
 		var w restoreModePausedWire
@@ -648,19 +632,13 @@ func (r RestoreObservation) Validate() error {
 		return err
 	}
 	pausedAt := r.Mode.Match(RestoreModeCases[opt.Val[ids.EpochMicros]]{
-		Plain:    func(RestoreModePlain) opt.Val[ids.EpochMicros] { return opt.None[ids.EpochMicros]() },
-		Quiesced: func(q RestoreModeQuiesced) opt.Val[ids.EpochMicros] { return q.PausedAt },
-		Clone:    func(c RestoreModeClone) opt.Val[ids.EpochMicros] { return c.PausedAt },
-	})
-	isPausedMode := r.Mode.Match(RestoreModeCases[bool]{
-		Plain:    func(RestoreModePlain) bool { return false },
-		Quiesced: func(RestoreModeQuiesced) bool { return true },
-		Clone:    func(RestoreModeClone) bool { return true },
+		Restore: func(m RestoreModeRestore) opt.Val[ids.EpochMicros] { return m.PausedAt },
+		Clone:   func(c RestoreModeClone) opt.Val[ids.EpochMicros] { return c.PausedAt },
 	})
 	return r.Outcome.Match(RestoreOutcomeCases[error]{
 		Published: func(RestorePublished) error {
-			if isPausedMode && !pausedAt.IsSome() {
-				return errors.New("published quiesced or clone restore requires paused_at")
+			if !pausedAt.IsSome() {
+				return errors.New("published restore or clone requires paused_at")
 			}
 			return nil
 		},

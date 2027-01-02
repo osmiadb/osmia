@@ -41,7 +41,6 @@ const (
 // BackupRunOptions configures one isolated S3 backup and offline restore run.
 type BackupRunOptions struct {
 	TargetOffset opt.Val[time.Duration]
-	Quiesce      bool
 }
 
 func isolatedS3Env(srv *s3fake.Server) map[string]string {
@@ -381,15 +380,11 @@ func executeBackupFaultRun(
 		From:       backupURL,
 		DataDir:    restoredDir,
 		ToTime:     target,
-		Quiesce:    opts.Quiesce,
 		LookupEnv:  lookupEnv,
 		IsolateEnv: true,
 	})
 	if rerr != nil {
-		obsMode := history.RestoreMode{Kind: history.RestoreModePlain{}}
-		if opts.Quiesce {
-			obsMode = history.RestoreMode{Kind: history.RestoreModeQuiesced{PausedAt: opt.None[ids.EpochMicros]()}}
-		}
+		obsMode := history.RestoreMode{Kind: history.RestoreModeRestore{PausedAt: opt.None[ids.EpochMicros]()}}
 		if gap, ok := errors.AsType[*backup.LSNGapError](rerr); ok {
 			sidecar.Observations = append(sidecar.Observations, history.BackupObservation{
 				Kind: history.RestoreObservation{
@@ -434,13 +429,8 @@ func executeBackupFaultRun(
 		return 0, fmt.Errorf("offline boot.Restore failed: %w", rerr)
 	}
 
-	var mode backupcheck.FixupMode = backupcheck.ModeRestore{}
-	obsMode := history.RestoreMode{Kind: history.RestoreModePlain{}}
-	if opts.Quiesce {
-		pa := ids.EpochMicrosOf(restoreRes.CutTime)
-		mode = backupcheck.ModeRestoreQuiesced{PausedAt: pa}
-		obsMode = history.RestoreMode{Kind: history.RestoreModeQuiesced{PausedAt: opt.Some(pa)}}
-	}
+	mode := backupcheck.ModeRestore{PausedAt: restoreRes.PausedAt}
+	obsMode := history.RestoreMode{Kind: history.RestoreModeRestore{PausedAt: opt.Some(restoreRes.PausedAt)}}
 	sidecar.Observations = append(sidecar.Observations, history.BackupObservation{
 		Kind: history.RestoreObservation{
 			Life:   0,

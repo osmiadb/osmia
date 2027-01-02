@@ -240,7 +240,7 @@ func TestAuthM30CrossRestorePreservesIssuers(t *testing.T) {
 		}
 	}()
 	rAdmin := newBearerClient(t, rSrv, string(rawAdmin))
-	waitServerBackgroundPausedBearer(t, rSrv, rAdmin, string(rawAdmin), false)
+	waitServerBackgroundPausedBearer(t, rSrv, rAdmin, string(rawAdmin), true)
 	if got := queryStringCol(t, rAdmin, "SELECT name FROM system.token_issuers"); !slices.Equal(got, []string{"iss_keep"}) {
 		t.Fatalf("restored token_issuers = %v, want [iss_keep]", got)
 	}
@@ -299,7 +299,7 @@ func TestAuthM30CrossRestoreQuiesceAndAuthSync(t *testing.T) {
 	}
 
 	restoreDir := filepath.Join(t.TempDir(), "restored-quiesce")
-	res := runCLI(t, []string{"restore", "--from", "file://" + bdir, "--quiesce", "--data-dir", restoreDir}, nil, "")
+	res := runCLI(t, []string{"restore", "--from", "file://" + bdir, "--data-dir", restoreDir}, nil, "")
 	res.wantExit(t, 0)
 
 	reqsBefore := srvOld.Requests()

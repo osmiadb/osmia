@@ -327,7 +327,6 @@ func TestBootRestoreAndCLIClockWentBackNotice(t *testing.T) {
 				From:    req.From,
 				DataDir: req.DataDir,
 				ToTime:  req.ToTime,
-				Quiesce: req.Quiesce,
 			})
 			if err != nil {
 				return cli.RestoreResult{}, err

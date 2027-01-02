@@ -301,7 +301,7 @@ func TestJobsM33JoinTagQueriesStatsAndKillIsolation(t *testing.T) {
 }
 
 // TestJobsM33JoinCLIRestoreCloneAuth verifies 3-mode osmia jobs / osmia jobs
-// wait CLI interoperability across osmia restore, osmia restore --quiesce, and
+// wait CLI interoperability across default-quiesced osmia restore and
 // authenticated online osmia clone (where FixupClone scrubs source credentials).
 func TestJobsM33JoinCLIRestoreCloneAuth(t *testing.T) {
 	parallel(t)
@@ -366,20 +366,14 @@ func TestJobsM33JoinCLIRestoreCloneAuth(t *testing.T) {
 	if r := runCLI(t, []string{"restore", "--from", "file://" + frozenBdir, "--data-dir", restoreDir}, nil, ""); r.code != 0 {
 		t.Fatalf("osmia restore exit = %d, stderr = %q", r.code, r.stderr)
 	}
-	quiesceDir := filepath.Join(t.TempDir(), "restore-quiesce")
-	if r := runCLI(t, []string{"restore", "--from", "file://" + frozenBdir, "--quiesce", "--data-dir", quiesceDir}, nil, ""); r.code != 0 {
-		t.Fatalf("osmia restore --quiesce exit = %d, stderr = %q", r.code, r.stderr)
-	}
 
 	for _, tc := range []struct {
-		name     string
-		dataDir  string
-		quiesced bool
-		cloned   bool
+		name    string
+		dataDir string
+		cloned  bool
 	}{
-		{name: "restore", dataDir: restoreDir, quiesced: false, cloned: false},
-		{name: "restore_quiesce", dataDir: quiesceDir, quiesced: true, cloned: false},
-		{name: "clone", dataDir: cloneDir, quiesced: true, cloned: true},
+		{name: "restore", dataDir: restoreDir, cloned: false},
+		{name: "clone", dataDir: cloneDir, cloned: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rs := awaitServer(t, startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", tc.dataDir, "--auth"}, nil))
@@ -402,7 +396,7 @@ func TestJobsM33JoinCLIRestoreCloneAuth(t *testing.T) {
 			}
 			rcl := newBearerClient(t, rs, tok)
 			env := []string{"OSMIA_TOKEN=" + tok}
-			waitServerBackgroundPausedBearer(t, rs, rcl, tok, tc.quiesced)
+			waitServerBackgroundPausedBearer(t, rs, rcl, tok, true)
 
 			// Verify 3-mode osmia jobs CLI on the recovered server.
 			m2 := runCLI(t, []string{"jobs", "--addr", rs.addr, "--format", "json"}, env, "")
@@ -421,14 +415,12 @@ func TestJobsM33JoinCLIRestoreCloneAuth(t *testing.T) {
 				t.Fatalf("mode 1 jobs stdout = %q, want empty", m1.stdout)
 			}
 
-			if tc.quiesced {
-				controlled(t, rcl, "RESUME BACKGROUND", true)
-				waitServerBackgroundPausedBearer(t, rs, rcl, tok, false)
-				procrunner.AssertQuietFor(t, 300*time.Millisecond, "job stays PAUSED before RESUME JOB", func() bool {
-					st, _, ok := jobStateOf(t, rcl, jobID)
-					return ok && st == "PAUSED"
-				})
-			}
+			controlled(t, rcl, "RESUME BACKGROUND", true)
+			waitServerBackgroundPausedBearer(t, rs, rcl, tok, false)
+			procrunner.AssertQuietFor(t, 300*time.Millisecond, "job stays PAUSED before RESUME JOB", func() bool {
+				st, _, ok := jobStateOf(t, rcl, jobID)
+				return ok && st == "PAUSED"
+			})
 
 			if _, err := rcl.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Sql: "RESUME JOB '" + jobID + "'"}); err != nil {
 				t.Fatalf("RESUME JOB: %v", err)

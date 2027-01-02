@@ -291,7 +291,7 @@ func backupTakeoverFaultRun(ctx context.Context, dir string, s Seed, defects []s
 		RestoredFS:     vfs.OS{},
 		RestoredDir:    verifyDir,
 		NewHistory:     restoreRes.DatabaseHistory,
-		Mode:           backupcheck.ModeRestore{},
+		Mode:           backupcheck.ModeRestore{PausedAt: restoreRes.PausedAt},
 		Findings:       findings,
 	}); err != nil {
 		return 0, fmt.Errorf("backupcheck.CheckRestore after takeover: %w", err)

@@ -499,20 +499,13 @@ func TestDMLAndTTLMultiChunkScaleBackupRestoreClone(t *testing.T) {
 	if r := runCLI(t, []string{"restore", "--from", "file://" + frozenBdir, "--data-dir", restoreDir}, nil, ""); r.code != 0 {
 		t.Fatalf("osmia restore exit = %d, stderr = %q", r.code, r.stderr)
 	}
-	quiesceDir := filepath.Join(t.TempDir(), "restore-quiesce")
-	if r := runCLI(t, []string{"restore", "--from", "file://" + frozenBdir, "--quiesce", "--data-dir", quiesceDir}, nil, ""); r.code != 0 {
-		t.Fatalf("osmia restore --quiesce exit = %d, stderr = %q", r.code, r.stderr)
-	}
 
 	for _, tc := range []struct {
 		name    string
 		dataDir string
 	}{
-		// Source had PAUSE BACKGROUND active when the backup cut occurred, so
-		// restore preserves background_paused=true; restore_quiesce and clone
-		// explicitly start quiesced.
+		// Both default restore and clone boot with background_paused=true.
 		{name: "restore", dataDir: restoreDir},
-		{name: "restore_quiesce", dataDir: quiesceDir},
 		{name: "clone", dataDir: cloneDir},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

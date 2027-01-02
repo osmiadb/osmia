@@ -31,6 +31,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/testkit/workmeter"
 )
 
 func mustParseJobID(t *testing.T, s string) ids.JobID {
@@ -434,8 +435,7 @@ func TestApplyPreStartFixupTwoPassDMLAndLeases(t *testing.T) {
 		mode    FixupMode
 		wantS2L logentry.LSN
 	}{
-		{name: "restore", mode: FixupRestore{}, wantS2L: 1},
-		{name: "restore_quiesced", mode: FixupRestoreQuiesced{PausedAt: pausedAt}, wantS2L: 1},
+		{name: "restore", mode: FixupRestore{PausedAt: pausedAt}, wantS2L: 1},
 		{name: "clone", mode: FixupClone{PausedAt: pausedAt}, wantS2L: 2},
 	}
 	for _, tc := range modes {
@@ -729,7 +729,7 @@ func TestApplyPreStartFixupTwoPassDMLAndLeases(t *testing.T) {
 			}
 			secondID, _ := ids.ParseDatabaseID("019512ef-0000-7000-8000-000000000503")
 			secondHistory := testHistoryFromDBID(t, secondID, 2)
-			seeds2, err := ApplyPreStartFixup(mem, "/stage", unsorted, secondHistory, FixupRestore{}, farFuture)
+			seeds2, err := ApplyPreStartFixup(mem, "/stage", unsorted, secondHistory, FixupRestore{PausedAt: pausedAt}, farFuture)
 			if err != nil {
 				t.Fatalf("second ApplyPreStartFixup: %v", err)
 			}
@@ -968,7 +968,7 @@ func TestApplyPreStartFixupDMLErrors(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			mem, allShards := stageFourShardDB(t, oldID, tBase, tc.byShard)
-			if _, err := ApplyPreStartFixup(mem, "/stage", allShards, testHistoryFromDBID(t, newID, 1), FixupRestore{}, farFuture); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+			if _, err := ApplyPreStartFixup(mem, "/stage", allShards, testHistoryFromDBID(t, newID, 1), FixupRestore{PausedAt: ids.EpochMicrosOf(tBase)}, farFuture); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("err = %v, want substring %q", err, tc.wantErr)
 			}
 		})
@@ -1064,7 +1064,7 @@ func TestApplyPreStartFixupBatchSizeAt1000ActiveJobs(t *testing.T) {
 		t.Fatalf("reconciled epoch = %d, want %d", gotEp, numJobs)
 	}
 
-	if _, err := ApplyPreStartFixup(mem, "/stage", allShards, testHistoryFromDBID(t, newID, 1), FixupRestore{}, farFuture); err != nil {
+	if _, err := ApplyPreStartFixup(mem, "/stage", allShards, testHistoryFromDBID(t, newID, 1), FixupRestore{PausedAt: ids.EpochMicrosOf(tBase)}, farFuture); err != nil {
 		t.Fatalf("ApplyPreStartFixup: %v", err)
 	}
 
@@ -1130,7 +1130,7 @@ func TestApplyPreStartFixupBatchSizeAt1000ActiveJobs(t *testing.T) {
 func TestApplyPreStartFixupRejectsZeroDatabaseHistory(t *testing.T) {
 	mem := vfs.NewMem()
 	allShards := []ids.ShardID{shardmap.MetaID, shardmap.GlobalID}
-	if _, err := ApplyPreStartFixup(mem, "/stage", allShards, ids.DatabaseHistory{}, FixupRestore{}, clock.Real{}); err == nil || !strings.Contains(err.Error(), "invalid database history") {
+	if _, err := ApplyPreStartFixup(mem, "/stage", allShards, ids.DatabaseHistory{}, FixupRestore{PausedAt: 0}, clock.Real{}); err == nil || !strings.Contains(err.Error(), "invalid database history") {
 		t.Fatalf("err = %v, want invalid database history", err)
 	}
 }
@@ -1157,9 +1157,8 @@ func TestApplyPreStartFixupAdvancesStampStrictly(t *testing.T) {
 		name string
 		mode FixupMode
 	}{
-		{"restore", FixupRestore{}},
+		{"restore", FixupRestore{PausedAt: pausedAt}},
 		{"clone", FixupClone{PausedAt: pausedAt}},
-		{"restore_quiesced", FixupRestoreQuiesced{PausedAt: pausedAt}},
 	}
 	for _, tc := range modes {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1394,9 +1393,226 @@ func TestPlanFixupSigningKey(t *testing.T) {
 			mem, allShards := stageFourShardDB(t, oldID, tBase, map[ids.ShardID][]logentry.Mutation{
 				shardmap.MetaID: {tc.mut},
 			})
-			if _, err := ApplyPreStartFixup(mem, "/stage", allShards, testHistoryFromDBID(t, newID, 1), FixupRestore{}, fixupFixedClock{now: tBase.Add(time.Minute)}); !errors.Is(err, diskerr.ErrDataCorrupted) {
+			if _, err := ApplyPreStartFixup(mem, "/stage", allShards, testHistoryFromDBID(t, newID, 1), FixupRestore{PausedAt: ids.EpochMicrosOf(tBase)}, fixupFixedClock{now: tBase.Add(time.Minute)}); !errors.Is(err, diskerr.ErrDataCorrupted) {
 				t.Fatalf("ApplyPreStartFixup(%s) = %v, want ErrDataCorrupted", tc.name, err)
 			}
+		})
+	}
+}
+
+func TestApplyPreStartFixupRejectsTypedNilMode(t *testing.T) {
+	newID, _ := ids.ParseDatabaseID("019512ef-0000-7000-8000-000000000911")
+	allShards := []ids.ShardID{shardmap.MetaID, shardmap.GlobalID}
+	for _, tc := range []struct {
+		name string
+		mode FixupMode
+	}{
+		{"typed_nil_restore", (*FixupRestore)(nil)},
+		{"typed_nil_clone", (*FixupClone)(nil)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ApplyPreStartFixup(vfs.NewMem(), "/stage", allShards, testHistoryFromDBID(t, newID, 1), tc.mode, clock.Real{}); err == nil || !strings.Contains(err.Error(), "unknown mode") {
+				t.Fatalf("ApplyPreStartFixup(%s) = %v, want unknown mode error", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestApplyPreStartFixupRestoreMetaWorkScaling(t *testing.T) {
+	oldID, _ := ids.ParseDatabaseID("019512ef-0000-7000-8000-000000000921")
+	newID, _ := ids.ParseDatabaseID("019512ef-0000-7000-8000-000000000922")
+	tBase := time.Date(2026, 4, 3, 0, 0, 0, 0, time.UTC)
+	fixed := fixupFixedClock{now: tBase.Add(time.Minute)}
+	pausedAt := ids.EpochMicrosOf(tBase.Add(time.Minute))
+	newHistory := testHistoryFromDBID(t, newID, 1)
+	wantNewID := newHistory.Bytes()
+
+	measure := func(t *testing.T, warm bool, n int) (entries uint64, metaPuts uint64) {
+		t.Helper()
+		mem := vfs.NewMem()
+		ex := background.New(background.Options{Clock: fixed, Stepped: true})
+		defer func() {
+			if err := ex.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}()
+		shards := make([]ids.ShardID, 0, 2+n)
+		shards = append(shards, shardmap.MetaID, shardmap.GlobalID)
+		for i := range n {
+			shards = append(shards, shardmap.DataShardID(i+1))
+		}
+		rawOld := testHistoryFromDBID(t, oldID, 1).Bytes()
+		oldKey, err := stamp.GenerateSigningKey(rand.Reader, opt.None[stamp.SigningKey]())
+		if err != nil {
+			t.Fatal(err)
+		}
+		rawOldKey := oldKey.Bytes()
+		for _, sid := range shards {
+			m, err := statemachine.Open(mem, filepath.Join("/stage/shards", string(sid)), statemachine.Options{
+				CatalogOnly: sid == shardmap.MetaID,
+				Tables:      kv.Options{Clock: fixed, Executor: ex},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var muts []logentry.Mutation
+			if sid == shardmap.MetaID {
+				muts = append(muts,
+					logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: rawOld[:]},
+					logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: rawOldKey[:]},
+				)
+				if warm {
+					ctrl, cerr := catalog.EncodeControlState(catalog.ControlState{
+						BackgroundPaused:         true,
+						BackgroundPausedAtMicros: opt.Some(ids.EpochMicrosOf(tBase)),
+					})
+					if cerr != nil {
+						t.Fatal(cerr)
+					}
+					muts = append(muts, logentry.TablePut{Key: keyspace.ControlStateKey(), Value: ctrl})
+				}
+			}
+			if len(muts) > 0 {
+				enc, eerr := logentry.EncodeEntry(logentry.Entry{LSN: 1, LeaderTime: ids.StampOf(tBase), Mutations: muts})
+				if eerr != nil {
+					t.Fatal(eerr)
+				}
+				if eerr := m.Apply(1, enc); eerr != nil {
+					t.Fatal(eerr)
+				}
+			}
+			if err := m.Checkpoint(); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		mmBefore, err := statemachine.Open(mem, "/stage/shards/meta", statemachine.Options{
+			CatalogOnly: true,
+			Tables:      kv.Options{Clock: fixed, Executor: ex},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		beforeLSN := mmBefore.AppliedLSN()
+		if err := mmBefore.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		var metaEntries [][]byte
+		if _, err := applyPreStartFixup(mem, "/stage", shards, newHistory, FixupRestore{PausedAt: pausedAt}, fixed, func(sid ids.ShardID, encoded []byte) {
+			if sid == shardmap.MetaID {
+				metaEntries = append(metaEntries, bytes.Clone(encoded))
+			}
+		}); err != nil {
+			t.Fatalf("ApplyPreStartFixup(warm=%t, n=%d): %v", warm, n, err)
+		}
+
+		// mutations counts the Meta mutations of each of 0x23, 0x24, and 0x2d.
+		mutations := map[string]uint64{
+			string(keyspace.ControlStateKey()):    0,
+			string(keyspace.DatabaseIdKey()):      0,
+			string(keyspace.StampSigningKeyKey()): 0,
+		}
+		for _, encoded := range metaEntries {
+			e, err := logentry.DecodeEntry(beforeLSN+1, encoded)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, m := range e.Mutations {
+				var key []byte
+				switch m := m.(type) {
+				case logentry.TablePut:
+					key = m.Key
+				case logentry.TableDelete:
+					key = m.Key
+				}
+				if _, ok := mutations[string(key)]; ok {
+					mutations[string(key)]++
+				}
+			}
+		}
+		for key, count := range mutations {
+			if count == 0 {
+				t.Fatalf("warm=%t n=%d: the Meta fixup entry has no mutation of key %x", warm, n, key)
+			}
+			metaPuts += count
+		}
+
+		cl, err := commitlog.Open(mem, "/stage/wal", commitlog.Options{Clock: fixed, Gate: gate.New(gate.Config{})})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sl, err := cl.Shard(shardmap.MetaID)
+		if err != nil {
+			_ = cl.Close()
+			t.Fatal(err)
+		}
+		afterLSN := sl.CommittedLSN()
+		if err := errors.Join(sl.Close(), cl.Close()); err != nil {
+			t.Fatal(err)
+		}
+		entries = uint64(afterLSN - beforeLSN)
+		if entries != 1 {
+			t.Fatalf("warm=%t n=%d: Meta WAL entries appended = %d, want 1", warm, n, entries)
+		}
+
+		mmAfter, err := statemachine.Open(mem, "/stage/shards/meta", statemachine.Options{
+			CatalogOnly: true,
+			Tables:      kv.Options{Clock: fixed, Executor: ex},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, err := mmAfter.Views().View()
+		if err != nil {
+			_ = mmAfter.Close()
+			t.Fatal(err)
+		}
+		wantPausedAt := pausedAt
+		if warm {
+			wantPausedAt = ids.EpochMicrosOf(tBase)
+		}
+		ctrl, cerr := catalog.Get(v.Get).ControlState()
+		rawDB, foundDB, dbErr := v.Get(keyspace.DatabaseIdKey())
+		rawSig, foundSig, sigErr := v.Get(keyspace.StampSigningKeyKey())
+		if err := errors.Join(cerr, dbErr, sigErr); err != nil {
+			t.Fatal(errors.Join(err, errorsJoinClose(v, mmAfter)))
+		}
+		if !ctrl.BackgroundPaused || ctrl.BackgroundPausedAtMicros != opt.Some(wantPausedAt) {
+			t.Fatalf("warm=%t n=%d: control_state = %+v, want paused at %d", warm, n, ctrl, wantPausedAt)
+		}
+		if !foundDB || !bytes.Equal(rawDB, wantNewID[:]) {
+			t.Fatalf("warm=%t n=%d: database ID = %x (found %t), want %x", warm, n, rawDB, foundDB, wantNewID)
+		}
+		if !foundSig || bytes.Equal(rawSig, rawOldKey[:]) {
+			t.Fatalf("warm=%t n=%d: signing key (found %t) was not replaced", warm, n, foundSig)
+		}
+		if err := errorsJoinClose(v, mmAfter); err != nil {
+			t.Fatal(err)
+		}
+		return entries, metaPuts
+	}
+
+	sizes := workmeter.Sizes{Small: 4, Large: 64}
+	for _, tc := range []struct {
+		name string
+		warm bool
+	}{
+		{"cold", false},
+		{"warm", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workmeter.Check(t, tc.name+" meta WAL entries", sizes, workmeter.Flat{Slack: 0}, func(n int) uint64 {
+				entries, _ := measure(t, tc.warm, n)
+				return entries
+			})
+			workmeter.Check(t, tc.name+" meta 0x23/0x24/0x2d puts", sizes, workmeter.Flat{Slack: 0}, func(n int) uint64 {
+				_, puts := measure(t, tc.warm, n)
+				return puts
+			})
 		})
 	}
 }

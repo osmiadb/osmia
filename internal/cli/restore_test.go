@@ -23,7 +23,7 @@ func TestRestoreFlagValidation(t *testing.T) {
 		{name: "empty_from", args: []string{"restore", "--from", "", "--data-dir", "/tmp/d"}, wantCode: clidefs.ExitCode3, wantSub: "--from"},
 		{name: "bad_to_time", args: []string{"restore", "--from", "file:///b", "--to-time", "not-a-time"}, wantCode: clidefs.ExitCode3, wantSub: "RFC 3339"},
 		{name: "empty_to_time", args: []string{"restore", "--from", "file:///b", "--to-time="}, wantCode: clidefs.ExitCode3, wantSub: "--to-time"},
-		{name: "bad_quiesce_bool", args: []string{"restore", "--from", "file:///b", "--quiesce=maybe"}, wantCode: clidefs.ExitCode3, wantSub: "--quiesce"},
+		{name: "reject_quiesce", args: []string{"restore", "--from", "file:///b", "--quiesce"}, wantCode: clidefs.ExitCode3, wantSub: "--quiesce"},
 		{name: "reject_tenant", args: []string{"restore", "--from", "file:///b", "--tenant", "t1"}, wantCode: clidefs.ExitCode3, wantSub: "--tenant"},
 		{name: "reject_fence_token", args: []string{"restore", "--from", "file:///b", "--fence-token", "osmia_fence_x"}, wantCode: clidefs.ExitCode3, wantSub: "--fence-token"},
 		{name: "reject_positional", args: []string{"restore", "--from", "file:///b", "extra"}, wantCode: clidefs.ExitCode3, wantSub: "extra"},
@@ -64,7 +64,6 @@ func TestRestoreCallbackDispatchAndExitCodes(t *testing.T) {
 		"--from", "file:///bk",
 		"--data-dir", "/dst",
 		"--to-time", "2026-03-04T14:06:07.123+09:00",
-		"--quiesce",
 	}, IO{
 		Stdout:    &stdout,
 		Stderr:    &stderr,
@@ -77,7 +76,7 @@ func TestRestoreCallbackDispatchAndExitCodes(t *testing.T) {
 	if code != clidefs.ExitCode0 {
 		t.Fatalf("code = %d, want 0 (stderr=%q)", code.Code(), stderr.String())
 	}
-	if got.From != "file:///bk" || got.DataDir != "/dst" || !got.Quiesce {
+	if got.From != "file:///bk" || got.DataDir != "/dst" {
 		t.Fatalf("request = %+v, unexpected fields", got)
 	}
 	tm, ok := got.ToTime.Get()

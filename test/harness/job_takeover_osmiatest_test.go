@@ -300,6 +300,9 @@ func TestTakeoverFailedDMLJobHistory(t *testing.T) {
 		if err := e1.waitDMLJobState(ctx, "", ctID, "PAUSED"); err != nil {
 			return fmt.Errorf("life 1 wait cross-tenant PAUSED after restore: %w", err)
 		}
+		if err := e1.controlBackground(ctx, "RESUME"); err != nil {
+			return fmt.Errorf("life 1 RESUME BACKGROUND: %w", err)
+		}
 		if err := e1.controlDMLJob(ctx, tn, history.JobControlResume, spID); err != nil {
 			return fmt.Errorf("life 1 resume single-partition: %w", err)
 		}

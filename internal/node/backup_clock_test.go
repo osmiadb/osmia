@@ -308,6 +308,9 @@ func checkRestoredEmitConsistency(t *testing.T, fsys vfs.FS, clk clock.Clock, ta
 	for _, sh := range n.dataShards {
 		pending += shardOutboxPending(t, sh)
 	}
+	if _, err := p.Control(t.Context(), "RESUME BACKGROUND", nil, internalcap.MintLoopbackControl()); err != nil {
+		t.Fatal(errors.Join(err, n.Close(context.Background(), false), ex.Close()))
+	}
 	recv := readConsumerIDs(t, n, ex)
 	for _, id := range recv {
 		if !rowSet[id] {

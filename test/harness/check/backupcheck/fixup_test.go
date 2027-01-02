@@ -351,7 +351,7 @@ func TestCheckRestoreDMLJobsAndFalsifiability(t *testing.T) {
 					logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: rawKey[:]},
 				)
 				switch md := mode.(type) {
-				case backupcheck.ModeRestoreQuiesced:
+				case backupcheck.ModeRestore:
 					enc, err := catalog.EncodeControlState(catalog.ControlState{BackgroundPaused: true, BackgroundPausedAtMicros: opt.Some(md.PausedAt)})
 					if err != nil {
 						t.Fatal(err)
@@ -433,8 +433,7 @@ func TestCheckRestoreDMLJobsAndFalsifiability(t *testing.T) {
 		name string
 		mode backupcheck.FixupMode
 	}{
-		{"mode_restore", backupcheck.ModeRestore{}},
-		{"mode_restore_quiesced", backupcheck.ModeRestoreQuiesced{PausedAt: pausedAt}},
+		{"mode_restore", backupcheck.ModeRestore{PausedAt: pausedAt}},
 		{"mode_clone", backupcheck.ModeClone{PausedAt: pausedAt}},
 	} {
 		t.Run("valid_"+tc.name, func(t *testing.T) {
@@ -533,10 +532,10 @@ func TestCheckRestoreDMLJobsAndFalsifiability(t *testing.T) {
 		},
 	} {
 		t.Run("falsify_"+tc.name, func(t *testing.T) {
-			fsys, dir := buildRestored(t, backupcheck.ModeRestore{}, tc.metaExtra, tc.globalExtra, tc.s1Extra)
+			fsys, dir := buildRestored(t, backupcheck.ModeRestore{PausedAt: pausedAt}, tc.metaExtra, tc.globalExtra, tc.s1Extra)
 			f := checkcore.NewFindings(nil, nil)
 			if err := backupcheck.CheckRestore(backupcheck.Input{
-				ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{}, Findings: f,
+				ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{PausedAt: pausedAt}, Findings: f,
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -554,10 +553,10 @@ func TestCheckRestoreDMLJobsAndFalsifiability(t *testing.T) {
 				logentry.TablePut{Key: keyspace.JobKey(exhausted.ID), Value: rawExhausted},
 			},
 		}, nil, nil, tBase, tSafe)
-		fsys, dir := buildRestoredFrom(t, exhaustedObjs, backupcheck.ModeRestore{}, nil, nil, nil)
+		fsys, dir := buildRestoredFrom(t, exhaustedObjs, backupcheck.ModeRestore{PausedAt: pausedAt}, nil, nil, nil)
 		f := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
-			ArchiveObjects: exhaustedObjs, RestoredFS: fsys, RestoredDir: dir, NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{}, Findings: f,
+			ArchiveObjects: exhaustedObjs, RestoredFS: fsys, RestoredDir: dir, NewHistory: testHistoryFromDBID(t, newID, 1), Mode: backupcheck.ModeRestore{PausedAt: pausedAt}, Findings: f,
 		}); err != nil {
 			t.Fatal(err)
 		}

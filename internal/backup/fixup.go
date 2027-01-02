@@ -45,12 +45,14 @@ type FixupMode interface {
 }
 
 // FixupRestore updates Meta's database_id (0x24) to the 40-byte
-// ids.DatabaseHistory and reconciles background job
-// state across Data Shards and Meta in two passes. On Global and every Tenant
-// Shard it scans active_dml_job (0x2a), kills any job referencing a table that
-// is missing from Meta's descriptors or holds a Meta DMLReservation not
-// cleared by killing a cross-tenant DML job (deleting
-// 0x2a and 0x2b subkeys 0x01 and 0x02 while keeping subkey 0x03 and writing a
+// ids.DatabaseHistory, rotates Meta's stamp_signing_key (0x2d), sets
+// background_paused = true on Meta's control_state (0x23) (preserving an
+// existing background_paused_at_micros when already paused), and reconciles
+// background job state across Data Shards and Meta in two passes. On Global
+// and every Tenant Shard it scans active_dml_job (0x2a), kills any job
+// referencing a table that is missing from Meta's descriptors or holds a Meta
+// DMLReservation not cleared by killing a cross-tenant DML job (deleting 0x2a
+// and 0x2b subkeys 0x01 and 0x02 while keeping subkey 0x03 and writing a
 // terminal KILLED summary to 0x28 or Global 0x06), pauses surviving RUNNING
 // and FAILED jobs (incrementing StopSeq and clearing failure fields, leaving
 // PAUSED untouched), and writes one entry per Data Shard with mutations. On
@@ -58,30 +60,28 @@ type FixupMode interface {
 // matching 0x08 PendingDDL and DMLReservation headers, kills cross-tenant DML
 // jobs referencing a missing table (deleting 0x2b subkey 0x01 while keeping
 // 0x03 and clearing any surviving table's matching DMLReservation, which is
-// excluded from the Data-Shard kill check), and
-// reconciles table_job_lease (0x29) to the surviving 0x2a jobs. It keeps
-// control_state and authentication credentials untouched.
-type FixupRestore struct{}
-
-// FixupRestoreQuiesced applies the same two-pass job and lease reconciliation
-// as FixupRestore and also sets background_paused = true on Meta's
-// control_state (0x23). It keeps authentication credentials untouched.
-type FixupRestoreQuiesced struct {
+// excluded from the Data-Shard kill check), and reconciles table_job_lease
+// (0x29) to the surviving 0x2a jobs. It keeps authentication credentials
+// untouched.
+//
+//exhaustruct:enforce
+type FixupRestore struct {
 	PausedAt ids.EpochMicros
 }
 
 // FixupClone applies the same two-pass job and lease reconciliation and
-// control_state quiescing as FixupRestoreQuiesced, and also range-deletes
-// static tokens (0x0f), external JWT issuers (0x10), and token hashes (0x11)
-// on Meta, Global, and every tenant shard while preserving roles (0x0d) and
-// grants (0x0e).
+// control_state quiescing as FixupRestore, and also range-deletes static
+// tokens (0x0f), external JWT issuers (0x10), and token hashes (0x11) on Meta,
+// Global, and every tenant shard while preserving roles (0x0d) and grants
+// (0x0e).
+//
+//exhaustruct:enforce
 type FixupClone struct {
 	PausedAt ids.EpochMicros
 }
 
-func (FixupRestore) fixupMode()         {}
-func (FixupRestoreQuiesced) fixupMode() {}
-func (FixupClone) fixupMode()           {}
+func (FixupRestore) fixupMode() {}
+func (FixupClone) fixupMode()   {}
 
 // TableShardLease identifies a table-and-shard job lease entry (0x29).
 type TableShardLease struct {
@@ -140,6 +140,21 @@ func ApplyPreStartFixup(
 	mode FixupMode,
 	clk clock.Clock,
 ) (seedLSNs []commitlog.SeedShard, retErr error) {
+	return applyPreStartFixup(fsys, stagingDir, shardIDs, newHistory, mode, clk, func(ids.ShardID, []byte) {})
+}
+
+// applyPreStartFixup is ApplyPreStartFixup that also passes each encoded entry
+// to applied before the shard applies it, so that a test can count the
+// mutations of the entry.
+func applyPreStartFixup(
+	fsys vfs.FS,
+	stagingDir string,
+	shardIDs []ids.ShardID,
+	newHistory ids.DatabaseHistory,
+	mode FixupMode,
+	clk clock.Clock,
+	applied func(ids.ShardID, []byte),
+) (seedLSNs []commitlog.SeedShard, retErr error) {
 	if fsys == nil {
 		return nil, errors.New("apply pre-start fixup: filesystem is nil")
 	}
@@ -160,15 +175,14 @@ func ApplyPreStartFixup(
 	}
 
 	var (
-		pauseAt   opt.Val[ids.EpochMicros]
+		pauseAt   ids.EpochMicros
 		clearAuth bool
 	)
 	switch m := mode.(type) {
 	case FixupRestore:
-	case FixupRestoreQuiesced:
-		pauseAt = opt.Some(m.PausedAt)
+		pauseAt = m.PausedAt
 	case FixupClone:
-		pauseAt = opt.Some(m.PausedAt)
+		pauseAt = m.PausedAt
 		clearAuth = true
 	default:
 		return nil, fmt.Errorf("apply pre-start fixup: unknown mode %T", mode)
@@ -217,7 +231,7 @@ func ApplyPreStartFixup(
 			return nil, errors.Join(err, m.Close())
 		}
 		muts = append(muts, dmlMuts...)
-		if err := applyAndCheckpointFixup(m, sid, m.CatalogVersion(), now, muts); err != nil {
+		if err := applyAndCheckpointFixup(m, sid, m.CatalogVersion(), now, muts, applied); err != nil {
 			return nil, errors.Join(err, m.Close())
 		}
 		seedLSNs[1+i] = commitlog.SeedShard{
@@ -259,13 +273,11 @@ func ApplyPreStartFixup(
 			Value: rawKey[:],
 		},
 	}
-	if pat, ok := pauseAt.Get(); ok {
-		ctrlMut, err := buildQuiescedControlPut(mm, pat)
-		if err != nil {
-			return nil, errors.Join(err, mm.Close())
-		}
-		metaMuts = append(metaMuts, ctrlMut)
+	ctrlMut, err := buildQuiescedControlPut(mm, pauseAt)
+	if err != nil {
+		return nil, errors.Join(err, mm.Close())
 	}
+	metaMuts = append(metaMuts, ctrlMut)
 	if clearAuth {
 		metaMuts = append(metaMuts, authClearMutations()...)
 	}
@@ -274,7 +286,7 @@ func ApplyPreStartFixup(
 		return nil, errors.Join(err, mm.Close())
 	}
 	metaMuts = append(metaMuts, jobMuts...)
-	if err := applyAndCheckpointFixup(mm, shardmap.MetaID, 0, now, metaMuts); err != nil {
+	if err := applyAndCheckpointFixup(mm, shardmap.MetaID, 0, now, metaMuts, applied); err != nil {
 		return nil, errors.Join(err, mm.Close())
 	}
 	// Seed with post-fixup AppliedLSNs so boot's checkWALEnd matches.
@@ -293,7 +305,7 @@ func ApplyPreStartFixup(
 	return seedLSNs, nil
 }
 
-func applyAndCheckpointFixup(m *statemachine.Machine, sid ids.ShardID, catVer logentry.LSN, date ids.EpochMicros, muts []logentry.Mutation) error {
+func applyAndCheckpointFixup(m *statemachine.Machine, sid ids.ShardID, catVer logentry.LSN, date ids.EpochMicros, muts []logentry.Mutation, applied func(ids.ShardID, []byte)) error {
 	if len(muts) == 0 {
 		return nil
 	}
@@ -317,6 +329,7 @@ func applyAndCheckpointFixup(m *statemachine.Machine, sid ids.ShardID, catVer lo
 	if err != nil {
 		return fmt.Errorf("apply pre-start fixup: encode entry for shard %q at LSN %d: %w", sid, nextLSN, err)
 	}
+	applied(sid, encoded)
 	if err := m.Apply(nextLSN, encoded); err != nil {
 		return fmt.Errorf("apply pre-start fixup: apply entry for shard %q at LSN %d: %w", sid, nextLSN, err)
 	}

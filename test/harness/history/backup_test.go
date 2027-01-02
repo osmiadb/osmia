@@ -108,7 +108,7 @@ func TestBackupSidecarRoundTripAndRejectsInvalid(t *testing.T) {
 				Life:   2,
 				At:     4,
 				Target: opt.Some(backupfmt.UnixNanos(t0.UnixNano())),
-				Mode:   RestoreMode{Kind: RestoreModeQuiesced{PausedAt: opt.Some(ids.EpochMicros(t0.UnixMicro()))}},
+				Mode:   RestoreMode{Kind: RestoreModeRestore{PausedAt: opt.Some(ids.EpochMicros(t0.UnixMicro()))}},
 				Outcome: RestoreOutcome{Kind: RestorePublished{
 					NewDBID:     dbID,
 					RestoredDir: "/tmp/restored",
@@ -128,7 +128,7 @@ func TestBackupSidecarRoundTripAndRejectsInvalid(t *testing.T) {
 			{Kind: RestoreObservation{
 				Life: 2,
 				At:   6,
-				Mode: RestoreMode{Kind: RestoreModePlain{}},
+				Mode: RestoreMode{Kind: RestoreModeRestore{PausedAt: opt.None[ids.EpochMicros]()}},
 				Outcome: RestoreOutcome{Kind: RestoreRefusedArchive{
 					Error: "corrupt archive",
 				}},
@@ -163,12 +163,12 @@ func TestBackupSidecarRoundTripAndRejectsInvalid(t *testing.T) {
 		{"cross-variant field on archive", `{"life":0,"observations":[{"kind":"archive","target":123}]}`},
 		{"unknown observation kind", `{"life":0,"observations":[{"kind":"bogus"}]}`},
 		{"restore missing mode and outcome", `{"life":0,"observations":[{"kind":"restore","life":0,"at":0}]}`},
-		{"restore plain with paused_at", `{"life":0,"observations":[{"kind":"restore","life":0,"at":0,"mode":{"kind":"restore","paused_at":1},"outcome":{"kind":"refused_archive","error":"x"}}]}`},
-		{"restore published quiesced missing paused_at", `{"life":0,"observations":[{"kind":"restore","life":0,"at":0,"mode":{"kind":"quiesced"},"outcome":{"kind":"published","new_db_id":"019512ef-0000-7000-8000-000000000901","restored_dir":"d"}}]}`},
+		{"restore published restore missing paused_at", `{"life":0,"observations":[{"kind":"restore","life":0,"at":0,"mode":{"kind":"restore"},"outcome":{"kind":"published","new_db_id":"019512ef-0000-7000-8000-000000000901","restored_dir":"d"}}]}`},
+		{"restore deprecated quiesced tag", `{"life":0,"observations":[{"kind":"restore","life":0,"at":0,"mode":{"kind":"quiesced","paused_at":1},"outcome":{"kind":"published","new_db_id":"019512ef-0000-7000-8000-000000000901","restored_dir":"d"}}]}`},
 		{"restore published clone missing paused_at", `{"life":0,"observations":[{"kind":"restore","life":0,"at":0,"mode":{"kind":"clone"},"outcome":{"kind":"published","new_db_id":"019512ef-0000-7000-8000-000000000901","restored_dir":"d"}}]}`},
-		{"restore refused_gap quiesced with paused_at", `{"life":0,"observations":[{"kind":"restore","life":0,"at":0,"mode":{"kind":"quiesced","paused_at":0},"outcome":{"kind":"refused_gap","error":"g","shard":"global","first":1,"last":2}}]}`},
+		{"restore refused_gap restore with paused_at", `{"life":0,"observations":[{"kind":"restore","life":0,"at":0,"mode":{"kind":"restore","paused_at":0},"outcome":{"kind":"refused_gap","error":"g","shard":"global","first":1,"last":2}}]}`},
 		{"restore refused_gap clone with paused_at", `{"life":0,"observations":[{"kind":"restore","life":0,"at":0,"mode":{"kind":"clone","paused_at":123},"outcome":{"kind":"refused_gap","error":"g","shard":"global","first":1,"last":2}}]}`},
-		{"restore refused_archive quiesced with paused_at", `{"life":0,"observations":[{"kind":"restore","life":0,"at":0,"mode":{"kind":"quiesced","paused_at":123},"outcome":{"kind":"refused_archive","error":"x"}}]}`},
+		{"restore refused_archive restore with paused_at", `{"life":0,"observations":[{"kind":"restore","life":0,"at":0,"mode":{"kind":"restore","paused_at":123},"outcome":{"kind":"refused_archive","error":"x"}}]}`},
 		{"restore refused_archive clone with paused_at", `{"life":0,"observations":[{"kind":"restore","life":0,"at":0,"mode":{"kind":"clone","paused_at":0},"outcome":{"kind":"refused_archive","error":"x"}}]}`},
 		{"restore published with gap field", `{"life":0,"observations":[{"kind":"restore","life":0,"at":0,"mode":{"kind":"restore"},"outcome":{"kind":"published","new_db_id":"019512ef-0000-7000-8000-000000000901","restored_dir":"d","shard":"global"}}]}`},
 		{"restore refused_gap zero first", `{"life":0,"observations":[{"kind":"restore","life":0,"at":0,"mode":{"kind":"restore"},"outcome":{"kind":"refused_gap","error":"g","shard":"global","first":0,"last":2}}]}`},
@@ -195,6 +195,19 @@ func TestBackupSidecarRoundTripAndRejectsInvalid(t *testing.T) {
 	var buf bytes.Buffer
 	if err := WriteBackupSidecar(&buf, bad); err == nil {
 		t.Fatal("WriteBackupSidecar accepted empty action")
+	}
+
+	for _, mode := range []RestoreMode{
+		{},
+		{Kind: (*RestoreModeRestore)(nil)},
+		{Kind: (*RestoreModeClone)(nil)},
+	} {
+		if err := mode.Validate(); err == nil {
+			t.Fatalf("RestoreMode(%T).Validate() = nil, want error", mode.Kind)
+		}
+		if _, err := mode.MarshalJSON(); err == nil {
+			t.Fatalf("RestoreMode(%T).MarshalJSON() = nil, want error", mode.Kind)
+		}
 	}
 }
 

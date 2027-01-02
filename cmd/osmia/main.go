@@ -131,7 +131,6 @@ func runRestore(ctx context.Context, req cli.RestoreRequest) (cli.RestoreResult,
 		From:      req.From,
 		DataDir:   req.DataDir,
 		ToTime:    req.ToTime,
-		Quiesce:   req.Quiesce,
 		LookupEnv: os.LookupEnv,
 	})
 	if err != nil {

@@ -746,14 +746,14 @@ func TestCheckRestoreWithPrefix(t *testing.T) {
 
 	t.Run("clean", func(t *testing.T) {
 		objs := buildArchive("out-v1")
-		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, nil, 0)
+		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, nil, 0)
 		f := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
 			ArchiveObjects: objs,
 			RestoredFS:     fsys,
 			RestoredDir:    dir,
 			NewHistory:     testHistoryFromDBID(t, newID, 1),
-			Mode:           backupcheck.ModeRestore{},
+			Mode:           backupcheck.ModeRestore{PausedAt: testRestorePausedAt},
 			Prefix:         opt.Some(prefix),
 			Layout:         fx.layout,
 			Findings:       f,
@@ -769,14 +769,14 @@ func TestCheckRestoreWithPrefix(t *testing.T) {
 		// Both archive and restored DB carry the corrupted label so compareShard
 		// passes and only pre-send archive verification catches OP-2.
 		objs := buildArchive("arch-corrupted")
-		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, nil, 0)
+		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, nil, 0)
 		f := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
 			ArchiveObjects: objs,
 			RestoredFS:     fsys,
 			RestoredDir:    dir,
 			NewHistory:     testHistoryFromDBID(t, newID, 1),
-			Mode:           backupcheck.ModeRestore{},
+			Mode:           backupcheck.ModeRestore{PausedAt: testRestorePausedAt},
 			Prefix:         opt.Some(prefix),
 			Layout:         fx.layout,
 			Findings:       f,
@@ -793,7 +793,7 @@ func TestCheckRestoreWithPrefix(t *testing.T) {
 
 	t.Run("restored_corruption", func(t *testing.T) {
 		objs := buildArchive("out-v1")
-		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
+		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{PausedAt: testRestorePausedAt}, func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
 			if sid != fx.srcShard {
 				return
 			}
@@ -823,7 +823,7 @@ func TestCheckRestoreWithPrefix(t *testing.T) {
 			RestoredFS:     fsys,
 			RestoredDir:    dir,
 			NewHistory:     testHistoryFromDBID(t, newID, 1),
-			Mode:           backupcheck.ModeRestore{},
+			Mode:           backupcheck.ModeRestore{PausedAt: testRestorePausedAt},
 			Prefix:         opt.Some(prefix),
 			Layout:         fx.layout,
 			Findings:       f,

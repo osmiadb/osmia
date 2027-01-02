@@ -78,7 +78,7 @@
 * `--fence-token <値>`（環境変数 `OSMIA_FENCE_TOKEN`）は、[`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) で遮断した単一テナントを操作するリクエスト（`Query`・`ExecuteTx`・`Transaction`・`StartJob`・`ControlJob`）の `fence_token` を指定する。空でない値が正規形式（`osmia_fence_<43文字>`）を満たさない場合は、送信前に終了コード `3` のエラーとする。単一テナントのリクエストを送らないコマンド（`--tenant` を指定しない `osmia jobs` / `osmia jobs wait` や `--cross-tenant` 指定時を含む）、および自身で遮断トークンを生成して管理するコマンド（[`osmia export` と `osmia import`](#osmia-export-と-osmia-import)）に指定した場合も、終了コード `3` のエラーとする（実装する Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）。
 * `--tag` が付ける `tag` は、[`tag`](api.ja.md#tag)にある。
 
-* **`osmia restore` の既定静止と `osmia takeover` の `stamp` / `TASK` `receipt` 無効化（計画：[ロードマップ](../roadmap.ja.md)）：** `stamp` と安全な復元既定を実装する Milestone で、`osmia restore` は既定で `background_paused = TRUE` のデータディレクトリを作成し `osmia restore` の `--quiesce` フラグを廃止する（サーバー起動の `osmia --quiesce` は維持する）。また `osmia takeover` は既定では静止起動にしないが、歴史の切り替えに伴い前の歴史の `stamp` と `TASK` の `receipt` をすべて無効化する（[バックアップと復元](operations.ja.md#バックアップと復元)、[引き継ぎ](operations.ja.md#引き継ぎ)）。
+* **`osmia restore` の既定静止と `osmia takeover` の `stamp` / `TASK` `receipt` 無効化：** `osmia restore` は既定で `background_paused = TRUE` のデータディレクトリを作成し、`osmia restore` の `--quiesce` フラグは持たない（サーバー起動の `osmia --quiesce` は維持する）。`osmia takeover` は既定では静止起動にしないが、歴史の切り替えに伴い Meta Shard の `stamp` 署名鍵を作り直し、前の歴史の `stamp` を無効化する。前の歴史の `TASK` の `receipt` 無効化は、`TASK` 配信を実装する Milestone で行う（計画：[ロードマップ](../roadmap.ja.md)）（[バックアップと復元](operations.ja.md#バックアップと復元)、[引き継ぎ](operations.ja.md#引き継ぎ)）。
 
 ### ローカル操作コマンド共通
 

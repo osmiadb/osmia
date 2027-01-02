@@ -992,7 +992,8 @@ func TestWatchM33Phase1StatsAcrossCrashRestoreCloneAndPurge(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("boot.Restore: %v", err)
 		}
-		pr, sockR, _, clr := watchM33StartServer(ctx, t, root, restoredDir, keepWAL, 2, authSeed, opt.None[string](), false, opt.None[time.Time]())
+		restoreKeepWAL := filepath.Join(root, "removed-wal-restored")
+		pr, sockR, _, clr := watchM33StartServer(ctx, t, root, restoredDir, restoreKeepWAL, 2, authSeed, opt.None[string](), false, opt.None[time.Time]())
 		verifyNewDB("restored", clr)
 		watchM33StopClean(t, pr, clr, sockR)
 	}

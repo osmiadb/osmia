@@ -98,9 +98,11 @@ type emitCompletionHook struct {
 }
 
 // eventTxBuffer holds the uncommitted Stream, Queue, Schedule, Consumer, DLQ,
-// and outbox operations of a transaction, along with their accounted size,
-// scheduled-event name state, named receipts, and optional commit completion
-// hook.
+// EVENT log, and outbox operations of a transaction, along with their
+// accounted size, scheduled-event name state, named receipts, and optional
+// commit completion hook. causedEmits counts only legacy emit operations that
+// carry transaction-scoped _caused_by (excluding EVENT emits) so Settle
+// charges and Recount match.
 type eventTxBuffer struct {
 	ops          []eventOp
 	emits        int
@@ -193,7 +195,7 @@ type opEventEmit struct {
 	name      string
 	nameIdent dberr.Ident
 	event     logentry.StreamEvent
-	def       catalog.Descriptor
+	def       *catalog.Event
 }
 
 type opEventTruncate struct {
@@ -884,13 +886,14 @@ func (t *Tx) CompleteEmits(complete func(context.Context, commitrequest.Assigned
 	t.events.complete = opt.Some(emitCompletionHook{complete: complete, response: response})
 }
 
-// buildStreamOps returns the operations of t on the Streams, built in the
-// catalog c of the state view, and the transaction's derived caused_by IDs.
-// b is nil for the request that Request gives, whose catalog built the events
-// of t: each EMIT keeps the definition of its Stream or Queue in c, and so
-// does each INSERT INTO dead_letters(). BuildAgain gives b, which builds each
-// event again whose Stream or Queue has another definition in c, as eventAgain
-// says.
+// buildStreamOps returns the legacy Stream operations, the domain extension
+// operations (DomainOps), the interleaved emit order (EmitOrder, nil when only
+// one domain emits), and the transaction's derived caused_by IDs, built in the
+// catalog c of the state view. b is nil for the request that Request gives,
+// whose catalog built the events of t: each EMIT keeps the definition of its
+// Stream, Queue, or Event in c, and so does each INSERT INTO dead_letters().
+// BuildAgain gives b, which builds each event again whose Stream, Queue, or
+// Event has another definition in c, as eventAgain and eventLogAgain say.
 func (t *Tx) buildStreamOps(view State, c catalog.Reader, version logentry.LSN, b Builder) ([]commitrequest.StreamOp, []commitrequest.DomainOp, []commitrequest.DomainKind, [][16]byte, error) {
 	if len(t.events.ops) == 0 {
 		return nil, nil, nil, nil, nil
@@ -1031,26 +1034,11 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader, version logentry.LSN, 
 
 type eventLogDef struct {
 	def    *catalog.Event
-	schema *catalog.EventSchema
 	limits commitrequest.EventLimits
-	same   map[catalog.Descriptor]bool
+	same   map[*catalog.Event]bool
 }
 
-func eventLogSchemaOf(ev *catalog.Event) *catalog.EventSchema {
-	cs := catalog.ColumnSchema{
-		Columns:         ev.Columns,
-		MaxColumnID:     ev.MaxColumnID,
-		MaxConstraintID: ev.MaxConstraintID,
-		Checks:          ev.Checks,
-	}
-	if spec, ok := ev.TenantKey.Get(); ok {
-		cs.TenantColumn = spec.Column
-		cs.TenantType = spec.Type
-	}
-	return &catalog.EventSchema{ColumnSchema: cs}
-}
-
-func (t *Tx) eventLogDefAt(id catalog.ObjectID, name string, nameIdent dberr.Ident, def *catalog.Descriptor, ev *logentry.StreamEvent, cache map[catalog.ObjectID]eventLogDef, c catalog.Reader, b Builder) (eventLogDef, error) {
+func (t *Tx) eventLogDefAt(id catalog.ObjectID, name string, nameIdent dberr.Ident, def **catalog.Event, ev *logentry.StreamEvent, cache map[catalog.ObjectID]eventLogDef, c catalog.Reader, b Builder) (eventLogDef, error) {
 	l, ok := cache[id]
 	if !ok {
 		d, found, err := c.Descriptor(id)
@@ -1063,9 +1051,8 @@ func (t *Tx) eventLogDefAt(id catalog.ObjectID, name string, nameIdent dberr.Ide
 		}
 		l = eventLogDef{
 			def:    ed,
-			schema: eventLogSchemaOf(ed),
 			limits: commitrequest.EventLimits{MaxAge: ed.MaxAge, MaxSize: ed.MaxSize, MaxSizePerTenant: ed.MaxSizePerTenant},
-			same:   map[catalog.Descriptor]bool{},
+			same:   map[*catalog.Event]bool{},
 		}
 		cache[id] = l
 	}
@@ -1080,7 +1067,7 @@ func (t *Tx) eventLogDefAt(id catalog.ObjectID, name string, nameIdent dberr.Ide
 	return l, nil
 }
 
-func (t *Tx) eventLogAgain(id catalog.ObjectID, name string, nameIdent dberr.Ident, def *catalog.Descriptor, ev *logentry.StreamEvent, d eventLogDef, b Builder) error {
+func (t *Tx) eventLogAgain(id catalog.ObjectID, name string, nameIdent dberr.Ident, def **catalog.Event, ev *logentry.StreamEvent, d eventLogDef, b Builder) error {
 	if *def == nil {
 		return fmt.Errorf("build the event of the event %s again: the request of the transaction gave no definition that built it", name)
 	}
@@ -1095,11 +1082,7 @@ func (t *Tx) eventLogAgain(id catalog.ObjectID, name string, nameIdent dberr.Ide
 	if same {
 		return nil
 	}
-	oldEv, ok := (*def).(*catalog.Event)
-	if !ok {
-		return fmt.Errorf("build the event of the event %s again: the definition that built it has the type %T", name, *def)
-	}
-	e, err := b.Event(eventLogSchemaOf(oldEv), catalog.StreamRef{Kind: catalog.KindEvent, ID: id, Events: d.schema, Name: name, NameIdent: nameIdent}, *ev)
+	e, err := b.EventLog(*def, catalog.EventRef{ID: id, Def: d.def, Name: name, NameIdent: nameIdent}, *ev)
 	if errors.Is(err, ErrNewRule) {
 		return DefinitionChanged{Read: t.definitionRead(id, t.firstUse(id))}
 	}

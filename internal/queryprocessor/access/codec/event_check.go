@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -145,43 +144,6 @@ func CheckHeaders(headers []logentry.StreamHeader) (int, error) {
 	}
 	if n > headersMaxBytes {
 		return 0, dberr.New(reasons.InvalidValue, fmt.Sprintf("the headers of the event have %d bytes, more than the limit of %d bytes", n, headersMaxBytes))
-	}
-	return n, nil
-}
-
-// CheckEventLogHeaders checks the sorted _headers entries of an EVENT log and
-// returns the sum of key and value byte lengths. Duplicate keys fail with
-// INVALID_REQUEST; empty keys, invalid UTF-8 keys or values, and control
-// characters in keys fail with INVALID_VALUE; exceeding headersMax entries,
-// headerNameMaxBytes per key, or headersMaxBytes total fails with
-// SIZE_LIMIT_EXCEEDED.
-func CheckEventLogHeaders(headers []logentry.StreamHeader) (int, error) {
-	if len(headers) > headersMax {
-		return 0, dberr.New(reasons.SizeLimitExceeded, fmt.Sprintf("the event has %d headers, more than the limit of %d headers", len(headers), headersMax),
-			dberr.Field(reasons.MetadataLimit, "event"))
-	}
-	n := 0
-	for i, h := range headers {
-		switch {
-		case i > 0 && h.Name == headers[i-1].Name:
-			return 0, dberr.New(reasons.InvalidRequest, "the event has two headers with the same key; a header has one value")
-		case h.Name == "":
-			return 0, dberr.New(reasons.InvalidValue, "the event has a header with an empty key")
-		case len(h.Name) > headerNameMaxBytes:
-			return 0, dberr.New(reasons.SizeLimitExceeded, fmt.Sprintf("the event has a header whose key has %d bytes, more than the limit of %d bytes", len(h.Name), headerNameMaxBytes),
-				dberr.Field(reasons.MetadataLimit, "event"))
-		case !utf8.ValidString(h.Name):
-			return 0, dberr.New(reasons.InvalidValue, "the event has a header whose key is not valid UTF-8")
-		case strings.IndexFunc(h.Name, unicode.IsControl) >= 0:
-			return 0, dberr.New(reasons.InvalidValue, "the event has a header whose key has a control character, which a header key does not take")
-		case !utf8.ValidString(h.Value.Raw()):
-			return 0, dberr.New(reasons.InvalidValue, "the event has a header whose value is not valid UTF-8")
-		}
-		n += len(h.Name) + h.Value.Len()
-	}
-	if n > headersMaxBytes {
-		return 0, dberr.New(reasons.SizeLimitExceeded, fmt.Sprintf("the headers of the event have %d bytes, more than the limit of %d bytes", n, headersMaxBytes),
-			dberr.Field(reasons.MetadataLimit, "event"))
 	}
 	return n, nil
 }

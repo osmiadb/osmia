@@ -96,3 +96,18 @@ func TestEventPurgeTenantIncludesNeverEmittedEvents(t *testing.T) {
 		t.Fatalf("DomainOps[0] = %#v, want EventPurgeTenant{11, 9, acme}", dOps[0])
 	}
 }
+
+func TestEventEmitBeforeSettleRecount(t *testing.T) {
+	ev := catalog.NewEvent(9)
+	tx := New(newSnapshot(7, eventsDescriptor(t, ev)...), &counter{}, request(t))
+	t.Cleanup(func() { _ = tx.Close() })
+	if _, err := tx.EmitEvent(ev.ID, "public.ev", qualifiedIdent("public.ev"), logentry.StreamEvent{EventID: [16]byte{1}}, 64); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Settle(commitrequest.ConsumerSettle{Consumer: 99, Action: commitrequest.SettleAck, EventID: [16]byte{2}, Token: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Recount(); err != nil {
+		t.Fatalf("Recount after EmitEvent then Settle: %v", err)
+	}
+}

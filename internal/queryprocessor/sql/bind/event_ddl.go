@@ -30,20 +30,6 @@ func (eventLogDef) table() (*catalog.Table, bool)    { return nil, false }
 func (d eventLogDef) hasConstraint(name string) bool { return d.cs.HasCheck(name) }
 func (d eventLogDef) own(r *relation, full string)   { r.eventsID, r.eventsName = d.id, full }
 
-func eventToColumnSchema(ev *catalog.Event) *catalog.ColumnSchema {
-	cs := &catalog.ColumnSchema{
-		Columns:         slices.Clone(ev.Columns),
-		MaxColumnID:     ev.MaxColumnID,
-		MaxConstraintID: ev.MaxConstraintID,
-		Checks:          slices.Clone(ev.Checks),
-	}
-	if spec, ok := ev.TenantKey.Get(); ok {
-		cs.TenantColumn = spec.Column
-		cs.TenantType = spec.Type
-	}
-	return cs
-}
-
 func applyColumnSchemaToEvent(ev *catalog.Event, cs *catalog.ColumnSchema) error {
 	if len(cs.Links) > 0 || cs.MaxLinkID != 0 {
 		return dberr.Internal(errors.New("event descriptor cannot hold LINK definitions"))
@@ -206,13 +192,14 @@ func (b ddlBinder) bindAlterEvent(s *syntax.AlterEvent) (Statement, error) {
 		}
 		return out, nil
 	}
-	cs := eventToColumnSchema(def)
+	cs := def.ColumnSchema()
+	oldCS := old.ColumnSchema()
 	a := &alteration{
 		name:   s.Name,
 		full:   full,
 		kind:   catalog.KindEvent,
-		old:    eventLogDef{id: old.ID, cs: eventToColumnSchema(old)},
-		def:    eventLogDef{id: old.ID, cs: cs},
+		old:    eventLogDef{id: old.ID, cs: &oldCS},
+		def:    eventLogDef{id: old.ID, cs: &cs},
 		object: def,
 	}
 	switch s.Alter.Action {

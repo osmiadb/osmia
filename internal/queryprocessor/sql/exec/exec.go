@@ -779,7 +779,7 @@ func useTables(tx SchemaUseRecorder, p plan.Plan) {
 	}
 	for _, s := range plan.StreamScans(p) {
 		useEvents(tx, s.Stream)
-		useStreamColumns(tx, s.Stream, txn.ColumnUse{Read: readEventColumns(s.Stream.Events, s.Stream.Reads)})
+		useStreamColumns(tx, s.Stream, txn.ColumnUse{Read: readEventColumns(&s.Stream.Events.ColumnSchema, s.Stream.Reads)})
 	}
 	useOwnerScans(tx, p)
 	for _, path := range plan.Paths(p) {
@@ -857,11 +857,22 @@ func useTables(tx SchemaUseRecorder, p plan.Plan) {
 		s := p.Stream
 		events := &s.Events.ColumnSchema
 		useStreamColumns(tx, s, txn.ColumnUse{
-			Read:      readEventColumns(s.Events, s.Reads),
+			Read:      readEventColumns(events, s.Reads),
 			Written:   columnIDs(events, p.Targets),
 			Defaults:  leftOut(events, p.Targets),
 			Generated: generatedIDs(events, p.Generated),
 		})
+	case *plan.EmitEvent:
+		ev := p.Event
+		cs := ev.Def.ColumnSchema()
+		use := txn.ColumnUse{
+			Read:      readEventColumns(&cs, ev.Reads),
+			Written:   columnIDs(&cs, p.Targets),
+			Defaults:  leftOut(&cs, p.Targets),
+			Generated: generatedIDs(&cs, p.Generated),
+		}
+		tx.UseEventColumns(ev.EventRef, ev.Schema, ev.Object, ev.NameIdent, use)
+		useColumnsUseNominalTypes(tx, cs.Columns, use)
 	case *plan.Redrive:
 		useDeadLetterColumns(tx, &p.Source.EventOwner, txn.ColumnUse{})
 	case *plan.DeleteDeadLetters:
@@ -923,7 +934,7 @@ func useDeadLetterColumns(tx SchemaUseRecorder, d *bind.EventOwner, use txn.Colu
 	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindConsumer, catalog.KindType, catalog.KindEvent:
 		tx.UseStream(d.EventsObjectID, d.EventsSchema, d.EventsObject, d.EventsIdent)
 	}
-	use.Read = readEventColumns(d.Events, d.Reads)
+	use.Read = readEventColumns(&d.Events.ColumnSchema, d.Reads)
 	tx.UseDeadLettersColumns(d.DeadLetters, d.EventsSchema, d.EventsObject, d.EventsIdent, use)
 	useColumnsUseNominalTypes(tx, d.Events.Columns, use)
 }
@@ -1025,22 +1036,17 @@ func readColumns(t bind.Table) []catalog.ColumnID {
 	return columnIDs(&t.Def.ColumnSchema, pos)
 }
 
-// readEventColumns returns the IDs of the columns of events that the
-// statement reads, whose positions are in reads: each column, when reads
-// is nil.
-func readEventColumns(events *catalog.EventSchema, reads *bind.ColumnSet) []catalog.ColumnID {
+// readEventColumns returns the IDs of the columns of cs that the statement
+// reads, whose positions are in reads: each column, when reads is nil.
+func readEventColumns(cs *catalog.ColumnSchema, reads *bind.ColumnSet) []catalog.ColumnID {
 	pos := reads.Positions()
 	if pos == nil {
-		pos = make([]int, len(events.Columns))
+		pos = make([]int, len(cs.Columns))
 		for i := range pos {
 			pos[i] = i
 		}
 	}
-	ids := make([]catalog.ColumnID, len(pos))
-	for i, at := range pos {
-		ids[i] = events.Columns[at].ID
-	}
-	return ids
+	return columnIDs(cs, pos)
 }
 
 // columnIDs returns the IDs of the columns of def at the positions pos.

@@ -220,7 +220,7 @@ func NewEventLogEvent(s catalog.EventRef, e Event, id [16]byte) (logentry.Stream
 	}
 	headers := slices.Clone(e.Headers)
 	slices.SortFunc(headers, func(a, b logentry.StreamHeader) int { return strings.Compare(a.Name, b.Name) })
-	headerBytes, err := codec.CheckEventLogHeaders(headers)
+	headerBytes, err := codec.CheckHeaders(headers)
 	if err != nil {
 		return logentry.StreamEvent{}, err
 	}

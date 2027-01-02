@@ -139,6 +139,22 @@ func (e *Event) Limits() Limits {
 	}
 }
 
+// ColumnSchema returns e's columns, CHECK constraints, and TENANT KEY as a
+// ColumnSchema with cloned slices so callers may edit it independently of e.
+func (e *Event) ColumnSchema() ColumnSchema {
+	cs := ColumnSchema{
+		Columns:         slices.Clone(e.Columns),
+		MaxColumnID:     e.MaxColumnID,
+		MaxConstraintID: e.MaxConstraintID,
+		Checks:          slices.Clone(e.Checks),
+	}
+	if spec, ok := e.TenantKey.Get(); ok {
+		cs.TenantColumn = spec.Column
+		cs.TenantType = spec.Type
+	}
+	return cs
+}
+
 // Clone returns a copy of e whose slices can be modified independently.
 func (e *Event) Clone() *Event {
 	c := *e

@@ -1,7 +1,6 @@
 package queryprocessor
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -22,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -30,35 +30,34 @@ import (
 )
 
 type eventEmitSpy struct {
-	statsPointReads atomic.Uint64
-	eventEmitOps    atomic.Uint64
-	eventEmitBytes  atomic.Uint64
+	kvReads        atomic.Uint64
+	eventEmitOps   atomic.Uint64
+	eventEmitBytes atomic.Uint64
 }
 
 func (s *eventEmitSpy) reset() {
-	s.statsPointReads.Store(0)
+	s.kvReads.Store(0)
 	s.eventEmitOps.Store(0)
 	s.eventEmitBytes.Store(0)
 }
 
 type eventEmitSpyStateRead struct {
 	commitrequest.StateRead
-	spy          *eventEmitSpy
-	watchEventID func() ids.ObjectID
-	tn           keyspace.Tenant
+	spy *eventEmitSpy
 }
 
 func (r eventEmitSpyStateRead) Get(key []byte) (opt.Val[[]byte], error) {
-	if r.spy != nil && r.watchEventID != nil {
-		if eventID := r.watchEventID(); eventID != 0 {
-			shardKey := eventkey.EventShardStatsKey(eventID)
-			tenKey, err := eventkey.EventTenantStatsKey(eventID, r.tn)
-			if bytes.Equal(key, shardKey) || (err == nil && bytes.Equal(key, tenKey)) {
-				r.spy.statsPointReads.Add(1)
-			}
-		}
+	if r.spy != nil {
+		r.spy.kvReads.Add(1)
 	}
 	return r.StateRead.Get(key)
+}
+
+func (r eventEmitSpyStateRead) Scan(lower, upper []byte, limit int) ([]commitrequest.KeyValue, error) {
+	if r.spy != nil {
+		r.spy.kvReads.Add(1)
+	}
+	return r.StateRead.Scan(lower, upper, limit)
 }
 
 type eventEmitSpyAdj struct {
@@ -78,14 +77,10 @@ func (a *eventEmitSpyAdj) Commit(ctx context.Context, req commitrequest.Request)
 	return a.Adjudicator.Commit(ctx, req)
 }
 
-func startEventLogProcessor(t *testing.T, e *env, spy *eventEmitSpy, watchEventID func() ids.ObjectID, tn keyspace.Tenant) *Processor {
+func startEventLogProcessor(t *testing.T, e *env, spy *eventEmitSpy) (*Processor, func() error) {
 	t.Helper()
 	c := &fixedClock{t0}
 	state := stateViews{e.machine.Views()}
-	highest, err := HighestObjectID(state)
-	if err != nil {
-		t.Fatalf("HighestObjectID: %v", err)
-	}
 	reader := stateReader(state)
 	if spy != nil {
 		base := reader
@@ -94,33 +89,44 @@ func startEventLogProcessor(t *testing.T, e *env, spy *eventEmitSpy, watchEventI
 			if err != nil {
 				return nil, err
 			}
-			return eventEmitSpyStateRead{StateRead: sr, spy: spy, watchEventID: watchEventID, tn: tn}, nil
+			return eventEmitSpyStateRead{StateRead: sr, spy: spy}, nil
 		}
 	}
-	adj := adjudicator.Start(adjudicator.Config{
-		Journal:       e.log,
-		Closed:        journal.ErrClosed,
-		NotLeader:     journal.ErrNotLeader,
-		EntryLost:     journal.ErrEntryLost,
-		Clock:         c,
-		LeaderTime:    e.machine.Views().LeaderTime(),
-		Floor:         e.log.CommittedLSN(),
-		ObjectIDs:     uint64(highest),
-		ReadChunk:     ReadChunk(state),
-		ReadState:     reader,
-		Extensions:    []kvstage.DomainExtension{eventlog.NewDecider()},
-		ShardID:       "shard_1",
-		ShardMapEpoch: func() ids.ShardMapEpoch { return 1 },
-		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(c.WallNow().Time()) },
-	})
-	var wrappedAdj Adjudicator = &testAdjudicator{Adjudicator: adj}
-	if spy != nil {
-		wrappedAdj = &eventEmitSpyAdj{Adjudicator: wrappedAdj, spy: spy}
+	newAdj := func() (Adjudicator, error) {
+		highest, err := HighestObjectID(state)
+		if err != nil {
+			return nil, err
+		}
+		adj := adjudicator.Start(adjudicator.Config{
+			Journal:       e.log,
+			Closed:        journal.ErrClosed,
+			NotLeader:     journal.ErrNotLeader,
+			EntryLost:     journal.ErrEntryLost,
+			Clock:         c,
+			LeaderTime:    e.machine.Views().LeaderTime(),
+			Floor:         e.log.CommittedLSN(),
+			ObjectIDs:     uint64(highest),
+			ReadChunk:     ReadChunk(state),
+			ReadState:     reader,
+			Extensions:    []kvstage.DomainExtension{eventlog.NewDecider()},
+			ShardID:       "shard_1",
+			ShardMapEpoch: func() ids.ShardMapEpoch { return 1 },
+			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(c.WallNow().Time()) },
+		})
+		var wrappedAdj Adjudicator = &testAdjudicator{Adjudicator: adj}
+		if spy != nil {
+			wrappedAdj = &eventEmitSpyAdj{Adjudicator: wrappedAdj, spy: spy}
+		}
+		return wrappedAdj, nil
+	}
+	adj, err := newAdj()
+	if err != nil {
+		t.Fatalf("newAdj: %v", err)
 	}
 	p, err := Start(t.Context(), Config{
 		Storage:       state,
 		Journal:       e.log,
-		Adjudicator:   wrappedAdj,
+		Adjudicator:   adj,
 		Clock:         c,
 		PendingAudits: NewPendingAudits(),
 		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(c.WallNow().Time()) },
@@ -128,7 +134,15 @@ func startEventLogProcessor(t *testing.T, e *env, spy *eventEmitSpy, watchEventI
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	return p
+	resetAdj := func() error {
+		next, err := newAdj()
+		if err != nil {
+			return err
+		}
+		p.adj = next
+		return nil
+	}
+	return p, resetAdj
 }
 
 func lookupEventObj(t *testing.T, e *env, name string) *catalog.Event {
@@ -177,7 +191,7 @@ func readStoredEventLogs(t *testing.T, e *env, evID catalog.ObjectID, tn keyspac
 
 func TestEventLogEmitTruncatePurgeAndRebuild(t *testing.T) {
 	e := newEnv(t, true)
-	p := startEventLogProcessor(t, e, nil, nil, keyspace.NoTenant())
+	p, _ := startEventLogProcessor(t, e, nil)
 
 	if _, _, err := p.ExecuteCatalogTx(t.Context(), []Step{
 		step("CREATE EVENT ev (n INT64, label STRING DEFAULT 'd')"),
@@ -200,7 +214,7 @@ func TestEventLogEmitTruncatePurgeAndRebuild(t *testing.T) {
 
 	// EMIT INTO -> TRUNCATE EVENT in one transaction leaves 0 rows.
 	res, err := p.ExecuteTx(t.Context(), tenant.Key{}, []Step{
-		step("EMIT INTO ev (n, _headers) VALUES (1, MAP['X-Trace' => 't1']) RETURNING _seq, _caused_by"),
+		step("EMIT INTO ev (n, _headers) VALUES (1, MAP['x-trace' => 't1']) RETURNING _seq, _caused_by"),
 		step("TRUNCATE EVENT ev"),
 	}, nil, nil)
 	if err != nil {
@@ -319,16 +333,115 @@ func TestEventLogEmitTruncatePurgeAndRebuild(t *testing.T) {
 	})
 }
 
+func TestEventEmitExplainAndOpenEmitColumnConflicts(t *testing.T) {
+	t.Run("explain_emit_drop_column_tx_conflict", func(t *testing.T) {
+		e := newEnv(t, true)
+		p, _ := startEventLogProcessor(t, e, nil)
+		if _, _, err := p.ExecuteCatalogTx(t.Context(), []Step{
+			step("CREATE TABLE t (id INT64, PRIMARY KEY (id))"),
+			step("CREATE EVENT ev (n INT64, x INT64)"),
+		}, nil, nil); err != nil {
+			t.Fatalf("DDL: %v", err)
+		}
+		err := p.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(tx *Interactive) (End, error) {
+			if _, serr := tx.Execute(step("EXPLAIN EMIT INTO ev (n, x) VALUES (1, 2)")); serr != nil {
+				return Rollback, serr
+			}
+			if _, serr := tx.Execute(step("INSERT INTO t (id) VALUES (1)")); serr != nil {
+				return Rollback, serr
+			}
+			if _, _, serr := p.ExecuteCatalogTx(t.Context(), []Step{step("ALTER EVENT ev DROP COLUMN x")}, nil, nil); serr != nil {
+				return Rollback, serr
+			}
+			return Commit, nil
+		})
+		if got := errorReason(err); got != reasons.TxConflict {
+			t.Fatalf("EXPLAIN EMIT + DROP COLUMN commit err = %v, want TX_CONFLICT", err)
+		}
+		de, ok := errors.AsType[*dberr.Error](err)
+		if !ok {
+			t.Fatalf("error = %T, want *dberr.Error", err)
+		}
+		md := metadataOf(t, de)
+		if md[reasons.MetadataObjectType.Name()] != catalog.ObjectEvent || md[reasons.MetadataObjectName.Name()] != "public.ev" {
+			t.Fatalf("TX_CONFLICT metadata = %v, want EVENT public.ev", md)
+		}
+		if !strings.Contains(de.Error(), "the definition of the event public.ev") {
+			t.Fatalf("TX_CONFLICT message = %q, want it to contain %q", de.Error(), "the definition of the event public.ev")
+		}
+	})
+
+	t.Run("open_emit_drop_column_object_not_found", func(t *testing.T) {
+		e := newEnv(t, true)
+		p, _ := startEventLogProcessor(t, e, nil)
+		if _, _, err := p.ExecuteCatalogTx(t.Context(), []Step{
+			step("CREATE EVENT ev (n INT64, x INT64)"),
+		}, nil, nil); err != nil {
+			t.Fatalf("DDL: %v", err)
+		}
+		err := p.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(tx *Interactive) (End, error) {
+			if _, serr := tx.Execute(step("EMIT INTO ev (n, x) VALUES (1, 2)")); serr != nil {
+				return Rollback, serr
+			}
+			if _, _, serr := p.ExecuteCatalogTx(t.Context(), []Step{step("ALTER EVENT ev DROP COLUMN x")}, nil, nil); serr != nil {
+				return Rollback, serr
+			}
+			return Commit, nil
+		})
+		if got := errorReason(err); got != reasons.ObjectNotFound {
+			t.Fatalf("open EMIT + DROP COLUMN commit err = %v, want OBJECT_NOT_FOUND", err)
+		}
+		de, ok := errors.AsType[*dberr.Error](err)
+		if !ok {
+			t.Fatalf("error = %T, want *dberr.Error", err)
+		}
+		md := metadataOf(t, de)
+		if md[reasons.MetadataObjectType.Name()] != catalog.ObjectColumn || md[reasons.MetadataObjectName.Name()] != "public.ev.x" {
+			t.Fatalf("OBJECT_NOT_FOUND metadata = %v, want COLUMN public.ev.x", md)
+		}
+	})
+
+	t.Run("open_emit_change_default_tx_conflict", func(t *testing.T) {
+		e := newEnv(t, true)
+		p, _ := startEventLogProcessor(t, e, nil)
+		if _, _, err := p.ExecuteCatalogTx(t.Context(), []Step{
+			step("CREATE EVENT ev (n INT64, label STRING DEFAULT 'd')"),
+		}, nil, nil); err != nil {
+			t.Fatalf("DDL: %v", err)
+		}
+		err := p.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(tx *Interactive) (End, error) {
+			if _, serr := tx.Execute(step("EMIT INTO ev (n) VALUES (1)")); serr != nil {
+				return Rollback, serr
+			}
+			if _, _, serr := p.ExecuteCatalogTx(t.Context(), []Step{step("ALTER EVENT ev ALTER COLUMN label SET DEFAULT 'z'")}, nil, nil); serr != nil {
+				return Rollback, serr
+			}
+			return Commit, nil
+		})
+		if got := errorReason(err); got != reasons.TxConflict {
+			t.Fatalf("open EMIT + SET DEFAULT commit err = %v, want TX_CONFLICT", err)
+		}
+		de, ok := errors.AsType[*dberr.Error](err)
+		if !ok {
+			t.Fatalf("error = %T, want *dberr.Error", err)
+		}
+		if !strings.Contains(de.Error(), "the definition of the event public.ev") {
+			t.Fatalf("TX_CONFLICT message = %q, want it to contain %q", de.Error(), "the definition of the event public.ev")
+		}
+	})
+}
+
 func TestWorkEmitIntoEventSelectScaling(t *testing.T) {
 	sizes := workmeter.Sizes{Small: 50, Large: 500}
+	type sample struct {
+		emitOps, emitBytes, kvReads uint64
+	}
 	for _, mode := range []string{"cold", "warm"} {
 		t.Run(mode, func(t *testing.T) {
-			var writesSmall, writesLarge uint64
-			runCase := func(n int) (emitOps, emitBytes, statsReads uint64) {
+			runCase := func(n int) sample {
 				e := newEnv(t, true)
 				spy := &eventEmitSpy{}
-				var evID ids.ObjectID
-				p := startEventLogProcessor(t, e, spy, func() ids.ObjectID { return evID }, keyspace.NoTenant())
+				p, resetAdj := startEventLogProcessor(t, e, spy)
 				if _, _, err := p.ExecuteCatalogTx(t.Context(), []Step{
 					step("CREATE TABLE src (id INT64, body STRING, PRIMARY KEY (id))"),
 					step("CREATE EVENT ev (id INT64, body STRING)"),
@@ -336,7 +449,6 @@ func TestWorkEmitIntoEventSelectScaling(t *testing.T) {
 					t.Fatalf("DDL: %v", err)
 				}
 				evObj := lookupEventObj(t, e, "ev")
-				evID = ids.ObjectID(evObj.ID)
 				body := strings.Repeat("x", 128)
 				rows := make([]types.Value, n)
 				for i := range n {
@@ -348,36 +460,97 @@ func TestWorkEmitIntoEventSelectScaling(t *testing.T) {
 					t.Fatalf("seed src(%d): %v", n, err)
 				}
 				emitSQL := "EMIT INTO ev (id, body) SELECT id, body FROM src ORDER BY id"
+				wantTotal := n
 				if mode == "warm" {
 					if _, err := p.ExecuteTx(t.Context(), tenant.Key{}, []Step{step(emitSQL)}, nil, nil); err != nil {
 						t.Fatalf("warm emit(%d): %v", n, err)
 					}
+					// Reset only the adjudicator KV cache so the measured run tests a
+					// plan-cache hit against cold eventlog KV state instead of 0->0 reads.
+					if err := resetAdj(); err != nil {
+						t.Fatalf("resetAdj(%d): %v", n, err)
+					}
+					wantTotal = 2 * n
 				}
 				spy.reset()
+				beforePC, hasPC := readPlanCacheCounts(p.plans)
 				if _, err := p.ExecuteTx(t.Context(), tenant.Key{}, []Step{step(emitSQL)}, nil, nil); err != nil {
 					t.Fatalf("measure emit(%d): %v", n, err)
 				}
-				return spy.eventEmitOps.Load(), spy.eventEmitBytes.Load(), spy.statsPointReads.Load()
-			}
-			workmeter.Check(t, mode+"/event_emit_ops", sizes, workmeter.Proportional{Factor: 11}, func(n int) uint64 {
-				ops, _, _ := runCase(n)
-				if n == sizes.Small {
-					writesSmall = ops
-				} else {
-					writesLarge = ops
+				if hasPC {
+					afterPC, _ := readPlanCacheCounts(p.plans)
+					if mode == "warm" && (afterPC.hits-beforePC.hits != 1 || afterPC.misses != beforePC.misses) {
+						t.Fatalf("warm(%d) plan cache delta = (hits=%d, misses=%d), want (1, 0)", n, afterPC.hits-beforePC.hits, afterPC.misses-beforePC.misses)
+					}
+					if mode == "cold" && (afterPC.misses-beforePC.misses != 1 || afterPC.hits != beforePC.hits) {
+						t.Fatalf("cold(%d) plan cache delta = (hits=%d, misses=%d), want (0, 1)", n, afterPC.hits-beforePC.hits, afterPC.misses-beforePC.misses)
+					}
 				}
-				return ops
+				s := sample{
+					emitOps:   spy.eventEmitOps.Load(),
+					emitBytes: spy.eventEmitBytes.Load(),
+					kvReads:   spy.kvReads.Load(),
+				}
+				if s.kvReads != 3 {
+					t.Fatalf("%s(%d) KV reads = %d, want exactly 3 (shard stats, stream end, tenant stats)", mode, n, s.kvReads)
+				}
+				stored := readStoredEventLogs(t, e, evObj.ID, keyspace.NoTenant())
+				if len(stored) != wantTotal {
+					t.Fatalf("%s(%d) stored event count = %d, want %d", mode, n, len(stored), wantTotal)
+				}
+				for i, ev := range stored {
+					if ev.Seq != ids.StreamSeq(i+1) {
+						t.Fatalf("%s(%d) stored[%d].Seq = %d, want %d", mode, n, i, ev.Seq, i+1)
+					}
+				}
+				v := lastState(t, e)
+				rawShard, found, err := v.Get(eventkey.EventShardStatsKey(ids.ObjectID(evObj.ID)))
+				if err != nil || !found {
+					t.Fatalf("%s(%d) shard stats = (%v, %v), want found", mode, n, found, err)
+				}
+				st, err := eventkey.DecodeEventShardStats(rawShard)
+				if err != nil {
+					t.Fatalf("%s(%d) decode shard stats: %v", mode, n, err)
+				}
+				if st.Count != uint64(wantTotal) || st.NextSeq != ids.StreamSeq(wantTotal+1) {
+					t.Fatalf("%s(%d) shard stats = %+v, want Count=%d NextSeq=%d", mode, n, st, wantTotal, wantTotal+1)
+				}
+				tenKey, err := eventkey.EventTenantStatsKey(ids.ObjectID(evObj.ID), keyspace.NoTenant())
+				if err != nil {
+					t.Fatalf("%s(%d) tenant stats key: %v", mode, n, err)
+				}
+				rawTen, found, err := v.Get(tenKey)
+				if err != nil || !found {
+					t.Fatalf("%s(%d) tenant stats = (%v, %v), want found", mode, n, found, err)
+				}
+				ts, err := eventkey.DecodeEventTenantStats(rawTen)
+				if err != nil {
+					t.Fatalf("%s(%d) decode tenant stats: %v", mode, n, err)
+				}
+				if ts.Count != uint64(wantTotal) {
+					t.Fatalf("%s(%d) tenant stats = %+v, want Count=%d", mode, n, ts, wantTotal)
+				}
+				return s
+			}
+			results := map[int]sample{
+				sizes.Small: runCase(sizes.Small),
+				sizes.Large: runCase(sizes.Large),
+			}
+			small, large := results[sizes.Small], results[sizes.Large]
+			workmeter.Check(t, mode+"/event_emit_ops", sizes, workmeter.Proportional{Factor: 11}, func(n int) uint64 {
+				return results[n].emitOps
 			})
-			if writesSmall == 0 || writesLarge < 5*writesSmall {
-				t.Fatalf("%s event_emit_ops non-vacuous scaling failed: small=%d large=%d", mode, writesSmall, writesLarge)
+			if small.emitOps == 0 || large.emitOps < 5*small.emitOps {
+				t.Fatalf("%s event_emit_ops non-vacuous scaling failed: small=%d large=%d", mode, small.emitOps, large.emitOps)
 			}
 			workmeter.Check(t, mode+"/event_emit_bytes", sizes, workmeter.Proportional{Factor: 11}, func(n int) uint64 {
-				_, b, _ := runCase(n)
-				return b
+				return results[n].emitBytes
 			})
-			workmeter.Check(t, mode+"/event_stats_point_reads", sizes, workmeter.Flat{Slack: 0}, func(n int) uint64 {
-				_, _, r := runCase(n)
-				return r
+			if small.emitBytes == 0 || large.emitBytes < 5*small.emitBytes {
+				t.Fatalf("%s event_emit_bytes non-vacuous scaling failed: small=%d large=%d", mode, small.emitBytes, large.emitBytes)
+			}
+			workmeter.Check(t, mode+"/event_kv_reads", sizes, workmeter.Flat{Slack: 0}, func(n int) uint64 {
+				return results[n].kvReads
 			})
 		})
 	}
@@ -390,7 +563,7 @@ func isDefinitionChanged(err error) bool {
 
 func TestEventEmitMixedBatchLegacyAndEventCausedBy(t *testing.T) {
 	e := newEnv(t, true)
-	p := startEventLogProcessor(t, e, nil, nil, keyspace.NoTenant())
+	p, _ := startEventLogProcessor(t, e, nil)
 	if _, _, err := p.ExecuteCatalogTx(t.Context(), []Step{
 		step("CREATE STREAM st (n INT64)"),
 		step("CREATE CONSUMER w ON st"),

@@ -158,6 +158,11 @@ type Builder interface {
 	// does not have, and with SIZE_LIMIT_EXCEEDED when the event grows over
 	// the limit of an event.
 	Event(old *catalog.EventSchema, s catalog.StreamRef, e logentry.StreamEvent) (logentry.StreamEvent, error)
+	// EventLog returns the event e of EVENT log s, whose typed columns old
+	// built, built again with s.Def. It fails with ErrNewRule when s.Def has a
+	// CHECK constraint that old does not have, and with SIZE_LIMIT_EXCEEDED
+	// when the event grows over the limit of an event.
+	EventLog(old *catalog.Event, s catalog.EventRef, e logentry.StreamEvent) (logentry.StreamEvent, error)
 }
 
 // ErrNewRule is the failure of a Builder for a definition with a rule that
@@ -186,6 +191,8 @@ func (e DefinitionChanged) Error() string {
 		kind = "stream"
 	case catalog.ObjectQueue:
 		kind = "queue"
+	case catalog.ObjectEvent:
+		kind = "event"
 	}
 	return fmt.Sprintf("the definition of the %s %s.%s changed after the snapshot of the transaction in a way that its commit cannot follow without reads", kind, n.Schema, n.Object)
 }
@@ -594,9 +601,6 @@ type withColumns struct {
 	written *columnsWritten
 }
 
-// Check returns the error of the condition of the object, and else
-// OBJECT_NOT_FOUND for the first column that the definition of the object
-// in state does not have.
 func columnsOfDesc(d catalog.Descriptor) ([]catalog.Column, bool) {
 	if cs, ok := catalog.ColumnSchemaOf(d); ok {
 		return cs.Columns, true
@@ -607,6 +611,9 @@ func columnsOfDesc(d catalog.Descriptor) ([]catalog.Column, bool) {
 	return nil, false
 }
 
+// Check returns the error of the condition of the object, and else
+// OBJECT_NOT_FOUND for the first column that the definition of the object
+// in state does not have.
 func (c withColumns) Check(state State) error {
 	if err := c.WriteCondition.Check(state); err != nil {
 		return err

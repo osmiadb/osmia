@@ -40,7 +40,7 @@ func TestEventEmitValuesQueryHeadersAndLimits(t *testing.T) {
 			}, true)
 
 			// VALUES with DEFAULT, generated column, and writable _headers.
-			r1 := cl.batch(t, sqlStep("EMIT INTO ev_g (id, _headers) VALUES (10, MAP['X-Trace.ID' => 'abc', 'k' => 'v']) RETURNING id, amount, doubled, _seq, _headers, _caused_by"))
+			r1 := cl.batch(t, sqlStep("EMIT INTO ev_g (id, _headers) VALUES (10, MAP['x-trace-id' => 'abc', 'k' => 'v']) RETURNING id, amount, doubled, _seq, _headers, _caused_by"))
 			checkResult(t, "VALUES with _headers", r1[0], []*osmiav1.Column{
 				{Name: "id", Type: "INT64"},
 				{Name: "amount", Type: "INT64"},
@@ -49,7 +49,7 @@ func TestEventEmitValuesQueryHeadersAndLimits(t *testing.T) {
 				{Name: "_headers", Type: "Map(STRING, STRING)"},
 				{Name: "_caused_by", Type: "Array(UUID)"},
 			}, []*osmiav1.Row{
-				values(int64Value(10), int64Value(10), int64Value(20), uint64Value(1), mapValue(stringValue("X-Trace.ID"), stringValue("abc"), stringValue("k"), stringValue("v")), arrayValue()),
+				values(int64Value(10), int64Value(10), int64Value(20), uint64Value(1), mapValue(stringValue("k"), stringValue("v"), stringValue("x-trace-id"), stringValue("abc")), arrayValue()),
 			}, true)
 
 			// SELECT ... ORDER BY, WITH ... SELECT, parenthesized (SELECT ...).
@@ -110,23 +110,27 @@ func TestEventEmitValuesQueryHeadersAndLimits(t *testing.T) {
 			// ON ROW ERROR SKIP rejected on general SELECT query.
 			cl.fails(t, invalidRequest, sqlStep("EMIT INTO ev_g (id, amount) SELECT id, amount FROM orders ON ROW ERROR SKIP"))
 
-			// _headers validation rules: NULL -> NOT_NULL_VIOLATION, invalid key UTF-8 / control -> INVALID_VALUE,
-			// >64 entries / >64B key / >16 KiB -> SIZE_LIMIT_EXCEEDED.
+			// _headers validation rules: NULL -> NOT_NULL_VIOLATION; key syntax and
+			// header limits (64 entries, 64B key, 16 KiB total) -> INVALID_VALUE.
 			cl.fails(t, failure{code: connect.CodeFailedPrecondition, reason: "NOT_NULL_VIOLATION", metadata: map[string]string{"objectType": "EVENT", "objectName": "public.ev_g", "column": "_headers"}},
 				sqlStep("EMIT INTO ev_g (id, _headers) VALUES (1, NULL)"))
+			cl.fails(t, invalidValue, sqlStep("EMIT INTO ev_g (id, _headers) VALUES (1, MAP['X-Trace' => 'v'])"))
+			cl.fails(t, invalidValue, sqlStep("EMIT INTO ev_g (id, _headers) VALUES (1, MAP['x-trace.id' => 'v'])"))
 			cl.fails(t, invalidValue, sqlStep("EMIT INTO ev_g (id, _headers) VALUES (1, MAP[CAST(X'ff' AS STRING) => 'v'])"))
 			cl.fails(t, invalidValue, sqlStep("EMIT INTO ev_g (id, _headers) VALUES (1, MAP[$p1 => 'v'])", stringValue("bad\nkey")))
 
-			manyKV := make([]*osmiav1.Value, 0, 130)
-			for i := range 65 {
-				manyKV = append(manyKV, stringValue(fmt.Sprintf("k%d", i)), stringValue("v"))
+			exact64KV := make([]*osmiav1.Value, 0, 128)
+			for i := range 64 {
+				exact64KV = append(exact64KV, stringValue(fmt.Sprintf("k%02d", i)), stringValue("v"))
 			}
-			cl.fails(t, failure{code: connect.CodeResourceExhausted, reason: "SIZE_LIMIT_EXCEEDED", metadata: map[string]string{"limit": "event"}},
-				sqlStep("EMIT INTO ev_g (id, _headers) VALUES (1, $p1)", mapValue(manyKV...)))
-			cl.fails(t, failure{code: connect.CodeResourceExhausted, reason: "SIZE_LIMIT_EXCEEDED", metadata: map[string]string{"limit": "event"}},
-				sqlStep("EMIT INTO ev_g (id, _headers) VALUES (1, MAP[$p1 => 'v'])", stringValue(strings.Repeat("k", 65))))
-			cl.fails(t, failure{code: connect.CodeResourceExhausted, reason: "SIZE_LIMIT_EXCEEDED", metadata: map[string]string{"limit": "event"}},
-				sqlStep("EMIT INTO ev_g (id, _headers) VALUES (1, MAP['big' => $p1])", stringValue(strings.Repeat("v", 16<<10))))
+			cl.batch(t, sqlStep("EMIT INTO ev_g (id, _headers) VALUES (300, $p1)", mapValue(exact64KV...)))
+			cl.batch(t, sqlStep("EMIT INTO ev_g (id, _headers) VALUES (301, MAP[$p1 => 'v'])", stringValue(strings.Repeat("k", 64))))
+			cl.batch(t, sqlStep("EMIT INTO ev_g (id, _headers) VALUES (302, MAP['ok' => $p1])", stringValue(strings.Repeat("v", (16<<10)-2))))
+
+			manyKV := append(exact64KV, stringValue("k64"), stringValue("v"))
+			cl.fails(t, invalidValue, sqlStep("EMIT INTO ev_g (id, _headers) VALUES (1, $p1)", mapValue(manyKV...)))
+			cl.fails(t, invalidValue, sqlStep("EMIT INTO ev_g (id, _headers) VALUES (1, MAP[$p1 => 'v'])", stringValue(strings.Repeat("k", 65))))
+			cl.fails(t, invalidValue, sqlStep("EMIT INTO ev_g (id, _headers) VALUES (1, MAP['ok' => $p1])", stringValue(strings.Repeat("v", (16<<10)-1))))
 
 			// TENANT KEY auto-fill, TENANT_MISMATCH, 1 MiB event limit, BUFFER_FULL, and TENANT_QUOTA_EXCEEDED.
 			cl.batchIn(t, "t1", sqlStep("EMIT INTO ev_t (id, payload) VALUES (1, $p1)", stringValue(strings.Repeat("a", 600<<10))))
@@ -233,10 +237,23 @@ func TestEventEmitReturningMixedAndIdempotency(t *testing.T) {
 			)...)
 
 			// EVENT-only RETURNING _seq, _emitted_at, _caused_by with and without idempotency_key.
-			unkeyed := cl.batch(t, sqlStep("EMIT INTO ev (n) VALUES (1) RETURNING _seq, _emitted_at, _caused_by"))
-			if unkeyed[0].GetRows().GetRows()[0].GetValues()[0].GetUint64Value() != 1 || len(unkeyed[0].GetRows().GetRows()[0].GetValues()[2].GetArrayValue().GetValues()) != 0 {
-				t.Fatalf("unkeyed RETURNING = %v, want seq=1 caused_by=[]", unkeyed[0].GetRows())
+			checkEventEmitRow := func(label string, res *osmiav1.StepResult, wantSeq uint64, wantCausedBy []string) {
+				t.Helper()
+				rows := res.GetRows().GetRows()
+				if len(rows) != 1 {
+					t.Fatalf("%s rows len = %d, want 1", label, len(rows))
+				}
+				vals := rows[0].GetValues()
+				if got := vals[0].GetUint64Value(); got != wantSeq {
+					t.Fatalf("%s _seq = %d, want %d", label, got, wantSeq)
+				}
+				if vals[1].GetTimestampValue() == nil {
+					t.Fatalf("%s _emitted_at is null/missing: %v", label, vals[1])
+				}
+				checkCausedBySlice(t, label, causedByStrings(vals[2]), wantCausedBy)
 			}
+			unkeyed := cl.batch(t, sqlStep("EMIT INTO ev (n) VALUES (1) RETURNING _seq, _emitted_at, _caused_by"))
+			checkEventEmitRow("unkeyed", unkeyed[0], 1, nil)
 
 			keyedReq := &osmiav1.ExecuteTxRequest{
 				IdempotencyKey: "ev-idem-1",
@@ -246,6 +263,7 @@ func TestEventEmitReturningMixedAndIdempotency(t *testing.T) {
 			if got1.reason != "" || got1.code != 0 {
 				t.Fatalf("keyed ExecuteTx = %v", got1)
 			}
+			checkEventEmitRow("keyed res1", res1.GetResults()[0], 2, nil)
 			got2, res2 := cl.executeTxResponse(t, keyedReq)
 			if got2.reason != "" || got2.code != 0 {
 				t.Fatalf("keyed replay ExecuteTx = %v", got2)
@@ -286,19 +304,33 @@ func TestEventEmitReturningMixedAndIdempotency(t *testing.T) {
 			)
 
 			// Mixed ACK + legacy STREAM + EVENT batch: legacy STREAM gets ACK's _event_id, EVENT stays [].
+			// Exact distinct _seq and non-null _emitted_at detect swapped Request.EmitOrder.
 			cl.batch(t, sqlStep("EMIT INTO st (n) VALUES (100)"))
 			cs := cl.consume(t, "w")
 			cs.credit(t, 1)
 			msg := cs.take(t, 1)[0]
 			mixed := cl.batch(t,
 				sqlStep("ACK ON w $p1", stringValue(msg.GetReceipt())),
-				sqlStep("EMIT INTO st (n) VALUES (200) RETURNING _seq, _caused_by"),
-				sqlStep("EMIT INTO ev (n) VALUES (300) RETURNING _seq, _caused_by"),
+				sqlStep("EMIT INTO st (n) VALUES (200) RETURNING _seq, _emitted_at, _caused_by"),
+				sqlStep("EMIT INTO ev (n) VALUES (300) RETURNING _seq, _emitted_at, _caused_by"),
 			)
-			stCB := causedByStrings(mixed[1].GetRows().GetRows()[0].GetValues()[1])
-			evCB := causedByStrings(mixed[2].GetRows().GetRows()[0].GetValues()[1])
-			checkCausedBySlice(t, "mixed legacy STREAM", stCB, []string{msg.GetEventId()})
-			checkCausedBySlice(t, "mixed EVENT", evCB, nil)
+			checkEventEmitRow("mixed legacy STREAM", mixed[1], 2, []string{msg.GetEventId()})
+			checkEventEmitRow("mixed EVENT", mixed[2], 4, nil)
+
+			// Non-palindromic interleaved EVENT -> EVENT -> STREAM -> EVENT batch.
+			cs.credit(t, 1)
+			msg2 := cs.take(t, 1)[0]
+			interleaved := cl.batch(t,
+				sqlStep("ACK ON w $p1", stringValue(msg2.GetReceipt())),
+				sqlStep("EMIT INTO ev (n) VALUES (400) RETURNING _seq, _emitted_at, _caused_by"),
+				sqlStep("EMIT INTO ev (n) VALUES (401) RETURNING _seq, _emitted_at, _caused_by"),
+				sqlStep("EMIT INTO st (n) VALUES (500) RETURNING _seq, _emitted_at, _caused_by"),
+				sqlStep("EMIT INTO ev (n) VALUES (600) RETURNING _seq, _emitted_at, _caused_by"),
+			)
+			checkEventEmitRow("interleaved EVENT[1]", interleaved[1], 5, nil)
+			checkEventEmitRow("interleaved EVENT[2]", interleaved[2], 6, nil)
+			checkEventEmitRow("interleaved STREAM[3]", interleaved[3], 3, []string{msg2.GetEventId()})
+			checkEventEmitRow("interleaved EVENT[4]", interleaved[4], 7, nil)
 
 			// Interactive Transaction atomic TABLE write + EMIT INTO <event> (commit and BUFFER_FULL rollback).
 			txOK := cl.begin(t, &osmiav1.BeginTx{})

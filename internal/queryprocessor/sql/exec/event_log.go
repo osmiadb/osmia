@@ -3,7 +3,6 @@ package exec
 import (
 	"errors"
 	"fmt"
-	"slices"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -73,7 +72,6 @@ func (d *eventLogDML) truncateEvent(p *plan.TruncateEvent) (Result, error) {
 func (d *eventLogDML) emit(p *plan.EmitEvent, env *bind.Env) (Result, error) {
 	ev := p.Event
 	d.uses.UseEvent(ev.ID, ev.Schema, ev.Object, ev.NameIdent)
-	useEventLogColumns(d.uses, ev, p.Targets, p.Generated)
 	fill, err := fillEventLogTenant(d.tenant, ev.Def, ev.NameIdent, p.FillsTenant)
 	if err != nil {
 		return Result{}, err
@@ -228,38 +226,6 @@ func checkEventLog(p *plan.EmitEvent, values []types.Value, env *bind.Env) error
 		}
 	}
 	return nil
-}
-
-func useEventLogColumns(tx SchemaUseRecorder, ev bind.Event, targets []int, generated []bind.ColumnExpr) {
-	cols := ev.Def.Columns
-	written := make([]catalog.ColumnID, len(targets))
-	for i, pos := range targets {
-		written[i] = cols[pos].ID
-	}
-	var defaults []catalog.ColumnID
-	for pos, c := range cols {
-		if c.Stage != catalog.StageDeleteOnly && c.Generated == nil && !slices.Contains(targets, pos) {
-			defaults = append(defaults, c.ID)
-		}
-	}
-	gen := make([]catalog.ColumnID, len(generated))
-	for i, g := range generated {
-		gen[i] = cols[g.Pos].ID
-	}
-	pos := ev.Reads.Positions()
-	if pos == nil {
-		pos = make([]int, len(cols))
-		for i := range pos {
-			pos[i] = i
-		}
-	}
-	read := make([]catalog.ColumnID, len(pos))
-	for i, at := range pos {
-		read[i] = cols[at].ID
-	}
-	use := txn.ColumnUse{Read: read, Written: written, Defaults: defaults, Generated: gen}
-	tx.UseEventColumns(ev.EventRef, ev.Schema, ev.Object, ev.NameIdent, use)
-	useColumnsUseNominalTypes(tx, cols, use)
 }
 
 var eventLogCommitted = []int{

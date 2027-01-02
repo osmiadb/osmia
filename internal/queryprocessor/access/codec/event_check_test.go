@@ -2,6 +2,7 @@ package codec
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -103,6 +104,24 @@ func TestCheckHeaders(t *testing.T) {
 		t.Fatalf("CheckHeaders valid = (%d, %v), want (9, nil)", n, err)
 	}
 
+	atCount := make([]logentry.StreamHeader, headersMax)
+	for i := range atCount {
+		atCount[i] = logentry.StreamHeader{Name: fmt.Sprintf("k%02d", i), Value: logentry.NewEventText("")}
+	}
+	if n, err := CheckHeaders(atCount); err != nil || n != headersMax*3 {
+		t.Fatalf("CheckHeaders at %d entries = (%d, %v), want (%d, nil)", headersMax, n, err, headersMax*3)
+	}
+
+	atKey := []logentry.StreamHeader{{Name: strings.Repeat("a", headerNameMaxBytes), Value: logentry.NewEventText("")}}
+	if n, err := CheckHeaders(atKey); err != nil || n != headerNameMaxBytes {
+		t.Fatalf("CheckHeaders at %d-byte key = (%d, %v), want (%d, nil)", headerNameMaxBytes, n, err, headerNameMaxBytes)
+	}
+
+	atTotal := []logentry.StreamHeader{{Name: "ok", Value: logentry.NewEventText(strings.Repeat("x", headersMaxBytes-2))}}
+	if n, err := CheckHeaders(atTotal); err != nil || n != headersMaxBytes {
+		t.Fatalf("CheckHeaders at %d total bytes = (%d, %v), want (%d, nil)", headersMaxBytes, n, err, headersMaxBytes)
+	}
+
 	dup := []logentry.StreamHeader{
 		{Name: "k", Value: logentry.NewEventText("1")},
 		{Name: "k", Value: logentry.NewEventText("2")},
@@ -112,7 +131,7 @@ func TestCheckHeaders(t *testing.T) {
 
 	tooMany := make([]logentry.StreamHeader, headersMax+1)
 	for i := range tooMany {
-		tooMany[i] = logentry.StreamHeader{Name: "a", Value: logentry.NewEventText("")}
+		tooMany[i] = logentry.StreamHeader{Name: fmt.Sprintf("k%02d", i), Value: logentry.NewEventText("")}
 	}
 	_, err = CheckHeaders(tooMany)
 	wantReason(t, "too many headers", err, reasons.InvalidValue)
@@ -124,50 +143,13 @@ func TestCheckHeaders(t *testing.T) {
 		{"empty name", []logentry.StreamHeader{{Name: "", Value: logentry.NewEventText("v")}}},
 		{"long name", []logentry.StreamHeader{{Name: strings.Repeat("a", headerNameMaxBytes+1), Value: logentry.NewEventText("v")}}},
 		{"uppercase name", []logentry.StreamHeader{{Name: "Bad", Value: logentry.NewEventText("v")}}},
+		{"dot in name", []logentry.StreamHeader{{Name: "x-trace.id", Value: logentry.NewEventText("v")}}},
+		{"invalid utf8 name", []logentry.StreamHeader{{Name: "\xff", Value: logentry.NewEventText("v")}}},
+		{"control char name", []logentry.StreamHeader{{Name: "a\nb", Value: logentry.NewEventText("v")}}},
 		{"invalid utf8 value", []logentry.StreamHeader{{Name: "ok", Value: logentry.NewEventText("\xff")}}},
-		{"total bytes over limit", []logentry.StreamHeader{{Name: "ok", Value: logentry.NewEventText(strings.Repeat("x", headersMaxBytes))}}},
+		{"total bytes over limit", []logentry.StreamHeader{{Name: "ok", Value: logentry.NewEventText(strings.Repeat("x", headersMaxBytes-1))}}},
 	} {
 		_, err := CheckHeaders(c.headers)
 		wantReason(t, c.name, err, reasons.InvalidValue)
-	}
-}
-
-func TestCheckEventLogHeaders(t *testing.T) {
-	n, err := CheckEventLogHeaders([]logentry.StreamHeader{
-		{Name: "X-Trace.ID", Value: logentry.NewEventText("hi")},
-		{Name: "traceparent", Value: logentry.NewEventText("00-abc")},
-	})
-	if err != nil || n != len("X-Trace.ID")+2+len("traceparent")+6 {
-		t.Fatalf("CheckEventLogHeaders valid = (%d, %v), want (%d, nil)", n, err, len("X-Trace.ID")+2+len("traceparent")+6)
-	}
-
-	dup := []logentry.StreamHeader{
-		{Name: "k", Value: logentry.NewEventText("1")},
-		{Name: "k", Value: logentry.NewEventText("2")},
-	}
-	_, err = CheckEventLogHeaders(dup)
-	wantReason(t, "duplicate header", err, reasons.InvalidRequest)
-
-	tooMany := make([]logentry.StreamHeader, headersMax+1)
-	for i := range tooMany {
-		tooMany[i] = logentry.StreamHeader{Name: "k" + string(rune('a'+i%26)), Value: logentry.NewEventText("")}
-	}
-	_, err = CheckEventLogHeaders(tooMany)
-	wantReason(t, "too many headers", err, reasons.SizeLimitExceeded)
-
-	for _, c := range []struct {
-		name    string
-		headers []logentry.StreamHeader
-		want    reasons.Error
-	}{
-		{"empty key", []logentry.StreamHeader{{Name: "", Value: logentry.NewEventText("v")}}, reasons.InvalidValue},
-		{"invalid utf8 key", []logentry.StreamHeader{{Name: "\xff", Value: logentry.NewEventText("v")}}, reasons.InvalidValue},
-		{"control char key", []logentry.StreamHeader{{Name: "a\nb", Value: logentry.NewEventText("v")}}, reasons.InvalidValue},
-		{"invalid utf8 value", []logentry.StreamHeader{{Name: "ok", Value: logentry.NewEventText("\xff")}}, reasons.InvalidValue},
-		{"key over 64 bytes", []logentry.StreamHeader{{Name: strings.Repeat("a", headerNameMaxBytes+1), Value: logentry.NewEventText("v")}}, reasons.SizeLimitExceeded},
-		{"total bytes over 16KiB", []logentry.StreamHeader{{Name: "ok", Value: logentry.NewEventText(strings.Repeat("x", headersMaxBytes))}}, reasons.SizeLimitExceeded},
-	} {
-		_, err := CheckEventLogHeaders(c.headers)
-		wantReason(t, c.name, err, c.want)
 	}
 }

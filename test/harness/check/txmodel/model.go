@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/eventkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -81,6 +82,12 @@ type Model struct {
 	streams    map[string]catalog.ObjectID
 	streamDefs map[catalog.ObjectID]*catalog.Stream
 	queues     map[catalog.ObjectID]*catalog.Queue
+	// eventLogNames holds the object ID of each EVENT name of namespace public,
+	// eventLogDefs holds the latest committed EVENT descriptor, and
+	// eventEntryKeys holds live committed 0x2e event_entry raw keys.
+	eventLogNames  map[string]catalog.ObjectID
+	eventLogDefs   map[catalog.ObjectID]*catalog.Event
+	eventEntryKeys map[string]bool
 	// consumers holds the object ID of each Consumer name of the namespace
 	// public, and consumerDefs holds the latest committed Consumer descriptor.
 	consumers    map[string]catalog.ObjectID
@@ -179,45 +186,48 @@ func (v *TableVersion) rowsOf(layout sqlmodel.TenantLayout, tn string) []sqlmode
 // NewModel returns an empty Model under layout.
 func NewModel(layout sqlmodel.TenantLayout) *Model {
 	return &Model{
-		layout:        layout,
-		tables:        map[catalog.ObjectID]*catalog.Table{},
-		names:         map[string]catalog.ObjectID{},
-		types:         map[catalog.ObjectID]*catalog.NominalType{},
-		typeNames:     map[string]catalog.ObjectID{},
-		rows:          map[catalog.ObjectID]map[string]StoredRow{},
-		rawRows:       map[catalog.ObjectID]map[string][]byte{},
-		keys:          map[catalog.ObjectID]map[string]string{},
-		cells:         map[string][]byte{},
-		jobRecords:    map[ids.JobID]jobfmt.JobRecord{},
-		jobLeases:     map[catalog.ObjectID]map[string]bool{},
-		jobProgress:   map[shardProgressKey]appliedProgress{},
-		jobRowCursors: map[shardProgressKey]jobfmt.JobRowCursor{},
-		jobSince:      map[ids.JobID]logentry.LSN{},
-		rowSince:      map[catalog.ObjectID]map[string]logentry.LSN{},
-		versions:      map[string][]*TableVersion{},
-		catalogs:      map[logentry.LSN]*sqlmodel.Catalog{},
-		fwdChunks:     map[string][]byte{},
-		revEntries:    map[string][]byte{},
-		uniqueEntries: map[string]bool{},
-		rowIDMaps:     map[string][]byte{},
-		streams:       map[string]catalog.ObjectID{},
-		streamDefs:    map[catalog.ObjectID]*catalog.Stream{},
-		queues:        map[catalog.ObjectID]*catalog.Queue{},
-		consumers:     map[string]catalog.ObjectID{},
-		consumerDefs:  map[catalog.ObjectID]*catalog.Consumer{},
-		schedules:     map[string]catalog.ObjectID{},
-		roles:         map[string]catalog.RoleRecord{},
-		grants:        map[authGrantEntry]bool{},
-		tokens:        map[ids.ObjectID]catalog.TokenRecord{},
-		tokenIDs:      map[string]ids.ObjectID{},
-		tokenHashes:   map[[32]byte]ids.ObjectID{},
-		issuers:       map[ids.ObjectID]catalog.TokenIssuerRecord{},
-		issuerIDs:     map[string]ids.ObjectID{},
-		renames:       nil,
-		linkedTo:      map[catalog.ObjectID]map[catalog.ObjectID]bool{},
-		named:         map[catalog.ObjectID]map[string]bool{},
-		ids:           map[string]map[catalog.ObjectID]bool{},
-		cat:           sqlmodel.NewCatalog(layout),
+		layout:         layout,
+		tables:         map[catalog.ObjectID]*catalog.Table{},
+		names:          map[string]catalog.ObjectID{},
+		types:          map[catalog.ObjectID]*catalog.NominalType{},
+		typeNames:      map[string]catalog.ObjectID{},
+		rows:           map[catalog.ObjectID]map[string]StoredRow{},
+		rawRows:        map[catalog.ObjectID]map[string][]byte{},
+		keys:           map[catalog.ObjectID]map[string]string{},
+		cells:          map[string][]byte{},
+		jobRecords:     map[ids.JobID]jobfmt.JobRecord{},
+		jobLeases:      map[catalog.ObjectID]map[string]bool{},
+		jobProgress:    map[shardProgressKey]appliedProgress{},
+		jobRowCursors:  map[shardProgressKey]jobfmt.JobRowCursor{},
+		jobSince:       map[ids.JobID]logentry.LSN{},
+		rowSince:       map[catalog.ObjectID]map[string]logentry.LSN{},
+		versions:       map[string][]*TableVersion{},
+		catalogs:       map[logentry.LSN]*sqlmodel.Catalog{},
+		fwdChunks:      map[string][]byte{},
+		revEntries:     map[string][]byte{},
+		uniqueEntries:  map[string]bool{},
+		rowIDMaps:      map[string][]byte{},
+		streams:        map[string]catalog.ObjectID{},
+		streamDefs:     map[catalog.ObjectID]*catalog.Stream{},
+		queues:         map[catalog.ObjectID]*catalog.Queue{},
+		eventLogNames:  map[string]catalog.ObjectID{},
+		eventLogDefs:   map[catalog.ObjectID]*catalog.Event{},
+		eventEntryKeys: map[string]bool{},
+		consumers:      map[string]catalog.ObjectID{},
+		consumerDefs:   map[catalog.ObjectID]*catalog.Consumer{},
+		schedules:      map[string]catalog.ObjectID{},
+		roles:          map[string]catalog.RoleRecord{},
+		grants:         map[authGrantEntry]bool{},
+		tokens:         map[ids.ObjectID]catalog.TokenRecord{},
+		tokenIDs:       map[string]ids.ObjectID{},
+		tokenHashes:    map[[32]byte]ids.ObjectID{},
+		issuers:        map[ids.ObjectID]catalog.TokenIssuerRecord{},
+		issuerIDs:      map[string]ids.ObjectID{},
+		renames:        nil,
+		linkedTo:       map[catalog.ObjectID]map[catalog.ObjectID]bool{},
+		named:          map[catalog.ObjectID]map[string]bool{},
+		ids:            map[string]map[catalog.ObjectID]bool{},
+		cat:            sqlmodel.NewCatalog(layout),
 	}
 }
 
@@ -277,6 +287,24 @@ func (m *Model) TypeNamesOf(id catalog.ObjectID) iter.Seq[string] {
 
 // HasStreamName reports whether name is mapped to a non-zero stream or queue ID.
 func (m *Model) HasStreamName(name string) bool { return m.streams[name] != 0 }
+
+// HasEventEntryKeysForTenant reports whether any live 0x2e event_entry key in m
+// belongs to tenant ref tn under m.layout.
+func (m *Model) HasEventEntryKeysForTenant(tn string) bool {
+	want := m.layout.Keyspace(tn)
+	for k := range m.eventEntryKeys {
+		_, kt, _, err := eventkey.DecodeEventEntryPrefix([]byte(k))
+		if err != nil {
+			continue
+		}
+		if id, ok := kt.ID(); ok {
+			if wid, wok := want.ID(); wok && kt.TypeID() == want.TypeID() && id == wid {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // HasTypeName reports whether name is mapped to a non-zero nominal type ID.
 func (m *Model) HasTypeName(name string) bool { return m.typeNames[name] != 0 }
@@ -385,6 +413,12 @@ type EntryChanges struct {
 	// in the order of the entry: the appends to the Stream layer and its
 	// deletes, and the writes and the deletes of the keys of the Streams.
 	Events []logentry.Mutation
+	// EventLogs holds the definitions of EVENT objects written by the entry,
+	// EventLogNames maps public EVENT names to object IDs, and EventEntries
+	// holds mutations on 0x2e event_entry and 0x2f event_meta keys and ranges.
+	EventLogs     map[catalog.ObjectID]*catalog.Event
+	EventLogNames map[string]catalog.ObjectID
+	EventEntries  []logentry.Mutation
 	// DroppedObjects are the objects whose definitions the entry deletes.
 	DroppedObjects []catalog.ObjectID
 	// Consumers holds the definitions of the Consumers that the entry
@@ -473,6 +507,9 @@ func NewEntryChanges() *EntryChanges {
 		StreamNames:    map[string]catalog.ObjectID{},
 		Queues:         map[catalog.ObjectID]*catalog.Queue{},
 		Events:         nil,
+		EventLogs:      map[catalog.ObjectID]*catalog.Event{},
+		EventLogNames:  map[string]catalog.ObjectID{},
+		EventEntries:   nil,
 		DroppedObjects: nil,
 		Consumers:      map[catalog.ObjectID]*catalog.Consumer{},
 		ConsumerNames:  map[string]catalog.ObjectID{},
@@ -523,7 +560,9 @@ func (m *Model) Decode(e logentry.Entry) (*EntryChanges, error) {
 					ch.Consumers[id] = d
 				case *catalog.Schedule:
 					ch.Schedules[id] = d
-				case *catalog.Namespace, *catalog.Event:
+				case *catalog.Event:
+					ch.EventLogs[id] = d
+				case *catalog.Namespace:
 					ch.System = true
 				default:
 					ch.System = true
@@ -543,6 +582,10 @@ func (m *Model) Decode(e logentry.Entry) (*EntryChanges, error) {
 				}
 				if ns == catalog.PublicID && (target.Kind == catalog.KindStream || target.Kind == catalog.KindQueue) {
 					ch.StreamNames[name] = target.ID
+					continue
+				}
+				if ns == catalog.PublicID && target.Kind == catalog.KindEvent {
+					ch.EventLogNames[name] = target.ID
 					continue
 				}
 				if ns == catalog.PublicID && target.Kind == catalog.KindConsumer {
@@ -575,6 +618,9 @@ func (m *Model) Decode(e logentry.Entry) (*EntryChanges, error) {
 				ch.RowIDCounters[string(eff.Key)] = eff.Value
 			case checkcore.IsStreamKey(eff.Key):
 				ch.Events = append(ch.Events, eff)
+				continue
+			case checkcore.IsEventKey(eff.Key):
+				ch.EventEntries = append(ch.EventEntries, eff)
 			case checkcore.IsConsumerKey(eff.Key):
 				ch.CState = append(ch.CState, eff)
 			case bytes.HasPrefix(eff.Key, keys.ScheduleState.Tag()):
@@ -606,6 +652,9 @@ func (m *Model) Decode(e logentry.Entry) (*EntryChanges, error) {
 			switch {
 			case checkcore.IsStreamKey(eff.Key):
 				ch.Events = append(ch.Events, eff)
+				continue
+			case checkcore.IsEventKey(eff.Key):
+				ch.EventEntries = append(ch.EventEntries, eff)
 				continue
 			case checkcore.IsConsumerKey(eff.Key):
 				ch.CState = append(ch.CState, eff)
@@ -673,6 +722,10 @@ func (m *Model) Decode(e logentry.Entry) (*EntryChanges, error) {
 			}
 			if checkcore.IsStreamRange(eff) {
 				ch.Events = append(ch.Events, eff)
+				continue
+			}
+			if checkcore.IsEventRange(eff) {
+				ch.EventEntries = append(ch.EventEntries, eff)
 				continue
 			}
 			if checkcore.IsConsumerRange(eff) {
@@ -817,6 +870,7 @@ func (ch *EntryChanges) NoDataOrCatalogEffects() bool {
 		len(ch.Ranges) == 0 && len(ch.Entries) == 0 && len(ch.Cells) == 0 &&
 		len(ch.Counters) == 0 && len(ch.RowIDCounters) == 0 && len(ch.Other) == 0 &&
 		len(ch.Streams) == 0 && len(ch.StreamNames) == 0 && len(ch.Queues) == 0 && len(ch.Events) == 0 && len(ch.Fences) == 0 &&
+		len(ch.EventLogs) == 0 && len(ch.EventLogNames) == 0 && len(ch.EventEntries) == 0 &&
 		len(ch.Outbox) == 0 && len(ch.Stats) == 0 && len(ch.JobProgress) == 0 && len(ch.Jobs) == 0 && len(ch.TenantJobs) == 0 && len(ch.JobLeases) == 0 && len(ch.ActiveDMLJobs) == 0 && len(ch.JobData) == 0 && len(ch.Auth) == 0
 }
 
@@ -828,6 +882,7 @@ func (ch *EntryChanges) HasNonStatsEffects() bool {
 		len(ch.Ranges) > 0 || len(ch.Entries) > 0 || len(ch.Cells) > 0 ||
 		len(ch.Counters) > 0 || len(ch.RowIDCounters) > 0 || len(ch.Other) > 0 ||
 		len(ch.Streams) > 0 || len(ch.StreamNames) > 0 || len(ch.Queues) > 0 || len(ch.Events) > 0 ||
+		len(ch.EventLogs) > 0 || len(ch.EventLogNames) > 0 || len(ch.EventEntries) > 0 ||
 		len(ch.Consumers) > 0 || len(ch.ConsumerNames) > 0 || len(ch.CState) > 0 || len(ch.Fences) > 0 ||
 		len(ch.Schedules) > 0 || len(ch.ScheduleNames) > 0 || len(ch.SchedState) > 0 ||
 		len(ch.Outbox) > 0 || len(ch.JobProgress) > 0 || len(ch.Jobs) > 0 || len(ch.TenantJobs) > 0 || len(ch.JobLeases) > 0 || len(ch.ActiveDMLJobs) > 0 || len(ch.JobData) > 0 || len(ch.Auth) > 0 ||
@@ -919,6 +974,7 @@ func (m *Model) ApplyOnShard(shard opt.Val[ids.ShardID], lsn logentry.LSN, ch *E
 			}
 			if ns == catalog.PublicID {
 				delete(m.streams, name)
+				delete(m.eventLogNames, name)
 				delete(m.typeNames, name)
 				delete(m.consumers, name)
 				delete(m.schedules, name)
@@ -931,6 +987,7 @@ func (m *Model) ApplyOnShard(shard opt.Val[ids.ShardID], lsn logentry.LSN, ch *E
 			delete(m.tables, id)
 			delete(m.types, id)
 			delete(m.streamDefs, id)
+			delete(m.eventLogDefs, id)
 			delete(m.queues, id)
 			delete(m.consumerDefs, id)
 		}
@@ -984,6 +1041,29 @@ func (m *Model) ApplyOnShard(shard opt.Val[ids.ShardID], lsn logentry.LSN, ch *E
 	}
 	for _, name := range slices.Sorted(maps.Keys(ch.StreamNames)) {
 		m.streams[name] = ch.StreamNames[name]
+	}
+	for _, id := range slices.Sorted(maps.Keys(ch.EventLogs)) {
+		m.eventLogDefs[id] = ch.EventLogs[id]
+	}
+	for _, name := range slices.Sorted(maps.Keys(ch.EventLogNames)) {
+		m.eventLogNames[name] = ch.EventLogNames[name]
+	}
+	for _, mut := range ch.EventEntries {
+		switch mm := mut.(type) {
+		case logentry.TableDeleteRange:
+			span := keyspace.Span{Start: mm.Lower, End: mm.Upper}
+			for _, k := range slices.Sorted(maps.Keys(m.eventEntryKeys)) {
+				if span.Contains([]byte(k)) {
+					delete(m.eventEntryKeys, k)
+				}
+			}
+		case logentry.TableDelete:
+			delete(m.eventEntryKeys, string(mm.Key))
+		case logentry.TablePut:
+			if bytes.HasPrefix(mm.Key, keys.EventEntry.Tag()) {
+				m.eventEntryKeys[string(mm.Key)] = true
+			}
+		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(ch.Consumers)) {
 		m.consumerDefs[id] = ch.Consumers[id]

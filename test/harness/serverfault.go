@@ -217,6 +217,7 @@ type serverLife struct {
 	// compaction. streamSeed emits a unique payload event into globalKeepStream
 	// after the workers finish.
 	compactLoad   bool
+	eventCompact  bool
 	compactStream bool
 	streamSeed    bool
 	// holdSteps makes each step of the storage engine of the life wait
@@ -723,6 +724,9 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 				reads = nil
 			}
 		}
+		if loadErr == nil && life.eventCompact {
+			loadErr = sendAll(ctx, p.addr, history.EntryGRPC, l.auth, i, l.driver(), []workload.TxOp{streamCompactCheckpointOp(100 + i)}, l.rec)
+		}
 		if loadErr == nil && len(reads) > 0 {
 			loadErr = sendAll(ctx, p.addr, history.EntryHTTPJSON, l.auth, i, l.driver(), reads, l.rec)
 		}
@@ -1052,7 +1056,7 @@ func (l *serverLives) load(ctx context.Context, lifeIdx int, p *serverProcess, l
 	if life.cut != workload.CutNone {
 		workers = l.plan.WithCuts(uint64(l.run.seed), life.cut)
 	}
-	if life.compactLoad || l.run.script != nil {
+	if life.compactLoad || life.eventCompact || l.run.script != nil {
 		if err := runTxWorkers(ctx, p.addr, l.auth, 0, workers, l.rec); err != nil {
 			return 0, err
 		}

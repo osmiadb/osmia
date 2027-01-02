@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/eventkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -175,9 +176,13 @@ func RuleViolationsWithProgress(m history.Model, layout sqlmodel.TenantLayout, p
 			case *catalog.Schedule:
 				// A Schedule keeps its ticks as a Queue keeps its events.
 				streams[id] = &catalog.Stream{ID: d.ID}
+			case *catalog.Event:
+				// An EVENT keeps its records in the Stream layer and its
+				// nominal type references in its column schema.
+				streams[id] = &catalog.Stream{ID: d.ID, Schema: sqlmodel.EventLogSchema(d)}
 			case *catalog.NominalType:
 				nomTypes[id] = d
-			case *catalog.Namespace, *catalog.Consumer, *catalog.Event:
+			case *catalog.Namespace, *catalog.Consumer:
 			}
 		}
 	}
@@ -927,10 +932,10 @@ func decodeStateWithProgress(m history.Model, layout sqlmodel.TenantLayout, prog
 				continue
 			}
 			switch d.(type) {
-			case *catalog.Stream, *catalog.Queue, *catalog.Schedule:
+			case *catalog.Stream, *catalog.Queue, *catalog.Schedule, *catalog.Event:
 				streams[id] = value
 				continue
-			case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Consumer, *catalog.Event:
+			case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Consumer:
 			}
 		case bytes.HasPrefix(k, keys.Name.Tag()):
 			ns, name, err := catalog.DecodeNameKey(k)
@@ -951,11 +956,11 @@ func decodeStateWithProgress(m history.Model, layout sqlmodel.TenantLayout, prog
 				typeNames[target.ID] = name
 				continue
 			}
-			if ns == catalog.PublicID && (target.Kind == catalog.KindStream || target.Kind == catalog.KindQueue || target.Kind == catalog.KindSchedule) {
+			if ns == catalog.PublicID && (target.Kind == catalog.KindStream || target.Kind == catalog.KindQueue || target.Kind == catalog.KindSchedule || target.Kind == catalog.KindEvent) {
 				streamNames[target.ID] = name
 				continue
 			}
-		case streamcheck.IsStreamKey(k), consumercheck.IsConsumerKey(k), bytes.HasPrefix(k, keys.ScheduleState.Tag()):
+		case streamcheck.IsStreamKey(k), checkcore.IsEventKey(k), consumercheck.IsConsumerKey(k), bytes.HasPrefix(k, keys.ScheduleState.Tag()):
 			// The keys of the events hold the times and the positions that
 			// the server gives the events when it commits them, and the keys
 			// of the Consumers the deliveries, which only the run makes. The
@@ -1141,6 +1146,11 @@ func isLiveStreamEvent(m history.Model, sid logentry.StreamID, ev logentry.Strea
 		}
 	}
 	if k, err := streamkey.StreamSchedBySeqKey(sid, kt, ev.Seq); err == nil {
+		if _, ok := m.Tables[string(k)]; ok {
+			return true
+		}
+	}
+	if k, err := eventkey.EventBySeqKey(ids.ObjectID(sid), kt, ev.Seq); err == nil {
 		if _, ok := m.Tables[string(k)]; ok {
 			return true
 		}

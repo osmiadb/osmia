@@ -24,7 +24,7 @@ func checkNoForbiddenJobEffects(ch *EntryChanges, allowRecords bool, add func(in
 	if !allowRecords && len(ch.Records) > 0 {
 		add("TX-2", "job commit unexpectedly writes %d idempotency records", len(ch.Records))
 	}
-	if len(ch.StreamNames) > 0 || len(ch.Events) > 0 || len(ch.DroppedObjects) > 0 {
+	if len(ch.StreamNames) > 0 || len(ch.Events) > 0 || len(ch.EventLogNames) > 0 || len(ch.EventEntries) > 0 || len(ch.DroppedObjects) > 0 {
 		add("TX-2", "job commit unexpectedly mutates stream names, events, or dropped objects")
 	}
 	if len(ch.Consumers) > 0 || len(ch.ConsumerNames) > 0 || len(ch.CState) > 0 || len(ch.Fences) > 0 {

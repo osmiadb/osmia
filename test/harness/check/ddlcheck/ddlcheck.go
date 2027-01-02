@@ -223,10 +223,10 @@ func (c *Checker) MissingNameAt(
 // entry with the changes ch writes.
 func eventDefIn(ch AlterChanges, id catalog.ObjectID) (sqlmodel.EventDef, bool) {
 	if s := ch.Streams[id]; s != nil {
-		return sqlmodel.EventDef{Stream: s}, true
+		return sqlmodel.NewStreamEventDef(s), true
 	}
 	if q := ch.Queues[id]; q != nil {
-		return sqlmodel.EventDef{Queue: q}, true
+		return sqlmodel.NewQueueEventDef(q), true
 	}
 	return sqlmodel.EventDef{}, false
 }
@@ -289,37 +289,7 @@ func (c *Checker) CheckEventAlters(
 			add("TX-2", "writes the %s %s as a %s", a.Before.Kind(), a.From, got.Kind())
 			continue
 		}
-		gotShape, err := checkcore.ShapeOf(sqlmodel.EventTable(id, got.Schema()))
-		if err != nil {
-			add("TX-2", "writes the definition of the %s %s, whose columns do not decode: %v", got.Kind(), a.From, err)
-			continue
-		}
-		want := a.Shape.Clone()
-		cols := got.Schema().Columns
-		for _, w := range want.NowColumns() {
-			pos := slices.IndexFunc(cols, func(c catalog.Column) bool { return c.ID == w.ID })
-			if pos < 0 {
-				continue
-			}
-			origin, _ := gotShape.Origin(w.ID)
-			v, err := checkcore.OriginValue(cols[pos])
-			var at time.Time
-			if err == nil && v.Timestamp != nil {
-				at, err = history.ParseTimestamp(*v.Timestamp)
-			}
-			if err != nil || v.Timestamp == nil {
-				add("TX-3", "gives the column %s of the %s %s, which ADD COLUMN added with the DEFAULT NOW(), the value %s in the events from before it, which is no time", w.Name, got.Kind(), a.From, origin)
-				continue
-			}
-			if stamp, ok := commitStamp.Get(); ok && at.After(stamp.Time().Truncate(time.Microsecond).Add(time.Microsecond-1)) {
-				add("TX-7", "gives the column %s of the %s %s, which ADD COLUMN added with the DEFAULT NOW(), the time %s in the events from before it, after the commit stamp %s of the entry", w.Name, got.Kind(), a.From, *v.Timestamp, stamp.Time())
-			}
-			want.SetOrigin(w.ID, origin)
-			addOrigin(v)
-		}
-		if d := sqlmodel.DiffShapes(want, gotShape); d != "" {
-			add("TX-2", "writes a definition of the %s %s that its ALTER statements do not give: %s", got.Kind(), a.From, d)
-		}
+		CheckAlteredEventShape(commitStamp, a, id, got, add, addOrigin)
 		if w, g := a.Settings.Settings(), got.Settings(); w != g {
 			add("TX-2", "writes the settings %s of the %s %s, and its ALTER statements give %s", g, got.Kind(), a.From, w)
 		}
@@ -342,6 +312,49 @@ func (c *Checker) CheckEventAlters(
 		if _, isQueue := ch.Queues[id]; (isQueue || c.hist.Owns(id)) && !explained[id] && !createdLoadQueue(ddl, ch, id) {
 			add("TX-2", "writes the definition of the object %d, which no statement of the batch creates or changes", id)
 		}
+	}
+}
+
+// CheckAlteredEventShape validates the descriptor shape and DEFAULT NOW() origin
+// values of an altered Stream, Queue, or EVENT against a.Shape.
+func CheckAlteredEventShape(
+	commitStamp opt.Val[ids.Stamp],
+	a *sqlmodel.AlteredEvents,
+	id catalog.ObjectID,
+	got sqlmodel.EventDef,
+	add func(invariant, format string, args ...any),
+	addOrigin func(history.Value),
+) {
+	gotShape, err := checkcore.ShapeOf(sqlmodel.EventTable(id, got.Schema()))
+	if err != nil {
+		add("TX-2", "writes the definition of the %s %s, whose columns do not decode: %v", got.Kind(), a.From, err)
+		return
+	}
+	want := a.Shape.Clone()
+	cols := got.Schema().Columns
+	for _, w := range want.NowColumns() {
+		pos := slices.IndexFunc(cols, func(c catalog.Column) bool { return c.ID == w.ID })
+		if pos < 0 {
+			continue
+		}
+		origin, _ := gotShape.Origin(w.ID)
+		v, err := checkcore.OriginValue(cols[pos])
+		var at time.Time
+		if err == nil && v.Timestamp != nil {
+			at, err = history.ParseTimestamp(*v.Timestamp)
+		}
+		if err != nil || v.Timestamp == nil {
+			add("TX-3", "gives the column %s of the %s %s, which ADD COLUMN added with the DEFAULT NOW(), the value %s in the events from before it, which is no time", w.Name, got.Kind(), a.From, origin)
+			continue
+		}
+		if stamp, ok := commitStamp.Get(); ok && at.After(stamp.Time().Truncate(time.Microsecond).Add(time.Microsecond-1)) {
+			add("TX-7", "gives the column %s of the %s %s, which ADD COLUMN added with the DEFAULT NOW(), the time %s in the events from before it, after the commit stamp %s of the entry", w.Name, got.Kind(), a.From, *v.Timestamp, stamp.Time())
+		}
+		want.SetOrigin(w.ID, origin)
+		addOrigin(v)
+	}
+	if d := sqlmodel.DiffShapes(want, gotShape); d != "" {
+		add("TX-2", "writes a definition of the %s %s that its ALTER statements do not give: %s", got.Kind(), a.From, d)
 	}
 }
 

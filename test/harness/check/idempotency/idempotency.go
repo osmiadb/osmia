@@ -240,6 +240,7 @@ func isDDLStatement(s syntax.Statement) bool {
 	case *syntax.CreateTable, *syntax.DropTable, *syntax.AlterTable,
 		*syntax.CreateSchema, *syntax.DropSchema,
 		*syntax.CreateStream, *syntax.DropStream, *syntax.AlterStream,
+		*syntax.CreateEvent, *syntax.DropEvent, *syntax.AlterEvent,
 		*syntax.CreateConsumer, *syntax.DropConsumer, *syntax.AlterConsumer:
 		return true
 	}

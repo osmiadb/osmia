@@ -41,6 +41,23 @@ func TestModelApplyTracksTableVersionsAndCanBeNoOpDDL(t *testing.T) {
 	if !CanBeNoOpDDL([]syntax.Statement{p.Statement}) {
 		t.Fatal("CanBeNoOpDDL returned false for CREATE TABLE IF NOT EXISTS")
 	}
+	for _, tc := range []struct {
+		sql  string
+		want bool
+	}{
+		{"CREATE EVENT el_t (type STRING, payload BYTES)", false},
+		{"CREATE EVENT IF NOT EXISTS el_t (type STRING, payload BYTES)", true},
+		{"DROP EVENT el_t", false},
+		{"DROP EVENT IF EXISTS el_t", true},
+	} {
+		ep, perr := syntax.Parse(tc.sql)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		if got := CanBeNoOpDDL([]syntax.Statement{ep.Statement}); got != tc.want {
+			t.Errorf("CanBeNoOpDDL(%q) = %v, want %v", tc.sql, got, tc.want)
+		}
+	}
 	if EntryRowViolations(logentry.LSN(1), NewEntryChanges()) != nil {
 		t.Fatal("EntryRowViolations returned violations for empty EntryChanges")
 	}

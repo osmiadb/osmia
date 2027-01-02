@@ -278,6 +278,14 @@ func CanBeNoOpDDL(stmts []syntax.Statement) bool {
 			if !s.IfExists {
 				return false
 			}
+		case *syntax.CreateEvent:
+			if !s.IfNotExists {
+				return false
+			}
+		case *syntax.DropEvent:
+			if !s.IfExists {
+				return false
+			}
 		default:
 			return false
 		}

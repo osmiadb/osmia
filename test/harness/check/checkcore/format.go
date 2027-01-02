@@ -155,7 +155,7 @@ func StreamRead(s syntax.Statement) (name string, scheduled, ok bool) {
 		return c.Parts[0].Name, true, true
 	}
 	name, _, err := FromName(q.Selects[0].From.First)
-	if err != nil || !workload.IsStreamName(name) && !IsAlterEventsName(name) {
+	if err != nil || !workload.IsStreamName(name) && !workload.IsEventLogName(name) && !IsAlterEventsName(name) {
 		return "", false, false
 	}
 	return name, false, true

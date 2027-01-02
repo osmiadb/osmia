@@ -20,3 +20,12 @@ func TestTheSeedDecidesTheLoad(t *testing.T) {
 		}
 	}
 }
+
+func TestStepTouchesStreamRecognizesTruncateEvent(t *testing.T) {
+	if !stepTouchesStream("TRUNCATE EVENT el_test", "el_test") {
+		t.Fatal("stepTouchesStream returned false for matching TRUNCATE EVENT")
+	}
+	if stepTouchesStream("TRUNCATE EVENT el_other", "el_test") {
+		t.Fatal("stepTouchesStream returned true for non-matching TRUNCATE EVENT")
+	}
+}

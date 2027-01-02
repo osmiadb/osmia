@@ -68,9 +68,9 @@ func authTestModel(t *testing.T) (*Model, *sqlmodel.EventHistory) {
 	}
 
 	eh := sqlmodel.NewEventHistory()
-	eh.Seed("s1", 1, sqlmodel.EventDef{Stream: s1})
-	eh.Seed("s2", 1, sqlmodel.EventDef{Stream: s2})
-	eh.Seed("q1", 1, sqlmodel.EventDef{Queue: &catalog.Queue{ID: 201}})
+	eh.Seed("s1", 1, sqlmodel.NewStreamEventDef(s1))
+	eh.Seed("s2", 1, sqlmodel.NewStreamEventDef(s2))
+	eh.Seed("q1", 1, sqlmodel.NewQueueEventDef(&catalog.Queue{ID: 201}))
 	return m, eh
 }
 

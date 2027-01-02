@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
@@ -338,6 +339,26 @@ func TestCommitOpsGivesAMultiAssignedCommitItsSendOnly(t *testing.T) {
 		got, ok := tr.CommitOps(ops, stmts, lsn)
 		if !ok || !slices.Equal(got, []int{send}) {
 			t.Errorf("CommitOps(%d) = (%v, %t), want ([%d], true)", lsn, got, ok, send)
+		}
+	}
+}
+
+func TestTargetShardOfKeyRoutesEventDDLToMeta(t *testing.T) {
+	for _, sql := range []string{
+		"CREATE EVENT el_t (type STRING, payload BYTES)",
+		"ALTER EVENT el_t SET max_bytes = 2MiB",
+		"DROP EVENT el_t",
+	} {
+		p, err := syntax.Parse(sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := &checkcore.HistoryIndex{
+			MultiShard: true,
+			Statements: [][]syntax.Statement{{p.Statement}},
+		}
+		if got := targetShardOfKey(h, "", "k-ev", []int{0}, nil); got != shardmap.MetaID {
+			t.Errorf("targetShardOfKey(%q) = %q, want %q", sql, got, shardmap.MetaID)
 		}
 	}
 }

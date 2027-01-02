@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/testkit/leakcheck"
+	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
 )
@@ -37,6 +38,22 @@ func TestStreamSpecOfFindsDeclaredStreams(t *testing.T) {
 		got, ok := workload.StreamSpecOf(spec.Name)
 		if !ok || got.Name != spec.Name {
 			t.Errorf("StreamSpecOf(%q) = (%+v, %v), want spec", spec.Name, got, ok)
+		}
+	}
+}
+
+func TestIsDDLOpRecognizesEventDDL(t *testing.T) {
+	for _, tc := range []struct {
+		sql  string
+		want bool
+	}{
+		{"CREATE EVENT el_t (type STRING, payload BYTES)", true},
+		{"DROP EVENT el_t", true},
+		{"EMIT INTO el_t (type, payload) VALUES ('a', X'01')", false},
+	} {
+		op := workload.ExecuteTxOp("", history.Step{SQL: tc.sql})
+		if got := workload.IsDDLOp(op); got != tc.want {
+			t.Errorf("IsDDLOp(%q) = %v, want %v", tc.sql, got, tc.want)
 		}
 	}
 }

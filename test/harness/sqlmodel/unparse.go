@@ -1124,7 +1124,7 @@ func (u *unparser) emit(s *syntax.Emit) {
 	var row *uscope
 	var from string
 	var q *syntax.Query
-	if ins := u.b.emit; ins.Query != nil {
+	if ins := u.b.emit; ins.Query != nil && s.Query == nil {
 		q = ins.Query
 		var it uitem
 		it, from = u.fromItem(s.From, u.b.selects[q.Selects[0]].from)
@@ -1138,14 +1138,20 @@ func (u *unparser) emit(s *syntax.Emit) {
 			}
 			u.w(quoteIdent(u.columnName(w.def, true, pos)))
 		}
-		u.w(") VALUES ")
-		for i, tuple := range s.Values {
-			if i > 0 {
-				u.w(", ")
+		u.w(")")
+		if s.Query != nil {
+			u.w(" ")
+			u.query(s.Query, nil)
+		} else {
+			u.w(" VALUES ")
+			for i, tuple := range s.Values {
+				if i > 0 {
+					u.w(", ")
+				}
+				u.w("(")
+				u.exprs(tuple, row)
+				u.w(")")
 			}
-			u.w("(")
-			u.exprs(tuple, row)
-			u.w(")")
 		}
 	}
 	if s.OrderingKey != nil {

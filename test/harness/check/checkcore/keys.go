@@ -29,6 +29,19 @@ func IsStreamRange(r logentry.TableDeleteRange) bool {
 	return false
 }
 
+// IsEventKey reports whether key is a key of the state of an EVENT: of the
+// kinds event_entry (0x2e) or event_meta (0x2f).
+func IsEventKey(key []byte) bool {
+	k, ok := keys.KindOf(key)
+	return ok && (k == keys.EventEntry || k == keys.EventMeta)
+}
+
+// IsEventRange reports whether the range r overlaps event_entry (0x2e) or
+// event_meta (0x2f).
+func IsEventRange(r logentry.TableDeleteRange) bool {
+	return rangeOverlaps(r, keys.EventEntry) || rangeOverlaps(r, keys.EventMeta)
+}
+
 // IsDescriptorKey reports whether key is the key of a definition of an
 // object of the catalog.
 func IsDescriptorKey(key []byte) bool { return bytes.HasPrefix(key, keys.Descriptor.Tag()) }

@@ -42,6 +42,17 @@ import (
 // checks take the limits of each Stream from the load (loadStreams), and
 // check that the entry that creates the Stream gives it these limits.
 //
+// For EVENT objects, the checks also enforce three Stream Store position
+// invariants:
+//
+//   1. No live EventBySeq or EventByEmittedAt index entry references a
+//      deleted Stream Store position.
+//   2. Every EventBySeq position point-deleted by expiry is deleted from the
+//      Stream Store in the same entry.
+//   3. Every range-deleted EventBySeq position is deleted from the Stream
+//      Store by the time EventDiffPendingKey is removed, or in the same entry
+//      when EventShardStats.Count reaches 0.
+//
 //   - TX-2: the committed entry of a batch appends exactly the events of the
 //     EMIT statements, of the INSERT INTO dead_letters() statements, and of
 //     the structured EmitMutations of the batch, with their Streams, types,
@@ -338,6 +349,8 @@ type Checker struct {
 	// is unknown, which readExtends reads, and extended the number of the
 	// committed entries that extended it.
 	extends, unknownExtends, extended map[[16]byte]int
+	// ev tracks EVENT objects, 0x2e/0x2f KV entries, and live Stream Store positions.
+	ev *eventState
 }
 
 func NewChecker() Checker {
@@ -348,6 +361,7 @@ func NewChecker() Checker {
 		named: map[nameScope]map[*committedEvent]bool{}, lastSeq: map[seqScope]seqAt{}, appended: map[logentry.LSN][]*committedEvent{},
 		tables: map[string]*catalog.Table{}, queues: map[logentry.StreamID]bool{},
 		extends: map[[16]byte]int{}, unknownExtends: map[[16]byte]int{}, extended: map[[16]byte]int{},
+		ev: newEventState(),
 	}
 }
 
@@ -370,12 +384,21 @@ func (sc *Checker) eventContent(name string, e logentry.StreamEvent) wantEvent {
 	}
 	typ, payload := checkcore.EventText(e)
 	w := wantEvent{Stream: name, Typ: typ, HasKey: e.HasOrderingKey, OrderingKey: e.OrderingKey.Raw(), HasName: e.HasName, Name: e.Name.Raw(), Payload: payload}
-	if t := sc.tables[name]; t != nil {
+	t := sc.tables[name]
+	isEventLog := false
+	if t == nil && sc.ev != nil {
+		t = sc.ev.tables[name]
+		isEventLog = t != nil
+	}
+	if t != nil {
 		values, err := checkcore.DecodeEventValues(t.Columns, e.Payload.Bytes())
 		if err != nil {
 			w.Cols = fmt.Sprintf("<columns that do not decode: %v>", err)
 		} else {
 			w.Cols = checkcore.EventValuesText(t.Columns, values)
+			if isEventLog {
+				w.Typ, w.Payload = eventLogTypePayload(t, values)
+			}
 		}
 	}
 	m := map[string]string{}
@@ -409,12 +432,18 @@ func (t truncation) covers(name string, e logentry.StreamEvent) bool {
 // (commitStatements). It returns an error that sqlmodel.NotRun reports for
 // an EMIT of a form that the load does not send.
 func (sc *Checker) batchEvents(env Env, i int) ([]wantEvent, []truncation, error) {
+	want, cuts, _, err := sc.batchEventsWithSteps(env, i)
+	return want, cuts, err
+}
+
+func (sc *Checker) batchEventsWithSteps(env Env, i int) ([]wantEvent, []truncation, map[int]eventStepSpec, error) {
 	op := env.History.Ops[i]
 	var out []wantEvent
 	var cuts []truncation
+	var evSteps map[int]eventStepSpec
 	steps, stmts, err := env.Hooks.CommitStatements(i)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	for j, s := range stmts {
 		params := steps[j].Params
@@ -427,23 +456,39 @@ func (sc *Checker) batchEvents(env Env, i int) ([]wantEvent, []truncation, error
 			}
 			w, err := EmitOf(s, params)
 			if err != nil {
-				return nil, nil, fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
+				return nil, nil, nil, fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
 			}
 			w.Step = j
 			var ws []wantEvent
-			if checkcore.IsAlterEventsName(w.Stream) {
+			switch {
+			case checkcore.IsAlterEventsName(w.Stream):
 				ws, err = env.Hooks.AlterEmits(i, j, w, s, params)
-			} else {
+			case sc.isEventLogName(w.Stream):
+				var skip bool
+				ws, skip, err = sc.loadEventLogEmits(env, i, j, w, s, params)
+				if err == nil {
+					if evSteps == nil {
+						evSteps = map[int]eventStepSpec{}
+					}
+					evSteps[j] = eventStepSpec{stream: w.Stream, unmodeled: skip}
+				}
+			default:
 				ws, err = sc.LoadEmits(env, i, j, w, s, params)
 			}
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			out = append(out, ws...)
 		case *syntax.TriggerSchedule:
 			out = append(out, wantEvent{Stream: s.Name.Name.Name, Tick: checkcore.TickTrigger(logentry.TickManual), Step: j})
 		case *syntax.TruncateStream:
 			t := truncation{step: j, stream: s.Stream.Name.Name}
+			if tn, ok := op.Request.Tenant.Get(); ok {
+				t.hasTenant, t.tenant = true, tn
+			}
+			cuts = append(cuts, t)
+		case *syntax.TruncateEvent:
+			t := truncation{step: j, stream: s.Event.Name.Name}
 			if tn, ok := op.Request.Tenant.Get(); ok {
 				t.hasTenant, t.tenant = true, tn
 			}
@@ -459,7 +504,7 @@ func (sc *Checker) batchEvents(env Env, i int) ([]wantEvent, []truncation, error
 	}
 	inserts, err := env.Hooks.DLQInserts(i)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	out = append(out, inserts...)
 	if ex, ok := op.Request.ExecuteTx(); ok {
@@ -477,7 +522,7 @@ func (sc *Checker) batchEvents(env Env, i int) ([]wantEvent, []truncation, error
 			out = append(out, w)
 		}
 	}
-	return out, cuts, nil
+	return out, cuts, evSteps, nil
 }
 
 // loadEmits returns the events of the EMIT s of a Stream or a Queue of the
@@ -548,8 +593,18 @@ func (sc *Checker) EmitFails(m checkcore.ModelView, s *syntax.Emit, params []his
 		return nil, nil
 	}
 	t := sc.tables[s.Stream.Name.Name]
+	isEv := false
+	if t == nil && sc.ev != nil {
+		t = sc.ev.tables[s.Stream.Name.Name]
+		isEv = t != nil
+	}
 	if t == nil {
 		return nil, nil
+	}
+	if isEv {
+		if stripped, idx := checkcore.StripEmitHeaders(s); idx.IsSome() {
+			s = stripped
+		}
 	}
 	if pos, ok := t.ColumnIndex(t.TenantColumn); s.Async && ok && t.HasTenant() && !slices.ContainsFunc(s.Columns, func(id *syntax.Ident) bool { return id.Name == t.Columns[pos].Name }) {
 		return nil, &sqlmodel.FailError{Fails: sqlmodel.FailInvalid, What: "an EMIT ASYNC INTO that leaves out the column of TENANT KEY"}
@@ -702,12 +757,15 @@ func EmitOf(s *syntax.Emit, params []history.Value) (wantEvent, error) {
 		}
 		switch strings.Join(names, ", ") {
 		case "_receipt":
+			w.Vis.Receipt = true
 		case workload.CommittedReturning:
 			w.Vis.Committed = true
+			w.Vis.Receipt = true
 		default:
-			return wantEvent{}, sqlmodel.NotRunForm("an EMIT that returns the columns %v", names)
+			if slices.Contains(names, "_receipt") || slices.Contains(names, "_visible_at") {
+				return wantEvent{}, sqlmodel.NotRunForm("an EMIT that returns the columns %v", names)
+			}
 		}
-		w.Vis.Receipt = true
 	}
 	v := s.Visibility
 	if v == nil {
@@ -781,7 +839,8 @@ func (sc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 			delete(sc.ids, name)
 		}
 	}
-	if len(ch.Events) == 0 && len(ch.DroppedObjects) == 0 && i < 0 {
+	sc.applyEventCatalog(ch)
+	if len(ch.Events) == 0 && len(ch.EventEntries) == 0 && len(ch.DroppedObjects) == 0 && i < 0 {
 		return nil
 	}
 	shard := env.History.ShardOf[lsn]
@@ -790,29 +849,43 @@ func (sc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 		return fmt.Errorf("the committed entry at LSN %d: %w", lsn, err)
 	}
 	var appended []*committedEvent
+	var evAppended []*committedEvent
+	var evStreamDeletes []logentry.StreamDelete
 	for _, m := range ch.Events {
-		a, ok := m.(logentry.StreamAppend)
-		if !ok {
-			continue
-		}
-		for k, data := range a.Events {
-			ev, err := logentry.DecodeStreamEvent(data)
-			if err != nil {
-				return fmt.Errorf("the committed entry at LSN %d appends an event that does not decode: %w", lsn, err)
+		switch m := m.(type) {
+		case logentry.StreamAppend:
+			for k, data := range m.Events {
+				ev, err := logentry.DecodeStreamEvent(data)
+				if err != nil {
+					return fmt.Errorf("the committed entry at LSN %d appends an event that does not decode: %w", lsn, err)
+				}
+				if ev.HasTenant {
+					// The checks name a tenant by its tenant ref, as the
+					// requests do.
+					ev.Tenant = env.History.TenantLayout.Ref(ev.TenantTypeID, ev.Tenant)
+				}
+				ce := &committedEvent{event: ev, stream: m.Stream, shard: shard, pos: uint64(m.Position) + uint64(k), lsn: lsn, removedBy: -1, unschedBy: -1, canceledBy: -1, delivered: delivered[ev.EventID]}
+				appended = append(appended, ce)
+				sc.at[eventPlace{shard: shard, stream: m.Stream, pos: ce.pos}] = ce
+				if sc.isEventLogID(m.Stream) {
+					sc.ev.streamLive[eventPlace{shard: shard, stream: m.Stream, pos: ce.pos}] = ce
+					evAppended = append(evAppended, ce)
+				}
 			}
-			if ev.HasTenant {
-				// The checks name a tenant by its tenant ref, as the
-				// requests do.
-				ev.Tenant = env.History.TenantLayout.Ref(ev.TenantTypeID, ev.Tenant)
+		case logentry.StreamDelete:
+			if sc.isEventLogID(m.Stream) {
+				evStreamDeletes = append(evStreamDeletes, m)
 			}
-			ce := &committedEvent{event: ev, stream: a.Stream, shard: shard, pos: uint64(a.Position) + uint64(k), lsn: lsn, removedBy: -1, unschedBy: -1, canceledBy: -1, delivered: delivered[ev.EventID]}
-			appended = append(appended, ce)
-			sc.at[eventPlace{shard: shard, stream: a.Stream, pos: ce.pos}] = ce
 		}
 	}
 	sc.appended[lsn] = appended
 	for _, ce := range appended {
 		sc.checkNewEvent(env, ce)
+	}
+	if len(evAppended) > 0 || len(evStreamDeletes) > 0 || len(ch.EventEntries) > 0 {
+		if err := sc.applyEventEntries(env, lsn, i, shard, evAppended, evStreamDeletes, ch.EventEntries); err != nil {
+			return err
+		}
 	}
 	touched := map[heldScope]bool{}
 	names := map[nameScope]bool{}
@@ -842,6 +915,9 @@ func (sc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 				}
 			}
 		case logentry.StreamDelete:
+			if sc.isEventLogID(m.Stream) {
+				continue
+			}
 			for _, held := range []map[string]*committedEvent{sc.held[shard], sc.sched[shard]} {
 				for _, key := range slices.Sorted(maps.Keys(held)) {
 					ce := held[key]
@@ -880,13 +956,21 @@ func (sc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 				}
 			})
 		}
-		appended = slices.DeleteFunc(slices.Clone(appended), func(ce *committedEvent) bool { return checkcore.IsCronTick(streamEventView(ce).Tick) || ce.delivered })
+		appended = slices.DeleteFunc(slices.Clone(appended), func(ce *committedEvent) bool {
+			return checkcore.IsCronTick(streamEventView(ce).Tick) || ce.delivered
+		})
 		if len(appended) > 0 {
 			env.Findings.AddViolation("TX-2", "the committed entry at LSN %d has no batch, and appends %d events, such as %s, which only a batch emits", lsn, len(appended), appended[0].tag())
 		}
+		for _, ce := range evAppended {
+			p := eventPlace{shard: shard, stream: ce.stream, pos: ce.pos}
+			if ce.heldAt == 0 && sc.ev.bySeqPlace[p] == "" && !sc.ev.dropped[ce.stream] {
+				env.Findings.AddViolation("TX-2", "the committed entry at LSN %d appends EVENT record %s without writing EventBySeq", lsn, ce.tag())
+			}
+		}
 		return nil
 	}
-	err = sc.checkBatchEvents(env, lsn, i, appended)
+	err = sc.checkBatchEvents(env, lsn, i, shard, appended, evAppended)
 	if env.Hooks != nil {
 		env.Hooks.CheckEventLimits(lsn, sc.AppendedAt(lsn))
 	}
@@ -1073,43 +1157,58 @@ func describeTxTenant(tn string) string {
 // lsn of operation i appended, against the statements and the EmitMutations
 // of the batch: TX-2 for the events and the truncations, and TN-1 for the
 // tenants of the events.
-func (sc *Checker) checkBatchEvents(env Env, lsn logentry.LSN, i int, appended []*committedEvent) error {
+func (sc *Checker) checkBatchEvents(env Env, lsn logentry.LSN, i int, shard ids.ShardID, appended, evAppended []*committedEvent) error {
 	op := env.History.Ops[i]
 	add := func(invariant, format string, args ...any) {
 		env.Findings.AddViolation(invariant, "the committed entry at LSN %d of the transaction of operation %d %s", lsn, op.ID, fmt.Sprintf(format, args...))
 	}
-	want, cuts, err := sc.batchEvents(env, i)
+	want, cuts, evSteps, err := sc.batchEventsWithSteps(env, i)
 	if err != nil {
 		return err
 	}
-	got := map[wantEvent][]*committedEvent{}
-	for _, ce := range appended {
-		w := sc.eventContent(sc.names[ce.stream], ce.event)
-		if checkcore.IsAlterEventsName(w.Stream) {
-			w = env.Hooks.AlterEventContent(lsn, streamEventView(ce), ce.event.Payload.Bytes(), w)
+	nameOfStream := func(id logentry.StreamID) string {
+		if n, ok := sc.ev.names[id]; ok {
+			return n
 		}
-		got[w] = append(got[w], ce)
-		opTn, hasTn := op.Request.Tenant.Get()
+		return sc.names[id]
+	}
+	hasUnmodeled := map[string]bool{}
+	unmodeledStepsByEvent := map[string][]int{}
+	for _, step := range slices.Sorted(maps.Keys(evSteps)) {
+		if sp := evSteps[step]; sp.unmodeled {
+			hasUnmodeled[sp.stream] = true
+			unmodeledStepsByEvent[sp.stream] = append(unmodeledStepsByEvent[sp.stream], step)
+		}
+	}
+	got := map[wantEvent][]*committedEvent{}
+	evRecsByEvent := map[string][]*committedEvent{}
+	evKeysByEvent := map[string][]wantEvent{}
+	opTn, hasTn := op.Request.Tenant.Get()
+	for _, ce := range appended {
 		if ce.event.HasTenant != hasTn || ce.event.Tenant != opTn {
 			add("TN-1", "appends the event %s %s, and the transaction has %s", ce.tag(), checkcore.DescribeTenant(ce.event.HasTenant, ce.event.Tenant), describeTxTenant(opTn))
 		}
+		name := nameOfStream(ce.stream)
+		w := sc.eventContent(name, ce.event)
+		if checkcore.IsAlterEventsName(w.Stream) {
+			w = env.Hooks.AlterEventContent(lsn, streamEventView(ce), ce.event.Payload.Bytes(), w)
+		}
+		if hasUnmodeled[name] && sc.isEventLogID(ce.stream) {
+			evRecsByEvent[name] = append(evRecsByEvent[name], ce)
+			evKeysByEvent[name] = append(evKeysByEvent[name], w.Content())
+			continue
+		}
+		got[w] = append(got[w], ce)
 	}
 	// byStep holds the events of each EMIT of the batch, and vis the
 	// visibility of each event that the batch appended.
 	byStep := map[int][]*committedEvent{}
+	matched := map[*committedEvent]bool{}
 	vis := map[*committedEvent]wantVis{}
-	for _, w := range want {
-		key := w.Content()
-		if len(got[key]) == 0 {
-			if w.Vis.Ignore && sc.nameHeldFor(env, lsn, i, w) {
-				continue
-			}
-			add("TX-2", "does not append the event %s that its batch emits to the Stream %s", checkcore.PayloadTag([]byte(w.Payload)), w.Stream)
-			continue
-		}
-		ce := got[key][0]
-		got[key] = got[key][1:]
-		if res := env.Idem.EntryResults(env.History.Ops, env.History.Statements, i); w.Vis.Skips && w.Step < len(res) && slices.ContainsFunc(res[w.Step].RowErrors, func(re history.RowError) bool { return int(re.RowIndex) == w.Vis.Row }) {
+	entryRes := env.Idem.EntryResults(env.History.Ops, env.History.Statements, i)
+	bindMatched := func(w wantEvent, ce *committedEvent) {
+		matched[ce] = true
+		if w.Vis.Skips && w.Step < len(entryRes) && slices.ContainsFunc(entryRes[w.Step].RowErrors, func(re history.RowError) bool { return int(re.RowIndex) == w.Vis.Row }) {
 			add("TX-2", "appends the event %s of the input row %d of its statement %d, which the answer of the statement skips", ce.tag(), w.Vis.Row, w.Step)
 		}
 		if w.Step >= 0 {
@@ -1118,9 +1217,108 @@ func (sc *Checker) checkBatchEvents(env Env, lsn logentry.LSN, i int, appended [
 		vis[ce] = w.Vis
 		ce.dlqOf = w.DLQTarget
 	}
+	reportMissing := func(w wantEvent) {
+		if w.Vis.Ignore && sc.nameHeldFor(env, lsn, i, w) {
+			return
+		}
+		add("TX-2", "does not append the event %s that its batch emits to the Stream %s", checkcore.PayloadTag([]byte(w.Payload)), w.Stream)
+	}
+	evWantsByEvent := map[string][]wantEvent{}
+	for _, w := range want {
+		if w.Step >= 0 && hasUnmodeled[w.Stream] {
+			evWantsByEvent[w.Stream] = append(evWantsByEvent[w.Stream], w)
+			continue
+		}
+		key := w.Content()
+		if len(got[key]) == 0 {
+			reportMissing(w)
+			continue
+		}
+		ce := got[key][0]
+		got[key] = got[key][1:]
+		bindMatched(w, ce)
+	}
+	unmatchedByEvent := map[string][]*committedEvent{}
+	exemptByTrunc := map[*committedEvent]bool{}
+	middleByEvent := map[string]orderedEventMiddle{}
+	for _, evName := range slices.Sorted(maps.Keys(hasUnmodeled)) {
+		res := sc.matchOrderedEventLogBatch(evName, shard, evRecsByEvent[evName], evKeysByEvent[evName], evWantsByEvent[evName], unmodeledStepsByEvent[evName], cuts, bindMatched, reportMissing)
+		unmatchedByEvent[evName] = res.unmatched
+		maps.Copy(exemptByTrunc, res.exemptUnmatched)
+		if mid, ok := res.middle.Get(); ok {
+			if mid.liveMismatch {
+				add("TX-2", "leaves events of EVENT %s that no statement-order assignment around its TRUNCATE explains", evName)
+			}
+			middleByEvent[evName] = mid
+		}
+	}
+	for _, ce := range evAppended {
+		name := nameOfStream(ce.stream)
+		if !matched[ce] && !hasUnmodeled[name] {
+			unmatchedByEvent[name] = append(unmatchedByEvent[name], ce)
+		}
+	}
 	for _, w := range slices.SortedFunc(maps.Keys(got), func(a, b wantEvent) int { return strings.Compare(a.Payload, b.Payload) }) {
+		if hasUnmodeled[w.Stream] {
+			continue
+		}
 		for _, ce := range got[w] {
 			add("TX-2", "appends the event %s to the Stream %s, which no statement and no EmitMutation of its batch emits", ce.tag(), w.Stream)
+		}
+	}
+	if len(evSteps) > 0 {
+		steps := make(map[int]eventStepCapture, len(evSteps))
+		for _, step := range slices.Sorted(maps.Keys(evSteps)) {
+			sp := evSteps[step]
+			cs := eventStepCapture{
+				eventName: sp.stream,
+				table:     sc.ev.tables[sp.stream],
+				unmodeled: sp.unmodeled,
+			}
+			if !sp.unmodeled {
+				cs.emitted = slices.Clone(byStep[step])
+				if mid, ok := middleByEvent[sp.stream]; ok && mid.hasStep(step) {
+					cs.midPool = mid.recs
+				}
+			}
+			steps[step] = cs
+		}
+		sc.ev.applied[lsn] = &eventBatchCapture{
+			steps:     steps,
+			unmatched: unmatchedByEvent,
+			middle:    middleByEvent,
+		}
+	}
+	for _, t := range cuts {
+		for _, step := range slices.Sorted(maps.Keys(byStep)) {
+			if step >= t.step {
+				continue
+			}
+			for _, ce := range byStep[step] {
+				if sc.isEventLogID(ce.stream) && t.covers(nameOfStream(ce.stream), ce.event) {
+					exemptByTrunc[ce] = true
+				}
+			}
+		}
+		for _, step := range slices.Sorted(maps.Keys(evSteps)) {
+			sp := evSteps[step]
+			if !sp.unmodeled || step >= t.step {
+				continue
+			}
+			if _, hasMid := middleByEvent[sp.stream]; hasMid {
+				continue
+			}
+			for _, ce := range unmatchedByEvent[sp.stream] {
+				if t.covers(sp.stream, ce.event) {
+					exemptByTrunc[ce] = true
+				}
+			}
+		}
+	}
+	for _, ce := range evAppended {
+		p := eventPlace{shard: shard, stream: ce.stream, pos: ce.pos}
+		if ce.heldAt == 0 && sc.ev.bySeqPlace[p] == "" && !sc.ev.dropped[ce.stream] && !exemptByTrunc[ce] {
+			env.Findings.AddViolation("TX-2", "the committed entry at LSN %d appends EVENT record %s without writing EventBySeq", lsn, ce.tag())
 		}
 	}
 	sc.checkCancels(env, lsn, i)
@@ -1146,8 +1344,30 @@ func (sc *Checker) checkBatchEvents(env Env, lsn logentry.LSN, i int, appended [
 		for _, step := range slices.Sorted(maps.Keys(byStep)) {
 			for _, ce := range byStep[step] {
 				live := ce.heldAt != 0 && ce.removedAt == 0 || ce.schedAt != 0 && ce.unschedAt == 0
-				if step < t.step && live && t.covers(sc.names[ce.stream], ce.event) {
-					add("TX-2", "has the EMIT %d of the event %s before the statement %d, which deletes the events of the Stream %s %s, and the Stream holds the event after the entry", step, ce.tag(), t.step, sc.names[ce.stream], checkcore.DescribeTenant(t.hasTenant, t.tenant))
+				name := nameOfStream(ce.stream)
+				if sc.isEventLogID(ce.stream) {
+					live = sc.eventLiveNow(ce)
+				}
+				if step < t.step && live && t.covers(name, ce.event) {
+					add("TX-2", "has the EMIT %d of the event %s before the statement %d, which deletes the events of the Stream %s %s, and the Stream holds the event after the entry", step, ce.tag(), t.step, name, checkcore.DescribeTenant(t.hasTenant, t.tenant))
+				}
+			}
+		}
+		for _, evName := range slices.Sorted(maps.Keys(unmatchedByEvent)) {
+			if slices.ContainsFunc(unmodeledStepsByEvent[evName], func(step int) bool { return step > t.step }) {
+				continue
+			}
+			for _, ce := range unmatchedByEvent[evName] {
+				if sc.eventLiveNow(ce) && t.covers(evName, ce.event) {
+					add("TX-2", "has an unmodeled EMIT of the event %s before the statement %d, which deletes the events of EVENT %s %s, and the EVENT holds the event after the entry", ce.tag(), t.step, evName, checkcore.DescribeTenant(t.hasTenant, t.tenant))
+				}
+			}
+		}
+		for _, sh := range slices.Sorted(maps.Keys(sc.ev.bySeq)) {
+			for _, key := range slices.Sorted(maps.Keys(sc.ev.bySeq[sh])) {
+				e := sc.ev.bySeq[sh][key]
+				if e.ce != nil && e.ce.lsn < lsn && t.covers(sc.ev.names[logentry.StreamID(e.eventID)], e.ce.event) {
+					add("TX-2", "has the statement %d, which deletes the events of EVENT %s %s, and the EVENT still holds the event %s of the committed entry at LSN %d", t.step, sc.ev.names[logentry.StreamID(e.eventID)], checkcore.DescribeTenant(t.hasTenant, t.tenant), e.ce.tag(), e.ce.lsn)
 				}
 			}
 		}
@@ -1301,14 +1521,97 @@ func (sc *Checker) checkReturnedReceipts(env Env, done []int) {
 // single candidate commit at lsn, reporting any violation through add.
 func (sc *Checker) checkReturnedReceiptsAt(env Env, i int, lsn logentry.LSN, res []history.StepResult, add func(invariant, format string, args ...any)) {
 	op := env.History.Ops[i]
-	want, _, err := sc.batchEvents(env, i)
-	if err != nil {
-		return
+	evCap := sc.ev.applied[lsn]
+	needLegacy := false
+	for j, s := range env.History.Statements[i] {
+		e, ok := s.(*syntax.Emit)
+		if !ok || len(e.Returning) == 0 {
+			continue
+		}
+		if evCap != nil {
+			if _, isEv := evCap.steps[j]; isEv {
+				continue
+			}
+		}
+		needLegacy = true
+		break
+	}
+	var want []wantEvent
+	if needLegacy {
+		var err error
+		want, _, _, err = sc.batchEventsWithSteps(env, i)
+		if err != nil {
+			return
+		}
+	}
+	unmodeledCount := map[string]int{}
+	unmodeledReturnedCount := map[string]int{}
+	unmodeledReturnedRows := map[string]int{}
+	usedUnmatched := map[*committedEvent]bool{}
+	midConstraints := map[string]map[int]midStepConstraint{}
+	midHadErr := map[string]bool{}
+	if evCap != nil {
+		for step, cs := range evCap.steps {
+			if !cs.unmodeled {
+				continue
+			}
+			unmodeledCount[cs.eventName]++
+			if step < len(env.History.Statements[i]) {
+				if e, ok := env.History.Statements[i][step].(*syntax.Emit); ok && len(e.Returning) > 0 {
+					unmodeledReturnedCount[cs.eventName]++
+				}
+			}
+		}
 	}
 	for j, s := range env.History.Statements[i] {
 		e, ok := s.(*syntax.Emit)
 		if !ok || len(e.Returning) == 0 {
 			continue
+		}
+		if evCap != nil {
+			if stepCap, isEv := evCap.steps[j]; isEv {
+				mid, inMid := evCap.middle[stepCap.eventName]
+				if inMid && mid.hasStep(j) {
+					hasIDOrSeq := slices.ContainsFunc(res[j].Columns, func(c history.Column) bool {
+						return c.Name == "_event_id" || c.Name == "_seq"
+					})
+					if !stepCap.unmodeled && !hasIDOrSeq {
+						stepCap.midPool = nil
+					}
+					stepUsed := map[*committedEvent]bool{}
+					hadErr := false
+					stepAdd := func(inv, format string, args ...any) {
+						hadErr = true
+						add(inv, format, args...)
+					}
+					sc.checkEventReturning(env, i, j, lsn, res[j], stepCap, mid.recs, false, stepUsed, stepAdd)
+					if hadErr {
+						midHadErr[stepCap.eventName] = true
+					} else if stepCap.unmodeled || hasIDOrSeq {
+						if midConstraints[stepCap.eventName] == nil {
+							midConstraints[stepCap.eventName] = map[int]midStepConstraint{}
+						}
+						if stepCap.unmodeled && !hasIDOrSeq && len(res[j].Rows) > 0 {
+							midConstraints[stepCap.eventName][j] = newRowSigsConstraint(res[j], stepCap.table, mid.recs)
+						} else {
+							midConstraints[stepCap.eventName][j] = exactSetConstraint{set: stepUsed}
+						}
+					}
+					if stepCap.unmodeled {
+						unmodeledReturnedRows[stepCap.eventName] += len(res[j].Rows)
+					}
+					continue
+				}
+				used := map[*committedEvent]bool{}
+				if stepCap.unmodeled {
+					used = usedUnmatched
+				}
+				sc.checkEventReturning(env, i, j, lsn, res[j], stepCap, evCap.unmatched[stepCap.eventName], unmodeledCount[stepCap.eventName] == 1, used, add)
+				if stepCap.unmodeled {
+					unmodeledReturnedRows[stepCap.eventName] += len(res[j].Rows)
+				}
+				continue
+			}
 		}
 		// The load returns the columns of an EMIT of one event.
 		k := slices.IndexFunc(want, func(w wantEvent) bool { return w.Step == j })
@@ -1340,6 +1643,56 @@ func (sc *Checker) checkReturnedReceiptsAt(env Env, i int, lsn logentry.LSN, res
 				receipt = *v
 			}
 			sc.checkGivenReceiptTo(env, i, ce, w, receipt, add)
+		}
+	}
+	for _, evName := range slices.Sorted(maps.Keys(unmodeledCount)) {
+		if unmodeledCount[evName] > 1 && unmodeledReturnedCount[evName] == unmodeledCount[evName] && unmodeledReturnedRows[evName] != len(evCap.unmatched[evName]) {
+			add("EV-1", "operation %d returns %d rows across %d unmodeled EMIT statements for EVENT %s, committed entry at LSN %d emitted %d", op.ID, unmodeledReturnedRows[evName], unmodeledCount[evName], evName, lsn, len(evCap.unmatched[evName]))
+		}
+	}
+	if evCap != nil {
+		for _, evName := range slices.Sorted(maps.Keys(evCap.middle)) {
+			constraints := midConstraints[evName]
+			if midHadErr[evName] || len(constraints) == 0 {
+				continue
+			}
+			mid := evCap.middle[evName]
+			recIdx := make(map[*committedEvent]int, len(mid.recs))
+			for k, ce := range mid.recs {
+				recIdx[ce] = k
+			}
+			exactLen := func(e int) opt.Val[int] {
+				el := mid.elems[e]
+				if c, ok := constraints[el.step]; ok {
+					return opt.Some(c.exactLen())
+				}
+				if !el.unmodeled {
+					return opt.Some(len(el.wants))
+				}
+				return opt.None[int]()
+			}
+			acceptSlice := func(e, start, _ int) bool {
+				if c, ok := constraints[mid.elems[e].step]; ok {
+					return c.acceptSlice(mid.recs, start)
+				}
+				return true
+			}
+			contentAccept := func(_ int, ce *committedEvent, want opt.Val[wantEvent]) bool {
+				w, isModeled := want.Get()
+				return !isModeled || mid.recKeys[recIdx[ce]] == w.Content()
+			}
+			if _, ok := matchMiddleSlice(mid.elems, mid.recs, contentAccept, exactLen, acceptSlice); !ok {
+				add("EV-1", "operation %d returns rows for EVENT %s inconsistent with any order-preserving assignment of commit LSN %d", op.ID, evName, lsn)
+				continue
+			}
+			if len(mid.cuts) > 0 && !mid.liveMismatch {
+				liveAccept := func(e int, ce *committedEvent, want opt.Val[wantEvent]) bool {
+					return contentAccept(e, ce, want) && mid.allowsLiveness(e, recIdx[ce])
+				}
+				if _, ok := matchMiddleSlice(mid.elems, mid.recs, liveAccept, exactLen, acceptSlice); !ok {
+					add("TX-2", "operation %d returns rows for EVENT %s inconsistent with any liveness-valid order-preserving assignment around TRUNCATE of commit LSN %d", op.ID, evName, lsn)
+				}
+			}
 		}
 	}
 }

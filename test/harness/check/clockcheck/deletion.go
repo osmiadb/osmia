@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/eventkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -34,6 +35,15 @@ type streamVisEvent struct {
 	tenant    keyspace.Tenant
 	visibleAt ids.EpochMicros
 	size      uint64
+}
+
+type eventVisEntry struct {
+	eventID   ids.ObjectID
+	emittedAt ids.EpochMicros
+}
+
+type eventConfig struct {
+	maxAge opt.Val[ids.DurationMicros]
 }
 
 type streamSchedEvent struct {
@@ -82,9 +92,11 @@ type consumerTenantKey struct {
 
 type shardDeletionState struct {
 	streams         map[ids.ObjectID]streamConfig
+	events          map[ids.ObjectID]eventConfig
 	consumers       map[ids.ObjectID]consumerConfig
 	streamVis       map[string]streamVisEvent
 	streamSched     map[string]streamSchedEvent
+	eventBySeq      map[string]eventVisEntry
 	streamBytes     map[ids.ObjectID]uint64
 	streamTenBytes  map[streamTenantKey]uint64
 	eventSizeByPos  map[streamPosKey]uint64
@@ -125,6 +137,7 @@ type deletionChecker struct {
 	findings *checkcore.Findings
 
 	streams   map[ids.ObjectID]streamConfig
+	events    map[ids.ObjectID]eventConfig
 	consumers map[ids.ObjectID]consumerConfig
 	shards    map[ids.ShardID]*shardDeletionState
 	// idemEpochs tracks every committed idempotency epoch per (shard, rawKey)
@@ -145,6 +158,7 @@ func newDeletionChecker(sm shardmap.Map, layout sqlmodel.TenantLayout, m *clockM
 		ops:        ops,
 		findings:   f,
 		streams:    map[ids.ObjectID]streamConfig{},
+		events:     map[ids.ObjectID]eventConfig{},
 		consumers:  map[ids.ObjectID]consumerConfig{},
 		shards:     map[ids.ShardID]*shardDeletionState{},
 		idemEpochs: map[shardIdemKey][]idemEpoch{},
@@ -156,9 +170,11 @@ func (d *deletionChecker) shardState(sid ids.ShardID) *shardDeletionState {
 	if st == nil {
 		st = &shardDeletionState{
 			streams:         map[ids.ObjectID]streamConfig{},
+			events:          map[ids.ObjectID]eventConfig{},
 			consumers:       map[ids.ObjectID]consumerConfig{},
 			streamVis:       map[string]streamVisEvent{},
 			streamSched:     map[string]streamSchedEvent{},
+			eventBySeq:      map[string]eventVisEntry{},
 			streamBytes:     map[ids.ObjectID]uint64{},
 			streamTenBytes:  map[streamTenantKey]uint64{},
 			eventSizeByPos:  map[streamPosKey]uint64{},
@@ -412,6 +428,31 @@ func (d *deletionChecker) checkPointDelete(
 			d.findings.AddViolation("EV-9", "shard %q entry at LSN %d deletes event of stream %d (visible_at %d, max_age %d) before bounded deletion clock %d", sid, lsn, ev.stream, ev.visibleAt, maxAge, dlMax)
 		}
 
+	case bytes.HasPrefix(key, keys.EventEntry.Tag()):
+		ev, ok := st.eventBySeq[string(key)]
+		if !ok || st.dropped[ev.eventID] || droppedNow[ev.eventID] {
+			return
+		}
+		cfg, hasCfg := st.events[ev.eventID]
+		if !hasCfg {
+			cfg, hasCfg = d.events[ev.eventID]
+		}
+		if !hasCfg {
+			return
+		}
+		maxAge, hasAge := cfg.maxAge.Get()
+		if !hasAge || maxAge <= 0 {
+			d.findings.AddViolation("EV-9", "shard %q entry at LSN %d deletes event of EVENT %d (emitted_at %d) whose definition has no max_age", sid, lsn, ev.eventID, ev.emittedAt)
+			return
+		}
+		if !hasDL {
+			return
+		}
+		d.findings.RecordScene(SceneEventMaxAgeChecked, 1)
+		if !deadlineReached(dlMax, ev.emittedAt, maxAge) {
+			d.findings.AddViolation("EV-9", "shard %q entry at LSN %d deletes event of EVENT %d (emitted_at %d, max_age %d) before bounded deletion clock %d", sid, lsn, ev.eventID, ev.emittedAt, maxAge, dlMax)
+		}
+
 	case bytes.HasPrefix(key, keys.ConsumerState.Tag()):
 		ev, ok := st.dlq[string(key)]
 		if !ok || !hasDL || batchDeletesDLQ || st.dropped[ev.consumer] || droppedNow[ev.consumer] {
@@ -533,6 +574,19 @@ func (d *deletionChecker) applyPut(
 			st.streamBytes[sidObj] += sz
 			st.streamTenBytes[streamTenantKey{stream: sidObj, tenant: tn}] += sz
 		}
+	case bytes.HasPrefix(key, keys.EventEntry.Tag()):
+		evID, _, _, err := eventkey.DecodeEventBySeqKey(key)
+		if err != nil {
+			return
+		}
+		v, verr := eventkey.DecodeEventBySeqValue(val)
+		if verr != nil {
+			return
+		}
+		st.eventBySeq[ks] = eventVisEntry{
+			eventID:   evID,
+			emittedAt: v.EmittedAt,
+		}
 	case bytes.HasPrefix(key, keys.ConsumerState.Tag()):
 		if cid, tn, deadAt, evID, err := consumerkey.DecodeConsumerDLQKey(key); err == nil {
 			sz := st.eventSizeByID[evID]
@@ -636,7 +690,13 @@ func (d *deletionChecker) recordDescriptor(sid ids.ShardID, st *shardDeletionSta
 		if sid == shardmap.MetaID {
 			d.consumers[oid] = cfg
 		}
-	case *catalog.Table, *catalog.Namespace, *catalog.NominalType, *catalog.Event:
+	case *catalog.Event:
+		cfg := eventConfig{maxAge: x.MaxAge}
+		st.events[oid] = cfg
+		if sid == shardmap.MetaID {
+			d.events[oid] = cfg
+		}
+	case *catalog.Table, *catalog.Namespace, *catalog.NominalType:
 	}
 }
 
@@ -653,6 +713,11 @@ func (d *deletionChecker) applyRangeDelete(sid ids.ShardID, lsn logentry.LSN, op
 			st.streamBytes[ev.stream] -= ev.size
 			st.streamTenBytes[streamTenantKey{stream: ev.stream, tenant: ev.tenant}] -= ev.size
 			delete(st.streamSched, ks)
+		}
+	}
+	for ks := range st.eventBySeq {
+		if inRange(r, []byte(ks)) {
+			delete(st.eventBySeq, ks)
 		}
 	}
 	for ks, ev := range st.dlq {
@@ -692,6 +757,7 @@ func (d *deletionChecker) removeDeletedState(sid ids.ShardID, lsn logentry.LSN, 
 		st.streamTenBytes[streamTenantKey{stream: ev.stream, tenant: ev.tenant}] -= ev.size
 		delete(st.streamSched, ks)
 	}
+	delete(st.eventBySeq, ks)
 	if ev, ok := st.dlq[ks]; ok {
 		st.dlqBytes[ev.consumer] -= ev.size
 		st.dlqTenBytes[consumerTenantKey{consumer: ev.consumer, tenant: ev.tenant}] -= ev.size

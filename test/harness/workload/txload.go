@@ -282,6 +282,7 @@ func newBaseTxLoad(seed uint64, layout sqlmodel.TenantLayout, includeTTL bool) (
 	ddlSteps = append(ddlSteps, ExprCreateSteps()...)
 	ddlSteps = append(ddlSteps, RuleCreateSteps()...)
 	ddlSteps = append(ddlSteps, createStreamSteps()...)
+	ddlSteps = append(ddlSteps, createEventLogSteps()...)
 	ddlSteps = append(ddlSteps, consumerCreateSteps()...)
 	ddlSteps = append(ddlSteps, alterCreateSteps()...)
 	ddlSteps = append(ddlSteps, KTCreateSteps()...)
@@ -485,6 +486,7 @@ func newBaseTxLoad(seed uint64, layout sqlmodel.TenantLayout, includeTTL bool) (
 	// deletes cells_t rows before DROP COLUMN completes.
 	l.Workers = append(l.Workers, TxWorker{Entry: history.EntryGRPC, Ops: CellPlan(p)})
 	l.Workers = append(l.Workers, TxWorker{Entry: history.EntryGRPC, Ops: AfterStampPlan(p)})
+	p.AddEventLogOps(seedRand(seed, StreamEventLogs), &l)
 	if includeTTL {
 		l.Workers = append(l.Workers, TxWorker{Entry: history.EntryGRPC, Ops: TTLPlan(p)})
 	}
@@ -902,7 +904,7 @@ func (l TxLoad) FinalReads() []TxOp {
 	for _, name := range slices.Concat([]string{TenantMarkerTable}, l.TenantTables) {
 		ops = append(ops, QueryStepOp("", history.Step{SQL: "CROSS TENANT " + SelectAll(name).SQL}))
 	}
-	return slices.Concat(ops, []TxOp{FlipFinalRead()}, l.Types.FinalReads(), ExprFinalReads(), ruleFinalReads(), StreamFinalReads(l.Tenants), AltFinalReads(), ConsumerFinalReads(ConsumerTenants(l.Layout, l.Tenants)), KTFinalReads(), ColumnarFinalReads(), DMLBlindspotFinalReads())
+	return slices.Concat(ops, []TxOp{FlipFinalRead()}, l.Types.FinalReads(), ExprFinalReads(), ruleFinalReads(), StreamFinalReads(l.Tenants), EventLogFinalReads(l.Tenants), AltFinalReads(), ConsumerFinalReads(ConsumerTenants(l.Layout, l.Tenants)), KTFinalReads(), ColumnarFinalReads(), DMLBlindspotFinalReads())
 }
 
 // TenantOnShardOf returns the first tenant ID prefix-0, prefix-1, and so on

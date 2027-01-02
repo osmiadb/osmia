@@ -44,6 +44,9 @@ type ApplyChanges struct {
 	StreamNames    map[string]catalog.ObjectID
 	Streams        map[catalog.ObjectID]*catalog.Stream
 	Queues         map[catalog.ObjectID]*catalog.Queue
+	EventLogs      map[catalog.ObjectID]*catalog.Event
+	EventLogNames  map[string]catalog.ObjectID
+	EventEntries   []logentry.Mutation
 	ScheduleNames  map[string]catalog.ObjectID
 	DroppedObjects []catalog.ObjectID
 }
@@ -223,16 +226,32 @@ func (sc *Checker) StreamName(id logentry.StreamID) (string, bool) {
 // StreamTable returns a cloned event-table shape for name, if present.
 func (sc *Checker) StreamTable(name string) (catalog.Table, bool) {
 	t := sc.tables[name]
+	if t == nil && sc.ev != nil {
+		t = sc.ev.tables[name]
+	}
 	if t == nil {
 		return catalog.Table{}, false
 	}
 	return *t.Clone(), true
 }
 
-// StreamTableNames yields all Stream and Queue names with known event-table shapes.
+// StreamTableNames yields all Stream, Queue, and EVENT names with known
+// event-table shapes.
 func (sc *Checker) StreamTableNames() iter.Seq[string] {
 	return func(yield func(string) bool) {
-		for _, name := range slices.Sorted(maps.Keys(sc.tables)) {
+		names := make([]string, 0, len(sc.tables))
+		for name := range sc.tables {
+			names = append(names, name)
+		}
+		if sc.ev != nil {
+			for name := range sc.ev.tables {
+				if _, dup := sc.tables[name]; !dup {
+					names = append(names, name)
+				}
+			}
+		}
+		slices.Sort(names)
+		for _, name := range names {
 			if !yield(name) {
 				return
 			}

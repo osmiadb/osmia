@@ -22,6 +22,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
+	"github.com/osmiadb/osmia/internal/opt"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -507,6 +508,89 @@ func planServerStreamWrite(s Seed) []serverLife {
 	}
 }
 
+// eventCompactName is the TENANT KEY EVENT used by
+// planServerEventStreamCompactKill with zero legacy STREAM or CONSUMER objects.
+const eventCompactName = "el_compact"
+
+// eventCompactTruncateMarker is the reserved marker of the TRUNCATE EVENT
+// batch issued by compactTruncatedTenant in newEventCompactTxLoad.
+const eventCompactTruncateMarker = workload.FinalMarkers - 3072
+
+// newEventCompactTxLoad builds a minimal EVENT-only load with zero legacy
+// STREAM, QUEUE, or CONSUMER objects. Tenant B writes 2 events (~290B encoded
+// each) and tenant A writes 1 event (~290B encoded) in segment 0 (<= 1024B
+// smallSegmentSize), followed by a 4th tenant A event (~700B encoded) rolling
+// segment 0 -> 1, so TRUNCATE EVENT by tenant B drops segment 0 to 1/3 live
+// while keeping tenant A's records live.
+func newEventCompactTxLoad(layout sqlmodel.TenantLayout) workload.TxLoad {
+	tnA, tnB := compactTenant, compactTruncatedTenant(layout)
+	emitPayload := func(marker int64, k, size int) history.Value {
+		tag := workload.EventTag(marker, k)
+		pad := max(0, size-len(tag))
+		return history.BytesValue(append([]byte(tag), slices.Repeat([]byte{byte('e' + k)}, pad)...))
+	}
+	const setupBase = workload.FinalMarkers - 3090
+	ddl := slices.Concat(
+		workload.TenantTypeCreateSteps(),
+		[]history.Step{
+			{SQL: workload.CreateMarkerTable},
+			{SQL: workload.CreateTenantMarkerTable},
+			{SQL: workload.CreateDataForLoad("t0", false)},
+			{SQL: "CREATE EVENT " + eventCompactName + " (g h_tenant, type STRING, payload BYTES) TENANT KEY (g) SET max_age = 10m, max_bytes = 4MiB"},
+		},
+	)
+	ddlOp := workload.TxOp{
+		Body: workload.ExecuteTxBody{
+			Mode:        workload.BatchReadWrite(),
+			Steps:       ddl,
+			Emits:       nil,
+			Settlements: nil,
+			Idempotency: opt.Some(workload.BatchIdempotency{Key: workload.DDLMarkerKey(setupBase - 1), TTLSeconds: 0}),
+			Limit:       0,
+			Cut:         opt.None[workload.BatchCut](),
+			Sched:       opt.None[workload.SchedFill](),
+		},
+		MinLatestCatalog: true,
+	}
+	emitB := workload.ExecuteTxOp(tnB,
+		history.Step{SQL: "EMIT INTO " + eventCompactName + " (type, payload) VALUES ($p1, $p2)", Params: []history.Value{history.StringValue(workload.EventTypes[0]), emitPayload(setupBase, 0, 180)}},
+		history.Step{SQL: "EMIT INTO " + eventCompactName + " (type, payload) VALUES ($p1, $p2)", Params: []history.Value{history.StringValue(workload.EventTypes[0]), emitPayload(setupBase, 1, 180)}},
+		workload.MarkerStepIn(tnB, setupBase),
+	)
+	emitB.MinLatestCatalog = true
+	emitA := workload.ExecuteTxOp(tnA,
+		history.Step{SQL: "EMIT INTO " + eventCompactName + " (type, payload) VALUES ($p1, $p2)", Params: []history.Value{history.StringValue(workload.EventTypes[0]), emitPayload(setupBase+1, 0, 180)}},
+		history.Step{SQL: "EMIT INTO " + eventCompactName + " (type, payload) VALUES ($p1, $p2)", Params: []history.Value{history.StringValue(workload.EventTypes[0]), emitPayload(setupBase+1, 1, 600)}},
+		workload.MarkerStepIn(tnA, setupBase+1),
+	)
+	emitA.MinLatestCatalog = true
+	truncB := workload.ExecuteTxOp(tnB,
+		history.Step{SQL: "TRUNCATE EVENT " + eventCompactName},
+		workload.MarkerStepIn(tnB, eventCompactTruncateMarker),
+	)
+	return workload.TxLoad{
+		Layout:  layout,
+		Tables:  []string{"t0"},
+		Tenants: []string{tnA, tnB},
+		Setup:   []workload.TxOp{ddlOp, emitB, emitA},
+		Workers: []workload.TxWorker{{Entry: history.EntryGRPC, Ops: []workload.TxOp{truncB}}},
+	}
+}
+
+// eventCompactFinalReads reads t0, marker, and el_compact after recovery
+// without querying legacy Stream, Queue, or Consumer tables.
+func eventCompactFinalReads(tenants []string) []workload.TxOp {
+	ops := []workload.TxOp{
+		workload.QueryStepOp("", workload.SelectAll("t0")),
+		workload.QueryStepOp("", workload.SelectAll(workload.MarkerTable)),
+		workload.QueryStepOp("", history.Step{SQL: "CROSS TENANT SELECT * FROM " + eventCompactName}),
+	}
+	for _, tn := range tenants {
+		ops = append(ops, workload.QueryStepOp(tn, history.Step{SQL: "SELECT * FROM " + eventCompactName + " ORDER BY _seq"}))
+	}
+	return ops
+}
+
 // planServerStreamCompactKill returns the lives of a run that kills the server
 // mid-compaction on a .seg.tmp file of the Stream Store.
 func planServerStreamCompactKill(s Seed) []serverLife {
@@ -514,6 +598,18 @@ func planServerStreamCompactKill(s Seed) []serverLife {
 	return []serverLife{
 		{load: true, small: true, compactLoad: true, compactStream: true, disk: []DiskFault{{Op: DiskWrite, Step: StepStreamCompact, After: r.IntN(3), Kill: true}}},
 		{small: true},
+	}
+}
+
+// planServerEventStreamCompactKill returns the lives of an EVENT-only run that
+// kills the server mid-compaction on a .seg.tmp file of the Stream Store with
+// zero legacy STREAM or CONSUMER objects.
+func planServerEventStreamCompactKill(Seed) []serverLife {
+	// copyLive buffers up to readBufferSize (64 KiB) before WriteAt, so a
+	// compaction retaining one small EVENT record performs one write.
+	return []serverLife{
+		{load: true, small: true, eventCompact: true, disk: []DiskFault{{Op: DiskWrite, Step: StepStreamCompact, After: 0, Kill: true}}},
+		{small: true, eventCompact: true},
 	}
 }
 

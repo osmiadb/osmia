@@ -18,8 +18,8 @@
 //     no invalid after_stamp, whose verified after_stamp, if it has one, is
 //     before LeaderTime.
 //   - Bounded age deletion: every age-based deletion (table TTL via
-//     TTLDeletions, Stream max_age, DLQ dead_letter_max_age, and idempotency
-//     record deletion or second execution)
+//     TTLDeletions, Stream max_age, EVENT max_age, DLQ dead_letter_max_age,
+//     and idempotency record deletion or second execution)
 //     occurs only after its deadline on both W and the largest D allowed by the
 //     model (D starts at W when no uptime file exists on boot, persists across
 //     clean and killed restarts whenever <data-dir>/uptime exists, and grows by
@@ -52,6 +52,7 @@ import (
 const (
 	SceneTTLChecked           = "clockcheck_ttl_checked"
 	SceneStreamMaxAgeChecked  = "clockcheck_stream_max_age_checked"
+	SceneEventMaxAgeChecked   = "clockcheck_event_max_age_checked"
 	SceneDLQAgeChecked        = "clockcheck_dlq_age_checked"
 	SceneIdemSecondRunChecked = "clockcheck_idem_second_run_checked"
 )
@@ -61,6 +62,7 @@ func SceneNames() []string {
 	return []string{
 		SceneTTLChecked,
 		SceneStreamMaxAgeChecked,
+		SceneEventMaxAgeChecked,
 		SceneDLQAgeChecked,
 		SceneIdemSecondRunChecked,
 	}
@@ -74,6 +76,7 @@ func CompletionSceneNames() []string {
 	return []string{
 		SceneTTLChecked,
 		SceneStreamMaxAgeChecked,
+		SceneEventMaxAgeChecked,
 		SceneDLQAgeChecked,
 	}
 }

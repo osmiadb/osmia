@@ -175,10 +175,22 @@ func namedValuesText(names []string, values []history.Value) string {
 }
 
 // sameEvent reports how the event e that a read returned differs from the
-// committed event ce, whose Stream has the columns of t, or "".
-func sameEvent(e ReadEvent, ce *committedEvent, t *catalog.Table) string {
+// committed event ce, whose Stream or EVENT has the columns of t, or "".
+func sameEvent(e ReadEvent, ce *committedEvent, t *catalog.Table, isEv bool) string {
 	ev := ce.event
 	evType, evPayload := checkcore.EventText(ev)
+	var (
+		values  []history.Value
+		decoded bool
+	)
+	if isEv && t != nil {
+		var err error
+		if values, err = checkcore.DecodeEventValues(t.Columns, ev.Payload.Bytes()); err != nil {
+			return fmt.Sprintf("columns that do not decode on the definition of its EVENT: %v", err)
+		}
+		evType, evPayload = eventLogTypePayload(t, values)
+		decoded = true
+	}
 	headers := map[string]string{}
 	for _, h := range ev.Headers {
 		headers[h.Name] = h.Value.Raw()
@@ -197,9 +209,12 @@ func sameEvent(e ReadEvent, ce *committedEvent, t *catalog.Table) string {
 	if t == nil {
 		return ""
 	}
-	values, err := checkcore.DecodeEventValues(t.Columns, ev.Payload.Bytes())
-	if err != nil {
-		return fmt.Sprintf("columns that do not decode on the definition of its Stream: %v", err)
+	if !decoded {
+		var err error
+		values, err = checkcore.DecodeEventValues(t.Columns, ev.Payload.Bytes())
+		if err != nil {
+			return fmt.Sprintf("columns that do not decode on the definition of its Stream: %v", err)
+		}
 	}
 	var names []string
 	for k, c := range t.Columns {
@@ -239,7 +254,17 @@ func (sc *Checker) CheckReads(env Env) error {
 				}
 				continue
 			}
-			read, err := ReadEvents(res[j], sc.tables[name], scheduled)
+			isEv := sc.isEventLogName(name)
+			var read []ReadEvent
+			var err error
+			var tbl *catalog.Table
+			if isEv {
+				tbl = sc.ev.tables[name]
+				read, err = ReadLogEvents(res[j], tbl)
+			} else {
+				tbl = sc.tables[name]
+				read, err = ReadEvents(res[j], tbl, scheduled)
+			}
 			if err != nil {
 				env.Findings.AddViolation("", "statement %d of operation %d reads the Stream %s, and its result is not events: %v", j, op.ID, name, err)
 				continue
@@ -257,11 +282,15 @@ func (sc *Checker) CheckReads(env Env) error {
 					continue
 				}
 				seen[ce] = true
-				if diff := sameEvent(e, ce, sc.tables[name]); diff != "" {
+				if diff := sameEvent(e, ce, tbl, isEv); diff != "" {
 					env.Findings.AddViolation("EV-1", "statement %d of operation %d reads the event %s of the committed entry at LSN %d with %s", j, op.ID, ce.tag(), ce.lsn, diff)
 				}
-				if sc.names[ce.stream] != name {
-					env.Findings.AddViolation("TX-2", "statement %d of operation %d reads the Stream %s, and returns the event %s of the Stream %s", j, op.ID, name, ce.tag(), sc.names[ce.stream])
+				gotName := sc.names[ce.stream]
+				if isEv {
+					gotName = sc.ev.names[ce.stream]
+				}
+				if gotName != name {
+					env.Findings.AddViolation("TX-2", "statement %d of operation %d reads the Stream %s, and returns the event %s of the Stream %s", j, op.ID, name, ce.tag(), gotName)
 				}
 				if tn, hasTn := op.Request.Tenant.Get(); hasTn && (!ce.event.HasTenant || ce.event.Tenant != tn) {
 					env.Findings.AddViolation("TN-1", "statement %d of operation %d with the tenant %s reads the event %s %s", j, op.ID, tn, ce.tag(), checkcore.DescribeTenant(ce.event.HasTenant, ce.event.Tenant))
@@ -305,8 +334,13 @@ func (sc *Checker) CheckReadOrder(env Env, i, j int, name string, read []ReadEve
 	if len(q.OrderBy) > 0 {
 		key := func(e ReadEvent) int64 { return int64(e.Seq) }
 		column := "_seq"
-		if r, ok := q.OrderBy[0].Expr.(*syntax.ColumnRef); ok && len(r.Parts) == 1 && r.Parts[0].Name == "_visible_at" {
-			key, column = func(e ReadEvent) int64 { return e.Visible }, "_visible_at"
+		if r, ok := q.OrderBy[0].Expr.(*syntax.ColumnRef); ok && len(r.Parts) == 1 {
+			switch r.Parts[0].Name {
+			case "_visible_at":
+				key, column = func(e ReadEvent) int64 { return e.Visible }, "_visible_at"
+			case "_emitted_at":
+				key, column = func(e ReadEvent) int64 { return e.emitted }, "_emitted_at"
+			}
 		}
 		for k := 1; k < len(read); k++ {
 			if key(read[k]) < key(read[k-1]) {
@@ -377,7 +411,11 @@ func (sc *Checker) checkQuietRead(env Env, i, j int, name string, scheduled bool
 	op := env.History.Ops[i]
 	cross := checkcore.CrossTenantRead(env.History.Statements[i][j])
 	inScope := func(ce *committedEvent) bool {
-		if sc.names[ce.stream] != name {
+		gotName := sc.names[ce.stream]
+		if sc.isEventLogID(ce.stream) {
+			gotName = sc.ev.names[ce.stream]
+		}
+		if gotName != name {
 			return false
 		}
 		if opTn, hasTn := op.Request.Tenant.Get(); !hasTn {

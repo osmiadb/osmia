@@ -353,3 +353,46 @@ func TestBackupSidecarTruncationAndZeroValuePreservation(t *testing.T) {
 		t.Fatalf("Marker zero value lost across JSON round-trip: (%v, %v)", v, ok)
 	}
 }
+
+func TestBackupEventEmitJSONRoundTripAndValidation(t *testing.T) {
+	valid := BackupSidecar{
+		Life: 0,
+		PreSend: []BackupPreSendRecord{{
+			Index:      0,
+			Life:       0,
+			Op:         1,
+			EventIndex: 2,
+			Action: BackupPreSendAction{Kind: BackupEventEmit{
+				Tenant:  "bk-src",
+				Event:   "bk_ev_log",
+				Payload: "ev-payload",
+			}},
+			Marker: opt.Some(int64(9)),
+		}},
+	}
+	raw, err := json.Marshal(valid)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	rt, err := ReadBackupSidecar(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("ReadBackupSidecar: %v", err)
+	}
+	got, ok := rt.PreSend[0].Action.Kind.(BackupEventEmit)
+	if !ok || got.Tenant != "bk-src" || got.Event != "bk_ev_log" || got.Payload != "ev-payload" {
+		t.Fatalf("round-trip = %#v", rt.PreSend[0].Action.Kind)
+	}
+	for name, bad := range map[string]string{
+		"missing kind tag":    `{"tenant":"bk-src","event":"bk_ev_log","payload":"p"}`,
+		"empty event":         `{"kind":"event_emit","tenant":"bk-src","event":"","payload":"p"}`,
+		"empty tenant":        `{"kind":"event_emit","tenant":"","event":"bk_ev_log","payload":"p"}`,
+		"cross-variant field": `{"kind":"event_emit","tenant":"bk-src","event":"bk_ev_log","stream":"bk_ev","payload":"p"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var a BackupPreSendAction
+			if err := json.Unmarshal([]byte(bad), &a); err == nil {
+				t.Fatalf("Unmarshal(%s) succeeded, want error", bad)
+			}
+		})
+	}
+}

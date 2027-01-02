@@ -978,6 +978,12 @@ func backupClockSkewRefLSNPITRFaultRun(ctx context.Context, dir string, s Seed, 
 			return 0, errors.Join(err, serr)
 		}
 	}
+	for _, step := range plan.Steps[9:] {
+		if err := sendBackupStep(ctx, cl, 0, step, effectiveAt, rec, sw); err != nil {
+			_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
+			return 0, errors.Join(err, serr)
+		}
+	}
 
 	lateAt := t0.Add(12 * time.Second)
 	if _, err := setOSClock(p.control, lateAt); err != nil {

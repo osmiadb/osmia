@@ -708,6 +708,9 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit, localOf map[logentry.LSN]loge
 		StreamNames:    ch.StreamNames,
 		Streams:        ch.Streams,
 		Queues:         ch.Queues,
+		EventLogs:      ch.EventLogs,
+		EventLogNames:  ch.EventLogNames,
+		EventEntries:   ch.EventEntries,
 		ScheduleNames:  ch.ScheduleNames,
 		DroppedObjects: ch.DroppedObjects,
 	}); err != nil {
@@ -823,7 +826,7 @@ func hasFailedActiveDMLPut(muts []logentry.Mutation) bool {
 
 func isMetaDMLJobCommit(ch *txmodel.EntryChanges) bool {
 	if len(ch.Jobs) == 0 || len(ch.Puts) > 0 || len(ch.Orphans) > 0 ||
-		len(ch.Deletes) > 0 || len(ch.Entries) > 0 || len(ch.Ranges) > 0 || len(ch.Events) > 0 {
+		len(ch.Deletes) > 0 || len(ch.Entries) > 0 || len(ch.Ranges) > 0 || len(ch.Events) > 0 || len(ch.EventEntries) > 0 {
 		return false
 	}
 	hasPut := false

@@ -21,6 +21,13 @@ import (
 // reads returns the reads of the life life after the load. After a kill, a
 // batch that makes the scheduled events whose time came visible ends them.
 func (l *serverLives) reads(life int) []workload.TxOp {
+	if len(l.run.lives) > 0 && l.run.lives[0].eventCompact {
+		ops := eventCompactFinalReads(l.plan.Tenants)
+		if l.run.reads != nil {
+			ops = append(ops, l.run.reads()...)
+		}
+		return ops
+	}
 	ops := l.plan.FinalReads()
 	if l.killed {
 		ops = append(ops, workload.PromoteOps(life, l.plan.Tenants)...)
@@ -90,6 +97,8 @@ func newServerLives(run serverRun, dir string) (*serverLives, error) {
 			plan, p = workload.NewTxLoadWithPlanner(uint64(run.seed), layout)
 		}
 		plan.Workers = []workload.TxWorker{{Entry: history.EntryGRPC, Ops: run.script(plan, p)}}
+	case len(run.lives) > 0 && run.lives[0].eventCompact:
+		plan = newEventCompactTxLoad(layout)
 	case len(run.lives) > 0 && run.lives[0].compactLoad:
 		plan = newCrashTxLoad(run.seed, layout)
 	case run.includeTTL:

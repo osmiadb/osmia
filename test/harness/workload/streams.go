@@ -79,6 +79,7 @@ const (
 )
 
 const StreamBackup uint64 = 1 << 60
+const StreamEventLogs uint64 = 1 << 61
 
 func seedRand(seed, stream uint64) *rand.Rand {
 	return rand.New(rand.NewPCG(seed, stream))

@@ -36,38 +36,43 @@ type AlteredTable struct {
 // drops that affect the schema of the batch. Physical key deletes, range
 // deletes, and commit-entry verification stay with the caller.
 type DDLBatch struct {
-	base           *Catalog
-	names          map[string]*catalog.Table
-	created        map[string]*syntax.CreateTable
-	createdAlters  map[string][]*syntax.AlterTable
-	createdTypes   map[string]*syntax.CreateType
-	droppedTypes   map[string]bool
-	batchTypes     map[string]*catalog.NominalType
-	createdStreams map[string]*syntax.CreateStream
-	createdQueues  map[string]*syntax.CreateQueue
-	droppedStreams map[string]bool
-	altered        map[catalog.ObjectID]*AlteredTable
-	renamed        map[string]catalog.ObjectID
-	events         *EventBatch
-	cat            *Catalog
+	base             *Catalog
+	names            map[string]*catalog.Table
+	created          map[string]*syntax.CreateTable
+	createdAlters    map[string][]*syntax.AlterTable
+	createdTypes     map[string]*syntax.CreateType
+	droppedTypes     map[string]bool
+	batchTypes       map[string]*catalog.NominalType
+	createdStreams   map[string]*syntax.CreateStream
+	createdQueues    map[string]*syntax.CreateQueue
+	droppedStreams   map[string]bool
+	createdEventLogs map[string]*syntax.CreateEvent
+	droppedEventLogs map[string]bool
+	alteredEventLogs bool
+	altered          map[catalog.ObjectID]*AlteredTable
+	renamed          map[string]catalog.ObjectID
+	events           *EventBatch
+	cat              *Catalog
 }
 
 // NewDDLBatch returns a DDLBatch over the base catalog base.
 func NewDDLBatch(base *Catalog) *DDLBatch {
 	return &DDLBatch{
-		base:           base,
-		names:          map[string]*catalog.Table{},
-		created:        map[string]*syntax.CreateTable{},
-		createdAlters:  map[string][]*syntax.AlterTable{},
-		createdTypes:   map[string]*syntax.CreateType{},
-		droppedTypes:   map[string]bool{},
-		batchTypes:     map[string]*catalog.NominalType{},
-		createdStreams: map[string]*syntax.CreateStream{},
-		createdQueues:  map[string]*syntax.CreateQueue{},
-		droppedStreams: map[string]bool{},
-		altered:        map[catalog.ObjectID]*AlteredTable{},
-		renamed:        map[string]catalog.ObjectID{},
-		events:         NewEventBatch(),
+		base:             base,
+		names:            map[string]*catalog.Table{},
+		created:          map[string]*syntax.CreateTable{},
+		createdAlters:    map[string][]*syntax.AlterTable{},
+		createdTypes:     map[string]*syntax.CreateType{},
+		droppedTypes:     map[string]bool{},
+		batchTypes:       map[string]*catalog.NominalType{},
+		createdStreams:   map[string]*syntax.CreateStream{},
+		createdQueues:    map[string]*syntax.CreateQueue{},
+		droppedStreams:   map[string]bool{},
+		createdEventLogs: map[string]*syntax.CreateEvent{},
+		droppedEventLogs: map[string]bool{},
+		altered:          map[catalog.ObjectID]*AlteredTable{},
+		renamed:          map[string]catalog.ObjectID{},
+		events:           NewEventBatch(),
 	}
 }
 
@@ -97,6 +102,51 @@ func (b *DDLBatch) CreatedQueues() map[string]*syntax.CreateQueue { return b.cre
 // DroppedStreams returns the names of the Streams dropped by b.
 // The caller does not change the map.
 func (b *DDLBatch) DroppedStreams() map[string]bool { return b.droppedStreams }
+
+// CreatedEventLogs returns the CREATE EVENT statements of b by name.
+// The caller does not change the map.
+func (b *DDLBatch) CreatedEventLogs() map[string]*syntax.CreateEvent { return b.createdEventLogs }
+
+// DroppedEventLogs returns the names of the EVENT objects dropped by b.
+// The caller does not change the map.
+func (b *DDLBatch) DroppedEventLogs() map[string]bool { return b.droppedEventLogs }
+
+// AlteredEventLogs reports whether b executed an ALTER EVENT statement.
+func (b *DDLBatch) AlteredEventLogs() bool { return b.alteredEventLogs }
+
+// EventLogDropped reports whether b dropped the EVENT named name.
+func (b *DDLBatch) EventLogDropped(name string) bool { return b.droppedEventLogs[name] }
+
+// RecordCreateEventLog records the CREATE EVENT statement s in b.
+func (b *DDLBatch) RecordCreateEventLog(s *syntax.CreateEvent) {
+	b.createdEventLogs[s.Name.Name.Name] = s
+}
+
+// RecordAlterEventLog records that b altered an EVENT.
+func (b *DDLBatch) RecordAlterEventLog() {
+	b.alteredEventLogs = true
+}
+
+// DropEventLog executes DROP EVENT s against b using lookup for the pre-batch
+// EVENT IDs.
+func (b *DDLBatch) DropEventLog(s *syntax.DropEvent, lookup func(string) (catalog.ObjectID, bool)) (id catalog.ObjectID, skip bool, err error) {
+	name := s.Name.Name.Name
+	var ok bool
+	if !b.droppedEventLogs[name] {
+		id, ok = lookup(name)
+	}
+	switch {
+	case !ok && s.IfExists:
+		return 0, true, nil
+	case !ok:
+		return 0, false, fmt.Errorf("no EVENT has the name %s", name)
+	}
+	if _, created := b.createdEventLogs[name]; created {
+		return 0, false, NotRunForm("a DROP EVENT of an EVENT that the batch creates")
+	}
+	b.droppedEventLogs[name] = true
+	return id, false, nil
+}
 
 // Altered returns the tables changed by ALTER TABLE statements of b.
 // The caller does not change the map.

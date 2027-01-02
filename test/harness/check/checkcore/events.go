@@ -164,6 +164,36 @@ func SelectsAll(q *syntax.Query) bool {
 	return len(items) == 1 && items[0].Star && items[0].Table == nil
 }
 
+// StripEmitHeaders returns a shallow copy of a VALUES EMIT statement with any
+// writable _headers column and matching tuple elements removed, plus the removed
+// column index (or -1 when unchanged).
+func StripEmitHeaders(s *syntax.Emit) (stripped *syntax.Emit, colIdx int) {
+	if s == nil || s.From != nil || s.Query != nil {
+		return s, -1
+	}
+	colIdx = slices.IndexFunc(s.Columns, func(id *syntax.Ident) bool { return id.Name == "_headers" })
+	if colIdx < 0 {
+		return s, -1
+	}
+	vals := make([][]syntax.Expr, len(s.Values))
+	for r, tuple := range s.Values {
+		if colIdx >= len(tuple) {
+			return s, -1
+		}
+		row := make([]syntax.Expr, 0, len(tuple)-1)
+		row = append(row, tuple[:colIdx]...)
+		row = append(row, tuple[colIdx+1:]...)
+		vals[r] = row
+	}
+	clone := *s
+	cols := make([]*syntax.Ident, 0, len(s.Columns)-1)
+	cols = append(cols, s.Columns[:colIdx]...)
+	cols = append(cols, s.Columns[colIdx+1:]...)
+	clone.Columns = cols
+	clone.Values = vals
+	return &clone, colIdx
+}
+
 // WholeRead reports whether q reads every event of its Stream in a single page.
 func WholeRead(q *syntax.Query, step history.Step) bool {
 	return q.Selects[0].Where == nil && q.Limit == nil && len(step.Params) == 0 && step.PageSize == 0

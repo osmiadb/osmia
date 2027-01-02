@@ -20,6 +20,7 @@ const (
 	BackupTenantOutTable = "bk_out"
 	BackupColumnarTable  = "bk_col"
 	BackupStream         = "bk_ev"
+	BackupEvent          = "bk_ev_log"
 	BackupConsumer       = "bk_c"
 	BackupOutboxStream   = "bk_ob_dst"
 	BackupSchedule       = "bk_sched"
@@ -84,6 +85,7 @@ func BackupObjectSetupOps() []TxOp {
 		ExecuteTxOp("", history.Step{SQL: "CREATE TABLE IF NOT EXISTS " + BackupTenantOutTable + " (g h_tenant, k INT64, cfg_k INT64, seen_v INT64, label STRING, PRIMARY KEY (k)) TENANT KEY (g)"}),
 		ExecuteTxOp("", history.Step{SQL: "CREATE TABLE IF NOT EXISTS " + BackupColumnarTable + " (g h_tenant, id INT64, val INT64, label STRING, PRIMARY KEY (id)) TENANT KEY (g)"}),
 		ExecuteTxOp("", history.Step{SQL: "CREATE STREAM IF NOT EXISTS " + BackupStream + " (g h_tenant, type STRING, payload BYTES) TENANT KEY (g) SET max_age = " + maxAge + ", max_bytes = 4MiB"}),
+		ExecuteTxOp("", history.Step{SQL: "CREATE EVENT IF NOT EXISTS " + BackupEvent + " (g h_tenant, type STRING, payload BYTES) TENANT KEY (g) SET max_bytes = 4MiB"}),
 		ExecuteTxOp("", history.Step{SQL: "CREATE CONSUMER IF NOT EXISTS " + BackupConsumer + " ON " + BackupStream + " SET max_delivering_per_tenant = 8, ack_wait = " + ackWait + ", max_deliver = 3, retry_delay_min = 1s, retry_delay_max = 2s"}),
 		ExecuteTxOp("", history.Step{SQL: "CREATE STREAM IF NOT EXISTS " + BackupOutboxStream + " (g h_tenant, type STRING, payload BYTES) TENANT KEY (g) SET max_bytes = 4MiB"}),
 		ExecuteTxOp("", history.Step{SQL: "CREATE SCHEDULE IF NOT EXISTS " + BackupSchedule + " SET cron = '* * * * *', ack_wait = " + ackWait + ", max_deliver = 2, retry_delay_min = 1s, retry_delay_max = 2s"}),
@@ -178,6 +180,17 @@ func BackupOutboxEmitOp(srcTenant, dstTenant, eventType string, payload []byte, 
 			Params: []history.Value{history.StringValue(dstTenant), history.StringValue(eventType), history.BytesValue(payload)},
 		},
 		MarkerStepIn(srcTenant, marker),
+	)
+}
+
+// BackupEventEmitOp emits one event into bk_ev_log for tenant.
+func BackupEventEmitOp(tenant, eventType string, payload []byte, marker int64) TxOp {
+	return ExecuteTxOp(tenant,
+		history.Step{
+			SQL:    "EMIT INTO " + BackupEvent + " (type, payload) VALUES ($p1, $p2)",
+			Params: []history.Value{history.StringValue(eventType), history.BytesValue(payload)},
+		},
+		MarkerStepIn(tenant, marker),
 	)
 }
 
@@ -340,6 +353,21 @@ func BackupBuildWorkload(seed uint64, layout sqlmodel.TenantLayout, startMarker 
 				PreSend: BackupPreSendPlan{
 					Action: history.BackupPreSendAction{Kind: history.BackupScheduleTrigger{
 						Schedule: BackupSchedule,
+					}},
+					Marker: opt.Some(mk),
+				},
+			}
+		}(),
+		func() BackupStep {
+			mk := nextM()
+			payload := fmt.Appendf(nil, "bk-evlog-%d", mk)
+			return BackupStep{
+				Op: BackupEventEmitOp(src, "bk.event", payload, mk),
+				PreSend: BackupPreSendPlan{
+					Action: history.BackupPreSendAction{Kind: history.BackupEventEmit{
+						Tenant:  src,
+						Event:   BackupEvent,
+						Payload: string(payload),
 					}},
 					Marker: opt.Some(mk),
 				},

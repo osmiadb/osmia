@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/eventkey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
@@ -76,6 +77,26 @@ func (b *BatchRun) purgeSpans(tn string) ([]keyspace.Span, error) {
 			return nil, err
 		}
 		spans = append(spans, counters...)
+	}
+	return spans, nil
+}
+
+// eventPurgeSpans returns the 0x2e event_entry spans that PURGE TENANT of the
+// tenant tn must delete, in ascending EVENT ObjectID order.
+func (b *BatchRun) eventPurgeSpans(tn string) ([]keyspace.Span, error) {
+	scope := b.model.layout.Keyspace(tn).Scope()
+	typeID := b.model.layout.TypeOf(tn)
+	var spans []keyspace.Span
+	for _, id := range slices.Sorted(maps.Keys(b.model.eventLogDefs)) {
+		ev := b.model.eventLogDefs[id]
+		if ev == nil || !ev.HasTenant() || ev.TenantTypeID() != typeID {
+			continue
+		}
+		sp, err := eventkey.EventEntrySpan(id, scope)
+		if err != nil {
+			return nil, err
+		}
+		spans = append(spans, sp)
 	}
 	return spans, nil
 }

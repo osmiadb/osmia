@@ -57,6 +57,7 @@ func IsDDLOp(op TxOp) bool {
 		switch p.Statement.(type) {
 		case *syntax.CreateTable, *syntax.DropTable, *syntax.CreateType, *syntax.DropType,
 			*syntax.CreateSchema, *syntax.DropSchema, *syntax.CreateStream, *syntax.DropStream,
+			*syntax.CreateEvent, *syntax.DropEvent,
 			*syntax.CreateQueue, *syntax.DropQueue, *syntax.CreateConsumer, *syntax.DropConsumer,
 			*syntax.CreateSchedule, *syntax.DropSchedule, *syntax.DropOutbox:
 			return true

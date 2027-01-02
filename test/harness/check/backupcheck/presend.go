@@ -9,6 +9,8 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/eventkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -46,34 +48,44 @@ type PreSendInput struct {
 // decoded committed entries in in.Entries (and optional in.Restored state
 // machines), reporting OP-2 violations on missing or mismatched data.
 func CheckPreSend(in PreSendInput) error {
+	_, err := checkPreSendWithWork(in)
+	return err
+}
+
+func checkPreSendWithWork(in PreSendInput) (uint64, error) {
 	if in.Findings == nil {
-		return errors.New("backupcheck: Findings is nil")
+		return 0, errors.New("backupcheck: Findings is nil")
 	}
 	v := newPreSendVerifier(in.Layout, in.CutTime)
 	catErr, obsErr := v.ingestArchive(nil, nil, in.Entries)
 	if catErr != nil {
-		return fmt.Errorf("backupcheck: %w", catErr)
+		return 0, fmt.Errorf("backupcheck: %w", catErr)
 	}
 	if obsErr != nil {
 		in.Findings.AddViolation("OP-2", "%v", obsErr)
-		return nil
+		return 0, nil
 	}
 	for _, m := range in.Restored {
 		if err := v.ingestRestored(m); err != nil {
 			in.Findings.AddViolation("OP-2", "decode restored state machine for pre-send check: %v", err)
-			return nil
+			return 0, nil
 		}
 	}
 	v.verify(in.Prefix, in.Findings)
-	return nil
+	work := v.archObs.work + v.verifyWork
+	if v.restObs != nil {
+		work += v.restObs.work
+	}
+	return work, nil
 }
 
 type preSendVerifier struct {
-	layout  sqlmodel.TenantLayout
-	cutTime opt.Val[backupfmt.UnixNanos]
-	cat     *preSendCatalog
-	archObs *observedBackupState
-	restObs *observedBackupState
+	layout     sqlmodel.TenantLayout
+	cutTime    opt.Val[backupfmt.UnixNanos]
+	cat        *preSendCatalog
+	archObs    *observedBackupState
+	restObs    *observedBackupState
+	verifyWork uint64
 }
 
 func newPreSendVerifier(layout sqlmodel.TenantLayout, cutTime opt.Val[backupfmt.UnixNanos]) *preSendVerifier {
@@ -128,16 +140,18 @@ func (v *preSendVerifier) ingestRestored(m *statemachine.Machine) error {
 }
 
 func (v *preSendVerifier) verify(prefix history.BackupPrefix, findings *checkcore.Findings) {
-	verifyPreSend(prefix, v.cutTime, v.cat, v.archObs, v.restObs, findings)
+	v.verifyWork = verifyPreSend(prefix, v.cutTime, v.cat, v.archObs, v.restObs, findings)
 }
 
 type preSendCatalog struct {
 	names          map[string]catalog.NameTarget
 	tableByID      map[ids.ObjectID]*catalog.Table
 	streamByID     map[ids.ObjectID]*catalog.Stream
+	eventByID      map[ids.ObjectID]*catalog.Event
 	scheduleByID   map[ids.ObjectID]*catalog.Schedule
 	tableByName    map[string]*catalog.Table
 	streamByName   map[string]*catalog.Stream
+	eventByName    map[string]*catalog.Event
 	scheduleByName map[string]*catalog.Schedule
 }
 
@@ -146,9 +160,11 @@ func newPreSendCatalog() *preSendCatalog {
 		names:          map[string]catalog.NameTarget{},
 		tableByID:      map[ids.ObjectID]*catalog.Table{},
 		streamByID:     map[ids.ObjectID]*catalog.Stream{},
+		eventByID:      map[ids.ObjectID]*catalog.Event{},
 		scheduleByID:   map[ids.ObjectID]*catalog.Schedule{},
 		tableByName:    map[string]*catalog.Table{},
 		streamByName:   map[string]*catalog.Stream{},
+		eventByName:    map[string]*catalog.Event{},
 		scheduleByName: map[string]*catalog.Schedule{},
 	}
 }
@@ -183,9 +199,11 @@ func (c *preSendCatalog) putKV(key, val []byte) error {
 			c.tableByID[id] = d
 		case *catalog.Stream:
 			c.streamByID[id] = d
+		case *catalog.Event:
+			c.eventByID[id] = d
 		case *catalog.Schedule:
 			c.scheduleByID[id] = d
-		case *catalog.Namespace, *catalog.NominalType, *catalog.Queue, *catalog.Consumer, *catalog.Event:
+		case *catalog.Namespace, *catalog.NominalType, *catalog.Queue, *catalog.Consumer:
 		}
 		for _, name := range slices.Sorted(maps.Keys(c.names)) {
 			target := c.names[name]
@@ -207,11 +225,15 @@ func (c *preSendCatalog) link(name string, target catalog.NameTarget) {
 		if d := c.streamByID[target.ID]; d != nil {
 			c.streamByName[name] = d
 		}
+	case catalog.KindEvent:
+		if d := c.eventByID[target.ID]; d != nil {
+			c.eventByName[name] = d
+		}
 	case catalog.KindSchedule:
 		if d := c.scheduleByID[target.ID]; d != nil {
 			c.scheduleByName[name] = d
 		}
-	case catalog.KindNamespace, catalog.KindConsumer, catalog.KindType, catalog.KindQueue, catalog.KindEvent:
+	case catalog.KindNamespace, catalog.KindConsumer, catalog.KindType, catalog.KindQueue:
 	}
 }
 
@@ -257,6 +279,23 @@ type streamEmitObs struct {
 	payload string
 }
 
+type eventEmitObs struct {
+	tenant  string
+	event   string
+	payload string
+}
+
+type evPosKey struct {
+	stream logentry.StreamID
+	pos    logentry.StreamPos
+}
+
+type evBySeqRef struct {
+	eventID ids.ObjectID
+	tenant  keyspace.Tenant
+	pos     ids.StreamPos
+}
+
 type outboxEmitObs struct {
 	tenant    string
 	dstTenant string
@@ -278,6 +317,9 @@ type observedBackupState struct {
 	tableWrites map[tableWriteObs]bool
 	sharedRW    map[sharedReadWriteObs]bool
 	streamEmits map[streamEmitObs]bool
+	eventEmits  map[eventEmitObs]bool
+	evPayloads  map[evPosKey][]byte
+	evBySeq     map[string]evBySeqRef
 	outboxEmits map[outboxEmitObs]bool
 	// manualTriggers records each (schedule, global marker) pair committed in
 	// the same entry; unmarkedTriggers counts manual tick events committed in
@@ -285,6 +327,7 @@ type observedBackupState struct {
 	manualTriggers   map[manualTriggerObs]bool
 	unmarkedTriggers map[string]int
 	markers          map[markerObs]bool
+	work             uint64
 }
 
 func newObservedBackupState() *observedBackupState {
@@ -292,6 +335,9 @@ func newObservedBackupState() *observedBackupState {
 		tableWrites:      map[tableWriteObs]bool{},
 		sharedRW:         map[sharedReadWriteObs]bool{},
 		streamEmits:      map[streamEmitObs]bool{},
+		eventEmits:       map[eventEmitObs]bool{},
+		evPayloads:       map[evPosKey][]byte{},
+		evBySeq:          map[string]evBySeqRef{},
 		outboxEmits:      map[outboxEmitObs]bool{},
 		manualTriggers:   map[manualTriggerObs]bool{},
 		unmarkedTriggers: map[string]int{},
@@ -302,9 +348,25 @@ func newObservedBackupState() *observedBackupState {
 func (o *observedBackupState) ingestMutations(cat *preSendCatalog, layout sqlmodel.TenantLayout, muts []logentry.Mutation) error {
 	var entryMarkers []int64
 	var entryTriggers []string
+	var newEvBySeq []evBySeqRef
 	for _, mut := range muts {
 		switch m := mut.(type) {
+		case logentry.TableDeleteRange:
+			span := keyspace.Span{Start: m.Lower, End: m.Upper}
+			for _, k := range slices.Sorted(maps.Keys(o.evBySeq)) {
+				if span.Contains([]byte(k)) {
+					delete(o.evBySeq, k)
+				}
+			}
+		case logentry.TableDelete:
+			delete(o.evBySeq, string(m.Key))
 		case logentry.TablePut:
+			if bytes.HasPrefix(m.Key, keys.EventEntry.Tag()) {
+				if ref, ok := o.ingestEventBySeq(cat, m.Key, m.Value); ok {
+					newEvBySeq = append(newEvBySeq, ref)
+				}
+				continue
+			}
 			mk, err := o.ingestKV(cat, layout, m.Key, m.Value)
 			if err != nil {
 				return err
@@ -313,7 +375,13 @@ func (o *observedBackupState) ingestMutations(cat *preSendCatalog, layout sqlmod
 				entryMarkers = append(entryMarkers, id)
 			}
 		case logentry.StreamAppend:
-			for _, raw := range m.Events {
+			isEv := cat.eventByID[ids.ObjectID(m.Stream)] != nil
+			for idx, raw := range m.Events {
+				if isEv {
+					o.work++
+					o.evPayloads[evPosKey{stream: m.Stream, pos: m.Position + logentry.StreamPos(idx)}] = raw
+					continue
+				}
 				sched, err := o.ingestStreamEvent(cat, layout, m.Stream, raw)
 				if err != nil {
 					return err
@@ -322,6 +390,11 @@ func (o *observedBackupState) ingestMutations(cat *preSendCatalog, layout sqlmod
 					entryTriggers = append(entryTriggers, name)
 				}
 			}
+		}
+	}
+	for _, ref := range newEvBySeq {
+		if err := o.resolveEventEmit(cat, layout, ref); err != nil {
+			return err
 		}
 	}
 	for _, sched := range entryTriggers {
@@ -339,6 +412,10 @@ func (o *observedBackupState) ingestMutations(cat *preSendCatalog, layout sqlmod
 func (o *observedBackupState) ingestMachine(cat *preSendCatalog, layout sqlmodel.TenantLayout, m *statemachine.Machine) error {
 	tables, streams := m.Layers()
 	if err := tables.Scan(nil, nil, func(k, v []byte) error {
+		if bytes.HasPrefix(k, keys.EventEntry.Tag()) {
+			o.ingestEventBySeq(cat, k, v)
+			return nil
+		}
 		_, err := o.ingestKV(cat, layout, k, v)
 		return err
 	}); err != nil {
@@ -350,10 +427,21 @@ func (o *observedBackupState) ingestMachine(cat *preSendCatalog, layout sqlmodel
 	// A state machine snapshot does not retain entry boundaries, so manual
 	// trigger ticks are ignored here and verified per entry in ingestMutations.
 	for _, sid := range streams.Streams() {
-		if err := streams.Scan(sid, func(_ logentry.StreamPos, raw []byte) error {
+		isEv := cat.eventByID[ids.ObjectID(sid)] != nil
+		if err := streams.Scan(sid, func(pos logentry.StreamPos, raw []byte) error {
+			if isEv {
+				o.work++
+				o.evPayloads[evPosKey{stream: sid, pos: pos}] = bytes.Clone(raw)
+				return nil
+			}
 			_, err := o.ingestStreamEvent(cat, layout, sid, raw)
 			return err
 		}); err != nil {
+			return err
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(o.evBySeq)) {
+		if err := o.resolveEventEmit(cat, layout, o.evBySeq[k]); err != nil {
 			return err
 		}
 	}
@@ -506,6 +594,60 @@ func (c *preSendCatalog) streamName(id ids.ObjectID) (string, bool) {
 	return "", false
 }
 
+func (o *observedBackupState) ingestEventBySeq(cat *preSendCatalog, key, val []byte) (evBySeqRef, bool) {
+	evID, tn, _, err := eventkey.DecodeEventBySeqKey(key)
+	if err != nil || cat.eventByID[evID] == nil {
+		return evBySeqRef{}, false
+	}
+	v, verr := eventkey.DecodeEventBySeqValue(val)
+	if verr != nil {
+		return evBySeqRef{}, false
+	}
+	ref := evBySeqRef{eventID: evID, tenant: tn, pos: v.Pos}
+	o.evBySeq[string(key)] = ref
+	o.work++
+	return ref, true
+}
+
+func (o *observedBackupState) resolveEventEmit(cat *preSendCatalog, layout sqlmodel.TenantLayout, ref evBySeqRef) error {
+	o.work++
+	def := cat.eventByID[ref.eventID]
+	if def == nil {
+		return nil
+	}
+	raw, ok := o.evPayloads[evPosKey{stream: logentry.StreamID(ref.eventID), pos: logentry.StreamPos(ref.pos)}]
+	if !ok {
+		return nil
+	}
+	ev, err := logentry.DecodeStreamEvent(raw)
+	if err != nil {
+		return fmt.Errorf("decode EVENT %d record at pos %d: %w", ref.eventID, ref.pos, err)
+	}
+	name, ok := cat.eventName(ref.eventID)
+	if !ok {
+		return nil
+	}
+	payload, ok := bytesCol(def.Columns, ev.Payload.Bytes(), "payload")
+	if !ok {
+		return nil
+	}
+	var tnRef string
+	if id, has := ref.tenant.ID(); has {
+		tnRef = layout.Ref(ref.tenant.TypeID(), id)
+	}
+	o.eventEmits[eventEmitObs{tenant: tnRef, event: name, payload: payload}] = true
+	return nil
+}
+
+func (c *preSendCatalog) eventName(id ids.ObjectID) (string, bool) {
+	for _, name := range slices.Sorted(maps.Keys(c.names)) {
+		if target := c.names[name]; target.Kind == catalog.KindEvent && target.ID == id {
+			return name, true
+		}
+	}
+	return "", false
+}
+
 func (c *preSendCatalog) scheduleName(id ids.ObjectID) (string, bool) {
 	for _, name := range slices.Sorted(maps.Keys(c.names)) {
 		if target := c.names[name]; target.Kind == catalog.KindSchedule && target.ID == id {
@@ -559,6 +701,7 @@ func actionTenant(a history.BackupPreSendAction) opt.Val[string] {
 	return a.Match(history.BackupPreSendActionCases[opt.Val[string]]{
 		TableWrite:      func(w history.BackupTableWrite) opt.Val[string] { return w.Tenant },
 		StreamEmit:      func(e history.BackupStreamEmit) opt.Val[string] { return opt.Some(e.Tenant) },
+		EventEmit:       func(e history.BackupEventEmit) opt.Val[string] { return opt.Some(e.Tenant) },
 		SharedReadWrite: func(rw history.BackupSharedReadWrite) opt.Val[string] { return opt.Some(rw.Tenant) },
 		OutboxEmit:      func(ob history.BackupOutboxEmit) opt.Val[string] { return opt.Some(ob.Tenant) },
 		ScheduleTrigger: func(history.BackupScheduleTrigger) opt.Val[string] { return opt.None[string]() },
@@ -572,7 +715,8 @@ func verifyPreSend(
 	archObs *observedBackupState,
 	restObs *observedBackupState,
 	findings *checkcore.Findings,
-) {
+) uint64 {
+	var work uint64
 	cut, hasCut := cutTime.Get()
 	type sharedKey struct {
 		table string
@@ -640,6 +784,23 @@ func verifyPreSend(
 				return actionCheck{
 					archOK:  archObs.streamEmits[want],
 					archMsg: fmt.Sprintf("pre-send op %d stream_emit (%s tenant=%s payload=%q) missing or mismatched in backup archive", pre.Op, e.Stream, e.Tenant, e.Payload),
+				}
+			},
+			EventEmit: func(e history.BackupEventEmit) actionCheck {
+				work++
+				if cat.eventByName[e.Event] == nil {
+					return actionCheck{
+						catMissing: true,
+						catMsg:     fmt.Sprintf("pre-send op %d references unknown event %q", pre.Op, e.Event),
+					}
+				}
+				want := eventEmitObs{tenant: e.Tenant, event: e.Event, payload: e.Payload}
+				return actionCheck{
+					archOK:    archObs.eventEmits[want],
+					archMsg:   fmt.Sprintf("pre-send op %d event_emit (%s tenant=%s payload=%q) missing or mismatched in backup archive", pre.Op, e.Event, e.Tenant, e.Payload),
+					checkRest: restObs != nil,
+					restOK:    restObs != nil && restObs.eventEmits[want],
+					restMsg:   fmt.Sprintf("pre-send op %d event_emit (%s tenant=%s payload=%q) missing or mismatched in restored database", pre.Op, e.Event, e.Tenant, e.Payload),
 				}
 			},
 			SharedReadWrite: func(rw history.BackupSharedReadWrite) actionCheck {
@@ -761,4 +922,5 @@ func verifyPreSend(
 			}
 		}
 	}
+	return work
 }

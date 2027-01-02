@@ -30,6 +30,7 @@ type BackupPreSendActionKind interface {
 type BackupPreSendActionCases[R any] struct {
 	TableWrite      func(BackupTableWrite) R
 	StreamEmit      func(BackupStreamEmit) R
+	EventEmit       func(BackupEventEmit) R
 	SharedReadWrite func(BackupSharedReadWrite) R
 	OutboxEmit      func(BackupOutboxEmit) R
 	ScheduleTrigger func(BackupScheduleTrigger) R
@@ -38,6 +39,7 @@ type BackupPreSendActionCases[R any] struct {
 const (
 	preSendKindTableWrite      = "table_write"
 	preSendKindStreamEmit      = "stream_emit"
+	preSendKindEventEmit       = "event_emit"
 	preSendKindSharedReadWrite = "shared_read_write"
 	preSendKindOutboxEmit      = "outbox_emit"
 	preSendKindScheduleTrigger = "schedule_trigger"
@@ -56,6 +58,13 @@ type BackupTableWrite struct {
 type BackupStreamEmit struct {
 	Tenant  string `json:"tenant"`
 	Stream  string `json:"stream"`
+	Payload string `json:"payload"`
+}
+
+// BackupEventEmit records a pre-send direct EVENT emit.
+type BackupEventEmit struct {
+	Tenant  string `json:"tenant"`
+	Event   string `json:"event"`
 	Payload string `json:"payload"`
 }
 
@@ -85,6 +94,7 @@ type BackupScheduleTrigger struct {
 
 func (BackupTableWrite) backupPreSendActionKind()      {}
 func (BackupStreamEmit) backupPreSendActionKind()      {}
+func (BackupEventEmit) backupPreSendActionKind()       {}
 func (BackupSharedReadWrite) backupPreSendActionKind() {}
 func (BackupOutboxEmit) backupPreSendActionKind()      {}
 func (BackupScheduleTrigger) backupPreSendActionKind() {}
@@ -101,6 +111,8 @@ func (a BackupPreSendAction) Match[R any](c BackupPreSendActionCases[R]) R {
 		return c.TableWrite(k)
 	case BackupStreamEmit:
 		return c.StreamEmit(k)
+	case BackupEventEmit:
+		return c.EventEmit(k)
 	case BackupSharedReadWrite:
 		return c.SharedReadWrite(k)
 	case BackupOutboxEmit:
@@ -120,6 +132,7 @@ func (a BackupPreSendAction) KindName() string {
 	return a.Match(BackupPreSendActionCases[string]{
 		TableWrite:      func(BackupTableWrite) string { return preSendKindTableWrite },
 		StreamEmit:      func(BackupStreamEmit) string { return preSendKindStreamEmit },
+		EventEmit:       func(BackupEventEmit) string { return preSendKindEventEmit },
 		SharedReadWrite: func(BackupSharedReadWrite) string { return preSendKindSharedReadWrite },
 		OutboxEmit:      func(BackupOutboxEmit) string { return preSendKindOutboxEmit },
 		ScheduleTrigger: func(BackupScheduleTrigger) string { return preSendKindScheduleTrigger },
@@ -144,6 +157,12 @@ func (a BackupPreSendAction) Validate() error {
 		StreamEmit: func(e BackupStreamEmit) error {
 			if e.Tenant == "" || e.Stream == "" {
 				return errors.New("stream_emit pre-send action requires tenant and stream")
+			}
+			return nil
+		},
+		EventEmit: func(e BackupEventEmit) error {
+			if e.Tenant == "" || e.Event == "" {
+				return errors.New("event_emit pre-send action requires tenant and event")
 			}
 			return nil
 		},
@@ -178,6 +197,11 @@ type streamEmitWire struct {
 	BackupStreamEmit
 }
 
+type eventEmitWire struct {
+	Kind string `json:"kind"`
+	BackupEventEmit
+}
+
 type sharedReadWriteWire struct {
 	Kind string `json:"kind"`
 	BackupSharedReadWrite
@@ -207,6 +231,11 @@ func (a BackupPreSendAction) MarshalJSON() ([]byte, error) {
 		StreamEmit: func(e BackupStreamEmit) func() ([]byte, error) {
 			return func() ([]byte, error) {
 				return json.Marshal(streamEmitWire{Kind: preSendKindStreamEmit, BackupStreamEmit: e}, json.Deterministic(true))
+			}
+		},
+		EventEmit: func(e BackupEventEmit) func() ([]byte, error) {
+			return func() ([]byte, error) {
+				return json.Marshal(eventEmitWire{Kind: preSendKindEventEmit, BackupEventEmit: e}, json.Deterministic(true))
 			}
 		},
 		SharedReadWrite: func(rw BackupSharedReadWrite) func() ([]byte, error) {
@@ -249,6 +278,12 @@ func (a *BackupPreSendAction) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		a.Kind = w.BackupStreamEmit
+	case preSendKindEventEmit:
+		var w eventEmitWire
+		if err := json.Unmarshal(data, &w, json.RejectUnknownMembers(true)); err != nil {
+			return err
+		}
+		a.Kind = w.BackupEventEmit
 	case preSendKindSharedReadWrite:
 		var w sharedReadWriteWire
 		if err := json.Unmarshal(data, &w, json.RejectUnknownMembers(true)); err != nil {

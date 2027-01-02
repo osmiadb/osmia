@@ -1157,6 +1157,9 @@ func RowInputs(s syntax.Statement, params []Value) (int, bool) {
 		}
 		return unnestOf(sel.From)
 	case *syntax.Emit:
+		if s.Query != nil {
+			return 0, false
+		}
 		if s.From == nil {
 			return len(s.Values), len(s.Values) > 0
 		}

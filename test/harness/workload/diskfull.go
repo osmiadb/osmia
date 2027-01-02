@@ -40,6 +40,9 @@ func ParseReclaimMarker(key string) (int64, bool) {
 const (
 	DiskFullDropTable  = "df_drop"
 	DiskFullTruncTable = "df_trunc"
+	DiskFullKeepEvent  = "df_ev_keep"
+	DiskFullTruncEvent = "df_ev_trunc"
+	DiskFullDropEvent  = "df_ev_drop"
 )
 
 const (
@@ -71,13 +74,19 @@ func DiskFullSetupOps(l TxLoad, p *Planner, rng *rand.Rand) []TxOp {
 		p.DDLOp([]history.Step{
 			{SQL: "CREATE TABLE " + DiskFullDropTable + " (k INT64, v STRING, PRIMARY KEY (k))"},
 			{SQL: "CREATE TABLE " + DiskFullTruncTable + " (k INT64, v STRING, PRIMARY KEY (k))"},
+			{SQL: "CREATE EVENT " + DiskFullKeepEvent + " (g h_tenant, type STRING, payload BYTES) TENANT KEY (g) SET max_bytes = 4MiB"},
+			{SQL: "CREATE EVENT " + DiskFullTruncEvent + " (type STRING, payload BYTES) SET max_bytes = 4MiB"},
+			{SQL: "CREATE EVENT " + DiskFullDropEvent + " (type STRING, payload BYTES) SET max_bytes = 4MiB"},
 		}),
 		ExecuteTxOp("", p.Marked([]history.Step{
 			{SQL: "INSERT INTO " + DiskFullDropTable + " (k, v) VALUES (1, 'drop')"},
 			{SQL: "INSERT INTO " + DiskFullTruncTable + " (k, v) VALUES (1, 'trunc')"},
+			{SQL: "EMIT INTO " + DiskFullTruncEvent + " (type, payload) VALUES ($p1, $p2)", Params: []history.Value{history.StringValue(EventTypes[0]), history.BytesValue([]byte(EventTag(evTag, 2) + "et"))}},
+			{SQL: "EMIT INTO " + DiskFullDropEvent + " (type, payload) VALUES ($p1, $p2)", Params: []history.Value{history.StringValue(EventTypes[0]), history.BytesValue([]byte(EventTag(evTag, 3) + "ed"))}},
 		})...),
 		ExecuteTxOp(purgeTn, p.MarkedIn(purgeTn, []history.Step{
 			{SQL: "INSERT INTO " + l.TenantTables[0] + " " + InsertColumns + " VALUES ($p1, $p2, NULL, $p3)", Params: []history.Value{history.Int64Value(UniqueKeys + 1), p.Writer(), history.Int64Value(StartAmount)}},
+			{SQL: "EMIT INTO " + DiskFullKeepEvent + " (type, payload) VALUES ($p1, $p2)", Params: []history.Value{history.StringValue(EventTypes[0]), history.BytesValue([]byte(EventTag(evTag, 4) + "ep"))}},
 		})...),
 		ExecuteTxOp("", p.Marked([]history.Step{
 			{
@@ -126,6 +135,10 @@ func DiskFullNonExemptOps(l TxLoad, p *Planner) []TxOp {
 			Params: []history.Value{history.StringValue(CwJobType), history.BytesValue([]byte(streamTag + "q"))},
 		}})...),
 		ExecuteTxOp(tn, p.MarkedIn(tn, []history.Step{{
+			SQL:    "EMIT INTO " + DiskFullKeepEvent + " (type, payload) VALUES ($p1, $p2)",
+			Params: []history.Value{history.StringValue(EventTypes[0]), history.BytesValue([]byte(streamTag + "ev"))},
+		}})...),
+		ExecuteTxOp(tn, p.MarkedIn(tn, []history.Step{{
 			SQL:    "EMIT ASYNC INTO " + OrgQueueName + " (g, type, payload) VALUES ($p1, $p2, $p3)",
 			Params: []history.Value{history.StringValue(diskFullOrgReceiver), history.StringValue(CwJobType), history.BytesValue([]byte(streamTag + "o"))},
 		}})...),
@@ -156,8 +169,10 @@ func DiskFullReclaimOps(l TxLoad, p *Planner) []TxOp {
 	return []TxOp{
 		QueryStepOp("", SelectAll(l.Tables[0])),
 		keyedReclaim("", history.Step{SQL: "TRUNCATE TABLE " + DiskFullTruncTable}),
+		keyedReclaim("", history.Step{SQL: "TRUNCATE EVENT " + DiskFullTruncEvent}),
 		keyedReclaim(purgeTn, history.Step{SQL: "PURGE TENANT FORCE"}),
 		p.DDLOp([]history.Step{{SQL: "DROP TABLE " + DiskFullDropTable}}),
+		p.DDLOp([]history.Step{{SQL: "DROP EVENT " + DiskFullDropEvent}}),
 	}
 }
 
@@ -186,6 +201,10 @@ func DiskFullPostRecoveryOps(l TxLoad, p *Planner) []TxOp {
 		ExecuteTxOp("", p.Marked([]history.Step{{
 			SQL:    "EMIT INTO " + GqueueName + " (type, payload) VALUES ($p1, $p2)",
 			Params: []history.Value{history.StringValue(CwJobType), history.BytesValue([]byte(streamTag + "q"))},
+		}})...),
+		ExecuteTxOp(tn, p.MarkedIn(tn, []history.Step{{
+			SQL:    "EMIT INTO " + DiskFullKeepEvent + " (type, payload) VALUES ($p1, $p2)",
+			Params: []history.Value{history.StringValue(EventTypes[0]), history.BytesValue([]byte(streamTag + "ev"))},
 		}})...),
 		ExecuteTxOp(tn, p.MarkedIn(tn, []history.Step{{
 			SQL:    "EMIT ASYNC INTO " + OrgQueueName + " (g, type, payload) VALUES ($p1, $p2, $p3)",

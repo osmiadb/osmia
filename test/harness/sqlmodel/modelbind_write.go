@@ -354,15 +354,19 @@ func EmitDeferredFlags(s *syntax.Emit, cols []catalog.Column) []bool {
 }
 
 // emitInsert returns the INSERT that gives the rows of the EMIT s: of each
-// row of its VALUES, of each row of its FROM, or one row for an EMIT without
-// columns, which takes the DEFAULT of each column.
+// row of its VALUES, of its Query, of each row of its FROM, or one row for an
+// EMIT without columns, which takes the DEFAULT of each column.
 func emitInsert(s *syntax.Emit) (*syntax.Insert, error) {
 	ins := &syntax.Insert{Table: s.Stream, Columns: s.Columns}
 	switch {
-	case s.Columns == nil && s.From == nil:
+	case s.Columns == nil && s.From == nil && s.Query == nil:
 		ins.Values = [][]syntax.Expr{{}}
+	case s.Columns == nil && s.Query != nil:
+		return nil, NotRunForm("an EMIT with a query and without the names of its columns")
 	case s.Columns == nil:
 		return nil, NotRunForm("an EMIT with FROM and without the names of its columns")
+	case s.Query != nil:
+		ins.Query = s.Query
 	case s.From == nil:
 		ins.Values = s.Values
 	case len(s.Values) != 1:
@@ -377,11 +381,14 @@ func emitInsert(s *syntax.Emit) (*syntax.Insert, error) {
 	return ins, nil
 }
 
-// emitRunsFrom reports whether the model gives the rows of the FROM of the
-// EMIT ins of emitInsert: none, or one that reads no table but unnest.
+// emitRunsFrom reports whether the model gives the rows of the query or FROM
+// of the EMIT ins of emitInsert: none, or one that reads no table but unnest.
 func emitRunsFrom(ins *syntax.Insert) bool {
 	if ins.Query == nil {
 		return true
+	}
+	if len(ins.Query.With) > 0 || len(ins.Query.Selects) != 1 || ins.Query.Selects[0].From == nil {
+		return false
 	}
 	from := ins.Query.Selects[0].From
 	_, ok := from.First.(*syntax.TableFunc)

@@ -1,6 +1,7 @@
 package txmodel
 
 import (
+	"bytes"
 	"cmp"
 	"errors"
 	"fmt"
@@ -402,6 +403,15 @@ func (b *BatchRun) ResolveType(name string) (*catalog.NominalType, bool) {
 	return b.ddl.ResolveType(name)
 }
 
+// eventLog returns the EVENT object ID of name on the state of the batch.
+func (b *BatchRun) eventLog(name string) (catalog.ObjectID, bool) {
+	if b.ddl.EventLogDropped(name) {
+		return 0, false
+	}
+	id, ok := b.model.eventLogNames[name]
+	return id, ok
+}
+
 // stream returns the Stream of the name on the state of the batch.
 func (b *BatchRun) stream(name string) (catalog.ObjectID, bool) {
 	if b.ddl.StreamDropped(name) {
@@ -485,11 +495,18 @@ func (b *BatchRun) Row(id catalog.ObjectID, ref string) ([]history.Value, bool, 
 // (MissingNameAt). An object that the batch creates has the names of its
 // statement.
 func (b *BatchRun) eventNames(name string, s syntax.Statement, params []history.Value) error {
-	if b.missingName == nil || b.ddl.CreatedStreams()[name] != nil || b.ddl.CreatedQueues()[name] != nil {
+	if b.missingName == nil || b.ddl.CreatedStreams()[name] != nil || b.ddl.CreatedQueues()[name] != nil || b.ddl.CreatedEventLogs()[name] != nil {
 		return nil
 	}
 	if b.ddl.Events().HasCreated(name) {
 		return nil
+	}
+	if _, isEv := b.eventLog(name); isEv {
+		if em, ok := s.(*syntax.Emit); ok {
+			if stripped, idx := checkcore.StripEmitHeaders(em); idx >= 0 {
+				s = stripped
+			}
+		}
 	}
 	return b.missingName(b.Catalog(), s, params)
 }
@@ -740,6 +757,40 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		return nil, b.alterEvents(catalog.KindStream, &s.AlterEvents)
 	case *syntax.AlterQueue:
 		return nil, b.alterEvents(catalog.KindQueue, &s.AlterEvents)
+	case *syntax.CreateEvent:
+		name := s.Name.Name.Name
+		_, exists := b.eventLog(name)
+		if exists {
+			if s.IfNotExists {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("an EVENT has the name %s", name)
+		}
+		if _, ok := b.ch.EventLogNames[name]; !ok {
+			b.wrong = append(b.wrong, fmt.Sprintf("does not create the EVENT %s of its statement", name))
+			return nil, nil
+		}
+		b.ddl.RecordCreateEventLog(s)
+		delete(b.keyDeletes, string(catalog.NameKey(catalog.PublicID, name)))
+		return nil, nil
+	case *syntax.DropEvent:
+		id, skip, err := b.ddl.DropEventLog(s, b.eventLog)
+		if err != nil || skip {
+			return nil, err
+		}
+		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, s.Name.Name.Name))] = true
+		b.keyDeletes[string(catalog.DescriptorKey(id))] = true
+		b.auth.expectObjectGrantDelete(catalog.GrantTargetEvent, schemaOf(s.Name), s.Name.Name.Name)
+		return nil, nil
+	case *syntax.AlterEvent:
+		name := s.Name.Name.Name
+		if _, ok := b.eventLog(name); !ok {
+			return nil, fmt.Errorf("no EVENT has the name %s", name)
+		}
+		b.ddl.RecordAlterEventLog()
+		return nil, nil
+	case *syntax.TruncateEvent:
+		return nil, nil
 	case *syntax.TruncateStream, *syntax.TruncateQueue:
 		return nil, nil
 	case *syntax.Emit, *syntax.Cancel:
@@ -761,6 +812,10 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 						created = sqlmodel.EventTable(id, st.Schema)
 					} else if q := b.ch.Queues[id]; q != nil {
 						created = sqlmodel.EventTable(id, q.Schema)
+					}
+				} else if id, ok := b.ch.EventLogNames[name]; ok {
+					if ev := b.ch.EventLogs[id]; ev != nil {
+						created = sqlmodel.EventTable(id, sqlmodel.EventLogSchema(ev))
 					}
 				}
 				res, rerr := b.emitResult(b.Catalog(), created, e, params)
@@ -841,6 +896,9 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 			t := b.model.tables[ref.Table]
 			return t != nil && t.HasTenant() && rowTenantIs(b.model.layout, t, row, tn)
 		})
+		if err := b.checkEventPurgeSpans(tn); err != nil {
+			return nil, err
+		}
 		return nil, nil
 	case *syntax.Insert:
 		if s.Table == nil {
@@ -866,6 +924,25 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		return b.runWrite(s, params, s.Returning != nil)
 	}
 	return nil, sqlmodel.NotRunForm("the statement %T", s)
+}
+
+// checkEventPurgeSpans checks that b.ch.EventEntries deletes the 0x2e
+// event_entry span of every TENANT KEY EVENT matching tn's tenant type.
+func (b *BatchRun) checkEventPurgeSpans(tn string) error {
+	spans, err := b.eventPurgeSpans(tn)
+	if err != nil {
+		return err
+	}
+	for _, want := range spans {
+		found := slices.ContainsFunc(b.ch.EventEntries, func(m logentry.Mutation) bool {
+			r, ok := m.(logentry.TableDeleteRange)
+			return ok && bytes.Equal(r.Lower, want.Start) && bytes.Equal(r.Upper, want.End)
+		})
+		if !found {
+			b.wrong = append(b.wrong, fmt.Sprintf("PURGE TENANT does not delete EVENT 0x2e span [%x, %x)", want.Start, want.End))
+		}
+	}
+	return nil
 }
 
 // alterTable runs the ALTER TABLE statement s.

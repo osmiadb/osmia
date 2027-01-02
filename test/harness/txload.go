@@ -1165,6 +1165,14 @@ func stepTouchesStream(sql, name string) bool {
 		return s.Name != nil && s.Name.Name.Name == name
 	case *syntax.TruncateStream:
 		return s.Stream != nil && s.Stream.Name.Name == name
+	case *syntax.CreateEvent:
+		return s.Name != nil && s.Name.Name.Name == name
+	case *syntax.AlterEvent:
+		return s.Name != nil && s.Name.Name.Name == name
+	case *syntax.DropEvent:
+		return s.Name != nil && s.Name.Name.Name == name
+	case *syntax.TruncateEvent:
+		return s.Event != nil && s.Event.Name.Name == name
 	case *syntax.CreateConsumer:
 		return s.Stream != nil && s.Stream.Name.Name == name
 	case *syntax.Cancel:

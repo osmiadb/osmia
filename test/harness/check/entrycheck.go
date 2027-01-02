@@ -263,6 +263,8 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *txmodel.EntryChang
 	createdStreams := ddl.CreatedStreams()
 	createdQueues := ddl.CreatedQueues()
 	droppedStreams := ddl.DroppedStreams()
+	createdEventLogs := ddl.CreatedEventLogs()
+	droppedEventLogs := ddl.DroppedEventLogs()
 	evBatch := ddl.Events()
 	for _, name := range slices.Sorted(maps.Keys(ch.Names)) {
 		id := ch.Names[name]
@@ -294,7 +296,7 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *txmodel.EntryChang
 		if slices.Contains(slices.Collect(maps.Values(ch.TypeNames)), id) {
 			continue
 		}
-		if len(created) == 0 && len(altered) == 0 && !b.HasKeyDeletes() && len(createdStreams) == 0 && len(createdQueues) == 0 && len(droppedStreams) == 0 && len(evBatch.Created()) == 0 && len(evBatch.Altered()) == 0 {
+		if len(created) == 0 && len(altered) == 0 && !b.HasKeyDeletes() && len(createdStreams) == 0 && len(createdQueues) == 0 && len(droppedStreams) == 0 && len(createdEventLogs) == 0 && len(droppedEventLogs) == 0 && !ddl.AlteredEventLogs() && len(evBatch.Created()) == 0 && len(evBatch.Altered()) == 0 {
 			// Creating, altering, or dropping a table, a Stream, or a Queue that
 			// references a nominal type updates that nominal type's Users list.
 			add("TX-2", "writes the descriptor of the nominal type %d, which no statement of the batch creates or updates", id)
@@ -386,7 +388,23 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *txmodel.EntryChang
 			add("TX-2", "writes the descriptor of the Stream %d, which has no name of the entry", id)
 		}
 	}
-	if ch.Counter && !createdSchedule && !b.HasCreatedToken() && !b.HasCreatedRole() && len(created)+len(createdTypes)+len(createdStreams)+len(createdQueues)+len(createdConsumers)+len(evBatch.Created()) == 0 {
+	for _, name := range slices.Sorted(maps.Keys(ch.EventLogNames)) {
+		id := ch.EventLogNames[name]
+		s, ok := createdEventLogs[name]
+		if !ok {
+			add("TX-2", "changes the name of the EVENT %s, which no statement of the batch creates", name)
+			continue
+		}
+		d := ch.EventLogs[id]
+		if d == nil {
+			add("TX-2", "creates the EVENT %s with no descriptor", name)
+			continue
+		}
+		if err := sqlmodel.SameCreatedEvents(s, sqlmodel.EventDef{Event: d}); err != nil {
+			add("TX-2", "creates the EVENT %s with another definition than its statement: %v", name, err)
+		}
+	}
+	if ch.Counter && !createdSchedule && !b.HasCreatedToken() && !b.HasCreatedRole() && len(created)+len(createdTypes)+len(createdStreams)+len(createdQueues)+len(createdEventLogs)+len(createdConsumers)+len(evBatch.Created()) == 0 {
 		add("TX-2", "writes the id_counter, and no statement of the batch creates a table, a type, a Stream, a token, or a role")
 	}
 	if ch.System {
@@ -425,6 +443,9 @@ func (c *TxChecker) emitResult(cat *sqlmodel.Catalog, lsn logentry.LSN, created 
 		if err := evCat.PutEvents(e.Stream.Name.Name, created); err != nil {
 			return nil, err
 		}
+	}
+	if _, isEv := c.streams.EventLogID(e.Stream.Name.Name); isEv {
+		e, _ = checkcore.StripEmitHeaders(e)
 	}
 	bound, err := sqlmodel.Bind(evCat, e, params)
 	if err != nil {

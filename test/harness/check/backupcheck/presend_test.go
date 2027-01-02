@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/eventkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/rowvalue"
@@ -946,5 +947,145 @@ func TestCheckPreSendReportsRestoredRowCellDefects(t *testing.T) {
 				t.Fatalf("CheckPreSend violations = %+v, want OP-2 containing %q", vs, tc.wantErr)
 			}
 		})
+	}
+}
+
+func buildEventPreSendFixture(t *testing.T, n int) (backupcheck.PreSendInput, *statemachine.Machine) {
+	t.Helper()
+	fx := newPreSendFixture(t)
+	evDef := catalog.NewEvent(99)
+	tenantType := types.NominalOf(types.NominalTarget{
+		ID:       ids.ObjectID(fx.baseTypeID),
+		Schema:   catalog.PublicName,
+		Name:     "h_tenant",
+		IsTenant: true,
+	}, types.Of(types.String))
+	evDef.Columns = []catalog.Column{
+		{ID: 1, Name: "g", Type: tenantType},
+		{ID: 2, Name: "type", Type: types.Of(types.String)},
+		{ID: 3, Name: "payload", Type: types.Of(types.Bytes)},
+	}
+	evDef.MaxColumnID = 3
+	evDef.TenantKey = opt.Some(catalog.TenantKeySpec{Column: 1, Type: fx.baseTypeID})
+
+	tn := fx.layout.Keyspace(fx.src)
+	catMuts := []logentry.Mutation{
+		mustDescPut(t, evDef),
+		mustNamePut(t, workload.BackupEvent, catalog.NameTarget{Kind: catalog.KindEvent, ID: evDef.ID}),
+	}
+	entries := []backupcheck.PreSendEntry{{
+		Shard: shardmap.MetaID,
+		Time:  backupfmt.UnixNanos(fx.t0.UnixNano()),
+		Entry: logentry.Entry{LSN: 1, LeaderTime: ids.StampOf(fx.t0), Mutations: catMuts},
+	}}
+	preSendByOp := map[int][]history.BackupPreSendRecord{}
+	ops := make([]history.Op, 0, n)
+	m, err := statemachine.Open(vfs.NewMem(), "restored-ev", statemachine.Options{
+		Tables:  kv.Options{Clock: clock.Real{}, Timeline: kv.InspectMode{}},
+		Streams: stream.Options{Timeline: stream.InspectMode{}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	applyEnc := func(lsn logentry.LSN, ts time.Time, muts []logentry.Mutation) {
+		enc, err := logentry.EncodeEntry(logentry.Entry{LSN: lsn, LeaderTime: ids.StampOf(ts), Mutations: muts})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Apply(lsn, enc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	applyEnc(1, fx.t0, catMuts)
+
+	for i := range n {
+		seq := ids.StreamSeq(i + 1)
+		pos := ids.StreamPos(i)
+		ts := fx.t0.Add(time.Duration(i+1) * time.Millisecond)
+		payload := []byte("bk-evlog-" + strings.Repeat("x", 8) + string(rune('a'+i%26)) + "-" + strings.Repeat("0", 4) + hex.EncodeToString([]byte{byte(i >> 8), byte(i)}))
+		evCols, err := codec.EncodeEventColumns(evDef.Columns, []types.Value{
+			types.StringValue(fx.src),
+			types.StringValue("bk.event"),
+			types.BytesValue(string(payload)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ev := logentry.StreamEvent{
+			EventID:      [16]byte{byte(i >> 8), byte(i + 1)},
+			Seq:          seq,
+			EmittedAt:    ids.EpochMicrosOf(ts),
+			VisibleAt:    ids.EpochMicrosOf(ts),
+			HasTenant:    true,
+			TenantTypeID: fx.baseTypeID,
+			Tenant:       fx.src,
+			Payload:      logentry.NewEventBytes(evCols),
+		}
+		rawEv, err := logentry.EncodeStreamEvent(ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seqKey, err := eventkey.EventBySeqKey(evDef.ID, tn, seq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seqVal := eventkey.EncodeEventBySeqValue(eventkey.EventBySeqValue{Pos: pos, Size: uint32(ev.Size()), EmittedAt: ev.EmittedAt})
+		muts := []logentry.Mutation{
+			logentry.TablePut{Key: seqKey, Value: seqVal},
+			logentry.StreamAppend{Stream: logentry.StreamID(evDef.ID), Position: logentry.StreamPos(pos), Events: [][]byte{rawEv}},
+		}
+		lsn := logentry.LSN(i + 2)
+		entries = append(entries, backupcheck.PreSendEntry{
+			Shard: fx.srcShard,
+			Time:  backupfmt.UnixNanos(ts.UnixNano()),
+			Entry: logentry.Entry{LSN: lsn, LeaderTime: ids.StampOf(ts), Mutations: muts},
+		})
+		applyEnc(lsn, ts, muts)
+		ops = append(ops, history.Op{ID: i, Ended: i + 1, Outcome: history.OK})
+		preSendByOp[i] = []history.BackupPreSendRecord{{
+			Index:  i,
+			Op:     i,
+			Action: history.BackupPreSendAction{Kind: history.BackupEventEmit{Tenant: fx.src, Event: workload.BackupEvent, Payload: string(payload)}},
+		}}
+	}
+	return backupcheck.PreSendInput{
+		Prefix:   history.BackupPrefix{Ops: ops, PreSendByOp: preSendByOp},
+		Layout:   fx.layout,
+		Entries:  entries,
+		Restored: []*statemachine.Machine{m},
+		Findings: checkcore.NewFindings(nil, nil),
+	}, m
+}
+
+func TestCheckPreSendEventVerification(t *testing.T) {
+	in, m := buildEventPreSendFixture(t, 2)
+	defer func() { _ = m.Close() }()
+	if err := backupcheck.CheckPreSend(in); err != nil {
+		t.Fatal(err)
+	}
+	if vs := in.Findings.Violations(); len(vs) != 0 {
+		t.Fatalf("unexpected violations: %+v", vs)
+	}
+
+	// Missing payload in restored shard must report OP-2.
+	inMissing, mMissing := buildEventPreSendFixture(t, 1)
+	defer func() { _ = mMissing.Close() }()
+	emptyRestored, err := statemachine.Open(vfs.NewMem(), "empty-ev", statemachine.Options{
+		Tables:  kv.Options{Clock: clock.Real{}, Timeline: kv.InspectMode{}},
+		Streams: stream.Options{Timeline: stream.InspectMode{}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = emptyRestored.Close() }()
+	inMissing.Restored = []*statemachine.Machine{emptyRestored}
+	inMissing.Findings = checkcore.NewFindings(nil, nil)
+	if err := backupcheck.CheckPreSend(inMissing); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(inMissing.Findings.Violations(), func(v history.Violation) bool {
+		return v.Invariant == "OP-2" && strings.Contains(v.Message, "restored database")
+	}) {
+		t.Fatalf("violations = %+v, want OP-2 naming restored database", inMissing.Findings.Violations())
 	}
 }

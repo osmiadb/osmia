@@ -243,7 +243,8 @@ func hasAnyJobKey(ch *EntryChanges) bool {
 
 func hasRowOrStreamMutation(ch *EntryChanges) bool {
 	return len(ch.Puts) > 0 || len(ch.Orphans) > 0 || len(ch.Deletes) > 0 ||
-		len(ch.Entries) > 0 || len(ch.Ranges) > 0 || len(ch.Events) > 0
+		len(ch.Entries) > 0 || len(ch.Ranges) > 0 || len(ch.Events) > 0 ||
+		len(ch.EventEntries) > 0
 }
 
 func hasTablePut(muts []logentry.Mutation) bool {

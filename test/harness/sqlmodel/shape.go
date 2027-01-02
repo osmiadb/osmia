@@ -591,3 +591,11 @@ func EventTable(id catalog.ObjectID, e catalog.EventSchema) *catalog.Table {
 	t.Checks, t.Links = e.Checks, e.Links
 	return t
 }
+
+// EventLogSchema returns the EventSchema view of an EVENT descriptor.
+func EventLogSchema(e *catalog.Event) catalog.EventSchema {
+	if e == nil {
+		return catalog.EventSchema{}
+	}
+	return catalog.EventSchema{ColumnSchema: e.ColumnSchema()}
+}

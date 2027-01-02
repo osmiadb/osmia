@@ -35,3 +35,16 @@ func TestEntryChangesMarkersReclaimAndDDLScope(t *testing.T) {
 		}
 	}
 }
+
+func TestTruncateEventReclaimMarkerAttribution(t *testing.T) {
+	m := NewModel(sqlmodel.DefaultTenantLayout())
+	ch := NewEntryChanges()
+	prefix, err := keyspace.IdempotencyKeyPrefix(keyspace.NoTenant())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch.Records[string(append(prefix, workload.ReclaimMarkerKey(77)...))] = nil
+	if got := ch.Markers(m); len(got) != 1 || got[0] != 77 {
+		t.Fatalf("Markers for TRUNCATE EVENT reclaim = %v, want [77]", got)
+	}
+}

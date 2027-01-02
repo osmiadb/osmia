@@ -20,68 +20,97 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 )
 
-// EventDef is a definition of a Stream or of a Queue: one of the two is set.
+// EventDef is a definition of a Stream, a Queue, or an EVENT: one is set.
 type EventDef struct {
 	Stream *catalog.Stream
 	Queue  *catalog.Queue
+	Event  *catalog.Event
 }
 
 // ID returns the object ID of d.
 func (d EventDef) ID() catalog.ObjectID {
-	if d.Stream != nil {
+	switch {
+	case d.Stream != nil:
 		return d.Stream.ID
+	case d.Queue != nil:
+		return d.Queue.ID
+	default:
+		return d.Event.ID
 	}
-	return d.Queue.ID
 }
 
-// Kind returns KindStream or KindQueue.
+// Kind returns KindStream, KindQueue, or KindEvent.
 func (d EventDef) Kind() catalog.ObjectKind {
-	if d.Stream != nil {
+	switch {
+	case d.Stream != nil:
 		return catalog.KindStream
+	case d.Queue != nil:
+		return catalog.KindQueue
+	default:
+		return catalog.KindEvent
 	}
-	return catalog.KindQueue
 }
 
 // Schema returns the definition of the events of d.
 func (d EventDef) Schema() catalog.EventSchema {
-	if d.Stream != nil {
+	switch {
+	case d.Stream != nil:
 		return d.Stream.Schema
+	case d.Queue != nil:
+		return d.Queue.Schema
+	default:
+		return EventLogSchema(d.Event)
 	}
-	return d.Queue.Schema
 }
 
 // Clone returns a copy of d that a change can edit.
 func (d EventDef) Clone() EventDef {
-	if d.Stream != nil {
+	switch {
+	case d.Stream != nil:
 		return EventDef{Stream: d.Stream.Clone()}
+	case d.Queue != nil:
+		return EventDef{Queue: d.Queue.Clone()}
+	default:
+		return EventDef{Event: d.Event.Clone()}
 	}
-	return EventDef{Queue: d.Queue.Clone()}
 }
 
 // Settings returns the text of the settings of d: its definition without its
 // events and its Consumers.
 func (d EventDef) Settings() string {
-	if d.Stream != nil {
+	switch {
+	case d.Stream != nil:
 		s := *d.Stream
 		s.Schema, s.Consumers = catalog.EventSchema{}, nil
 		return fmt.Sprintf("%+v", s)
+	case d.Queue != nil:
+		q := *d.Queue
+		q.Schema = catalog.EventSchema{}
+		return fmt.Sprintf("%+v", q)
+	default:
+		e := *d.Event
+		e.Columns, e.Checks, e.MaxColumnID, e.MaxConstraintID, e.TenantKey = nil, nil, 0, 0, opt.None[catalog.TenantKeySpec]()
+		return fmt.Sprintf("%+v", e)
 	}
-	q := *d.Queue
-	q.Schema = catalog.EventSchema{}
-	return fmt.Sprintf("%+v", q)
 }
 
 // Limits returns the max_bytes and max_bytes_per_tenant of d in bytes, or 0
 // for no limit.
 func (d EventDef) Limits() (size, perTenant uint64) {
-	if d.Stream != nil {
+	switch {
+	case d.Stream != nil:
 		s, _ := d.Stream.MaxSize.Get()
 		p, _ := d.Stream.MaxSizePerTenant.Get()
 		return s, p
+	case d.Queue != nil:
+		s, _ := d.Queue.MaxSize.Get()
+		p, _ := d.Queue.MaxSizePerTenant.Get()
+		return s, p
+	default:
+		s, _ := d.Event.MaxSize.Get()
+		p, _ := d.Event.MaxSizePerTenant.Get()
+		return s, p
 	}
-	s, _ := d.Queue.MaxSize.Get()
-	p, _ := d.Queue.MaxSizePerTenant.Get()
-	return s, p
 }
 
 // DropsOldest reports whether d deletes its oldest visible events to make
@@ -488,7 +517,19 @@ func ApplyEventSettings(d EventDef, settings []*syntax.Setting) error {
 			return settingCount(raw)
 		}
 		var err error
-		switch q, name := d.Queue, st.Name.Name; {
+		switch q, ev, name := d.Queue, d.Event, st.Name.Name; {
+		case ev != nil && name == "max_bytes":
+			ev.MaxSize, err = size()
+		case ev != nil && name == "max_bytes_per_tenant":
+			ev.MaxSizePerTenant, err = size()
+		case ev != nil && name == "max_age" && isNull:
+			ev.MaxAge = opt.None[ids.DurationMicros]()
+		case ev != nil && name == "max_age":
+			var age int64
+			age, err = micros()
+			if err == nil {
+				ev.MaxAge = opt.Some(ids.DurationMicros(age))
+			}
 		case name == "max_bytes" && q != nil:
 			q.MaxSize, err = size()
 		case name == "max_bytes" && q == nil:
@@ -505,9 +546,9 @@ func ApplyEventSettings(d EventDef, settings []*syntax.Setting) error {
 			if err == nil {
 				d.Stream.MaxAge = opt.Some(ids.DurationMicros(age))
 			}
-		case name == "on_full" && q == nil && lit.Kind == syntax.LiteralString && raw == "REJECT":
+		case name == "on_full" && ev == nil && q == nil && lit.Kind == syntax.LiteralString && raw == "REJECT":
 			d.Stream.OnFull = catalog.OnFullReject
-		case name == "on_full" && q == nil && lit.Kind == syntax.LiteralString && raw == "DROP_OLDEST":
+		case name == "on_full" && ev == nil && q == nil && lit.Kind == syntax.LiteralString && raw == "DROP_OLDEST":
 			d.Stream.OnFull = catalog.OnFullDropOldest
 		case name == "max_delivering" && q != nil:
 			q.MaxInflight, err = count()
@@ -549,8 +590,8 @@ func settingCount(text string) (opt.Val[uint64], error) {
 }
 
 // SameCreatedEvents returns an error when d is not the definition that the
-// CREATE STREAM or CREATE QUEUE statement s gives: the kind, the column names
-// in order, TENANT KEY, and the settings written in s.
+// CREATE STREAM, CREATE QUEUE, or CREATE EVENT statement s gives: the kind,
+// the column names in order, TENANT KEY, and the settings written in s.
 func SameCreatedEvents(s syntax.Statement, d EventDef) error {
 	var def *syntax.EventDef
 	kind := catalog.KindStream
@@ -559,6 +600,8 @@ func SameCreatedEvents(s syntax.Statement, d EventDef) error {
 		def = &s.EventDef
 	case *syntax.CreateQueue:
 		def, kind = &s.EventDef, catalog.KindQueue
+	case *syntax.CreateEvent:
+		def, kind = &s.EventDef, catalog.KindEvent
 	}
 	if d.Kind() != kind {
 		return fmt.Errorf("the definition is of a %s, and the statement creates a %s", d.Kind(), kind)

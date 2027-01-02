@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/eventkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -3361,4 +3362,142 @@ func TestSignedStampGuards(t *testing.T) {
 			requireViolation(t, checkStampCase(t, ident, shard, tc.c), "TX-7", tc.substr)
 		})
 	}
+}
+
+func TestEventMaxAgeDeletionAndScene(t *testing.T) {
+	if !slices.Contains(clockcheck.SceneNames(), clockcheck.SceneEventMaxAgeChecked) {
+		t.Fatalf("SceneEventMaxAgeChecked missing from SceneNames: %v", clockcheck.SceneNames())
+	}
+	if !slices.Contains(clockcheck.CompletionSceneNames(), clockcheck.SceneEventMaxAgeChecked) {
+		t.Fatalf("SceneEventMaxAgeChecked missing from CompletionSceneNames: %v", clockcheck.CompletionSceneNames())
+	}
+	const evID = ids.ObjectID(701)
+	const maxAge = 10 * time.Second
+	evDef := catalog.NewEvent(evID)
+	evDef.MaxAge = opt.Some(ids.DurationMicrosOf(maxAge))
+	evDef.MaxSize = opt.Some[uint64](catalog.StreamMaxSizeMinBytes) // Size overflow must NOT excuse premature EVENT deletion.
+
+	tn := keyspace.NoTenant()
+	seqKey, err := eventkey.EventBySeqKey(evID, tn, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emittedAt := ids.EpochMicrosOf(baseTime)
+	seqVal := eventkey.EncodeEventBySeqValue(eventkey.EventBySeqValue{
+		Pos:       0,
+		Size:      catalog.StreamMaxSizeMinBytes + 100,
+		EmittedAt: emittedAt,
+	})
+	meta := []history.Commit{{LSN: 1, Data: mustEncodeEntry(t, baseTime, baseTime, mustDescPut(t, evDef))}}
+	appendEntry := history.Commit{LSN: 1, Data: mustEncodeEntry(t, baseTime, baseTime, logentry.TablePut{Key: seqKey, Value: seqVal})}
+
+	t.Run("valid deletion after max_age records scene", func(t *testing.T) {
+		delAt := baseTime.Add(maxAge + time.Second)
+		f := checkcore.NewFindings(nil, nil)
+		vs, err := clockcheck.Check(clockcheck.Input{
+			CommitsByShard: map[ids.ShardID][]history.Commit{
+				shardmap.MetaID: meta,
+				shard0:          {appendEntry, {LSN: 2, Data: mustEncodeEntry(t, delAt, delAt, logentry.TableDelete{Key: seqKey})}},
+			},
+			Lives: []workload.LifeClock{{
+				Life:        0,
+				WallStart:   baseTime,
+				WallEnd:     delAt,
+				MonoElapsed: maxAge + time.Second,
+			}},
+			Findings: f,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireNoViolations(t, vs)
+		if f.Scenes()[clockcheck.SceneEventMaxAgeChecked] == 0 {
+			t.Fatalf("expected %s to be recorded, got %v", clockcheck.SceneEventMaxAgeChecked, f.Scenes())
+		}
+	})
+
+	t.Run("premature deletion on wall clock reports EV-9 even when over max_bytes", func(t *testing.T) {
+		delAt := baseTime.Add(maxAge - time.Second)
+		f := checkcore.NewFindings(nil, nil)
+		vs, err := clockcheck.Check(clockcheck.Input{
+			CommitsByShard: map[ids.ShardID][]history.Commit{
+				shardmap.MetaID: meta,
+				shard0:          {appendEntry, {LSN: 2, Data: mustEncodeEntry(t, delAt, delAt, logentry.TableDelete{Key: seqKey})}},
+			},
+			Lives: []workload.LifeClock{{
+				Life:        0,
+				WallStart:   baseTime,
+				WallEnd:     delAt,
+				MonoElapsed: maxAge - time.Second,
+			}},
+			Findings: f,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireViolation(t, vs, "EV-9", "EVENT")
+	})
+
+	t.Run("premature deletion on deletion clock D reports EV-9", func(t *testing.T) {
+		jumpAt := baseTime.Add(24 * time.Hour)
+		f := checkcore.NewFindings(nil, nil)
+		vs, err := clockcheck.Check(clockcheck.Input{
+			CommitsByShard: map[ids.ShardID][]history.Commit{
+				shardmap.MetaID: meta,
+				shard0:          {appendEntry, {LSN: 2, Data: mustEncodeEntry(t, jumpAt, jumpAt, logentry.TableDelete{Key: seqKey})}},
+			},
+			Lives: []workload.LifeClock{
+				{
+					Life:        0,
+					WallStart:   baseTime,
+					WallEnd:     baseTime,
+					MonoElapsed: 0,
+					EndLSN: opt.Some(workload.LifeEndLSNs{
+						ByShard: map[ids.ShardID]logentry.LSN{
+							shardmap.MetaID: 1,
+							shard0:          1,
+						},
+					}),
+				},
+				{
+					Life:              1,
+					WallStart:         jumpAt,
+					WallEnd:           jumpAt,
+					MonoElapsed:       100 * time.Millisecond,
+					UptimeFilePresent: true,
+				},
+			},
+			Findings: f,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireViolation(t, vs, "EV-9", "EVENT")
+	})
+
+	t.Run("range deletion does not report premature expiry", func(t *testing.T) {
+		delAt := baseTime.Add(time.Second)
+		sp, err := eventkey.EventEntrySpan(evID, tn.Scope())
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := checkcore.NewFindings(nil, nil)
+		vs, err := clockcheck.Check(clockcheck.Input{
+			CommitsByShard: map[ids.ShardID][]history.Commit{
+				shardmap.MetaID: meta,
+				shard0:          {appendEntry, {LSN: 2, Data: mustEncodeEntry(t, delAt, delAt, logentry.TableDeleteRange{Lower: sp.Start, Upper: sp.End})}},
+			},
+			Lives: []workload.LifeClock{{
+				Life:        0,
+				WallStart:   baseTime,
+				WallEnd:     delAt,
+				MonoElapsed: time.Second,
+			}},
+			Findings: f,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireNoViolations(t, vs)
+	})
 }

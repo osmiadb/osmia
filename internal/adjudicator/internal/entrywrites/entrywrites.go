@@ -74,7 +74,6 @@ var tracksHistoryKind = keys.NewTable(keys.Cases[func([]byte) bool]{
 	ColumnarMark:      nil,
 	StreamEvent:       isTrackedStreamEvent,
 	StreamMeta:        nil,
-	ScheduleState:     nil,
 	TenantFence:       nil,
 	OutboxMeta:        nil,
 	OutboxPayload:     nil,

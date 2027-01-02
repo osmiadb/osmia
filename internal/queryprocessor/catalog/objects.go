@@ -52,7 +52,6 @@ const (
 	KindConsumer
 	KindType
 	KindQueue
-	KindSchedule
 	KindEvent
 )
 
@@ -71,8 +70,6 @@ func (k ObjectKind) String() string {
 		return "type"
 	case KindQueue:
 		return "queue"
-	case KindSchedule:
-		return "schedule"
 	case KindEvent:
 		return "event"
 	}
@@ -94,8 +91,6 @@ func (k ObjectKind) IdentName() string {
 		return "type"
 	case KindQueue:
 		return "queue"
-	case KindSchedule:
-		return "schedule"
 	case KindEvent:
 		return "event"
 	}
@@ -118,8 +113,6 @@ func (k ObjectKind) ObjectType() string {
 		return ObjectNominalType
 	case KindQueue:
 		return ObjectQueue
-	case KindSchedule:
-		return ObjectSchedule
 	case KindEvent:
 		return ObjectEvent
 	}
@@ -136,8 +129,6 @@ func (k ObjectKind) ReceiptKind() (commitrequest.ReceiptObjectKind, bool) {
 		return commitrequest.ReceiptObjectQueue, true
 	case KindConsumer:
 		return commitrequest.ReceiptObjectConsumer, true
-	case KindSchedule:
-		return commitrequest.ReceiptObjectSchedule, true
 	case KindNamespace, KindTable, KindType, KindEvent:
 		return 0, false
 	}
@@ -205,8 +196,6 @@ func objectKindMessage(k ObjectKind) internalv1.ObjectKind {
 		return internalv1.ObjectKind_OBJECT_KIND_TYPE
 	case KindQueue:
 		return internalv1.ObjectKind_OBJECT_KIND_QUEUE
-	case KindSchedule:
-		return internalv1.ObjectKind_OBJECT_KIND_SCHEDULE
 	case KindEvent:
 		return internalv1.ObjectKind_OBJECT_KIND_EVENT
 	}
@@ -229,8 +218,6 @@ func objectKind(msg internalv1.ObjectKind) ObjectKind {
 		return KindType
 	case internalv1.ObjectKind_OBJECT_KIND_QUEUE:
 		return KindQueue
-	case internalv1.ObjectKind_OBJECT_KIND_SCHEDULE:
-		return KindSchedule
 	case internalv1.ObjectKind_OBJECT_KIND_EVENT:
 		return KindEvent
 	case internalv1.ObjectKind_OBJECT_KIND_UNSPECIFIED:
@@ -348,8 +335,6 @@ func ObjectTypeField(objectType string) (dberr.FieldValue, bool) {
 		return dberr.Field(reasons.MetadataObjectType, ObjectQueue), true
 	case ObjectConsumer:
 		return dberr.Field(reasons.MetadataObjectType, ObjectConsumer), true
-	case ObjectSchedule:
-		return dberr.Field(reasons.MetadataObjectType, ObjectSchedule), true
 	case ObjectEvent:
 		return dberr.Field(reasons.MetadataObjectType, ObjectEvent), true
 	case ObjectColumn:
@@ -380,8 +365,6 @@ func KindWordsMsg(objectType string) dberr.Msg {
 		return dberr.Sprintf("queue")
 	case ObjectConsumer:
 		return dberr.Sprintf("consumer")
-	case ObjectSchedule:
-		return dberr.Sprintf("schedule")
 	case ObjectEvent:
 		return dberr.Sprintf("event")
 	case ObjectColumn:
@@ -432,7 +415,7 @@ type Named[T Descriptor] struct {
 // Listable is the type of the definitions of an object kind that ListObjects
 // lists. The set is closed, and each type has one kind.
 type Listable interface {
-	*Table | *Event | *Stream | *Queue | *Consumer | *Schedule | *NominalType
+	*Table | *Event | *Stream | *Queue | *Consumer | *NominalType
 	Descriptor
 	listableKind() ObjectKind
 }
@@ -442,7 +425,6 @@ func (*Event) listableKind() ObjectKind       { return KindEvent }
 func (*Stream) listableKind() ObjectKind      { return KindStream }
 func (*Queue) listableKind() ObjectKind       { return KindQueue }
 func (*Consumer) listableKind() ObjectKind    { return KindConsumer }
-func (*Schedule) listableKind() ObjectKind    { return KindSchedule }
 func (*NominalType) listableKind() ObjectKind { return KindType }
 
 // listableKind returns the kind of the objects that the definitions of type

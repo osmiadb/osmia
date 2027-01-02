@@ -56,7 +56,6 @@ func (a *alteration) syncedObject() (catalog.Descriptor, error) {
 		Stream:      func(*catalog.Stream) error { return nil },
 		Queue:       func(*catalog.Queue) error { return nil },
 		Consumer:    func(*catalog.Consumer) error { return nil },
-		Schedule:    func(*catalog.Schedule) error { return nil },
 		Event: func(ev *catalog.Event) error {
 			return applyColumnSchemaToEvent(ev, a.def.columns())
 		},

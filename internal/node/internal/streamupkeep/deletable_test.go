@@ -79,7 +79,6 @@ func TestStreamUpkeepDeleteDeadlineStaysIdleWhileDBehind(t *testing.T) {
 		var consumerCalls atomic.Int32
 		sh := Shard{
 			ID:           ids.ShardID("global"),
-			IsGlobal:     true,
 			Machine:      m,
 			CommittedLSN: func() logentry.LSN { return 1 },
 			Leading:      func() (shardcommit.Leader, error) { return leader, nil },
@@ -98,7 +97,6 @@ func TestStreamUpkeepDeleteDeadlineStaysIdleWhileDBehind(t *testing.T) {
 			WakeRoom:         func(outbox.Room) {},
 			WakeUpkeep:       func() {},
 			WakeEmit:         func(ids.ShardID) {},
-			SyncSchedules:    func(context.Context) error { return nil },
 			SyncControlState: func(context.Context, ids.ShardID) error { return nil },
 			SyncDrops:        func(context.Context, ids.ShardID) error { return nil },
 			Checkpoint:       func() error { return nil },
@@ -107,9 +105,6 @@ func TestStreamUpkeepDeleteDeadlineStaysIdleWhileDBehind(t *testing.T) {
 				if at := ids.EpochMicrosOf(base.Add(18 * time.Hour)); at > deletable {
 					p.PendDelete(at)
 				}
-				return false, nil
-			},
-			RunSchedules: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
 				return false, nil
 			},
 		})
@@ -183,7 +178,6 @@ func TestSetNextTransitionDueDeleteSemantics(t *testing.T) {
 		m := openTestMachine(t, v, ex)
 		st := &shardState{shard: Shard{
 			ID:           ids.ShardID("global"),
-			IsGlobal:     false,
 			Machine:      m,
 			CommittedLSN: nil,
 			Leading:      nil,

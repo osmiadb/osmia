@@ -124,9 +124,7 @@ type Request struct {
 	// ConsumerSettle, a ConsumerRedrive, a ConsumerDeleteDLQ, or a
 	// ConsumerInsertDLQ, or the one
 	// operation of its request on a Consumer: a ConsumerDeliver, a
-	// ConsumerExpire, or a ConsumerBackfill, or an operation on a Schedule:
-	// the one ScheduleFire of its request, or the ScheduleLiquidates of a
-	// change of the catalog. The Adjudicator applies them
+	// ConsumerExpire, or a ConsumerBackfill. The Adjudicator applies them
 	// when it decides the commit, so it gives the events their sequence
 	// numbers and times in the order of the LSNs, and checks the limits of
 	// the Streams on the state of the commit. The entry has their writes
@@ -191,14 +189,12 @@ func (r Request) NoWrite() bool {
 // StreamCancel, a StreamExtend, or an operation on a Consumer of a Stream or
 // on a Queue: a ConsumerDeliver, a ConsumerSettle, a ConsumerExpire, a
 // ConsumerBackfill, a ConsumerRedrive, a ConsumerDeleteDLQ, or a
-// ConsumerInsertDLQ, or an operation on the automatic
-// firing of a Schedule: a ScheduleFire or a ScheduleLiquidate, or an
+// ConsumerInsertDLQ, or an
 // operation of EMIT ASYNC INTO: an OutboxEmit, an OutboxDeliver, an
 // OutboxAck, an OutboxRetireDedup, an OutboxClearPendingRetire, an
 // OutboxDiscard, an OutboxDrop, an OutboxRecordCutoff, or an OutboxSweep. A
 // Queue is a Stream and its one Consumer with the object ID of the Queue:
-// StreamLimits.IsQueue says it. So is a Schedule, whose Stream holds its
-// ticks: StreamLimits.IsSchedule says it.
+// StreamLimits.IsQueue says it.
 //
 // Each operation states what it is with its methods, and AcceptStreamOp
 // gives it to the method of a StreamOpVisitor for its type, so that a
@@ -214,11 +210,11 @@ type StreamOp interface {
 	// RunsAlone reports whether the operation is the one operation of its
 	// request, which has no mutation, no mark, no commit fill, and no
 	// EmitCompletion either: a ConsumerDeliver, a ConsumerExpire, a
-	// ConsumerBackfill, a ScheduleFire, and each operation of EMIT ASYNC INTO
+	// ConsumerBackfill, and each operation of EMIT ASYNC INTO
 	// but OutboxEmit.
 	RunsAlone() bool
 	// IsTransitionOnly reports whether the operation is a change over time
-	// of the Streams, the Consumers, the Schedules, or the outbox, which
+	// of the Streams, the Consumers, or the outbox, which
 	// makes no entry when it changes nothing: a StreamExpire, a
 	// StreamPromote, and each operation that RunsAlone.
 	IsTransitionOnly() bool
@@ -267,10 +263,6 @@ type StreamEmit struct {
 	// Schedule is when the event becomes visible. The zero Schedule makes
 	// it visible at the commit.
 	Schedule Schedule
-	// TickAtCommit says that the event is a tick (Event.HasTick) whose
-	// scheduled time is the commit time: the Adjudicator sets its
-	// ScheduledAt to its emitted_at.
-	TickAtCommit bool
 }
 
 // Schedule is when the event of a StreamEmit becomes visible, and what a
@@ -330,11 +322,6 @@ type StreamLimits struct {
 	// they are settled or move to its DLQ. A Queue has no max_age and
 	// rejects an EMIT that a size limit has no room for.
 	IsQueue bool
-	// IsSchedule says that the Queue is a Schedule (IsQueue is then true):
-	// its events are ticks, with no tenant, no column, no ordering key, no
-	// name, no headers, and no schedule, and each event that the Stream
-	// takes is a tick.
-	IsSchedule bool
 }
 
 // StreamTruncate deletes the events of one tenant of a Stream, or the events
@@ -584,33 +571,6 @@ type ConsumerInsertDLQ struct {
 	RedriveCount uint64
 }
 
-// ScheduleFire runs the automatic firing of the Schedule Schedule at the
-// leader time of the entry: when a scheduled time of its cron expression
-// passed after the last one that the state of its firing counted, it adds
-// one tick for the latest of them, counts the others as skipped, or counts
-// them all as skipped when the tick of its last firing is not settled. It
-// adds nothing and waits while the ticks that are not settled leave no room
-// for a tick, and it does nothing while the Schedule is paused. The answer
-// has the next scheduled time in NextDue, when the firing does not wait. A
-// request of ScheduleFire has no other operation, and makes no entry when it
-// changes nothing.
-type ScheduleFire struct {
-	Schedule ids.ObjectID
-}
-
-// ScheduleLiquidate counts as skipped the scheduled times of the cron
-// expression OldCron in the zone OldTimeZone that passed after the anchor
-// OldAnchorMicros and the last time that the state of the firing of the
-// Schedule Schedule counted, up to UpToMicros, and ends its wait for room.
-// A change of the catalog that pauses the Schedule, or that gives it a new
-// cron expression or time zone, has it: the times before the change that no
-// tick took are counted once, with the rule that the Schedule had.
-type ScheduleLiquidate struct {
-	Schedule                    ids.ObjectID
-	OldCron, OldTimeZone        string
-	OldAnchorMicros, UpToMicros ids.EpochMicros
-}
-
 // Delivery is one delivery of an event to a Consumer, which a
 // ConsumerDeliver made.
 type Delivery struct {
@@ -632,7 +592,7 @@ type Delivery struct {
 	DeferCount   uint64
 	RedriveCount uint64
 	// AckWaitMicros is the ack_wait of the delivery, and MaxDeliver is the
-	// max_deliver of the Consumer, Queue, or Schedule at the delivery.
+	// max_deliver of the Consumer or Queue at the delivery.
 	AckWaitMicros ids.DurationMicros
 	MaxDeliver    uint64
 	Receipt       string
@@ -1172,14 +1132,9 @@ type Answer struct {
 	// event left in the DLQ of the Consumer passes its dead_letter_max_age,
 	// a waiting event
 	// becomes due again, the visible_at of the next scheduled event of the
-	// Stream, the time at which its oldest visible event passes max_age, or
-	// the next scheduled time of the Schedule), and Mono is the earliest end
-	// of an ack_wait on clock.Mono.
+	// Stream or the time at which its oldest visible event passes max_age),
+	// and Mono is the earliest end of an ack_wait on clock.Mono.
 	NextDue NextDue
-	// TickLeft is, for Committed, true when the request settled a tick of
-	// a Schedule or moved one to its DLQ: the ticks that are not settled
-	// have room for another tick.
-	TickLeft bool
 	// OutboxDeliver is, for Committed, what the OutboxDeliver of the
 	// request did with each of its events, in the order of its events.
 	OutboxDeliver []OutboxDeliverOutcome

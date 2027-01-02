@@ -635,35 +635,6 @@ func TestExternalCatalogStampingInHarnessChecks(t *testing.T) {
 			})
 		}
 	})
-
-	t.Run("CheckShardPlacement allows ScheduleState delete only on sync entry", func(t *testing.T) {
-		smBytes, err := shardmap.Marshal(shardmap.Default())
-		if err != nil {
-			t.Fatal(err)
-		}
-		schedKey := append(append([]byte(nil), keys.ScheduleState.Tag()...), 0, 0, 0, 0, 0, 0, 0, 7)
-		schedDel := logentry.TableDelete{Key: schedKey}
-		layers := make(map[ids.ShardID]history.Model)
-		for _, id := range shardIDs() {
-			layers[id] = history.Model{Tables: map[string]string{}, Streams: map[logentry.StreamID][]history.StreamEvent{}}
-		}
-		layers[shardmap.MetaID].Tables[string(keyspace.ShardMapKey())] = string(smBytes)
-		syncOnly := map[ids.ShardID][]history.Commit{
-			dataShard: {{LSN: 1, Data: enc(1, 1, schedDel)}},
-		}
-		if vs := CheckShardPlacement(layers, syncOnly); len(vs) != 0 {
-			t.Fatalf("sync ScheduleState delete reported %v, want none", vs)
-		}
-		nonSync := map[ids.ShardID][]history.Commit{
-			dataShard: {
-				{LSN: 1, Data: enc(1, 1, ctrlPut)},
-				{LSN: 2, Data: enc(2, 1, schedDel)},
-			},
-		}
-		if vs := CheckShardPlacement(layers, nonSync); len(vs) != 1 || vs[0].Invariant != "SH-1" || !strings.Contains(vs[0].Message, "schedule_state") {
-			t.Fatalf("non-sync ScheduleState delete reported %v, want 1 SH-1 schedule_state violation", vs)
-		}
-	})
 }
 
 func TestShardPlacementMergeDecodeAndTxModelForJobProgressKeys(t *testing.T) {

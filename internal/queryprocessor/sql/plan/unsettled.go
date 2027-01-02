@@ -117,16 +117,15 @@ func unsettledKeys(u bind.UnsettledEvents, conds []*bind.Expr, place Place) Unse
 			k.Tenants = tenantRange(conds, place, place.Offset+slot)
 		}
 	}
-	shift := u.TickShift()
 	k.SeqLower, k.SeqUpper = streamBounds(conds, place, catalog.SeqColumn)
 	if sets := keySets(conds, place, catalog.OrderingKeyColumn); len(sets) > 0 {
 		k.KeyType, k.OrderingKeys = catalog.KeyTypeOrderingKey, sets[0].eval()
 		return k
 	}
-	states := keySets(conds, place, catalog.UnsettledStateColumn+shift)
+	states := keySets(conds, place, catalog.UnsettledStateColumn)
 	k.States = evalKeySets(states)
-	k.NotPending = notPending(conds, place, catalog.UnsettledStateColumn+shift)
-	k.DueLower, k.DueUpper = streamBounds(conds, place, catalog.UnsettledDueAtColumn+shift)
+	k.NotPending = notPending(conds, place, catalog.UnsettledStateColumn)
+	k.DueLower, k.DueUpper = streamBounds(conds, place, catalog.UnsettledDueAtColumn)
 	byDue := len(k.DueLower)+len(k.DueUpper) > 0
 	if len(states) == 0 && !k.NotPending && !byDue {
 		k.KeyType = catalog.KeyTypeEventSeq
@@ -338,7 +337,7 @@ type UnsettledPage struct {
 // and whose ORDER BY, with _seq at its end or before, is order.
 func unsettledPage(s *UnsettledScan, order []bind.SortKey) *UnsettledPage {
 	p := &UnsettledPage{Scan: s, SeqKey: -1, DueKey: -1}
-	dueAt := catalog.UnsettledDueAtColumn + s.Source.TickShift()
+	dueAt := catalog.UnsettledDueAtColumn
 	for k, key := range order {
 		slot, ok := key.Value.LocalSlot()
 		if !ok {
@@ -371,7 +370,7 @@ func (p *UnsettledPage) keyOrder(order []bind.SortKey) KeyOrder {
 	case len(keys) == 1 && (k.KeyType != catalog.KeyTypeOrderingKey || len(k.OrderingKeys.Values) == 1):
 		index = []int{catalog.SeqColumn}
 	case len(keys) == 2 && k.KeyType == catalog.KeyTypeDeliveryState && k.InProcess:
-		index = []int{catalog.UnsettledDueAtColumn + src.TickShift(), catalog.SeqColumn}
+		index = []int{catalog.UnsettledDueAtColumn, catalog.SeqColumn}
 		p.ByDue = true
 	default:
 		return NoKeyOrder

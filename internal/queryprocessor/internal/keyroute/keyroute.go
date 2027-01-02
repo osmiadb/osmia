@@ -26,9 +26,6 @@ const (
 	// Meta is the Meta Shard: the catalog, the ShardMap, the state of the
 	// cluster, and the table job leases.
 	Meta Placement = iota + 1
-	// Global is the Global Shard, or the Meta Shard for a read without the
-	// Global Shard.
-	Global
 	// PerShard marks a kind whose keys live independently on each shard (the
 	// Meta Shard, the Global Shard, and each Data Shard) under overlapping
 	// bytes, so a point read has no single owning shard and a scan reads every
@@ -91,7 +88,6 @@ func (r Route) RowData() bool { return r.Placement == RowData }
 var (
 	meta           = Route{Placement: Meta}
 	metaObject     = Route{Placement: Meta, Object: true}
-	global         = Route{Placement: Global}
 	perShard       = Route{Placement: PerShard}
 	stream         = Route{Placement: Stream}
 	tenantOnly     = Route{Placement: TenantOnly}
@@ -130,7 +126,6 @@ var routes = keys.NewTable(keys.Cases[Route]{
 	ColumnarMark:      table,
 	StreamEvent:       Route{Placement: Stream, Object: true},
 	StreamMeta:        stream,
-	ScheduleState:     global,
 	TenantFence:       Route{Placement: Fence},
 	OutboxMeta:        outbox,
 	OutboxPayload:     outbox,

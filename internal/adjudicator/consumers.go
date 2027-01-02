@@ -40,9 +40,7 @@ const (
 // does not have has its Has field false.
 //
 // A Queue is a Consumer too: its one competing delivery state, with the
-// object ID of the Queue as the ID of the Consumer and of its Stream. So is
-// a Schedule, a Queue of ticks whose Limits say IsSchedule, with the
-// automatic firing of Firing.
+// object ID of the Queue as the ID of the Consumer and of its Stream.
 type Consumer struct {
 	ID     ids.ObjectID
 	Stream logentry.StreamID
@@ -87,9 +85,6 @@ type Consumer struct {
 	// deliveries whose ack_wait passed. Every other operation of the
 	// Consumer takes effect as when it is not paused.
 	Paused bool
-	// Firing is the automatic firing of a Schedule. PAUSE SCHEDULE pauses
-	// the firing alone, so the Consumer of a Schedule is never Paused.
-	Firing ScheduleFiring
 }
 
 // ConsumerSet is the Consumers of the Streams of the shard, as one catalog
@@ -115,9 +110,6 @@ type ConsumerSet interface {
 	// the autonomous background work of the instance at the catalog version of
 	// the set.
 	BackgroundPaused() bool
-	// ScheduleResumeMicros returns the commit time of the last RESUME
-	// BACKGROUND that cleared BackgroundPaused, if any.
-	ScheduleResumeMicros() opt.Val[ids.EpochMicros]
 }
 
 // noConsumers is the set of a shard with no source of Consumers.
@@ -129,9 +121,6 @@ func (noConsumers) Consumer(ids.ObjectID) (Consumer, bool)          { return Con
 func (noConsumers) OfTenantType(ids.TenantTypeID) []ids.ObjectID    { return nil }
 func (noConsumers) OutboxPaused() bool                              { return false }
 func (noConsumers) BackgroundPaused() bool                          { return false }
-func (noConsumers) ScheduleResumeMicros() opt.Val[ids.EpochMicros] {
-	return opt.None[ids.EpochMicros]()
-}
 
 // inflightCap returns the most events in process of the tenant tenant of c:
 // MaxInflightPerTenant for a tenant, and MaxInflight for the events with no
@@ -211,7 +200,6 @@ type consumerDecider struct {
 	monoStart    clock.Mono
 	set          ConsumerSet
 	str          streamHooks
-	sch          scheduleHooks
 	leave        func(DeadlineKind, ids.EpochMicros)
 	leaveSizeDue func(ids.EpochMicros)
 	leaveMono    func(clock.Mono)
@@ -1096,13 +1084,7 @@ func (r *consumerDecider) locked(c *runConsumer, t *runCTenant, orderingKey stri
 // in the size limits of the Queue, and its position is deleted when
 // deletePos is true.
 func (r *consumerDecider) queueLeave(c *runConsumer, t *runCTenant, ev consumerkey.ConsumerEvent, deletePos bool) kvstage.Step[struct{}] {
-	if _, ab, ok := r.str.queueLeave(c.def.Stream, t.tenant, ev, deletePos).Unwrap(); !ok {
-		return ab.Into[struct{}]()
-	}
-	if c.def.Limits.IsSchedule {
-		return r.sch.tickLeft(c.id, ev.Seq)
-	}
-	return kvstage.Ready(struct{}{})
+	return r.str.queueLeave(c.def.Stream, t.tenant, ev, deletePos)
 }
 
 // opTenant returns the Consumer id of the Stream stream, with its state for

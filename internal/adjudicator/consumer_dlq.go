@@ -582,9 +582,6 @@ func (d *consumerDLQ) insertDLQ(op commitrequest.ConsumerInsertDLQ) kvstage.Step
 	if err := opConsumer(c, op.Consumer, op.Stream); err != nil {
 		return kvstage.Fault[struct{}](err)
 	}
-	if c.def.Limits.IsSchedule || op.Event.HasTick {
-		return kvstage.Fault[struct{}](fmt.Errorf("an INSERT INTO dead_letters() of the consumer %d puts an event that is a tick: %v, in a DLQ of a schedule: %v; only ticks come to a schedule, by its firings", op.Consumer, op.Event.HasTick, c.def.Limits.IsSchedule))
-	}
 	ev := op.Event
 	t, ab, ok := d.core.ctenant(c, tenantOf(ev.HasTenant, uint64(ev.TenantTypeID), ev.Tenant)).Unwrap()
 	if !ok {

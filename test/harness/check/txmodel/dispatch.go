@@ -424,7 +424,6 @@ var tenantRangeChecks = keys.NewTable(keys.Cases[tenantRangeCheck]{
 	ColumnarMark:    notTenantRange,
 	StreamEvent:     notTenantRange,
 	StreamMeta:      notTenantRange,
-	ScheduleState:   notTenantRange,
 	TenantFence:     notTenantRange,
 	OutboxMeta:      notTenantRange,
 	OutboxPayload:   notTenantRange,

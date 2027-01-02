@@ -22,21 +22,6 @@ func TestFormatHelpers(t *testing.T) {
 	if got := checkcore.DescribeTenant(true, "t1"); got != "of the tenant t1" {
 		t.Errorf("DescribeTenant(true) = %q", got)
 	}
-	if got := checkcore.TickTag("abc"); got != "<the tick abc>" {
-		t.Errorf("TickTag = %q", got)
-	}
-	if !checkcore.IsCronTick(opt.Some(logentry.TickCron)) || checkcore.IsCronTick(opt.Val[logentry.TickTrigger]{}) || checkcore.IsCronTick(opt.Some(logentry.TickManual)) {
-		t.Error("IsCronTick returned unexpected value")
-	}
-	if got := checkcore.TickTrigger(logentry.TickCron); got != "cron" {
-		t.Errorf("TickTrigger(TickCron) = %q, want %q", got, "cron")
-	}
-	if got := checkcore.TickTrigger(logentry.TickManual); got != "manual" {
-		t.Errorf("TickTrigger(TickManual) = %q, want %q", got, "manual")
-	}
-	if got := checkcore.TickTrigger(logentry.TickTrigger(9)); got != "<the trigger 9>" {
-		t.Errorf("TickTrigger(9) = %q, want %q", got, "<the trigger 9>")
-	}
 	if !checkcore.IsAlterEventsName(checkcore.AltEventsPrefix+"s") || checkcore.IsAlterEventsName("ev_a") {
 		t.Error("IsAlterEventsName returned unexpected value")
 	}

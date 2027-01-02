@@ -8,12 +8,12 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
-// DeliveryPolicy is the settings of the deliveries of a Consumer, of a
-// Queue, and of a Schedule, which share their bounds. A setting that the
+// DeliveryPolicy is the settings of the deliveries of a Consumer and of a
+// Queue, which share their bounds. A setting that the
 // object does not have holds no value.
 type DeliveryPolicy struct {
 	// MaxInflight is the most events in process for the whole object. A
-	// Schedule always has it. A Consumer and a Queue have it, or
+	// Consumer and a Queue have it, or
 	// TenantDeliveryLimits.MaxInflightPerTenant, and not both.
 	MaxInflight opt.Val[uint64]
 	AckWait     ids.DurationMicros
@@ -77,7 +77,7 @@ func (l TenantDeliveryLimits) validate(owner string) error {
 }
 
 // deliveryMessage is the fields of the settings of the deliveries that the
-// messages of a Consumer, of a Queue, and of a Schedule share.
+// messages of a Consumer and of a Queue share.
 type deliveryMessage interface {
 	GetMaxInflight() uint64
 	GetAckWaitMicros() int64

@@ -22,7 +22,6 @@ func TestReceiptTargetValidKindsAndMetadata(t *testing.T) {
 		{commitrequest.ReceiptObjectStream, "STREAM"},
 		{commitrequest.ReceiptObjectQueue, "QUEUE"},
 		{commitrequest.ReceiptObjectConsumer, "CONSUMER"},
-		{commitrequest.ReceiptObjectSchedule, "SCHEDULE"},
 	} {
 		target, err := commitrequest.NewReceiptTarget(tc.kind, name)
 		if err != nil {

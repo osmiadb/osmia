@@ -692,7 +692,6 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit, localOf map[logentry.LSN]loge
 		EventLogs:      ch.EventLogs,
 		EventLogNames:  ch.EventLogNames,
 		EventEntries:   ch.EventEntries,
-		ScheduleNames:  ch.ScheduleNames,
 		DroppedObjects: ch.DroppedObjects,
 	}); err != nil {
 		return err
@@ -704,8 +703,6 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit, localOf map[logentry.LSN]loge
 		Consumers:     ch.Consumers,
 		StreamNames:   ch.StreamNames,
 		Queues:        ch.Queues,
-		ScheduleNames: ch.ScheduleNames,
-		Schedules:     ch.Schedules,
 	}); err != nil {
 		return err
 	}

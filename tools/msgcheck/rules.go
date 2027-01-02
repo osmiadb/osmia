@@ -205,7 +205,6 @@ func isSafeFieldSelector(k pkgType, name string) bool {
 		return k.name == "StreamEvent" && slices.Contains([]string{
 			"EventID", "Seq", "EmittedAt", "VisibleAt",
 			"HasTenant", "TenantTypeID", "HasOrderingKey", "HasName",
-			"HasTick", "ScheduledAt", "Trigger",
 		}, name)
 	}
 	return false

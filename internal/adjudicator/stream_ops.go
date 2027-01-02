@@ -56,10 +56,7 @@ func (d *streamDecider) visibleAt(sch commitrequest.Schedule) (ids.EpochMicros, 
 // limitsKind returns the kind of the object of the events whose limits are
 // l, as the message and the metadata of an error name it.
 func limitsKind(l commitrequest.StreamLimits) (kind dberr.Msg, objectType dberr.FieldValue) {
-	switch {
-	case l.IsSchedule:
-		return dberr.Sprintf("schedule"), dberr.Field(reasons.MetadataObjectType, "SCHEDULE")
-	case l.IsQueue:
+	if l.IsQueue {
 		return dberr.Sprintf("queue"), dberr.Field(reasons.MetadataObjectType, "QUEUE")
 	}
 	return dberr.Sprintf("stream"), dberr.Field(reasons.MetadataObjectType, "STREAM")
@@ -89,8 +86,8 @@ func (d *streamDecider) emit(e commitrequest.StreamEmit) kvstage.Step[struct{}] 
 	if _, ab, ok := initG.Done().Unwrap(); !ok {
 		return ab.Into[struct{}]()
 	}
-	if c, queue := queueOf(d.set, s.id); queue != e.Limits.IsQueue || c.Limits.IsSchedule != e.Limits.IsSchedule {
-		return kvstage.Fault[struct{}](fmt.Errorf("an EMIT to the stream %d says that it is a queue: %v, and a schedule: %v, and the catalog of the request says %v and %v", s.id, e.Limits.IsQueue, e.Limits.IsSchedule, queue, c.Limits.IsSchedule))
+	if _, queue := queueOf(d.set, s.id); queue != e.Limits.IsQueue {
+		return kvstage.Fault[struct{}](fmt.Errorf("an EMIT to the stream %d says that it is a queue: %v, and the catalog of the request says %v", s.id, e.Limits.IsQueue, queue))
 	}
 	kind, objectType := limitsKind(e.Limits)
 	meta := []dberr.FieldValue{objectType, dberr.FieldIdent(reasons.MetadataObjectName, e.Name)}
@@ -157,9 +154,6 @@ func (d *streamDecider) emit(e commitrequest.StreamEmit) kvstage.Step[struct{}] 
 			testport.Scene(sceneStreamFullRejected)
 			return kvstage.Fault[struct{}](dberr.NewMsg(reasons.BufferFull, dberr.Sprintf("the %s %s has %d bytes of events on the shard, and an event of %d bytes would pass its max_bytes of %d bytes", kind, e.Name, shardBytes(), size, most), meta...))
 		}
-	}
-	if e.TickAtCommit {
-		ev.ScheduledAt = int64(d.now)
 	}
 	wasLive := t.live()
 	ref, err := d.place(s, &ev, d.now, visibleAt)

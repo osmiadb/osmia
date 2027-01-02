@@ -34,8 +34,6 @@ func (mv *MultiView) shardForKey(key []byte) (*shardSnap, error) {
 	switch route.Placement {
 	case keyroute.Meta:
 		return mv.meta, nil
-	case keyroute.Global:
-		return mv.globalOrMeta(), nil
 	case keyroute.PerShard:
 		return nil, shardLocalKeyError(kind)
 	case keyroute.Stream:
@@ -71,8 +69,6 @@ func (mv *MultiView) scanShards(lower, upper []byte) ([]*shardSnap, error) {
 	switch route.Placement {
 	case keyroute.Meta:
 		return []*shardSnap{mv.meta}, nil
-	case keyroute.Global:
-		return []*shardSnap{mv.globalOrMeta()}, nil
 	case keyroute.PerShard:
 		return mv.perShardScan(kind)
 	case keyroute.Stream:
@@ -173,13 +169,6 @@ func (mv *MultiView) perShardScan(k keys.Kind) ([]*shardSnap, error) {
 	return shards, nil
 }
 
-func (mv *MultiView) globalOrMeta() *shardSnap {
-	if mv.global != nil {
-		return mv.global
-	}
-	return mv.meta
-}
-
 // tenantShard returns the snapshot of the Data Shard that holds tenant kt.
 func (mv *MultiView) tenantShard(kt keyspace.Tenant) (*shardSnap, error) {
 	id, _ := kt.ID()
@@ -272,7 +261,6 @@ var tableKeyTenantDecoders = keys.NewTable(keys.Cases[tableKeyTenantDecoder]{
 	ShardMap:        notTableTenant,
 	StreamEvent:     notTableTenant,
 	StreamMeta:      notTableTenant,
-	ScheduleState:   notTableTenant,
 	TenantFence:     notTableTenant,
 	OutboxMeta:      notTableTenant,
 	OutboxPayload:   notTableTenant,
@@ -390,7 +378,6 @@ var tenantOrGlobalDecoders = keys.NewTable(keys.Cases[func(k keys.Kind, key []by
 	ColumnarMark:      notTenantOrGlobalKey,
 	StreamEvent:       notTenantOrGlobalKey,
 	StreamMeta:        notTenantOrGlobalKey,
-	ScheduleState:     notTenantOrGlobalKey,
 	TenantFence:       notTenantOrGlobalKey,
 	OutboxMeta:        notTenantOrGlobalKey,
 	OutboxPayload:     notTenantOrGlobalKey,
@@ -438,7 +425,6 @@ var noTenantTenantOrGlobalRangeChecks = keys.NewTable(keys.Cases[func(lower, upp
 	ColumnarMark:      noNoTenantRange,
 	StreamEvent:       noNoTenantRange,
 	StreamMeta:        noNoTenantRange,
-	ScheduleState:     noNoTenantRange,
 	TenantFence:       noNoTenantRange,
 	OutboxMeta:        noNoTenantRange,
 	OutboxPayload:     noNoTenantRange,
@@ -581,7 +567,6 @@ var streamTenantDecoders = keys.NewTable(keys.Cases[func(k keys.Kind, key []byte
 	RowIdCounter:      notStreamKey,
 	RowIdMap:          notStreamKey,
 	ColumnarMark:      notStreamKey,
-	ScheduleState:     notStreamKey,
 	TenantFence:       notStreamKey,
 	OutboxMeta:        notStreamKey,
 	OutboxPayload:     notStreamKey,
@@ -634,7 +619,6 @@ var noTenantStreamRangeChecks = keys.NewTable(keys.Cases[func(lower, upper []byt
 	RowIdMap:          noNoTenantRange,
 	ColumnarMark:      noNoTenantRange,
 	StreamMeta:        noNoTenantRange,
-	ScheduleState:     noNoTenantRange,
 	TenantFence:       noNoTenantRange,
 	OutboxMeta:        noNoTenantRange,
 	OutboxPayload:     noNoTenantRange,
@@ -792,7 +776,6 @@ var outboxPartyDecoders = keys.NewTable(keys.Cases[func(k keys.Kind, key []byte)
 	ColumnarMark:      notOutboxKey,
 	StreamEvent:       notOutboxKey,
 	StreamMeta:        notOutboxKey,
-	ScheduleState:     notOutboxKey,
 	TenantFence:       notOutboxKey,
 	ControlState:      notOutboxKey,
 	DatabaseId:        notOutboxKey,

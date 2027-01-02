@@ -288,15 +288,6 @@ kinds {
   class: KEY_CLASS_DATA
 }
 kinds {
-  name: "schedule_state"
-  tag: "1d"
-  parts: "schedule ID"
-  value: "The state of the automatic firing, as 52 bytes: the last scheduled time that the DB counted, the counts of the skipped times by reason, the reason of the last skip, the reason that the firing waits, and the last tick that the automatic firing added"
-  description: "The state of the automatic firing of one Schedule. Only the Global Shard has keys of this kind"
-  encodings: "uint"
-  class: KEY_CLASS_DATA
-}
-kinds {
   name: "tenant_fence"
   tag: "1e"
   parts: "tenant ID"
@@ -487,3 +478,4 @@ retired: "columnar_seq"
 retired: "columnar_table"
 retired: "stream_state"
 retired: "completed_event"
+retired: "schedule_state"

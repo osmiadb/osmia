@@ -8,7 +8,6 @@ import (
 	"reflect"
 	"slices"
 	"testing"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -625,17 +624,6 @@ func TestSavepointDifferentialReplayMatchesDirectRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	schedVal, err := catalog.EncodeDescriptor(&catalog.Schedule{
-		ID: 4, Cron: "0 9 * * *", TimeZone: "UTC", MaxSizeBytes: 64 << 20,
-		DeliveryPolicy: catalog.DeliveryPolicy{
-			MaxInflight: opt.Some[uint64](1), AckWait: 300_000_000, MaxDeliver: 5, MaxDefer: catalog.ConsumerMaxDeferDefault,
-			RetryDelayMin: 5_000_000, RetryDelayMax: 300_000_000,
-		},
-		Anchor: catalog.CommitTimeAt(ids.EpochMicrosOf(time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC))),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	consVal, err := catalog.EncodeDescriptor(&catalog.Consumer{
 		ID: 9, Stream: 3, StreamSchema: "public", StreamName: "s", Start: catalog.StartLatest{},
 		DeliveryPolicy: catalog.DeliveryPolicy{
@@ -652,7 +640,6 @@ func TestSavepointDifferentialReplayMatchesDirectRun(t *testing.T) {
 		s := newSnapshot(1,
 			"rk1", "rv1", "rk2", "rv2",
 			string(catalog.DescriptorKey(3)), string(streamVal),
-			string(catalog.DescriptorKey(4)), string(schedVal),
 			string(catalog.DescriptorKey(9)), string(consVal),
 		)
 		tx := New(s, &counter{}, request(t))

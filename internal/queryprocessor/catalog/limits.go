@@ -60,7 +60,7 @@ func CheckDefinition(d Descriptor, name dberr.Ident, value []byte) error {
 				return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the %s %s would have %d %s, more than the limit of %d %s of an %s", dberr.IdentOf(kind), name, l.n, l.what, l.limit, l.what, dberr.IdentOf(kind)))
 			}
 		}
-	case *Namespace, *NominalType, *Table, *Consumer, *Schedule:
+	case *Namespace, *NominalType, *Table, *Consumer:
 	}
 	if events != nil {
 		for _, l := range []struct {

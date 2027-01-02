@@ -954,7 +954,6 @@ func targetSortKey(t authz.PrivilegeTarget) string {
 		Stream:     func(s, n types.ValidName) string { return "4:" + s.String() + "\x00" + n.String() },
 		Queue:      func(s, n types.ValidName) string { return "5:" + s.String() + "\x00" + n.String() },
 		Consumer:   func(s, n types.ValidName) string { return "6:" + s.String() + "\x00" + n.String() },
-		Schedule:   func(s, n types.ValidName) string { return "7:" + s.String() + "\x00" + n.String() },
 		Event:      func(s, n types.ValidName) string { return "9:" + s.String() + "\x00" + n.String() },
 		SystemView: func(v types.ValidName) string { return "8:" + v.String() },
 	})

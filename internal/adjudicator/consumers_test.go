@@ -25,12 +25,11 @@ import (
 
 // testSet is a ConsumerSet of the tests.
 type testSet struct {
-	catalog              logentry.LSN
-	byStream             map[logentry.StreamID][]ids.ObjectID
-	consumers            map[ids.ObjectID]Consumer
-	outboxPaused         bool
-	backgroundPaused     bool
-	scheduleResumeMicros opt.Val[ids.EpochMicros]
+	catalog          logentry.LSN
+	byStream         map[logentry.StreamID][]ids.ObjectID
+	consumers        map[ids.ObjectID]Consumer
+	outboxPaused     bool
+	backgroundPaused bool
 	// onStream, when non-nil, runs in Stream, which a decision calls while
 	// it prepares an EMIT.
 	onStream func()
@@ -59,8 +58,6 @@ func (s *testSet) OutboxPaused() bool { return s.outboxPaused }
 
 func (s *testSet) BackgroundPaused() bool { return s.backgroundPaused }
 
-func (s *testSet) ScheduleResumeMicros() opt.Val[ids.EpochMicros] { return s.scheduleResumeMicros }
-
 func (s *testSet) OfTenantType(typeID ids.TenantTypeID) []ids.ObjectID {
 	var out []ids.ObjectID
 	for _, id := range slices.Sorted(maps.Keys(s.consumers)) {
@@ -76,7 +73,7 @@ func (s *testSet) add(c Consumer) *testSet {
 	n := &testSet{
 		catalog: s.catalog, byStream: map[logentry.StreamID][]ids.ObjectID{},
 		consumers: maps.Clone(s.consumers), outboxPaused: s.outboxPaused,
-		backgroundPaused: s.backgroundPaused, scheduleResumeMicros: s.scheduleResumeMicros,
+		backgroundPaused: s.backgroundPaused,
 	}
 	for k, v := range s.byStream {
 		n.byStream[k] = slices.Clone(v)
@@ -264,10 +261,7 @@ func (e *consumerEnv) settle(t *testing.T, c Consumer, d commitrequest.Delivery,
 		t.Fatal(err)
 	}
 	kind, name := commitrequest.ReceiptObjectConsumer, fmt.Sprintf("c%d", c.ID)
-	switch {
-	case c.Limits.IsSchedule:
-		kind, name = commitrequest.ReceiptObjectSchedule, fmt.Sprintf("sch%d", c.ID)
-	case c.Limits.IsQueue:
+	if c.Limits.IsQueue {
 		kind, name = commitrequest.ReceiptObjectQueue, fmt.Sprintf("q%d", c.ID)
 	}
 	target := mustReceiptTarget(t, kind, "public", name)

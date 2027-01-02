@@ -55,7 +55,6 @@ var countsTowardCatalogMaxBytes = keys.NewTable(keys.Cases[bool]{
 	ColumnarMark:      false,
 	StreamEvent:       false,
 	StreamMeta:        false,
-	ScheduleState:     false,
 	TenantFence:       false,
 	OutboxMeta:        false,
 	OutboxPayload:     false,
@@ -176,13 +175,13 @@ const (
 	GrantTargetStream
 	GrantTargetQueue
 	GrantTargetConsumer
-	GrantTargetSchedule
+	_ // 8 is unused; stored grant keys reserve it.
 	GrantTargetEvent
 )
 
 // Valid reports whether k is a defined grant target kind.
 func (k GrantTargetKind) Valid() bool {
-	return k >= GrantTargetInstance && k <= GrantTargetEvent
+	return k >= GrantTargetInstance && k <= GrantTargetEvent && k != 8
 }
 
 // String returns the SQL keyword form of k.
@@ -202,8 +201,6 @@ func (k GrantTargetKind) String() string {
 		return "QUEUE"
 	case GrantTargetConsumer:
 		return "CONSUMER"
-	case GrantTargetSchedule:
-		return "SCHEDULE"
 	case GrantTargetEvent:
 		return "EVENT"
 	case GrantTargetUnspecified:
@@ -227,8 +224,6 @@ func (k GrantTargetKind) SysviewType() string {
 		return "QUEUE"
 	case GrantTargetConsumer:
 		return "CONSUMER"
-	case GrantTargetSchedule:
-		return "SCHEDULE"
 	case GrantTargetEvent:
 		return "EVENT"
 	case GrantTargetUnspecified, GrantTargetInstance:
@@ -251,8 +246,6 @@ func GrantTargetKindOf(k ObjectKind) (GrantTargetKind, bool) {
 		return GrantTargetQueue, true
 	case KindConsumer:
 		return GrantTargetConsumer, true
-	case KindSchedule:
-		return GrantTargetSchedule, true
 	case KindEvent:
 		return GrantTargetEvent, true
 	}
@@ -276,8 +269,6 @@ func grantTargetKindMessage(k GrantTargetKind) internalv1.GrantTargetKind {
 		return internalv1.GrantTargetKind_GRANT_TARGET_KIND_QUEUE
 	case GrantTargetConsumer:
 		return internalv1.GrantTargetKind_GRANT_TARGET_KIND_CONSUMER
-	case GrantTargetSchedule:
-		return internalv1.GrantTargetKind_GRANT_TARGET_KIND_SCHEDULE
 	case GrantTargetEvent:
 		return internalv1.GrantTargetKind_GRANT_TARGET_KIND_EVENT
 	case GrantTargetUnspecified:
@@ -302,8 +293,6 @@ func grantTargetKindFromMessage(m internalv1.GrantTargetKind) GrantTargetKind {
 		return GrantTargetQueue
 	case internalv1.GrantTargetKind_GRANT_TARGET_KIND_CONSUMER:
 		return GrantTargetConsumer
-	case internalv1.GrantTargetKind_GRANT_TARGET_KIND_SCHEDULE:
-		return GrantTargetSchedule
 	case internalv1.GrantTargetKind_GRANT_TARGET_KIND_EVENT:
 		return GrantTargetEvent
 	case internalv1.GrantTargetKind_GRANT_TARGET_KIND_UNSPECIFIED:
@@ -330,7 +319,6 @@ type grantTargetVisitor interface {
 	stream(schema, object types.ValidName)
 	queue(schema, object types.ValidName)
 	consumer(schema, object types.ValidName)
-	schedule(schema, object types.ValidName)
 	event(schema, object types.ValidName)
 }
 
@@ -341,7 +329,6 @@ type tableGrantTarget struct{ schema, object types.ValidName }
 type streamGrantTarget struct{ schema, object types.ValidName }
 type queueGrantTarget struct{ schema, object types.ValidName }
 type consumerGrantTarget struct{ schema, object types.ValidName }
-type scheduleGrantTarget struct{ schema, object types.ValidName }
 type eventGrantTarget struct{ schema, object types.ValidName }
 
 func (instanceGrantTarget) acceptGrantTarget(v grantTargetVisitor) { v.instance() }
@@ -353,7 +340,6 @@ func (t tableGrantTarget) acceptGrantTarget(v grantTargetVisitor)    { v.table(t
 func (t streamGrantTarget) acceptGrantTarget(v grantTargetVisitor)   { v.stream(t.schema, t.object) }
 func (t queueGrantTarget) acceptGrantTarget(v grantTargetVisitor)    { v.queue(t.schema, t.object) }
 func (t consumerGrantTarget) acceptGrantTarget(v grantTargetVisitor) { v.consumer(t.schema, t.object) }
-func (t scheduleGrantTarget) acceptGrantTarget(v grantTargetVisitor) { v.schedule(t.schema, t.object) }
 func (t eventGrantTarget) acceptGrantTarget(v grantTargetVisitor)    { v.event(t.schema, t.object) }
 
 // GrantTargetCases handles every GrantTarget variant.
@@ -367,7 +353,6 @@ type GrantTargetCases[R any] struct {
 	Stream     func(schema, object types.ValidName) R
 	Queue      func(schema, object types.ValidName) R
 	Consumer   func(schema, object types.ValidName) R
-	Schedule   func(schema, object types.ValidName) R
 	Event      func(schema, object types.ValidName) R
 }
 
@@ -383,7 +368,6 @@ func (m *grantTargetMatcher[R]) table(s, o types.ValidName)      { m.out = m.cas
 func (m *grantTargetMatcher[R]) stream(s, o types.ValidName)     { m.out = m.cases.Stream(s, o) }
 func (m *grantTargetMatcher[R]) queue(s, o types.ValidName)      { m.out = m.cases.Queue(s, o) }
 func (m *grantTargetMatcher[R]) consumer(s, o types.ValidName)   { m.out = m.cases.Consumer(s, o) }
-func (m *grantTargetMatcher[R]) schedule(s, o types.ValidName)   { m.out = m.cases.Schedule(s, o) }
 func (m *grantTargetMatcher[R]) event(s, o types.ValidName)      { m.out = m.cases.Event(s, o) }
 
 func validGrantSchema(schema types.ValidName) bool {
@@ -445,14 +429,6 @@ func ConsumerGrantTarget(schema, object types.ValidName) GrantTarget {
 	return GrantTarget{impl: consumerGrantTarget{schema: schema, object: object}}
 }
 
-// ScheduleGrantTarget returns a GrantTarget for schedule schema.object, or zero if invalid.
-func ScheduleGrantTarget(schema, object types.ValidName) GrantTarget {
-	if !validGrantObject(schema, object) {
-		return GrantTarget{}
-	}
-	return GrantTarget{impl: scheduleGrantTarget{schema: schema, object: object}}
-}
-
 // EventGrantTarget returns a GrantTarget for event schema.object, or zero if invalid.
 func EventGrantTarget(schema, object types.ValidName) GrantTarget {
 	if !validGrantObject(schema, object) {
@@ -475,8 +451,6 @@ func ObjectGrantTarget(kind GrantTargetKind, schema, object types.ValidName) (Gr
 		t = QueueGrantTarget(schema, object)
 	case GrantTargetConsumer:
 		t = ConsumerGrantTarget(schema, object)
-	case GrantTargetSchedule:
-		t = ScheduleGrantTarget(schema, object)
 	case GrantTargetEvent:
 		t = EventGrantTarget(schema, object)
 	case GrantTargetUnspecified, GrantTargetInstance, GrantTargetSchema:
@@ -508,7 +482,6 @@ func (t GrantTarget) Kind() GrantTargetKind {
 		Stream:     func(types.ValidName, types.ValidName) GrantTargetKind { return GrantTargetStream },
 		Queue:      func(types.ValidName, types.ValidName) GrantTargetKind { return GrantTargetQueue },
 		Consumer:   func(types.ValidName, types.ValidName) GrantTargetKind { return GrantTargetConsumer },
-		Schedule:   func(types.ValidName, types.ValidName) GrantTargetKind { return GrantTargetSchedule },
 		Event:      func(types.ValidName, types.ValidName) GrantTargetKind { return GrantTargetEvent },
 	})
 }
@@ -528,7 +501,6 @@ func (t GrantTarget) Locator() string {
 		Stream:     obj,
 		Queue:      obj,
 		Consumer:   obj,
-		Schedule:   obj,
 		Event:      obj,
 	})
 }
@@ -549,7 +521,6 @@ func (t GrantTarget) Ident() dberr.Ident {
 		Stream:     obj,
 		Queue:      obj,
 		Consumer:   obj,
-		Schedule:   obj,
 		Event:      obj,
 	})
 }
@@ -658,18 +629,18 @@ var privilegeSpecs = []privilegeSpec{
 	{authz.PrivCrossTenantSelect, targetMask(GrantTargetTenantType)},
 	{authz.PrivFence, targetMask(GrantTargetTenantType)},
 	{authz.PrivPurge, targetMask(GrantTargetTenantType)},
-	{authz.PrivSelect, targetMask(GrantTargetTable, GrantTargetStream, GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule, GrantTargetEvent)},
+	{authz.PrivSelect, targetMask(GrantTargetTable, GrantTargetStream, GrantTargetQueue, GrantTargetConsumer, GrantTargetEvent)},
 	{authz.PrivInsert, targetMask(GrantTargetTable, GrantTargetQueue, GrantTargetConsumer)},
 	{authz.PrivUpdate, targetMask(GrantTargetTable)},
-	{authz.PrivDelete, targetMask(GrantTargetTable, GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule)},
+	{authz.PrivDelete, targetMask(GrantTargetTable, GrantTargetQueue, GrantTargetConsumer)},
 	{authz.PrivTruncate, targetMask(GrantTargetTable, GrantTargetStream, GrantTargetQueue, GrantTargetEvent)},
 	{authz.PrivJob, targetMask(GrantTargetTable)},
 	{authz.PrivEmit, targetMask(GrantTargetStream, GrantTargetQueue, GrantTargetEvent)},
 	{authz.PrivEmitAsync, targetMask(GrantTargetStream, GrantTargetQueue)},
 	{authz.PrivSubscribe, targetMask(GrantTargetStream)},
-	{authz.PrivConsume, targetMask(GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule)},
-	{authz.PrivRedrive, targetMask(GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule)},
-	{authz.PrivPause, targetMask(GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule)},
+	{authz.PrivConsume, targetMask(GrantTargetQueue, GrantTargetConsumer)},
+	{authz.PrivRedrive, targetMask(GrantTargetQueue, GrantTargetConsumer)},
+	{authz.PrivPause, targetMask(GrantTargetQueue, GrantTargetConsumer)},
 }
 
 var (
@@ -828,7 +799,7 @@ func parseGrantTarget(kind GrantTargetKind, locator string) (GrantTarget, error)
 			return GrantTarget{}, err
 		}
 		return SchemaGrantTarget(sn), nil
-	case GrantTargetTenantType, GrantTargetTable, GrantTargetStream, GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule, GrantTargetEvent:
+	case GrantTargetTenantType, GrantTargetTable, GrantTargetStream, GrantTargetQueue, GrantTargetConsumer, GrantTargetEvent:
 		s, o, ok := strings.Cut(locator, ".")
 		if !ok {
 			return GrantTarget{}, fmt.Errorf("%s grant target locator lacks '.'", kind)
@@ -971,7 +942,6 @@ func EncodeGrantRecord(g GrantRecord) ([]byte, error) {
 		Stream:     obj(GrantTargetStream),
 		Queue:      obj(GrantTargetQueue),
 		Consumer:   obj(GrantTargetConsumer),
-		Schedule:   obj(GrantTargetSchedule),
 		Event:      obj(GrantTargetEvent),
 	})
 	b, err := marshal(&internalv1.GrantRecord{
@@ -1026,7 +996,7 @@ func DecodeGrantRecord(value []byte) (GrantRecord, error) {
 			return GrantRecord{}, fmt.Errorf("decode grant record: %w", err)
 		}
 		target = SchemaGrantTarget(schema)
-	case GrantTargetTenantType, GrantTargetTable, GrantTargetStream, GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule, GrantTargetEvent:
+	case GrantTargetTenantType, GrantTargetTable, GrantTargetStream, GrantTargetQueue, GrantTargetConsumer, GrantTargetEvent:
 		schema, err := types.ParseName("schema", rawSchema)
 		if err != nil {
 			return GrantRecord{}, fmt.Errorf("decode grant record: %w", err)

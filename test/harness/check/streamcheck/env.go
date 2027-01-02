@@ -47,7 +47,6 @@ type ApplyChanges struct {
 	EventLogs      map[catalog.ObjectID]*catalog.Event
 	EventLogNames  map[string]catalog.ObjectID
 	EventEntries   []logentry.Mutation
-	ScheduleNames  map[string]catalog.ObjectID
 	DroppedObjects []catalog.ObjectID
 }
 
@@ -81,10 +80,6 @@ func streamEventView(ce *committedEvent) checkcore.StreamEventView {
 	if ce.dlqOf != "" {
 		dlqOf = opt.Some(ce.dlqOf)
 	}
-	var tick opt.Val[logentry.TickTrigger]
-	if ce.event.HasTick {
-		tick = opt.Some(ce.event.Trigger)
-	}
 	return checkcore.StreamEventView{
 		ID:          ce.event.EventID,
 		Stream:      ce.stream,
@@ -93,7 +88,6 @@ func streamEventView(ce *committedEvent) checkcore.StreamEventView {
 		Seq:         uint64(ce.event.Seq),
 		EmittedAt:   int64(ce.event.EmittedAt),
 		VisibleAt:   int64(ce.event.VisibleAt),
-		ScheduledAt: ce.event.ScheduledAt,
 		Size:        checkcore.EventSize(ce.event),
 		Tenant:      tn,
 		OrderingKey: okKey,
@@ -103,7 +97,6 @@ func streamEventView(ce *committedEvent) checkcore.StreamEventView {
 		UnschedAt:   unsched,
 		CanceledAt:  canceled,
 		DLQOf:       dlqOf,
-		Tick:        tick,
 	}
 }
 

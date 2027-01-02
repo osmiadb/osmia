@@ -83,7 +83,7 @@ func TestTheNamesOfOneNamespaceAreOneRange(t *testing.T) {
 }
 
 func TestANameTargetDecodesToWhatWasEncoded(t *testing.T) {
-	for _, target := range []NameTarget{{KindNamespace, PublicID}, {KindTable, 2}, {KindTable, math.MaxUint64}, {KindStream, 3}, {KindQueue, 4}, {KindSchedule, 5}} {
+	for _, target := range []NameTarget{{KindNamespace, PublicID}, {KindTable, 2}, {KindTable, math.MaxUint64}, {KindStream, 3}, {KindQueue, 4}, {KindEvent, 5}} {
 		value, err := EncodeNameTarget(target)
 		if err != nil {
 			t.Fatalf("EncodeNameTarget(%v): %v", target, err)
@@ -201,7 +201,7 @@ func TestListObjectsListsOneKindByNamespaceAndName(t *testing.T) {
 	}
 }
 
-// The limits of a Stream, a Queue, and a Schedule hold each limit that the
+// The limits of a Stream and a Queue hold each limit that the
 // definition has, and no other.
 func TestTheLimitsOfAnObjectAreThoseOfItsDefinition(t *testing.T) {
 	s := NewStream(1)
@@ -221,10 +221,6 @@ func TestTheLimitsOfAnObjectAreThoseOfItsDefinition(t *testing.T) {
 	if got, want := q.Limits(), (Limits{MaxSize: opt.Some[uint64](3 << 20), IsQueue: true}); got != want {
 		t.Errorf("the limits of a queue = %+v, want %+v", got, want)
 	}
-	sc := newSchedule(3)
-	if got, want := sc.Limits(), (Limits{MaxSize: opt.Some(sc.MaxSizeBytes), IsQueue: true, IsSchedule: true}); got != want {
-		t.Errorf("the limits of a schedule = %+v, want %+v", got, want)
-	}
 }
 
 func TestObjectKindReceiptKind(t *testing.T) {
@@ -239,7 +235,7 @@ func TestObjectKindReceiptKind(t *testing.T) {
 		{KindConsumer, commitrequest.ReceiptObjectConsumer, true},
 		{KindType, 0, false},
 		{KindQueue, commitrequest.ReceiptObjectQueue, true},
-		{KindSchedule, commitrequest.ReceiptObjectSchedule, true},
+		{KindEvent, 0, false},
 	}
 	for _, tc := range cases {
 		gotKind, gotOK := tc.kind.ReceiptKind()
@@ -247,7 +243,7 @@ func TestObjectKindReceiptKind(t *testing.T) {
 			t.Errorf("%s.ReceiptKind() = (%v, %v), want (%v, %v)", tc.kind, gotKind, gotOK, tc.wantKind, tc.wantOK)
 		}
 	}
-	for _, k := range []ObjectKind{0, KindSchedule + 1} {
+	for _, k := range []ObjectKind{0, KindEvent + 1} {
 		if gotKind, gotOK := k.ReceiptKind(); gotKind != 0 || gotOK {
 			t.Errorf("%s.ReceiptKind() = (%v, %v), want (0, false)", k, gotKind, gotOK)
 		}

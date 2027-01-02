@@ -271,7 +271,6 @@ func (h *streamHistory) checker() *TxChecker {
 			StreamNames:    ch.StreamNames,
 			Streams:        ch.Streams,
 			Queues:         ch.Queues,
-			ScheduleNames:  ch.ScheduleNames,
 			DroppedObjects: ch.DroppedObjects,
 		}); err != nil {
 			h.t.Fatal(err)

@@ -17,7 +17,7 @@ import (
 )
 
 // While the clock fault drop_sync_hold is on, the retirement pass skips
-// syncing dropped Streams, Queues, Consumers, and Schedules from Meta to Data
+// syncing dropped Streams, Queues, and Consumers from Meta to Data
 // Shards, leaving the StreamRoot and keys on the Data Shard at the older
 // catalog version. Once the fault is off, the next retirement pass catches
 // the Data Shard up to Meta's catalog version and removes the StreamRoot and

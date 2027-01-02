@@ -585,10 +585,6 @@ func (*streamOpStatsVisitor) VisitConsumerDeleteDLQ(commitrequest.ConsumerDelete
 func (*streamOpStatsVisitor) VisitConsumerInsertDLQ(commitrequest.ConsumerInsertDLQ) error {
 	return nil
 }
-func (*streamOpStatsVisitor) VisitScheduleFire(commitrequest.ScheduleFire) error { return nil }
-func (*streamOpStatsVisitor) VisitScheduleLiquidate(commitrequest.ScheduleLiquidate) error {
-	return nil
-}
 func (*streamOpStatsVisitor) VisitOutboxDeliver(commitrequest.OutboxDeliver) error { return nil }
 func (*streamOpStatsVisitor) VisitOutboxAck(commitrequest.OutboxAck) error         { return nil }
 func (*streamOpStatsVisitor) VisitOutboxRetireDedup(commitrequest.OutboxRetireDedup) error {

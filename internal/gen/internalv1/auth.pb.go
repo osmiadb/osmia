@@ -33,7 +33,6 @@ const (
 	GrantTargetKind_GRANT_TARGET_KIND_STREAM      GrantTargetKind = 5
 	GrantTargetKind_GRANT_TARGET_KIND_QUEUE       GrantTargetKind = 6
 	GrantTargetKind_GRANT_TARGET_KIND_CONSUMER    GrantTargetKind = 7
-	GrantTargetKind_GRANT_TARGET_KIND_SCHEDULE    GrantTargetKind = 8
 	GrantTargetKind_GRANT_TARGET_KIND_EVENT       GrantTargetKind = 9
 )
 
@@ -48,7 +47,6 @@ var (
 		5: "GRANT_TARGET_KIND_STREAM",
 		6: "GRANT_TARGET_KIND_QUEUE",
 		7: "GRANT_TARGET_KIND_CONSUMER",
-		8: "GRANT_TARGET_KIND_SCHEDULE",
 		9: "GRANT_TARGET_KIND_EVENT",
 	}
 	GrantTargetKind_value = map[string]int32{
@@ -60,7 +58,6 @@ var (
 		"GRANT_TARGET_KIND_STREAM":      5,
 		"GRANT_TARGET_KIND_QUEUE":       6,
 		"GRANT_TARGET_KIND_CONSUMER":    7,
-		"GRANT_TARGET_KIND_SCHEDULE":    8,
 		"GRANT_TARGET_KIND_EVENT":       9,
 	}
 )
@@ -584,7 +581,7 @@ const file_internal_v1_auth_proto_rawDesc = "" +
 	"generation\x18\x0e \x01(\x04R\n" +
 	"generation\",\n" +
 	"\x0fTokenHashRecord\x12\x19\n" +
-	"\btoken_id\x18\x01 \x01(\x04R\atokenId*\xca\x02\n" +
+	"\btoken_id\x18\x01 \x01(\x04R\atokenId*\xcc\x02\n" +
 	"\x0fGrantTargetKind\x12!\n" +
 	"\x1dGRANT_TARGET_KIND_UNSPECIFIED\x10\x00\x12\x1e\n" +
 	"\x1aGRANT_TARGET_KIND_INSTANCE\x10\x01\x12\x1c\n" +
@@ -593,9 +590,8 @@ const file_internal_v1_auth_proto_rawDesc = "" +
 	"\x17GRANT_TARGET_KIND_TABLE\x10\x04\x12\x1c\n" +
 	"\x18GRANT_TARGET_KIND_STREAM\x10\x05\x12\x1b\n" +
 	"\x17GRANT_TARGET_KIND_QUEUE\x10\x06\x12\x1e\n" +
-	"\x1aGRANT_TARGET_KIND_CONSUMER\x10\a\x12\x1e\n" +
-	"\x1aGRANT_TARGET_KIND_SCHEDULE\x10\b\x12\x1b\n" +
-	"\x17GRANT_TARGET_KIND_EVENT\x10\tB\x9b\x01\n" +
+	"\x1aGRANT_TARGET_KIND_CONSUMER\x10\a\x12\x1b\n" +
+	"\x17GRANT_TARGET_KIND_EVENT\x10\t\"\x04\b\b\x10\b*\x1aGRANT_TARGET_KIND_SCHEDULEB\x9b\x01\n" +
 	"\x0fcom.internal.v1B\tAuthProtoP\x01Z0github.com/osmiadb/osmia/internal/gen/internalv1\xa2\x02\x03IXX\xaa\x02\vInternal.V1\xca\x02\vInternal\\V1\xe2\x02\x17Internal\\V1\\GPBMetadata\xea\x02\fInternal::V1b\x06proto3"
 
 var (

@@ -1,6 +1,6 @@
 // Package quiescecheck verifies OP-4 over committed entries: while a shard's
 // applied control_state has background_paused set, no autonomous entry
-// (ScheduleFire, ConsumerDeliver, ConsumerExpire, StreamPromote, StreamExpire,
+// (ConsumerDeliver, ConsumerExpire, StreamPromote, StreamExpire,
 // OutboxDeliver, or TableTTLChunk) commits, while client operations, catalog
 // sync, physical retirement, and valid settlements or extensions on INFLIGHT
 // deliveries keep working.
@@ -50,9 +50,8 @@ type EntryOrigin uint8
 
 const (
 	// OriginAutonomous marks an autonomous background entry (Deliver, Expire,
-	// ScheduleFire, OutboxDeliver, TableTTLChunk, JobStageAdvance,
-	// JobBackfillChunk, JobProgressCleanup, JobRetentionGC, or PAUSE BACKGROUND
-	// control write).
+	// OutboxDeliver, TableTTLChunk, JobStageAdvance, JobBackfillChunk,
+	// JobProgressCleanup, JobRetentionGC, or PAUSE BACKGROUND control write).
 	OriginAutonomous EntryOrigin = iota
 	// OriginClient marks a client-initiated batch, StartJob, ControlJob, or
 	// DROP CASCADE entry.
@@ -79,14 +78,12 @@ type settleEntry struct {
 	used   bool
 }
 
-// Checker tracks per-shard background_paused state, schedule firing state, and
-// delivery/settlement identities across committed entries to detect autonomous
-// OP-4 violations.
+// Checker tracks per-shard background_paused state and delivery/settlement
+// identities across committed entries to detect autonomous OP-4 violations.
 type Checker struct {
 	paused         map[ids.ShardID]bool
 	prevDelivering map[receiptKey]bool
 	activeToken    map[evConsumerKey]uint64
-	lastSched      map[ids.ObjectID]streamkey.ScheduleState
 	lastJobs       map[ids.JobID]jobfmt.JobRecord
 	lastTables     map[ids.ObjectID]*catalog.Table
 	settles        map[receiptKey][]*settleEntry
@@ -130,7 +127,6 @@ func NewChecker(consumes []history.ConsumeRecord) *Checker {
 		paused:         map[ids.ShardID]bool{},
 		prevDelivering: map[receiptKey]bool{},
 		activeToken:    map[evConsumerKey]uint64{},
-		lastSched:      map[ids.ObjectID]streamkey.ScheduleState{},
 		lastJobs:       map[ids.JobID]jobfmt.JobRecord{},
 		lastTables:     map[ids.ObjectID]*catalog.Table{},
 		settles:        settles,
@@ -163,23 +159,6 @@ func ChangesControlState(e logentry.Entry) bool {
 		}
 	}
 	return false
-}
-
-// isTickLeftUpdate reports whether a ScheduleState put only cleared the last
-// automatic tick marker without advancing scheduling or skip counters.
-func isTickLeftUpdate(prev streamkey.ScheduleState, hasPrev bool, next streamkey.ScheduleState) bool {
-	if next.HasLastAutoTick {
-		return false
-	}
-	if hasPrev {
-		return next.HasLastScheduled == prev.HasLastScheduled &&
-			next.LastScheduledMicros == prev.LastScheduledMicros &&
-			next.SkippedMissedCount == prev.SkippedMissedCount &&
-			next.SkippedStillRunningCount == prev.SkippedStillRunningCount &&
-			next.LastSkipReason == prev.LastSkipReason &&
-			next.BlockedReason == prev.BlockedReason
-	}
-	return !next.HasLastScheduled && next.SkippedMissedCount == 0 && next.SkippedStillRunningCount == 0
 }
 
 // Apply inspects one committed entry on shard under origin.
@@ -323,11 +302,6 @@ func (c *Checker) Apply(findings *checkcore.Findings, shard ids.ShardID, lsn log
 		}
 	}()
 
-	type schedPutRec struct {
-		id    ids.ObjectID
-		state streamkey.ScheduleState
-		valid bool
-	}
 	type infPutRec struct {
 		key evConsumerKey
 		inf consumerkey.ConsumerInflight
@@ -339,49 +313,25 @@ func (c *Checker) Apply(findings *checkcore.Findings, shard ids.ShardID, lsn log
 			k   evConsumerKey
 			tok uint64
 		}
-		schedPuts         []schedPutRec
-		schedDels         []ids.ObjectID
-		infPuts           []infPutRec
-		infDels           []evConsumerKey
-		dlqPuts           []evConsumerKey
-		dlqDels           []evConsumerKey
-		schedTickAppended bool
-		outboxDeliver     bool
-		schedDel          bool
-		visPut            bool
-		visDel            bool
-		eventDel          bool
-		pendPut           bool
-		pendDel           bool
+		infPuts       []infPutRec
+		infDels       []evConsumerKey
+		dlqPuts       []evConsumerKey
+		dlqDels       []evConsumerKey
+		outboxDeliver bool
+		schedDel      bool
+		visPut        bool
+		visDel        bool
+		eventDel      bool
+		pendPut       bool
+		pendDel       bool
 	)
 
 	checkAuto := nextPaused && !clientOp && !isSync
 
 	for _, m := range e.Mutations {
 		switch m := m.(type) {
-		case logentry.StreamAppend:
-			if !checkAuto {
-				continue
-			}
-			for _, raw := range m.Events {
-				ev, err := logentry.DecodeStreamEvent(raw)
-				if err != nil {
-					return err
-				}
-				if ev.HasTick && ev.Trigger == logentry.TickCron {
-					schedTickAppended = true
-					break
-				}
-			}
 		case logentry.TablePut:
 			switch {
-			case bytes.HasPrefix(m.Key, keys.ScheduleState.Tag()):
-				id, err := streamkey.DecodeScheduleStateKey(m.Key)
-				if err != nil {
-					continue
-				}
-				st, derr := streamkey.DecodeScheduleState(m.Value)
-				schedPuts = append(schedPuts, schedPutRec{id: id, state: st, valid: derr == nil})
 			case bytes.HasPrefix(m.Key, keys.InboxDedup.Tag()):
 				if checkAuto {
 					if dk, err := outboxkey.DecodeInboxDedupKey(m.Key); err == nil && !dk.Cutoff {
@@ -426,10 +376,6 @@ func (c *Checker) Apply(findings *checkcore.Findings, shard ids.ShardID, lsn log
 			}
 		case logentry.TableDelete:
 			switch {
-			case bytes.HasPrefix(m.Key, keys.ScheduleState.Tag()):
-				if id, err := streamkey.DecodeScheduleStateKey(m.Key); err == nil {
-					schedDels = append(schedDels, id)
-				}
 			case bytes.HasPrefix(m.Key, keys.EventEntry.Tag()):
 				if !checkAuto {
 					continue
@@ -538,19 +484,7 @@ func (c *Checker) Apply(findings *checkcore.Findings, shard ids.ShardID, lsn log
 			}
 		}
 
-		schedFire := schedTickAppended || len(schedDels) > 0
-		for _, sp := range schedPuts {
-			prev, hasPrev := c.lastSched[sp.id]
-			if settledConsumers[sp.id] && sp.valid && isTickLeftUpdate(prev, hasPrev, sp.state) {
-				continue
-			}
-			schedFire = true
-		}
-
 		if findings != nil {
-			if schedFire {
-				findings.AddViolation("OP-4", "shard %s LSN %d committed ScheduleFire while background_paused is true", shard, lsn)
-			}
 			if outboxDeliver {
 				findings.AddViolation("OP-4", "shard %s LSN %d committed OutboxDeliver while background_paused is true", shard, lsn)
 			}
@@ -577,14 +511,6 @@ func (c *Checker) Apply(findings *checkcore.Findings, shard ids.ShardID, lsn log
 	}
 	for _, nt := range newTokens {
 		c.activeToken[nt.k] = nt.tok
-	}
-	for _, sp := range schedPuts {
-		if sp.valid {
-			c.lastSched[sp.id] = sp.state
-		}
-	}
-	for _, id := range schedDels {
-		delete(c.lastSched, id)
 	}
 	return nil
 }

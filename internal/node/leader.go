@@ -45,8 +45,7 @@ import (
 // LEADER_UNAVAILABLE, so that they attach again to the leader: every worker
 // at the end of a term of Meta, whose catalog each Consumer reads, and at
 // the end of a term of a Data Shard, the workers of the tenants of the
-// shard, the workers of every tenant, and, for the Global Shard, the
-// workers of the Schedules. The workers of the tenants of the other shards
+// shard, and the workers of every tenant. The workers of the tenants of the other shards
 // stay. Subscribe fails unless the node leads Meta and the shards whose
 // events the worker takes. The passes of the Streams skip a shard without a
 // term.

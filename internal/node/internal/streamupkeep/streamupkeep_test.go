@@ -82,7 +82,6 @@ func newTestRunner(t *testing.T, clk clock.Clock, ex *background.Executor, m *st
 	t.Helper()
 	sh := Shard{
 		ID:           ids.ShardID("global"),
-		IsGlobal:     true,
 		Machine:      m,
 		CommittedLSN: func() logentry.LSN { return 0 },
 		Leading:      func() (shardcommit.Leader, error) { return leader, nil },
@@ -102,14 +101,10 @@ func newTestRunner(t *testing.T, clk clock.Clock, ex *background.Executor, m *st
 		WakeRoom:         func(outbox.Room) {},
 		WakeUpkeep:       func() {},
 		WakeEmit:         func(ids.ShardID) {},
-		SyncSchedules:    func(context.Context) error { return nil },
 		SyncControlState: func(context.Context, ids.ShardID) error { return nil },
 		SyncDrops:        func(context.Context, ids.ShardID) error { return nil },
 		Checkpoint:       func() error { return nil },
 		RunConsumers: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, ids.EpochMicros, *Pass) (bool, error) {
-			return false, nil
-		},
-		RunSchedules: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
 			return false, nil
 		},
 		DiskFull: nil,
@@ -377,7 +372,6 @@ func TestWakeForCommitMoreWorkSurvivesMidPassWake(t *testing.T) {
 		leader := &stubLeader{}
 		sh := Shard{
 			ID:           ids.ShardID("global"),
-			IsGlobal:     true,
 			Machine:      m,
 			CommittedLSN: func() logentry.LSN { return 0 },
 			Leading:      func() (shardcommit.Leader, error) { return leader, nil },
@@ -399,7 +393,6 @@ func TestWakeForCommitMoreWorkSurvivesMidPassWake(t *testing.T) {
 			WakeRoom:         func(outbox.Room) {},
 			WakeUpkeep:       func() {},
 			WakeEmit:         func(ids.ShardID) {},
-			SyncSchedules:    func(context.Context) error { return nil },
 			SyncControlState: func(context.Context, ids.ShardID) error { return nil },
 			SyncDrops:        func(context.Context, ids.ShardID) error { return nil },
 			Checkpoint:       func() error { return nil },
@@ -408,9 +401,6 @@ func TestWakeForCommitMoreWorkSurvivesMidPassWake(t *testing.T) {
 					close(entered)
 					<-release
 				}
-				return false, nil
-			},
-			RunSchedules: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
 				return false, nil
 			},
 			DiskFull: nil,
@@ -453,7 +443,6 @@ func TestWakeForCommitConsumerSettleScopesRoomOnly(t *testing.T) {
 		var upkeeps, emits int
 		sh := Shard{
 			ID:           ids.ShardID("global"),
-			IsGlobal:     true,
 			Machine:      m,
 			CommittedLSN: func() logentry.LSN { return 0 },
 			Leading:      func() (shardcommit.Leader, error) { return &stubLeader{}, nil },
@@ -473,14 +462,10 @@ func TestWakeForCommitConsumerSettleScopesRoomOnly(t *testing.T) {
 			WakeRoom:         func(room outbox.Room) { rooms = append(rooms, room) },
 			WakeUpkeep:       func() { upkeeps++ },
 			WakeEmit:         func(ids.ShardID) { emits++ },
-			SyncSchedules:    func(context.Context) error { return nil },
 			SyncControlState: func(context.Context, ids.ShardID) error { return nil },
 			SyncDrops:        func(context.Context, ids.ShardID) error { return nil },
 			Checkpoint:       func() error { return nil },
 			RunConsumers: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, ids.EpochMicros, *Pass) (bool, error) {
-				return false, nil
-			},
-			RunSchedules: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
 				return false, nil
 			},
 			DiskFull: nil,

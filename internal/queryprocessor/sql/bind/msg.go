@@ -63,8 +63,6 @@ func objectKindWord(k catalog.ObjectKind) dberr.Msg {
 		return dberr.Sprintf("type")
 	case catalog.KindQueue:
 		return dberr.Sprintf("queue")
-	case catalog.KindSchedule:
-		return dberr.Sprintf("schedule")
 	case catalog.KindEvent:
 		return dberr.Sprintf("event")
 	}
@@ -85,8 +83,6 @@ func objectKindWithArticle(k catalog.ObjectKind) dberr.Msg {
 		return dberr.Sprintf("a type")
 	case catalog.KindQueue:
 		return dberr.Sprintf("a queue")
-	case catalog.KindSchedule:
-		return dberr.Sprintf("a schedule")
 	case catalog.KindEvent:
 		return dberr.Sprintf("an event")
 	}
@@ -107,8 +103,6 @@ func objectKindUpper(k catalog.ObjectKind) dberr.Msg {
 		return dberr.Sprintf("TYPE")
 	case catalog.KindQueue:
 		return dberr.Sprintf("QUEUE")
-	case catalog.KindSchedule:
-		return dberr.Sprintf("SCHEDULE")
 	case catalog.KindEvent:
 		return dberr.Sprintf("EVENT")
 	}
@@ -128,7 +122,6 @@ const (
 	objConsumer
 	objNominalType
 	objQueue
-	objSchedule
 	objEvent
 )
 
@@ -146,8 +139,6 @@ func bindObjectTypeOfKind(k catalog.ObjectKind) bindObjectType {
 		return objNominalType
 	case catalog.KindQueue:
 		return objQueue
-	case catalog.KindSchedule:
-		return objSchedule
 	case catalog.KindEvent:
 		return objEvent
 	}
@@ -176,8 +167,6 @@ func (t bindObjectType) field() dberr.FieldValue {
 		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectNominalType)
 	case objQueue:
 		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectQueue)
-	case objSchedule:
-		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectSchedule)
 	case objEvent:
 		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectEvent)
 	}
@@ -206,8 +195,6 @@ func (t bindObjectType) word() dberr.Msg {
 		return dberr.Sprintf("type")
 	case objQueue:
 		return dberr.Sprintf("queue")
-	case objSchedule:
-		return dberr.Sprintf("schedule")
 	case objEvent:
 		return dberr.Sprintf("event")
 	}

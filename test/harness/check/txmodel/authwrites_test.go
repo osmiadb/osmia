@@ -62,7 +62,6 @@ func authTestModel(t *testing.T) (*Model, *sqlmodel.EventHistory) {
 		Name:      "c2",
 	}}
 	seed.Streams[202] = s2
-	seed.ScheduleNames["sc1"] = 300
 	if err := m.Apply(1, seed, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -200,7 +199,7 @@ func testGrantRecord(t *testing.T, role string, priv authz.Privilege, kind catal
 	case catalog.GrantTargetSchema:
 		target = catalog.SchemaGrantTarget(sn)
 	case catalog.GrantTargetUnspecified, catalog.GrantTargetTenantType, catalog.GrantTargetTable,
-		catalog.GrantTargetStream, catalog.GrantTargetQueue, catalog.GrantTargetConsumer, catalog.GrantTargetSchedule, catalog.GrantTargetEvent:
+		catalog.GrantTargetStream, catalog.GrantTargetQueue, catalog.GrantTargetConsumer, catalog.GrantTargetEvent:
 		on, err := types.ParseName("object", obj)
 		if err != nil {
 			t.Fatal(err)

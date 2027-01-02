@@ -55,7 +55,6 @@ func TestTenantStatsGlobalNeverProducesOther(t *testing.T) {
 			ScanBytes:       10,
 		})
 	}
-	ts.coord.RecordScheduleFire(ts.id, queryprocessor.CommitOrigin{LSN: 1}, ts.clk.WallNow().Time(), 3)
 	rows := readAllTenantRows(t, ts.coord, nil)
 	if len(rows) != 1 {
 		t.Fatalf("global got %d rows, want 1: %+v", len(rows), rows)
@@ -64,8 +63,8 @@ func TestTenantStatsGlobalNeverProducesOther(t *testing.T) {
 	if !ok || tl.PeriodStart != p0 {
 		t.Fatalf("global row key = %#v, want TenantStatsTenantlessRow", rows[0].Key)
 	}
-	if rows[0].Value.QueryCount != MaxTenantsPerPeriod+10 || rows[0].Value.EmittedEventCount != 3 {
-		t.Fatalf("global row value = %+v, want queries=%d emitted=3", rows[0].Value, MaxTenantsPerPeriod+10)
+	if rows[0].Value.QueryCount != MaxTenantsPerPeriod+10 {
+		t.Fatalf("global row value = %+v, want queries=%d", rows[0].Value, MaxTenantsPerPeriod+10)
 	}
 }
 

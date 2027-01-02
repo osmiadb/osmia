@@ -40,8 +40,6 @@ func TestStreamViewAdaptersAndHeldScopes(t *testing.T) {
 		HasTenant:    true,
 		TenantTypeID: ids.TenantTypeID(sqlmodel.TenantType),
 		Tenant:       "t1",
-		HasTick:      true,
-		Trigger:      logentry.TickCron,
 	}
 	var id2 [16]byte
 	id2[0] = 0xbb
@@ -123,12 +121,9 @@ func TestStreamViewAdaptersAndHeldScopes(t *testing.T) {
 	if sched, hasSched := got.SchedAt.Get(); !hasSched || sched != 10 {
 		t.Fatalf("EventByID SchedAt = %v, want Some(10)", got.SchedAt)
 	}
-	if !checkcore.IsCronTick(got.Tick) {
-		t.Fatalf("EventByID Tick = %v, want Some(TickCron)", got.Tick)
-	}
 	got2, ok := v.EventByID(id2)
-	if !ok || got2.Tick.IsSome() || got2.Tenant.IsSome() || checkcore.IsCronTick(got2.Tick) {
-		t.Fatalf("EventByID(id2) = %+v, want no tick and no tenant", got2)
+	if !ok || got2.Tenant.IsSome() {
+		t.Fatalf("EventByID(id2) = %+v, want no tenant", got2)
 	}
 	if len(slices.Collect(v.Events())) != 2 {
 		t.Fatalf("Events len = %d, want 2", len(slices.Collect(v.Events())))

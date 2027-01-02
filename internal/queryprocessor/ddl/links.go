@@ -365,7 +365,7 @@ func objectColumns(tx Txn, id catalog.ObjectID) ([]catalog.Column, error) {
 		return d.Schema.Columns, nil
 	case *catalog.Event:
 		return d.Columns, nil
-	case *catalog.Namespace, *catalog.NominalType, *catalog.Consumer, *catalog.Schedule:
+	case *catalog.Namespace, *catalog.NominalType, *catalog.Consumer:
 	}
 	return nil, fmt.Errorf("the object %d, whose column uses a nominal type, has no definition with columns (found %t)", id, found)
 }
@@ -583,7 +583,7 @@ func CheckTableLinkTypes(c catalog.Reader, tableID catalog.ObjectID, tableFull s
 			cols, links = child.Schema.Columns, child.Schema.Links
 		case *catalog.Queue:
 			cols, links = child.Schema.Columns, child.Schema.Links
-		case *catalog.Namespace, *catalog.NominalType, *catalog.Consumer, *catalog.Schedule, *catalog.Event:
+		case *catalog.Namespace, *catalog.NominalType, *catalog.Consumer, *catalog.Event:
 			continue
 		default:
 			continue

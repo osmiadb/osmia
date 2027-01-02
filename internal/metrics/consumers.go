@@ -9,14 +9,13 @@ import (
 )
 
 // Delivery is the numbers of the metrics osmia_delivery_* and of the
-// counters of the deliveries of one Consumer, Queue, or Schedule, summed
+// counters of the deliveries of one Consumer or Queue, summed
 // over the shards that the node leads.
 type Delivery struct {
-	// ObjectType is ObjectConsumer, ObjectQueue, or ObjectSchedule.
+	// ObjectType is ObjectConsumer or ObjectQueue.
 	ObjectType, SchemaName, ObjectName string
 	// Paused is true while PAUSE holds the deliveries of the Consumer or
-	// the Queue. PAUSE SCHEDULE holds no delivery, so a Schedule has no
-	// series of osmia_delivery_paused.
+	// the Queue.
 	Paused bool
 	// Workers is the number of the Consume streams connected to it.
 	Workers uint64
@@ -79,8 +78,7 @@ const (
 // events in process on the shard. One with no event that waits for a
 // delivery has no series of osmia_delivery_oldest_pending_age_seconds, and
 // a Queue has no series of osmia_consumer_dropped_unconsumed_events_total.
-// osmia_delivery_paused is 1 for one that is paused, and 0 for another,
-// and a Schedule has no series of it.
+// osmia_delivery_paused is 1 for one that is paused, and 0 for another.
 // Before the server sets it, the metrics have no series.
 // When read fails, /metrics answers 500.
 func (r *Registry) ObserveDeliveries(read func() ([]Delivery, error)) { r.deliveries.Store(&read) }
@@ -132,7 +130,7 @@ func (r *Registry) registerDeliveries() error {
 			if d.Paused {
 				return 1, true
 			}
-			return 0, d.ObjectType != ObjectSchedule
+			return 0, true
 		}},
 		{"osmia_delivered_events_total", r.reg.RegisterOsmiaDeliveredEventsTotalFunc, func(d Delivery) (float64, bool) { return float64(d.Delivered), true }},
 		{"osmia_expired_deliveries_total", r.reg.RegisterOsmiaExpiredDeliveriesTotalFunc, func(d Delivery) (float64, bool) { return float64(d.Expired), true }},

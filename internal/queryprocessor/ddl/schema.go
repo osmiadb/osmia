@@ -118,8 +118,6 @@ func DropNamespace(tx Txn, acct *account.Statement, id catalog.ObjectID, name st
 			if err := DropEvent(tx, id, o.name, name+"."+o.name, o.target.ID); err != nil {
 				return nil, err
 			}
-		case catalog.KindSchedule:
-			return nil, fmt.Errorf("drop the namespace %d: the name %q in it names a %s, and DROP SCHEMA drops only types, tables, events, streams, queues, and consumers", id, o.name, o.target.Kind)
 		case catalog.KindNamespace, catalog.KindTable, catalog.KindConsumer, catalog.KindType:
 		}
 	}
@@ -127,7 +125,7 @@ func DropNamespace(tx Txn, acct *account.Statement, id catalog.ObjectID, name st
 	var types []droppedType
 	for _, o := range objects {
 		switch o.target.Kind {
-		case catalog.KindEvent, catalog.KindStream, catalog.KindQueue, catalog.KindSchedule:
+		case catalog.KindEvent, catalog.KindStream, catalog.KindQueue:
 			continue
 		case catalog.KindConsumer:
 			if !dropped[o.target.ID] {

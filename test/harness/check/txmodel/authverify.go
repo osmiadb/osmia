@@ -67,7 +67,6 @@ var authKeyKinds = keys.NewTable(keys.Cases[authKeyKind]{
 	ColumnarMark:      authKeyOther,
 	StreamEvent:       authKeyOther,
 	StreamMeta:        authKeyOther,
-	ScheduleState:     authKeyOther,
 	TenantFence:       authKeyOther,
 	OutboxMeta:        authKeyOther,
 	OutboxPayload:     authKeyOther,
@@ -476,7 +475,7 @@ func formatGrantTarget(t authGrantTarget) string {
 	case catalog.GrantTargetSchema:
 		return t.schema
 	case catalog.GrantTargetUnspecified, catalog.GrantTargetTenantType, catalog.GrantTargetTable,
-		catalog.GrantTargetStream, catalog.GrantTargetQueue, catalog.GrantTargetConsumer, catalog.GrantTargetSchedule, catalog.GrantTargetEvent:
+		catalog.GrantTargetStream, catalog.GrantTargetQueue, catalog.GrantTargetConsumer, catalog.GrantTargetEvent:
 		return t.schema + "." + t.object
 	}
 	return fmt.Sprintf("%s:%s.%s", t.kind, t.schema, t.object)

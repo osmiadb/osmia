@@ -21,8 +21,6 @@ type StreamOpVisitor interface {
 	VisitConsumerRedrive(ConsumerRedrive) error
 	VisitConsumerDeleteDLQ(ConsumerDeleteDLQ) error
 	VisitConsumerInsertDLQ(ConsumerInsertDLQ) error
-	VisitScheduleFire(ScheduleFire) error
-	VisitScheduleLiquidate(ScheduleLiquidate) error
 	VisitOutboxEmit(OutboxEmit) error
 	VisitOutboxDeliver(OutboxDeliver) error
 	VisitOutboxAck(OutboxAck) error
@@ -55,10 +53,6 @@ func (o ConsumerDeleteDLQ) AcceptStreamOp(v StreamOpVisitor) error {
 func (o ConsumerInsertDLQ) AcceptStreamOp(v StreamOpVisitor) error {
 	return v.VisitConsumerInsertDLQ(o)
 }
-func (o ScheduleFire) AcceptStreamOp(v StreamOpVisitor) error { return v.VisitScheduleFire(o) }
-func (o ScheduleLiquidate) AcceptStreamOp(v StreamOpVisitor) error {
-	return v.VisitScheduleLiquidate(o)
-}
 func (o OutboxEmit) AcceptStreamOp(v StreamOpVisitor) error    { return v.VisitOutboxEmit(o) }
 func (o OutboxDeliver) AcceptStreamOp(v StreamOpVisitor) error { return v.VisitOutboxDeliver(o) }
 func (o OutboxAck) AcceptStreamOp(v StreamOpVisitor) error     { return v.VisitOutboxAck(o) }
@@ -90,8 +84,6 @@ func (o ConsumerBackfill) StreamID() (logentry.StreamID, bool)       { return o.
 func (o ConsumerRedrive) StreamID() (logentry.StreamID, bool)        { return o.Stream, true }
 func (o ConsumerDeleteDLQ) StreamID() (logentry.StreamID, bool)      { return o.Stream, true }
 func (o ConsumerInsertDLQ) StreamID() (logentry.StreamID, bool)      { return o.Stream, true }
-func (o ScheduleFire) StreamID() (logentry.StreamID, bool)           { return o.Schedule, true }
-func (o ScheduleLiquidate) StreamID() (logentry.StreamID, bool)      { return o.Schedule, true }
 func (OutboxEmit) StreamID() (logentry.StreamID, bool)               { return 0, false }
 func (o OutboxDeliver) StreamID() (logentry.StreamID, bool)          { return o.Group.Target, true }
 func (OutboxAck) StreamID() (logentry.StreamID, bool)                { return 0, false }
@@ -117,8 +109,6 @@ func (ConsumerBackfill) IsOutbox() bool         { return false }
 func (ConsumerRedrive) IsOutbox() bool          { return false }
 func (ConsumerDeleteDLQ) IsOutbox() bool        { return false }
 func (ConsumerInsertDLQ) IsOutbox() bool        { return false }
-func (ScheduleFire) IsOutbox() bool             { return false }
-func (ScheduleLiquidate) IsOutbox() bool        { return false }
 func (OutboxEmit) IsOutbox() bool               { return true }
 func (OutboxDeliver) IsOutbox() bool            { return true }
 func (OutboxAck) IsOutbox() bool                { return true }
@@ -144,8 +134,6 @@ func (ConsumerBackfill) RunsAlone() bool         { return true }
 func (ConsumerRedrive) RunsAlone() bool          { return false }
 func (ConsumerDeleteDLQ) RunsAlone() bool        { return false }
 func (ConsumerInsertDLQ) RunsAlone() bool        { return false }
-func (ScheduleFire) RunsAlone() bool             { return true }
-func (ScheduleLiquidate) RunsAlone() bool        { return false }
 func (OutboxEmit) RunsAlone() bool               { return false }
 func (OutboxDeliver) RunsAlone() bool            { return true }
 func (OutboxAck) RunsAlone() bool                { return true }
@@ -171,8 +159,6 @@ func (ConsumerBackfill) IsTransitionOnly() bool         { return true }
 func (ConsumerRedrive) IsTransitionOnly() bool          { return false }
 func (ConsumerDeleteDLQ) IsTransitionOnly() bool        { return false }
 func (ConsumerInsertDLQ) IsTransitionOnly() bool        { return false }
-func (ScheduleFire) IsTransitionOnly() bool             { return true }
-func (ScheduleLiquidate) IsTransitionOnly() bool        { return false }
 func (OutboxEmit) IsTransitionOnly() bool               { return false }
 func (OutboxDeliver) IsTransitionOnly() bool            { return true }
 func (OutboxAck) IsTransitionOnly() bool                { return true }
@@ -198,8 +184,6 @@ func (ConsumerBackfill) PreEmitExpiry() (StreamLimits, bool)         { return St
 func (ConsumerRedrive) PreEmitExpiry() (StreamLimits, bool)          { return StreamLimits{}, false }
 func (ConsumerDeleteDLQ) PreEmitExpiry() (StreamLimits, bool)        { return StreamLimits{}, false }
 func (ConsumerInsertDLQ) PreEmitExpiry() (StreamLimits, bool)        { return StreamLimits{}, false }
-func (ScheduleFire) PreEmitExpiry() (StreamLimits, bool)             { return StreamLimits{}, false }
-func (ScheduleLiquidate) PreEmitExpiry() (StreamLimits, bool)        { return StreamLimits{}, false }
 func (OutboxEmit) PreEmitExpiry() (StreamLimits, bool)               { return StreamLimits{}, false }
 func (o OutboxDeliver) PreEmitExpiry() (StreamLimits, bool)          { return o.Limits, true }
 func (OutboxAck) PreEmitExpiry() (StreamLimits, bool)                { return StreamLimits{}, false }
@@ -225,8 +209,6 @@ func (ConsumerBackfill) AssignsEmit() bool         { return false }
 func (ConsumerRedrive) AssignsEmit() bool          { return false }
 func (ConsumerDeleteDLQ) AssignsEmit() bool        { return false }
 func (ConsumerInsertDLQ) AssignsEmit() bool        { return true }
-func (ScheduleFire) AssignsEmit() bool             { return false }
-func (ScheduleLiquidate) AssignsEmit() bool        { return false }
 func (OutboxEmit) AssignsEmit() bool               { return true }
 func (OutboxDeliver) AssignsEmit() bool            { return false }
 func (OutboxAck) AssignsEmit() bool                { return false }
@@ -252,8 +234,6 @@ func (ConsumerBackfill) isStreamOp()         {}
 func (ConsumerRedrive) isStreamOp()          {}
 func (ConsumerDeleteDLQ) isStreamOp()        {}
 func (ConsumerInsertDLQ) isStreamOp()        {}
-func (ScheduleFire) isStreamOp()             {}
-func (ScheduleLiquidate) isStreamOp()        {}
 func (OutboxEmit) isStreamOp()               {}
 func (OutboxDeliver) isStreamOp()            {}
 func (OutboxAck) isStreamOp()                {}

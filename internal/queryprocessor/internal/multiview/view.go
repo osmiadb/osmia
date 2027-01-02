@@ -952,7 +952,6 @@ var singleTenantDecoders = keys.NewTable(keys.Cases[singleTenantDecoder]{
 	ColumnarPart:    noSingleTenant,
 	ShardMap:        noSingleTenant,
 	StreamMeta:      noSingleTenant,
-	ScheduleState:   noSingleTenant,
 	OutboxMeta:      noSingleTenant,
 	OutboxPayload:   noSingleTenant,
 	InboxDedup:      noSingleTenant,

@@ -1,4 +1,4 @@
-// Package cron parses the 5-field cron expressions of a Schedule and finds
+// Package cron parses 5-field cron expressions and finds
 // the instants that they name in a time zone.
 //
 // A Schedule holds each field as a bitmask. A search for the next matching

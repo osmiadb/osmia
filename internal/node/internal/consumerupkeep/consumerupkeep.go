@@ -1,15 +1,14 @@
 // Package consumerupkeep builds and caches per-shard ConsumerSet views from
 // catalog state, executes consumer commit requests with catalog catch-up and
-// retry handling, and drives consumer backfill/expiry and schedule firing steps
-// inside streamupkeep's transition pass.
+// retry handling, and drives consumer backfill/expiry steps inside
+// streamupkeep's transition pass.
 //
 // Invariants:
-//   - Immutable ConsumerSet values are shared across Data Shards with the same
-//     global flag in a bounded version cache (up to maxCachedConsumerSets
-//     versions per flag, evicting the oldest entry when full). ResetShard clears
-//     that flag's shared version cache after a snapshot install. Runner.Source
-//     returns a cached set without calling WaitCatalogApplied when a positive
-//     wantVer matches an entry in the cache.
+//   - Immutable ConsumerSet values are shared across Data Shards in a bounded
+//     version cache (up to maxCachedConsumerSets versions, evicting the oldest
+//     entry when full). ResetShard clears the shared version cache after a
+//     snapshot install. Runner.Source returns a cached set without calling
+//     WaitCatalogApplied when a positive wantVer matches an entry in the cache.
 //   - CommitOf catches the target shard up with Meta's catalog before building
 //     its request and retries via shardcommit.CommitRetry only when BuildAgain
 //     waits for a newer catalog version.
@@ -19,13 +18,9 @@
 //   - For each Consumer that it reaches, Runner.RunConsumers pends the earliest
 //     indexed wait-due time after now, also when an overdue key is ahead of
 //     it, and pends no wait-due time at or before now.
-//   - Runner.RunSchedules fires each due schedule at most once per pass on the
-//     global shard, recording NextDue on the pass cursor so subsequent firings
-//     are not lost behind concurrent triggers or settlements.
 //   - While DiskFull reports true, RunConsumers holds ConsumerBackfill (also
-//     finishing only the pass item on mid-flight DISK_FULL) and RunSchedules
-//     holds schedules marked BlockedDiskFull; when disk space recovers, the
-//     transition pass wakes and resumes them.
+//     finishing only the pass item on mid-flight DISK_FULL); when disk space
+//     recovers, the transition pass wakes and resumes it.
 package consumerupkeep
 
 import (
@@ -36,16 +31,13 @@ import (
 	"math"
 	"slices"
 	"sync"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/commitrequest"
-	"github.com/osmiadb/osmia/internal/cron"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
-	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -56,18 +48,16 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
 
-// ConsumerSet holds the Consumers, Queues, Schedules (global shard only), and
-// tenant type names decoded from one catalog version of a Data Shard.
+// ConsumerSet holds the Consumers, Queues, and tenant type names decoded from
+// one catalog version of a Data Shard.
 type ConsumerSet struct {
-	catalog              logentry.LSN
-	streams              map[logentry.StreamID]*setStream
-	consumers            map[ids.ObjectID]adjudicator.Consumer
-	tenantTypes          map[ids.TenantTypeID]dberr.Ident
-	ofTenantType         map[ids.TenantTypeID][]ids.ObjectID
-	schedules            []ids.ObjectID
-	outboxPaused         bool
-	backgroundPaused     bool
-	scheduleResumeMicros opt.Val[ids.EpochMicros]
+	catalog          logentry.LSN
+	streams          map[logentry.StreamID]*setStream
+	consumers        map[ids.ObjectID]adjudicator.Consumer
+	tenantTypes      map[ids.TenantTypeID]dberr.Ident
+	ofTenantType     map[ids.TenantTypeID][]ids.ObjectID
+	outboxPaused     bool
+	backgroundPaused bool
 }
 
 type setStream struct {
@@ -100,10 +90,6 @@ func (s *ConsumerSet) OutboxPaused() bool { return s.outboxPaused }
 
 func (s *ConsumerSet) BackgroundPaused() bool { return s.backgroundPaused }
 
-func (s *ConsumerSet) ScheduleResumeMicros() opt.Val[ids.EpochMicros] {
-	return s.scheduleResumeMicros
-}
-
 // TenantTypeName returns the formatted tenant type name for id.
 func (s *ConsumerSet) TenantTypeName(id ids.TenantTypeID) (string, bool) {
 	name, ok := s.tenantTypes[id]
@@ -120,9 +106,8 @@ func (s *ConsumerSet) StreamColumns(id logentry.StreamID) ([]catalog.Column, boo
 }
 
 // buildConsumerSet decodes the ConsumerSet of v in a single namespace scan,
-// avoiding full descriptor scans over unrelated tables. When global is true,
-// it also includes Schedules.
-func buildConsumerSet(v *statemachine.View, global bool) (*ConsumerSet, error) {
+// avoiding full descriptor scans over unrelated tables.
+func buildConsumerSet(v *statemachine.View) (*ConsumerSet, error) {
 	scan := catalog.Scan(v.Scan)
 	get := catalog.Get(v.Get)
 	control, err := get.ControlState()
@@ -130,13 +115,12 @@ func buildConsumerSet(v *statemachine.View, global bool) (*ConsumerSet, error) {
 		return nil, err
 	}
 	set := &ConsumerSet{
-		catalog:              v.CatalogVersion(),
-		streams:              map[logentry.StreamID]*setStream{},
-		consumers:            map[ids.ObjectID]adjudicator.Consumer{},
-		tenantTypes:          map[ids.TenantTypeID]dberr.Ident{},
-		outboxPaused:         control.OutboxPaused,
-		backgroundPaused:     control.BackgroundPaused,
-		scheduleResumeMicros: control.ScheduleResumeMicros,
+		catalog:          v.CatalogVersion(),
+		streams:          map[logentry.StreamID]*setStream{},
+		consumers:        map[ids.ObjectID]adjudicator.Consumer{},
+		tenantTypes:      map[ids.TenantTypeID]dberr.Ident{},
+		outboxPaused:     control.OutboxPaused,
+		backgroundPaused: control.BackgroundPaused,
 	}
 	err = scan.Names(catalog.NoNamespace, func(namespace string, ns catalog.NameTarget) error {
 		if ns.Kind != catalog.KindNamespace {
@@ -187,29 +171,6 @@ func buildConsumerSet(v *statemachine.View, global bool) (*ConsumerSet, error) {
 				}
 				set.consumers[q.ID] = adjudicatorQueue(q, nameIdent)
 				set.streams[q.ID] = &setStream{consumers: []ids.ObjectID{q.ID}, columns: q.Schema.Columns}
-			case catalog.KindSchedule:
-				if !global {
-					return nil
-				}
-				d, found, err := get.Descriptor(target.ID)
-				if err != nil {
-					return err
-				}
-				sch, ok := d.(*catalog.Schedule)
-				if !found || !ok {
-					return fmt.Errorf("the name of the %s %d names no definition of a %s", target.Kind, target.ID, target.Kind)
-				}
-				nameIdent, err := catalog.QualifiedName(namespace, "object", name)
-				if err != nil {
-					return err
-				}
-				c, err := adjudicatorSchedule(sch, nameIdent)
-				if err != nil {
-					return err
-				}
-				set.consumers[sch.ID] = c
-				set.streams[sch.ID] = &setStream{consumers: []ids.ObjectID{sch.ID}}
-				set.schedules = append(set.schedules, sch.ID)
 			case catalog.KindType:
 				raw, found, err := v.Get(catalog.DescriptorKey(target.ID))
 				if err != nil || !found {
@@ -238,9 +199,6 @@ func buildConsumerSet(v *statemachine.View, global bool) (*ConsumerSet, error) {
 			set.ofTenantType[tt] = append(set.ofTenantType[tt], id)
 		}
 	}
-	if global {
-		slices.Sort(set.schedules)
-	}
 	return set, nil
 }
 
@@ -252,28 +210,7 @@ func AdjudicatorLimits(l catalog.Limits) commitrequest.StreamLimits {
 		MaxSizePerTenant: l.MaxSizePerTenant,
 		DropOldest:       l.DropOldest,
 		IsQueue:          l.IsQueue,
-		IsSchedule:       l.IsSchedule,
 	}
-}
-
-func adjudicatorSchedule(d *catalog.Schedule, name dberr.Ident) (adjudicator.Consumer, error) {
-	rule, err := cron.Parse(d.Cron, d.TimeZone)
-	if err != nil {
-		return adjudicator.Consumer{}, fmt.Errorf("the schedule %d has the cron expression %q in the time zone %q: %w", d.ID, d.Cron, d.TimeZone, err)
-	}
-	anchor, err := d.CommittedAnchor()
-	if err != nil {
-		return adjudicator.Consumer{}, err
-	}
-	return withDelivery(adjudicator.Consumer{
-		ID:      d.ID,
-		Stream:  d.ID,
-		Start:   adjudicator.ConsumerStartLatest,
-		IsQueue: true,
-		Name:    name,
-		Limits:  AdjudicatorLimits(d.Limits()),
-		Firing:  adjudicator.ScheduleFiring{Cron: rule, Paused: d.PausedAt.IsSome(), AnchorMicros: anchor},
-	}, d.DeliveryPolicy, catalog.TenantDeliveryLimits{}), nil
 }
 
 func withDelivery(c adjudicator.Consumer, p catalog.DeliveryPolicy, l catalog.TenantDeliveryLimits) adjudicator.Consumer {
@@ -337,9 +274,8 @@ func adjudicatorConsumer(c *catalog.Consumer) (adjudicator.Consumer, error) {
 const maxCachedConsumerSets = 4
 
 type versionCache struct {
-	global bool
-	mu     sync.Mutex
-	sets   []*ConsumerSet
+	mu   sync.Mutex
+	sets []*ConsumerSet
 }
 
 func (c *versionCache) get(ver logentry.LSN) (*ConsumerSet, bool) {
@@ -365,7 +301,7 @@ func (c *versionCache) at(v *statemachine.View) (*ConsumerSet, error) {
 			return s, nil
 		}
 	}
-	set, err := buildConsumerSet(v, c.global)
+	set, err := buildConsumerSet(v)
 	if err != nil {
 		return nil, err
 	}
@@ -390,7 +326,6 @@ func (c *versionCache) reset() {
 //exhaustruct:enforce
 type Shard struct {
 	ID                 ids.ShardID
-	IsGlobal           bool
 	Machine            *statemachine.Machine
 	CommittedLSN       func() logentry.LSN
 	CatalogVersion     func() logentry.LSN
@@ -403,46 +338,38 @@ type Shard struct {
 //
 //exhaustruct:enforce
 type Config struct {
-	DataShards      []Shard
-	CatchUpCatalog  func(ctx context.Context, shardID ids.ShardID) error
-	ConsumersReady  func(shardID ids.ShardID, consumers []ids.ObjectID)
-	DiskFull        func() bool
-	OnScheduleFired func(shardID ids.ShardID, origin logentry.LSN, commitTime time.Time, count uint64)
+	DataShards     []Shard
+	CatchUpCatalog func(ctx context.Context, shardID ids.ShardID) error
+	ConsumersReady func(shardID ids.ShardID, consumers []ids.ObjectID)
+	DiskFull       func() bool
 }
 
 // Runner owns shared ConsumerSet caches, consumer commit execution, and
-// consumer/schedule transition steps.
+// consumer transition steps.
 type Runner struct {
-	shards          map[ids.ShardID]Shard
-	catalogs        map[ids.ShardID]*versionCache
-	catchUpCatalog  func(ctx context.Context, shardID ids.ShardID) error
-	consumersReady  func(shardID ids.ShardID, consumers []ids.ObjectID)
-	diskFull        func() bool
-	onScheduleFired func(shardID ids.ShardID, origin logentry.LSN, commitTime time.Time, count uint64)
-	hooks           faultHooks
+	shards         map[ids.ShardID]Shard
+	catalogs       map[ids.ShardID]*versionCache
+	catchUpCatalog func(ctx context.Context, shardID ids.ShardID) error
+	consumersReady func(shardID ids.ShardID, consumers []ids.ObjectID)
+	diskFull       func() bool
+	hooks          faultHooks
 }
 
 // New constructs a Runner for cfg.DataShards.
 func New(cfg Config) *Runner {
-	globalCache := &versionCache{global: true}
-	tenantCache := &versionCache{global: false}
+	shared := &versionCache{}
 	shards := make(map[ids.ShardID]Shard, len(cfg.DataShards))
 	catalogs := make(map[ids.ShardID]*versionCache, len(cfg.DataShards))
 	for _, sh := range cfg.DataShards {
 		shards[sh.ID] = sh
-		shared := tenantCache
-		if sh.IsGlobal {
-			shared = globalCache
-		}
 		catalogs[sh.ID] = shared
 	}
 	return &Runner{
-		shards:          shards,
-		catalogs:        catalogs,
-		catchUpCatalog:  cfg.CatchUpCatalog,
-		consumersReady:  cfg.ConsumersReady,
-		diskFull:        cfg.DiskFull,
-		onScheduleFired: cfg.OnScheduleFired,
+		shards:         shards,
+		catalogs:       catalogs,
+		catchUpCatalog: cfg.CatchUpCatalog,
+		consumersReady: cfg.ConsumersReady,
+		diskFull:       cfg.DiskFull,
 	}
 }
 
@@ -650,61 +577,6 @@ func (r *Runner) consumerOp(ctx context.Context, shardID ids.ShardID, op commitr
 	return nil
 }
 
-// RunSchedules fires the first due schedule on the global shard within p.
-func (r *Runner) RunSchedules(ctx context.Context, sh streamupkeep.Shard, v *statemachine.View, now ids.EpochMicros, p *streamupkeep.Pass) (bool, error) {
-	if !sh.IsGlobal {
-		return false, nil
-	}
-	cat, ok := r.catalogs[sh.ID]
-	if !ok {
-		return false, fmt.Errorf("shard %q has no consumer catalog cache", sh.ID)
-	}
-	set, err := cat.at(v)
-	if err != nil {
-		return false, err
-	}
-	if set.BackgroundPaused() && !defectOn(defectBackgroundPausedIgnored) {
-		return false, nil
-	}
-	for _, id := range set.schedules {
-		c := set.consumers[id]
-		if c.Firing.Paused {
-			continue
-		}
-		st, err := readScheduleState(v, id)
-		if err != nil {
-			return false, err
-		}
-		next, reset, ok := c.Firing.NextAt(st, set.ScheduleResumeMicros(), now)
-		switch {
-		case !ok:
-		case next > now && !reset:
-			p.Pend(next)
-		default:
-			if r.isDiskFull() && !reset && st.BlockedReason == streamkey.BlockedDiskFull {
-				continue
-			}
-			if w := (streamupkeep.Work{Kind: streamupkeep.ScheduleFireWork, ID: id}); !p.Finished(w) {
-				return true, r.fireSchedule(ctx, sh.ID, id, w, p)
-			}
-		}
-	}
-	return false, nil
-}
-
-func (r *Runner) fireSchedule(ctx context.Context, shardID ids.ShardID, id ids.ObjectID, w streamupkeep.Work, p *streamupkeep.Pass) error {
-	p.Finish(w)
-	ans, err := r.CommitOf(ctx, shardID, commitrequest.ScheduleFire{Schedule: id}, keyspace.NoTenant(), commitrequest.DiskFullAllowInternal)
-	if err != nil {
-		return err
-	}
-	if len(ans.Emits) > 0 && r.onScheduleFired != nil {
-		r.onScheduleFired(shardID, ans.LSN, ans.CommitTime, uint64(len(ans.Emits)))
-	}
-	p.PendDue(ans.NextDue)
-	return nil
-}
-
 func consumerMeta(v *statemachine.View, id ids.ObjectID) (opt.Val[consumerkey.ConsumerShardMeta], error) {
 	raw, found, err := v.Get(consumerkey.ConsumerShardMetaKey(id))
 	if err != nil || !found {
@@ -792,44 +664,4 @@ func dlqDue(v *statemachine.View, c adjudicator.Consumer, meta consumerkey.Consu
 	}
 	ageAt := oldest.Add(maxAge)
 	return opt.Some(ageAt), due || ageAt <= now, nil
-}
-
-func readScheduleState(v *statemachine.View, id ids.ObjectID) (streamkey.ScheduleState, error) {
-	value, found, err := v.Get(streamkey.ScheduleStateKey(id))
-	if err != nil || !found {
-		return streamkey.ScheduleState{}, err
-	}
-	return streamkey.DecodeScheduleState(value)
-}
-
-// ScheduleOverdue returns how long Schedule d has waited past its next
-// scheduled firing time at now.
-func ScheduleOverdue(d *catalog.Schedule, name dberr.Ident, v *statemachine.View, now ids.EpochMicros) (time.Duration, error) {
-	control, err := catalog.Get(v.Get).ControlState()
-	if err != nil {
-		return 0, err
-	}
-	if control.BackgroundPaused {
-		return 0, nil
-	}
-	c, err := adjudicatorSchedule(d, name)
-	if err != nil {
-		return 0, err
-	}
-	st, err := readScheduleState(v, d.ID)
-	if err != nil {
-		return 0, err
-	}
-	if c.Firing.Paused {
-		return 0, nil
-	}
-	next, ok := c.Firing.Next(st, control.ScheduleResumeMicros, now)
-	if !ok {
-		return 0, nil
-	}
-	age, ok := now.DelaySince(next).Duration()
-	if !ok {
-		return time.Duration(math.MaxInt64), nil
-	}
-	return age, nil
 }

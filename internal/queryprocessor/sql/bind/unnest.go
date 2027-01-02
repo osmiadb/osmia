@@ -689,7 +689,7 @@ func (b binder) eventOwner(name *syntax.ObjectName, pos int) (*EventOwner, error
 		}
 	case *catalog.Queue:
 		events = &d.Schema
-	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Stream, *catalog.Schedule, *catalog.Event:
+	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Stream, *catalog.Event:
 	}
 	if events == nil {
 		return nil, fmt.Errorf("the name of the object %d names no definition of a consumer or a queue with events", target.ID)

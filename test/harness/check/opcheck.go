@@ -207,7 +207,6 @@ func tableGrantMoveKey(key []byte) (grantMoveKey, bool) {
 		Stream:   func(types.ValidName, types.ValidName) grantMoveKey { return grantMoveKey{} },
 		Queue:    func(types.ValidName, types.ValidName) grantMoveKey { return grantMoveKey{} },
 		Consumer: func(types.ValidName, types.ValidName) grantMoveKey { return grantMoveKey{} },
-		Schedule: func(types.ValidName, types.ValidName) grantMoveKey { return grantMoveKey{} },
 		Event:    func(types.ValidName, types.ValidName) grantMoveKey { return grantMoveKey{} },
 	})
 	return mk, true

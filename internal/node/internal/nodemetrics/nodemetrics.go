@@ -1,12 +1,12 @@
 // Package nodemetrics aggregates per-shard Adjudicator, QueryProcessor,
-// Storage, Snapshot, Outbox, Buffer, Schedule, and Delivery metrics into the
-// node's metrics.Registry.
+// Storage, Snapshot, Outbox, Buffer, and Delivery metrics into the node's
+// metrics.Registry.
 //
 // Invariants:
 //   - Aggregator owns mu and all in-memory counter maps; counters for dropped
-//     Streams, Events, Consumers, Queues, and Schedules at or below the
-//     catalog's highest object ID are pruned on scrape so memory stays bounded
-//     by live catalog objects.
+//     Streams, Events, Consumers, and Queues at or below the catalog's highest
+//     object ID are pruned on scrape so memory stays bounded by live catalog
+//     objects.
 //   - outboxOf returns a cloned discarded map so callers never observe
 //     concurrent mutation after mu unlocks.
 //   - TxHistorySize reports the maximum across shards with a recorded leader
@@ -23,7 +23,6 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
-	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
@@ -55,7 +54,6 @@ type Aggregator struct {
 	idemRecordByte map[ids.ShardID]int64
 	consumerCounts map[ids.ObjectID]adjudicator.ConsumerCounts
 	emitted        map[ids.ObjectID]uint64
-	skipped        map[ids.ObjectID]adjudicator.ScheduleSkips
 	outbox         map[ids.ShardID]outboxCounts
 }
 
@@ -75,7 +73,6 @@ func NewAggregator(reg *metrics.Registry) *Aggregator {
 		idemRecordByte: make(map[ids.ShardID]int64),
 		consumerCounts: make(map[ids.ObjectID]adjudicator.ConsumerCounts),
 		emitted:        make(map[ids.ObjectID]uint64),
-		skipped:        make(map[ids.ObjectID]adjudicator.ScheduleSkips),
 		outbox:         make(map[ids.ShardID]outboxCounts),
 	}
 }
@@ -227,16 +224,6 @@ func (m *ShardSink) OutboxDiscarded(cause string, n uint64) {
 	a.outbox[m.shardID] = c
 }
 
-func (m *ShardSink) ScheduleSkipped(id ids.ObjectID, n adjudicator.ScheduleSkips) {
-	a := m.agg
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	s := a.skipped[id]
-	s.Missed += n.Missed
-	s.StillRunning += n.StillRunning
-	a.skipped[id] = s
-}
-
 func (a *Aggregator) emittedInto(id ids.ObjectID) uint64 {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -321,7 +308,6 @@ type Config struct {
 	RouterEpoch     func() ids.ShardMapEpoch
 	LagVersions     func(localVer, metaVer logentry.LSN) uint64
 	ConsumerWorkers func(id catalog.ObjectID) uint64
-	ScheduleOverdue func(d *catalog.Schedule, name dberr.Ident, v *statemachine.View, now ids.EpochMicros) (time.Duration, error)
 	Backup          func() metrics.Backup
 }
 
@@ -339,7 +325,6 @@ type Collector struct {
 	routerEpoch     func() ids.ShardMapEpoch
 	lagVersions     func(localVer, metaVer logentry.LSN) uint64
 	consumerWorkers func(id catalog.ObjectID) uint64
-	scheduleOverdue func(d *catalog.Schedule, name dberr.Ident, v *statemachine.View, now ids.EpochMicros) (time.Duration, error)
 	backup          func() metrics.Backup
 }
 
@@ -361,7 +346,6 @@ func NewCollector(cfg Config) *Collector {
 		routerEpoch:     cfg.RouterEpoch,
 		lagVersions:     cfg.LagVersions,
 		consumerWorkers: cfg.ConsumerWorkers,
-		scheduleOverdue: cfg.ScheduleOverdue,
 		backup:          cfg.Backup,
 	}
 }
@@ -501,15 +485,11 @@ func (c *Collector) Buffers() ([]metrics.Buffer, error) {
 	if err == nil {
 		queues, err = catalog.ListObjects[*catalog.Queue](meta.Scan, meta.Get)
 	}
-	var schedules []catalog.Named[*catalog.Schedule]
-	if err == nil {
-		schedules, err = catalog.ListObjects[*catalog.Schedule](meta.Scan, meta.Get)
-	}
 	err = errors.Join(err, meta.Close())
 	if err != nil {
 		return nil, err
 	}
-	total := len(streams) + len(events) + len(queues) + len(schedules)
+	total := len(streams) + len(events) + len(queues)
 	targets := make([]bufferTarget, 0, total)
 	for _, d := range streams {
 		targets = append(targets, bufferTarget{
@@ -529,13 +509,6 @@ func (c *Collector) Buffers() ([]metrics.Buffer, error) {
 		targets = append(targets, bufferTarget{
 			id:    q.Def.ID,
 			buf:   metrics.Buffer{ObjectType: metrics.ObjectQueue, SchemaName: q.Namespace, ObjectName: q.Name, MaxSizeBytes: q.Def.MaxSize},
-			stats: streamShardStats,
-		})
-	}
-	for _, d := range schedules {
-		targets = append(targets, bufferTarget{
-			id:    d.Def.ID,
-			buf:   metrics.Buffer{ObjectType: metrics.ObjectSchedule, SchemaName: d.Namespace, ObjectName: d.Name, MaxSizeBytes: opt.Some(d.Def.MaxSizeBytes)},
 			stats: streamShardStats,
 		})
 	}
@@ -611,23 +584,16 @@ func (c *Collector) deliveryTargets() ([]deliveryTarget, error) {
 	if err == nil {
 		queues, err = catalog.ListObjects[*catalog.Queue](meta.Scan, meta.Get)
 	}
-	var schedules []catalog.Named[*catalog.Schedule]
-	if err == nil {
-		schedules, err = catalog.ListObjects[*catalog.Schedule](meta.Scan, meta.Get)
-	}
 	err = errors.Join(err, meta.Close())
 	if err != nil {
 		return nil, err
 	}
-	defs := make([]deliveryTarget, 0, len(consumers)+len(queues)+len(schedules))
+	defs := make([]deliveryTarget, 0, len(consumers)+len(queues))
 	for _, d := range consumers {
 		defs = append(defs, deliveryTarget{objectType: metrics.ObjectConsumer, schema: d.Namespace, name: d.Name, id: d.Def.ID, stream: d.Def.Stream, paused: d.Def.PausedAt.IsSome()})
 	}
 	for _, q := range queues {
 		defs = append(defs, deliveryTarget{objectType: metrics.ObjectQueue, schema: q.Namespace, name: q.Name, id: q.Def.ID, stream: q.Def.ID, paused: q.Def.PausedAt.IsSome()})
-	}
-	for _, d := range schedules {
-		defs = append(defs, deliveryTarget{objectType: metrics.ObjectSchedule, schema: d.Namespace, name: d.Name, id: d.Def.ID, stream: d.Def.ID})
 	}
 	return defs, nil
 }
@@ -764,49 +730,6 @@ func outboxGroupOldestDate(v *statemachine.View, g outboxkey.OutboxGroup) (ids.E
 		return 0, err
 	}
 	return p.Date(), nil
-}
-
-// Schedules returns firing overdue times and skip counters for all Schedules.
-func (c *Collector) Schedules() ([]metrics.Schedule, error) {
-	highest, err := queryprocessor.HighestObjectID(viewSource{c.meta.Machine.Views()})
-	if err != nil {
-		return nil, err
-	}
-	meta, err := c.meta.Machine.Views().View()
-	if err != nil {
-		return nil, err
-	}
-	defs, err := catalog.ListObjects[*catalog.Schedule](meta.Scan, meta.Get)
-	err = errors.Join(err, meta.Close())
-	if err != nil {
-		return nil, err
-	}
-	live := make(map[ids.ObjectID]bool, len(defs))
-	for _, d := range defs {
-		live[d.Def.ID] = true
-	}
-	c.agg.mu.Lock()
-	forgetDropped(c.agg.skipped, live, highest)
-	c.agg.mu.Unlock()
-	v, err := c.global.Machine.Views().View()
-	if err != nil {
-		return nil, err
-	}
-	now := c.clock.WallNow().EpochMicros()
-	out := make([]metrics.Schedule, 0, len(defs))
-	for _, d := range defs {
-		ov, err := c.scheduleOverdue(d.Def, d.NameIdent, v, now)
-		if err != nil {
-			return nil, errors.Join(err, v.Close())
-		}
-		s := metrics.Schedule{SchemaName: d.Namespace, ScheduleName: d.Name, Overdue: ov}
-		c.agg.mu.Lock()
-		skips := c.agg.skipped[d.Def.ID]
-		c.agg.mu.Unlock()
-		s.SkippedMissed, s.SkippedStillRunning = skips.Missed, skips.StillRunning
-		out = append(out, s)
-	}
-	return out, v.Close()
 }
 
 // Deliveries returns delivery counters, inflight counts, and DLQ totals across

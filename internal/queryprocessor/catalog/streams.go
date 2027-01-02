@@ -65,7 +65,7 @@ func NewStream(id ObjectID) *Stream {
 // Object returns the kind and the ID of the Stream.
 func (s *Stream) Object() NameTarget { return NameTarget{Kind: KindStream, ID: s.ID} }
 
-// Limits is the limits of the events of a Stream, a Queue, or a Schedule, as
+// Limits is the limits of the events of a Stream or a Queue, as
 // the Adjudicator keeps them on each shard.
 type Limits struct {
 	// MaxAge is how long a Stream keeps an event after it became visible.
@@ -77,9 +77,8 @@ type Limits struct {
 	// DropOldest is true when an EMIT that a size limit has no room for
 	// deletes the oldest events, and false when it is rejected.
 	DropOldest bool
-	// IsQueue is true for a Queue and a Schedule, and IsSchedule for a
-	// Schedule.
-	IsQueue, IsSchedule bool
+	// IsQueue is true for a Queue.
+	IsQueue bool
 }
 
 // Limits returns the limits of the events of s.

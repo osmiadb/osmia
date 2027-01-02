@@ -232,19 +232,11 @@ func (c *Coordinator) Recorder(shardID ids.ShardID) queryprocessor.StatsRecorder
 	return nil
 }
 
-// RecordDelivery records delivered_event_count for a committed Consumer, Queue,
-// or Schedule delivery batch on shardID.
+// RecordDelivery records delivered_event_count for a committed Consumer or Queue
+// delivery batch on shardID.
 func (c *Coordinator) RecordDelivery(shardID ids.ShardID, origin queryprocessor.CommitOrigin, commitTime time.Time, tn keyspace.Tenant, count uint64) {
 	if s, ok := c.shards[shardID]; ok && s.tenant != nil {
 		s.tenant.recordDelivery(origin, commitTime, tn, count)
-	}
-}
-
-// RecordScheduleFire records emitted_event_count for an automatic Schedule
-// firing on shardID (attributed to the Global tenantless row).
-func (c *Coordinator) RecordScheduleFire(shardID ids.ShardID, origin queryprocessor.CommitOrigin, commitTime time.Time, count uint64) {
-	if s, ok := c.shards[shardID]; ok && s.tenant != nil {
-		s.tenant.recordScheduleFire(origin, commitTime, count)
 	}
 }
 

@@ -614,23 +614,6 @@ func (s *tenantShardState) recordDelivery(origin queryprocessor.CommitOrigin, co
 	}
 }
 
-func (s *tenantShardState) recordScheduleFire(origin queryprocessor.CommitOrigin, commitTime time.Time, count uint64) {
-	if count == 0 {
-		return
-	}
-	if commitTime.IsZero() {
-		commitTime = s.now()
-	}
-	period := ids.StatsPeriodStartOf(ids.EpochMicrosOf(commitTime))
-	curPeriod := s.currentPeriod()
-	delta := keyspace.TenantStatsValue{EmittedEventCount: count}
-	s.mu.Lock()
-	s.withTerm(func(t *tenantLeaderTerm) {
-		_ = s.recordLocked(t, curPeriod, period, keyspace.NoTenant(), delta)
-	})
-	s.mu.Unlock()
-}
-
 func purgedTenantOfRange(m logentry.TableDeleteRange) (keyspace.Tenant, bool) {
 	tag := keys.TenantStats.Tag()
 	if len(m.Lower) < len(tag) || !bytes.Equal(m.Lower[:len(tag)], tag) {

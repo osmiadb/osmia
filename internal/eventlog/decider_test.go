@@ -278,10 +278,6 @@ func TestEventDeciderCheckFailClosed(t *testing.T) {
 			Event: 1, Name: testEventName(),
 			Payload: logentry.StreamEvent{HasName: true, Name: logentry.NewEventText("n")},
 		}}},
-		{"emit tick", []commitrequest.DomainOp{commitrequest.EventEmit{
-			Event: 1, Name: testEventName(),
-			Payload: logentry.StreamEvent{HasTick: true, Trigger: logentry.TickCron},
-		}}},
 		{"emit empty tenant id", []commitrequest.DomainOp{commitrequest.EventEmit{
 			Event: 1, Name: testEventName(),
 			Payload: logentry.StreamEvent{HasTenant: true, TenantTypeID: testTenantType, Tenant: ""},

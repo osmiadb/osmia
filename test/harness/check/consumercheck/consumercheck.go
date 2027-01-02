@@ -1021,12 +1021,6 @@ func (cc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 	for _, id := range slices.Sorted(maps.Keys(ch.Queues)) {
 		cc.queues[id], cc.defs[id] = ch.Queues[id], queueAsConsumer(ch.Queues[id])
 	}
-	for _, id := range slices.Sorted(maps.Keys(ch.Schedules)) {
-		// The ticks of a Schedule wait for their deliveries as the events of
-		// a Queue without TENANT KEY do.
-		q := checkcore.ScheduleQueue(ch.Schedules[id])
-		cc.queues[id], cc.defs[id] = q, queueAsConsumer(q)
-	}
 	namedIDs := map[ids.ObjectID]bool{}
 	reboundTargets := map[string]bool{}
 	renamedAway := map[string]bool{}
@@ -1052,9 +1046,6 @@ func (cc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 			recordNamed(name, id)
 		}
 	}
-	for _, name := range slices.Sorted(maps.Keys(ch.ScheduleNames)) {
-		recordNamed(name, ch.ScheduleNames[name])
-	}
 	for _, oldTarget := range slices.Sorted(maps.Keys(renamedAway)) {
 		if !reboundTargets[oldTarget] {
 			cc.recordUnboundPolicy(lsn, i, oldTarget)
@@ -1076,9 +1067,6 @@ func (cc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 		recordAltered(id)
 	}
 	for _, id := range slices.Sorted(maps.Keys(ch.Queues)) {
-		recordAltered(id)
-	}
-	for _, id := range slices.Sorted(maps.Keys(ch.Schedules)) {
 		recordAltered(id)
 	}
 	if i >= 0 {

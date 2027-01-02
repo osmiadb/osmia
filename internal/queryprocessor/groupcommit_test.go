@@ -136,8 +136,6 @@ func (m *recordedMetrics) StreamEmitted(ids.ObjectID, uint64) {}
 
 func (m *recordedMetrics) WriteStalled(time.Duration) {}
 
-func (m *recordedMetrics) ScheduleSkipped(ids.ObjectID, adjudicator.ScheduleSkips) {}
-
 func (m *recordedMetrics) OutboxDelivered(uint64) {}
 
 func (m *recordedMetrics) OutboxDiscarded(string, uint64) {}

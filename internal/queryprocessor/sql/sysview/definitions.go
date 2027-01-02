@@ -62,7 +62,6 @@ func definedParts(d catalog.Descriptor) (cols []catalog.Column, checks []catalog
 		Stream:      func(s *catalog.Stream) parts { return parts{s.Schema.Columns, s.Schema.Checks, s.Schema.Links, true} },
 		Queue:       func(q *catalog.Queue) parts { return parts{q.Schema.Columns, q.Schema.Checks, q.Schema.Links, true} },
 		Consumer:    func(*catalog.Consumer) parts { return parts{} },
-		Schedule:    func(*catalog.Schedule) parts { return parts{} },
 		Event:       func(e *catalog.Event) parts { return parts{e.Columns, e.Checks, nil, true} },
 	})
 	return p.cols, p.checks, p.links, p.ok

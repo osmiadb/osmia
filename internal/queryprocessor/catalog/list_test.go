@@ -112,7 +112,6 @@ func TestScanSharedTablesAndTenantTypes(t *testing.T) {
 		string(DescriptorKey(14)):       encode(NewStream(14)),
 		string(DescriptorKey(15)):       encode(newQueue(15)),
 		string(DescriptorKey(16)):       encode(newConsumer(16)),
-		string(DescriptorKey(17)):       encode(newSchedule(17)),
 	}
 	has, err := scanOf(kv).HasSharedTables()
 	if err != nil || !has {

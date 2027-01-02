@@ -1220,7 +1220,7 @@ func TestOnlineDDLPeerCompletenessAndEventPeers(t *testing.T) {
 				sawStream = true
 			case KindQueue:
 				sawQueue = true
-			case KindNamespace, KindConsumer, KindType, KindSchedule, KindEvent:
+			case KindNamespace, KindConsumer, KindType, KindEvent:
 				t.Fatalf("unexpected updated peer kind %s", d.Object().Kind)
 			}
 		}

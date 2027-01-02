@@ -60,7 +60,6 @@ func TestEraseStepCheckpointsWhenNeedsCheckpoint(t *testing.T) {
 		var cpCalls atomic.Int32
 		sh := Shard{
 			ID:           ids.ShardID("global"),
-			IsGlobal:     true,
 			Machine:      m,
 			CommittedLSN: func() logentry.LSN { return lsn },
 			Leading:      func() (shardcommit.Leader, error) { return &stubLeader{}, nil },
@@ -80,7 +79,6 @@ func TestEraseStepCheckpointsWhenNeedsCheckpoint(t *testing.T) {
 			WakeRoom:         func(outbox.Room) {},
 			WakeUpkeep:       func() {},
 			WakeEmit:         func(ids.ShardID) {},
-			SyncSchedules:    func(context.Context) error { return nil },
 			SyncControlState: func(context.Context, ids.ShardID) error { return nil },
 			SyncDrops:        func(context.Context, ids.ShardID) error { return nil },
 			Checkpoint: func() error {
@@ -88,9 +86,6 @@ func TestEraseStepCheckpointsWhenNeedsCheckpoint(t *testing.T) {
 				return m.Checkpoint()
 			},
 			RunConsumers: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, ids.EpochMicros, *Pass) (bool, error) {
-				return false, nil
-			},
-			RunSchedules: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
 				return false, nil
 			},
 			DiskFull: nil,
@@ -121,7 +116,6 @@ func TestRetireStepSyncsDropsAndRetriesOnFailure(t *testing.T) {
 		var calls atomic.Int32
 		sh := Shard{
 			ID:           ids.ShardID("global"),
-			IsGlobal:     true,
 			Machine:      m,
 			CommittedLSN: func() logentry.LSN { return 0 },
 			Leading:      func() (shardcommit.Leader, error) { return &stubLeader{}, nil },
@@ -141,7 +135,6 @@ func TestRetireStepSyncsDropsAndRetriesOnFailure(t *testing.T) {
 			WakeRoom:         func(outbox.Room) {},
 			WakeUpkeep:       func() {},
 			WakeEmit:         func(ids.ShardID) {},
-			SyncSchedules:    func(context.Context) error { return nil },
 			SyncControlState: func(context.Context, ids.ShardID) error { return nil },
 			SyncDrops: func(_ context.Context, shardID ids.ShardID) error {
 				if shardID != sh.ID {
@@ -154,9 +147,6 @@ func TestRetireStepSyncsDropsAndRetriesOnFailure(t *testing.T) {
 			},
 			Checkpoint: func() error { return nil },
 			RunConsumers: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, ids.EpochMicros, *Pass) (bool, error) {
-				return false, nil
-			},
-			RunSchedules: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
 				return false, nil
 			},
 			DiskFull: nil,
@@ -217,7 +207,6 @@ func TestFrozenVirtualDoesNotSpinNearEraseDeadline(t *testing.T) {
 			})
 			sh := Shard{
 				ID:           ids.ShardID("global"),
-				IsGlobal:     true,
 				Machine:      m,
 				CommittedLSN: func() logentry.LSN { return lsn },
 				Leading:      func() (shardcommit.Leader, error) { return &stubLeader{}, nil },
@@ -229,7 +218,7 @@ func TestFrozenVirtualDoesNotSpinNearEraseDeadline(t *testing.T) {
 			if twoShards {
 				m2 := openMachine("s1", false)
 				sh2 := sh
-				sh2.ID, sh2.IsGlobal, sh2.Machine = ids.ShardID("s1"), false, m2
+				sh2.ID, sh2.Machine = ids.ShardID("s1"), m2
 				shards = append(shards, sh2)
 			}
 			var checkpoints atomic.Int64
@@ -245,7 +234,6 @@ func TestFrozenVirtualDoesNotSpinNearEraseDeadline(t *testing.T) {
 				WakeRoom:         func(outbox.Room) {},
 				WakeUpkeep:       func() {},
 				WakeEmit:         func(ids.ShardID) {},
-				SyncSchedules:    func(context.Context) error { return nil },
 				SyncControlState: func(context.Context, ids.ShardID) error { return nil },
 				SyncDrops:        func(context.Context, ids.ShardID) error { return nil },
 				Checkpoint: func() error {
@@ -253,9 +241,6 @@ func TestFrozenVirtualDoesNotSpinNearEraseDeadline(t *testing.T) {
 					return m.Checkpoint()
 				},
 				RunConsumers: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, ids.EpochMicros, *Pass) (bool, error) {
-					return false, nil
-				},
-				RunSchedules: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
 					return false, nil
 				},
 				DiskFull: nil,

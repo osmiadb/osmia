@@ -18,8 +18,6 @@ const (
 	ReceiptObjectQueue
 	// ReceiptObjectConsumer names a Consumer.
 	ReceiptObjectConsumer
-	// ReceiptObjectSchedule names a Schedule.
-	ReceiptObjectSchedule
 )
 
 func (k ReceiptObjectKind) objectType() (dberr.ConstMsg, bool) {
@@ -30,8 +28,6 @@ func (k ReceiptObjectKind) objectType() (dberr.ConstMsg, bool) {
 		return "QUEUE", true
 	case ReceiptObjectConsumer:
 		return "CONSUMER", true
-	case ReceiptObjectSchedule:
-		return "SCHEDULE", true
 	}
 	return "", false
 }

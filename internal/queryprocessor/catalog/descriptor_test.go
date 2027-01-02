@@ -461,7 +461,6 @@ func TestTheColumnsOfEachKindOfDefinition(t *testing.T) {
 		{s, &s.Schema, &s.Schema.ColumnSchema, true},
 		{q, &q.Schema, &q.Schema.ColumnSchema, true},
 		{newConsumer(6), nil, nil, false},
-		{newSchedule(7), nil, nil, false},
 	} {
 		e, ok := EventsOf(c.d)
 		if e != c.events || ok != (c.events != nil) {
@@ -490,7 +489,7 @@ func TestTheTenantKeyOfAColumnSchema(t *testing.T) {
 func TestTheObjectTypeOfEachKind(t *testing.T) {
 	for k, want := range map[ObjectKind]string{
 		KindNamespace: ObjectSchema, KindTable: ObjectTable, KindStream: ObjectStream, KindConsumer: ObjectConsumer,
-		KindType: ObjectNominalType, KindQueue: ObjectQueue, KindSchedule: ObjectSchedule,
+		KindType: ObjectNominalType, KindQueue: ObjectQueue, KindEvent: ObjectEvent,
 	} {
 		if got := k.ObjectType(); got != want {
 			t.Errorf("%s.ObjectType() = %q, want %q", k, got, want)

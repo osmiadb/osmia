@@ -3,7 +3,6 @@ package adjudicator
 import (
 	"bytes"
 	"context"
-	"maps"
 	"slices"
 	"uuid"
 
@@ -101,9 +100,9 @@ type TransitionSchedule struct {
 }
 
 // transitionOnly reports whether req does nothing but the changes over time
-// of the Streams, the Consumers, and the Schedules: StreamExpire,
-// StreamPromote, ConsumerDeliver, ConsumerExpire, ConsumerBackfill, and
-// ScheduleFire, or an operation of EMIT ASYNC INTO that runs alone. Its
+// of the Streams and the Consumers: StreamExpire,
+// StreamPromote, ConsumerDeliver, ConsumerExpire, and ConsumerBackfill,
+// or an operation of EMIT ASYNC INTO that runs alone. Its
 // entry is empty when nothing changes, and then it makes no entry.
 func transitionOnly(req commitrequest.Request) bool {
 	if (len(req.StreamOps) == 0 && len(req.DomainOps) == 0) || len(req.Mutations) > 0 || len(req.Marks) > 0 || len(req.CommitFills) > 0 ||
@@ -161,9 +160,6 @@ func (c *streamCache) commit(lsn logentry.LSN, mutations []logentry.Mutation, r 
 		if em.Count > 0 {
 			c.cons.metrics.StreamEmitted(em.ObjectID, em.Count)
 		}
-	}
-	for _, id := range slices.Sorted(maps.Keys(r.skipped())) {
-		c.cons.metrics.ScheduleSkipped(id, r.sch.skipped[id])
 	}
 	if n := r.outboxDelivered(); n > 0 {
 		c.cons.metrics.OutboxDelivered(n)

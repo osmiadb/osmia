@@ -55,8 +55,6 @@ type ApplyChanges struct {
 	Consumers     map[catalog.ObjectID]*catalog.Consumer
 	StreamNames   map[string]catalog.ObjectID
 	Queues        map[catalog.ObjectID]*catalog.Queue
-	ScheduleNames map[string]catalog.ObjectID
-	Schedules     map[catalog.ObjectID]*catalog.Schedule
 }
 
 var _ checkcore.ConsumerView = (*Checker)(nil)

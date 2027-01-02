@@ -126,9 +126,6 @@ func checkEventPayload(eventID ids.ObjectID, ev logentry.StreamEvent) (keyspace.
 	if ev.HasName {
 		return keyspace.Tenant{}, fmt.Errorf("event payload carries a name")
 	}
-	if ev.HasTick {
-		return keyspace.Tenant{}, fmt.Errorf("event payload carries a schedule tick")
-	}
 	tn := tenantOf(ev.HasTenant, ev.TenantTypeID, ev.Tenant)
 	if id, ok := tn.ID(); ok && id == "" {
 		return keyspace.Tenant{}, fmt.Errorf("event payload has an empty tenant ID")

@@ -681,15 +681,6 @@ func (d *deletionChecker) recordDescriptor(sid ids.ShardID, st *shardDeletionSta
 		if sid == shardmap.MetaID {
 			d.consumers[oid] = cfg
 		}
-	case *catalog.Schedule:
-		cfg := consumerConfig{
-			deadLetterMaxAge:  x.DeadLetterMaxAge,
-			deadLetterMaxSize: x.DeadLetterMaxSize,
-		}
-		st.consumers[oid] = cfg
-		if sid == shardmap.MetaID {
-			d.consumers[oid] = cfg
-		}
 	case *catalog.Event:
 		cfg := eventConfig{maxAge: x.MaxAge}
 		st.events[oid] = cfg

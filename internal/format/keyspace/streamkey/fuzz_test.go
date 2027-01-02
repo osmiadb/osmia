@@ -24,7 +24,6 @@ func FuzzDecodeStreamKeys(f *testing.F) {
 		f.Add(b)
 	}
 
-	f.Add(streamkey.ScheduleStateKey(5))
 	f.Add(streamkey.StreamEndKey(8))
 	addErr(func() ([]byte, error) { return streamkey.StreamTenantStatsKey(3, tenant) })
 	addErr(func() ([]byte, error) { return streamkey.StreamBySeqKey(3, tenant, 1) })
@@ -194,14 +193,6 @@ func fuzzStreamKeyDecoders(t *testing.T, data []byte) {
 	{
 		var id ids.ObjectID
 		var err error
-		fuzzcheck.Alloc(t, n, func() { id, err = streamkey.DecodeScheduleStateKey(data) })
-		if err == nil {
-			fuzzcheck.SameBytes(t, "schedule_state key", data, streamkey.ScheduleStateKey(id))
-		}
-	}
-	{
-		var id ids.ObjectID
-		var err error
 		fuzzcheck.Alloc(t, n, func() { id, err = streamkey.DecodeStreamEndKey(data) })
 		if err == nil {
 			fuzzcheck.SameBytes(t, "stream_end key", data, streamkey.StreamEndKey(id))
@@ -322,26 +313,6 @@ func FuzzDecodeStreamValues(f *testing.F) {
 			if err == nil {
 				fuzzcheck.SameBytes(t, "stream diff pending value", data, streamkey.EncodeDiffPending(v))
 			}
-		}
-	})
-}
-
-// FuzzDecodeScheduleState feeds arbitrary bytes to the decoder of the value
-// of the kind schedule_state, checking bounded allocation and that a value
-// that it accepts is the encoding of what it returns.
-func FuzzDecodeScheduleState(f *testing.F) {
-	for _, s := range scheduleStateSeeds() {
-		f.Add(streamkey.EncodeScheduleState(s))
-	}
-	f.Add([]byte{})
-	f.Add(make([]byte, 77))
-	f.Add(make([]byte, 79))
-	f.Fuzz(func(t *testing.T, data []byte) {
-		var s streamkey.ScheduleState
-		var err error
-		fuzzcheck.Alloc(t, len(data), func() { s, err = streamkey.DecodeScheduleState(data) })
-		if err == nil {
-			fuzzcheck.SameBytes(t, "schedule_state value", data, streamkey.EncodeScheduleState(s))
 		}
 	})
 }

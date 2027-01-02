@@ -9,7 +9,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
-	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
@@ -28,10 +27,4 @@ func ConsumerMeta(v *statemachine.View, id ids.ObjectID) (opt.Val[consumerkey.Co
 // WaitDue returns the earliest redelivery or defer deadline for Consumer id.
 func WaitDue(v *statemachine.View, id ids.ObjectID) (opt.Val[ids.EpochMicros], error) {
 	return firstWaitDue(v, consumerkey.ConsumerWaitDueSpan(id))
-}
-
-// ReadScheduleState reads the firing state of Schedule id in v, or the zero
-// state if absent.
-func ReadScheduleState(v *statemachine.View, id ids.ObjectID) (streamkey.ScheduleState, error) {
-	return readScheduleState(v, id)
 }

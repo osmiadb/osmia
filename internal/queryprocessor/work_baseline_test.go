@@ -474,9 +474,6 @@ func (s emitTestConsumerSet) Consumer(id ids.ObjectID) (adjudicator.Consumer, bo
 func (emitTestConsumerSet) OfTenantType(ids.TenantTypeID) []ids.ObjectID { return nil }
 func (emitTestConsumerSet) OutboxPaused() bool                           { return false }
 func (emitTestConsumerSet) BackgroundPaused() bool                       { return false }
-func (emitTestConsumerSet) ScheduleResumeMicros() opt.Val[ids.EpochMicros] {
-	return opt.None[ids.EpochMicros]()
-}
 
 func emitTestConsumerSource(state stateViews) adjudicator.ConsumerSource {
 	return func(_ context.Context, catLSN logentry.LSN) (adjudicator.ConsumerSet, error) {
@@ -521,7 +518,6 @@ func emitTestConsumerSource(state stateViews) adjudicator.ConsumerSource {
 						MaxSizePerTenant: l.MaxSizePerTenant,
 						DropOldest:       l.DropOldest,
 						IsQueue:          l.IsQueue,
-						IsSchedule:       l.IsSchedule,
 					},
 				}
 			case *catalog.Consumer:
@@ -531,7 +527,7 @@ func emitTestConsumerSource(state stateViews) adjudicator.ConsumerSource {
 					ID:     d.ID,
 					Stream: sid,
 				}
-			case *catalog.Namespace, *catalog.NominalType, *catalog.Schedule, *catalog.Table, *catalog.Event:
+			case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Event:
 			}
 			return nil
 		})

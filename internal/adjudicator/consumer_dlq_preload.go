@@ -216,11 +216,6 @@ func (d *consumerDLQ) prefetchMoves(c *runConsumer, moves []dlqMove) kvstage.Ste
 		if _, ab, ok := d.gatherLookup(&g, streamkey.StreamShardStatsKey(c.def.Stream), nil).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
-		if c.def.Limits.IsSchedule {
-			if _, ab, ok := d.gatherLookup(&g, streamkey.ScheduleStateKey(c.id), nil).Unwrap(); !ok {
-				return ab.Into[struct{}]()
-			}
-		}
 		for _, part := range sortedParts {
 			info := byPart[part]
 			if info.inNeed == 0 {

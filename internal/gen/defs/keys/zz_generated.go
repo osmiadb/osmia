@@ -68,28 +68,27 @@ var (
 	ColumnarMark      = Kind{24} // columnar_mark
 	StreamEvent       = Kind{25} // stream_event
 	StreamMeta        = Kind{26} // stream_meta
-	ScheduleState     = Kind{27} // schedule_state
-	TenantFence       = Kind{28} // tenant_fence
-	OutboxMeta        = Kind{29} // outbox_meta
-	OutboxPayload     = Kind{30} // outbox_payload
-	InboxDedup        = Kind{31} // inbox_dedup
-	RetiredDedup      = Kind{32} // retired_dedup
-	ControlState      = Kind{33} // control_state
-	DatabaseId        = Kind{34} // database_id
-	TenantStats       = Kind{35} // tenant_stats
-	JobProgress       = Kind{36} // job_progress
-	TenantJob         = Kind{37} // tenant_job
-	TableJobLease     = Kind{38} // table_job_lease
-	ActiveDmlJob      = Kind{39} // active_dml_job
-	JobData           = Kind{40} // job_data
-	RowCell           = Kind{41} // row_cell
-	StampSigningKey   = Kind{42} // stamp_signing_key
-	EventEntry        = Kind{43} // event_entry
-	EventMeta         = Kind{44} // event_meta
+	TenantFence       = Kind{27} // tenant_fence
+	OutboxMeta        = Kind{28} // outbox_meta
+	OutboxPayload     = Kind{29} // outbox_payload
+	InboxDedup        = Kind{30} // inbox_dedup
+	RetiredDedup      = Kind{31} // retired_dedup
+	ControlState      = Kind{32} // control_state
+	DatabaseId        = Kind{33} // database_id
+	TenantStats       = Kind{34} // tenant_stats
+	JobProgress       = Kind{35} // job_progress
+	TenantJob         = Kind{36} // tenant_job
+	TableJobLease     = Kind{37} // table_job_lease
+	ActiveDmlJob      = Kind{38} // active_dml_job
+	JobData           = Kind{39} // job_data
+	RowCell           = Kind{40} // row_cell
+	StampSigningKey   = Kind{41} // stamp_signing_key
+	EventEntry        = Kind{42} // event_entry
+	EventMeta         = Kind{43} // event_meta
 )
 
 // kinds are the kinds of the list, in its order.
-var kinds = []Kind{TableRow, IndexEntry, UniqueEntry, AutoIncrement, IdempotencyKey, Job, StatementStats, Descriptor, Name, IdCounter, ConsumerState, Role, Grant, Token, Issuer, TokenHash, ClusterState, StreamEnd, ColumnarPart, ColumnarWatermark, ShardMap, RowIdCounter, RowIdMap, ColumnarMark, StreamEvent, StreamMeta, ScheduleState, TenantFence, OutboxMeta, OutboxPayload, InboxDedup, RetiredDedup, ControlState, DatabaseId, TenantStats, JobProgress, TenantJob, TableJobLease, ActiveDmlJob, JobData, RowCell, StampSigningKey, EventEntry, EventMeta}
+var kinds = []Kind{TableRow, IndexEntry, UniqueEntry, AutoIncrement, IdempotencyKey, Job, StatementStats, Descriptor, Name, IdCounter, ConsumerState, Role, Grant, Token, Issuer, TokenHash, ClusterState, StreamEnd, ColumnarPart, ColumnarWatermark, ShardMap, RowIdCounter, RowIdMap, ColumnarMark, StreamEvent, StreamMeta, TenantFence, OutboxMeta, OutboxPayload, InboxDedup, RetiredDedup, ControlState, DatabaseId, TenantStats, JobProgress, TenantJob, TableJobLease, ActiveDmlJob, JobData, RowCell, StampSigningKey, EventEntry, EventMeta}
 
 type kindEntry struct {
 	name, tag, end string
@@ -125,7 +124,6 @@ var kindTable = [...]kindEntry{
 	{name: "columnar_mark", tag: "\x1a", end: "\x1b", catalog: false},
 	{name: "stream_event", tag: "\x1b", end: "\x1c", catalog: false},
 	{name: "stream_meta", tag: "\x1c", end: "\x1d", catalog: false},
-	{name: "schedule_state", tag: "\x1d", end: "\x1e", catalog: false},
 	{name: "tenant_fence", tag: "\x1e", end: "\x1f", catalog: false},
 	{name: "outbox_meta", tag: "\x1f", end: " ", catalog: false},
 	{name: "outbox_payload", tag: " ", end: "!", catalog: false},
@@ -146,7 +144,7 @@ var kindTable = [...]kindEntry{
 }
 
 // Count is the number of the kinds of the list.
-const Count = 44
+const Count = 43
 
 // kindTable has one entry for each kind, after the entry of the zero Kind.
 var _ *[Count + 1]kindEntry = &kindTable
@@ -187,7 +185,6 @@ type Cases[V any] struct {
 	ColumnarMark      V
 	StreamEvent       V
 	StreamMeta        V
-	ScheduleState     V
 	TenantFence       V
 	OutboxMeta        V
 	OutboxPayload     V
@@ -241,24 +238,23 @@ func NewTable[V any](c Cases[V]) Table[V] {
 		24: c.ColumnarMark,
 		25: c.StreamEvent,
 		26: c.StreamMeta,
-		27: c.ScheduleState,
-		28: c.TenantFence,
-		29: c.OutboxMeta,
-		30: c.OutboxPayload,
-		31: c.InboxDedup,
-		32: c.RetiredDedup,
-		33: c.ControlState,
-		34: c.DatabaseId,
-		35: c.TenantStats,
-		36: c.JobProgress,
-		37: c.TenantJob,
-		38: c.TableJobLease,
-		39: c.ActiveDmlJob,
-		40: c.JobData,
-		41: c.RowCell,
-		42: c.StampSigningKey,
-		43: c.EventEntry,
-		44: c.EventMeta,
+		27: c.TenantFence,
+		28: c.OutboxMeta,
+		29: c.OutboxPayload,
+		30: c.InboxDedup,
+		31: c.RetiredDedup,
+		32: c.ControlState,
+		33: c.DatabaseId,
+		34: c.TenantStats,
+		35: c.JobProgress,
+		36: c.TenantJob,
+		37: c.TableJobLease,
+		38: c.ActiveDmlJob,
+		39: c.JobData,
+		40: c.RowCell,
+		41: c.StampSigningKey,
+		42: c.EventEntry,
+		43: c.EventMeta,
 	}}
 }
 
@@ -322,40 +318,38 @@ func (k Kind) Match[R any](c Cases[R]) R {
 	case 26:
 		return c.StreamMeta
 	case 27:
-		return c.ScheduleState
-	case 28:
 		return c.TenantFence
-	case 29:
+	case 28:
 		return c.OutboxMeta
-	case 30:
+	case 29:
 		return c.OutboxPayload
-	case 31:
+	case 30:
 		return c.InboxDedup
-	case 32:
+	case 31:
 		return c.RetiredDedup
-	case 33:
+	case 32:
 		return c.ControlState
-	case 34:
+	case 33:
 		return c.DatabaseId
-	case 35:
+	case 34:
 		return c.TenantStats
-	case 36:
+	case 35:
 		return c.JobProgress
-	case 37:
+	case 36:
 		return c.TenantJob
-	case 38:
+	case 37:
 		return c.TableJobLease
-	case 39:
+	case 38:
 		return c.ActiveDmlJob
-	case 40:
+	case 39:
 		return c.JobData
-	case 41:
+	case 40:
 		return c.RowCell
-	case 42:
+	case 41:
 		return c.StampSigningKey
-	case 43:
+	case 42:
 		return c.EventEntry
-	case 44:
+	case 43:
 		return c.EventMeta
 	}
 	var zero R

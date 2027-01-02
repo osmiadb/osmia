@@ -97,8 +97,8 @@ type ModelView interface {
 	Source(lsn logentry.LSN, tn string) Source
 }
 
-// EventSchemaView is a read-only live view of event, Stream, Queue, Consumer,
-// and Schedule catalog metadata.
+// EventSchemaView is a read-only live view of event, Stream, Queue, and
+// Consumer catalog metadata.
 type EventSchemaView interface {
 	EventsCatalog(tables *sqlmodel.Catalog, at logentry.LSN) (*sqlmodel.Catalog, error)
 	StreamTable(name string) (catalog.Table, bool)
@@ -107,7 +107,6 @@ type EventSchemaView interface {
 	StreamName(id logentry.StreamID) (string, bool)
 	QueueDef(id catalog.ObjectID) (catalog.Queue, bool)
 	ConsumerDef(id ids.ObjectID) (catalog.Consumer, bool)
-	ScheduleDef(id catalog.ObjectID) (catalog.Schedule, bool)
 	EventDefAt(id catalog.ObjectID, at logentry.LSN) (sqlmodel.EventDef, bool)
 }
 
@@ -120,7 +119,6 @@ type StreamEventView struct {
 	Seq         uint64
 	EmittedAt   int64
 	VisibleAt   int64
-	ScheduledAt int64
 	Size        uint64
 	Tenant      opt.Val[string]
 	OrderingKey opt.Val[string]
@@ -130,7 +128,6 @@ type StreamEventView struct {
 	UnschedAt   opt.Val[logentry.LSN]
 	CanceledAt  opt.Val[logentry.LSN]
 	DLQOf       opt.Val[string]
-	Tick        opt.Val[logentry.TickTrigger]
 }
 
 // HeldThrough reports whether the Stream index held e at every LSN in [lo, hi].

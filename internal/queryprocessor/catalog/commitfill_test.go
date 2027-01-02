@@ -153,64 +153,6 @@ func TestEncodeDescriptorCommitFillAdversarialPayloads(t *testing.T) {
 			t.Fatalf("PausedAt = %+v, want %v", gotQ.PausedAt, commitAt)
 		}
 	})
-
-	t.Run("schedule_anchor_and_paused_at_preserve_other_fields_and_raw_cron_bytes", func(t *testing.T) {
-		s := newSchedule(10)
-		s.PausedAt = opt.Some(ids.EpochMicros(atCommitMicros))
-		s.Anchor = PendingCommitTime()
-
-		tmpl, ok, err := EncodeDescriptorCommitFill(s)
-		if err != nil || !ok {
-			t.Fatalf("EncodeDescriptorCommitFill = (ok=%v, err=%v), want (true, nil)", ok, err)
-		}
-		if got := bytes.Count(tmpl.Placeholder(), needleBytes); got != 2 {
-			t.Fatalf("expected 2 occurrences of needle bytes (paused_at, anchor), got %d", got)
-		}
-		mat, err := tmpl.Materialize(commitAt, commitrequest.CommitPos{})
-		if err != nil {
-			t.Fatalf("Materialize: %v", err)
-		}
-		dec, err := DecodeDescriptor(s.ID, mat)
-		if err != nil {
-			t.Fatalf("DecodeDescriptor: %v", err)
-		}
-		gotS := dec.(*Schedule)
-		if gotS.PausedAt != opt.Some(ids.EpochMicros(atCommitMicros)) {
-			t.Fatalf("PausedAt corrupted: %+v", gotS.PausedAt)
-		}
-		if gotS.Anchor != CommitTimeAt(commitAt) {
-			t.Fatalf("Anchor = %+v, want %v", gotS.Anchor, CommitTimeAt(commitAt))
-		}
-
-		// Raw wire ScheduleDescriptor whose cron bytes embed literal
-		// math.MinInt64 LE bytes — protowire skips field 1 bytes and modifies
-		// only the requested fixed64 field (15 or 16).
-		var inner []byte
-		inner = protowire.AppendBytes(protowire.AppendTag(inner, 1, protowire.BytesType), append(append([]byte("cron_"), needleBytes...), "_end"...))
-		inner = protowire.AppendFixed64(protowire.AppendTag(inner, schedulePausedAtField, protowire.Fixed64Type), binary.LittleEndian.Uint64(needleBytes))
-		pausedOff := len(inner) - 8
-		inner = protowire.AppendFixed64(protowire.AppendTag(inner, scheduleAnchorField, protowire.Fixed64Type), binary.LittleEndian.Uint64(needleBytes))
-		anchorOff := len(inner) - 8
-		outer := protowire.AppendBytes(protowire.AppendTag(nil, descriptorScheduleField, protowire.BytesType), inner)
-		innerStart := len(outer) - len(inner)
-		for _, tc := range []struct {
-			field protowire.Number
-			off   int
-		}{
-			{schedulePausedAtField, innerStart + pausedOff},
-			{scheduleAnchorField, innerStart + anchorOff},
-		} {
-			rawTmpl, err := descriptorFieldTemplate(outer, descriptorScheduleField, tc.field)
-			if err != nil {
-				t.Fatalf("descriptorFieldTemplate(field %d): %v", tc.field, err)
-			}
-			filled, err := rawTmpl.Materialize(commitAt, commitrequest.CommitPos{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			assertOnlySpanChanged(t, outer, filled, tc.off, commitAtLE)
-		}
-	})
 }
 
 func TestEncodeDescriptorAndControlStateCommitFillEdges(t *testing.T) {
@@ -220,23 +162,19 @@ func TestEncodeDescriptorAndControlStateCommitFillEdges(t *testing.T) {
 	if _, ok, err := EncodeDescriptorCommitFill((*Consumer)(nil)); err != nil || ok {
 		t.Fatalf("typed nil Consumer: (%v, %v)", ok, err)
 	}
-	if _, ok, err := EncodeDescriptorCommitFill((*Schedule)(nil)); err != nil || ok {
-		t.Fatalf("typed nil Schedule: (%v, %v)", ok, err)
-	}
 	for _, d := range []Descriptor{
 		&Namespace{ID: 1},
 		NewStream(2),
 		NewTable(3),
 		newQueue(4),
 		newConsumer(5),
-		newSchedule(6),
 	} {
 		if _, ok, err := EncodeDescriptorCommitFill(d); err != nil || ok {
 			t.Fatalf("%T non-pending: (%v, %v), want (false, nil)", d, ok, err)
 		}
 	}
 
-	// Unix epoch (0) is emitted and preserved on pending Consumer and Schedule.
+	// Unix epoch (0) is emitted and preserved on pending Consumer.
 	c := newConsumer(7)
 	c.Start = StartTime{At: 1, CommittedAt: PendingCommitTime()}
 	ct, ok, err := EncodeDescriptorCommitFill(c)
@@ -256,29 +194,10 @@ func TestEncodeDescriptorAndControlStateCommitFillEdges(t *testing.T) {
 	}
 
 	// EncodePausedDescriptorCommitFill rejects nil, non-pausable, and pending descriptors.
-	pendingSched := newSchedule(8)
-	pendingSched.Anchor = PendingCommitTime()
-	for _, bad := range []Descriptor{nil, (*Consumer)(nil), (*Queue)(nil), (*Schedule)(nil), &Namespace{ID: 1}, NewTable(2), NewStream(3), c, pendingSched} {
+	for _, bad := range []Descriptor{nil, (*Consumer)(nil), (*Queue)(nil), &Namespace{ID: 1}, NewTable(2), NewStream(3), c} {
 		if _, err := EncodePausedDescriptorCommitFill(bad); err == nil {
 			t.Errorf("EncodePausedDescriptorCommitFill(%T) succeeded, want error", bad)
 		}
-	}
-
-	// EncodePausedDescriptorCommitFill succeeds for Schedule.
-	st, err := EncodePausedDescriptorCommitFill(newSchedule(9))
-	if err != nil {
-		t.Fatal(err)
-	}
-	smat, err := st.Materialize(ids.EpochMicros(777), commitrequest.CommitPos{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sdec, err := DecodeDescriptor(9, smat)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sdec.(*Schedule).PausedAt != opt.Some(ids.EpochMicros(777)) {
-		t.Fatalf("Schedule PausedAt = %+v, want 777", sdec.(*Schedule).PausedAt)
 	}
 
 	// EncodeControlStateCommitFill round-trips pause and resume with exact width.
@@ -368,23 +287,5 @@ func TestCommitTimeRejectsPendingWireSentinel(t *testing.T) {
 	}
 	if got := dec.(*Consumer).Start.(StartTime).CommittedAt; got != CommitTimeAt(ids.EpochMicros(math.MinInt64+1)) || got.IsPending() {
 		t.Errorf("Consumer math.MinInt64+1 round-trip = %+v (pending=%v)", got, got.IsPending())
-	}
-
-	s := newSchedule(72)
-	s.Anchor = CommitTimeAt(ids.EpochMicros(math.MinInt64))
-	if _, err := EncodeDescriptor(s); err == nil {
-		t.Error("Schedule EncodeDescriptor accepted CommitTimeAt(math.MinInt64), want error")
-	}
-	s.Anchor = CommitTimeAt(ids.EpochMicros(math.MinInt64 + 1))
-	raw, err = EncodeDescriptor(s)
-	if err != nil {
-		t.Fatalf("Schedule EncodeDescriptor(math.MinInt64+1): %v", err)
-	}
-	dec, err = DecodeDescriptor(s.ID, raw)
-	if err != nil {
-		t.Fatalf("Schedule DecodeDescriptor(math.MinInt64+1): %v", err)
-	}
-	if got := dec.(*Schedule).Anchor; got != CommitTimeAt(ids.EpochMicros(math.MinInt64+1)) || got.IsPending() {
-		t.Errorf("Schedule math.MinInt64+1 round-trip = %+v (pending=%v)", got, got.IsPending())
 	}
 }

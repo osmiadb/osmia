@@ -92,9 +92,6 @@ type Model struct {
 	// public, and consumerDefs holds the latest committed Consumer descriptor.
 	consumers    map[string]catalog.ObjectID
 	consumerDefs map[catalog.ObjectID]*catalog.Consumer
-	// schedules holds the object ID of the Schedule of each name of the
-	// namespace public.
-	schedules map[string]catalog.ObjectID
 	// roles, grants, tokens, tokenIDs, tokenHashes, issuers, and issuerIDs
 	// hold the committed auth catalog state (0x0d..0x11) applied from ch.Auth.
 	roles       map[string]catalog.RoleRecord
@@ -215,7 +212,6 @@ func NewModel(layout sqlmodel.TenantLayout) *Model {
 		eventEntryKeys: map[string]bool{},
 		consumers:      map[string]catalog.ObjectID{},
 		consumerDefs:   map[catalog.ObjectID]*catalog.Consumer{},
-		schedules:      map[string]catalog.ObjectID{},
 		roles:          map[string]catalog.RoleRecord{},
 		grants:         map[authGrantEntry]bool{},
 		tokens:         map[ids.ObjectID]catalog.TokenRecord{},
@@ -308,12 +304,6 @@ func (m *Model) HasEventEntryKeysForTenant(tn string) bool {
 
 // HasTypeName reports whether name is mapped to a non-zero nominal type ID.
 func (m *Model) HasTypeName(name string) bool { return m.typeNames[name] != 0 }
-
-// ScheduleID returns the object ID of Schedule name, if present.
-func (m *Model) ScheduleID(name string) (catalog.ObjectID, bool) {
-	id, ok := m.schedules[name]
-	return id, ok
-}
 
 // PutRow inserts or replaces row r in table id at raw key.
 func (m *Model) PutRow(id catalog.ObjectID, key string, r StoredRow) {
@@ -432,14 +422,6 @@ type EntryChanges struct {
 	// Fences are the writes and the deletes of the keys of the fences of
 	// the tenants, in the order of the entry.
 	Fences []checkcore.FenceWrite
-	// Schedules holds the definitions of the Schedules that the entry
-	// writes, ScheduleNames the Schedule of each name of the namespace
-	// public that it writes, and SchedState the writes and the deletes of
-	// the keys of the state of the firing of the Schedules, in the order of
-	// the entry.
-	Schedules     map[catalog.ObjectID]*catalog.Schedule
-	ScheduleNames map[string]catalog.ObjectID
-	SchedState    []logentry.Mutation
 	// Outbox are the writes and the deletes of the keys of the events of
 	// EMIT ASYNC INTO and of the state of the operational controls, and the
 	// ranges of the keys of those events, in the order of the entry.
@@ -515,9 +497,6 @@ func NewEntryChanges() *EntryChanges {
 		ConsumerNames:  map[string]catalog.ObjectID{},
 		CState:         nil,
 		Fences:         nil,
-		Schedules:      map[catalog.ObjectID]*catalog.Schedule{},
-		ScheduleNames:  map[string]catalog.ObjectID{},
-		SchedState:     nil,
 		Outbox:         nil,
 		Stats:          nil,
 		JobProgress:    nil,
@@ -558,8 +537,6 @@ func (m *Model) Decode(e logentry.Entry) (*EntryChanges, error) {
 					ch.Queues[id] = d
 				case *catalog.Consumer:
 					ch.Consumers[id] = d
-				case *catalog.Schedule:
-					ch.Schedules[id] = d
 				case *catalog.Event:
 					ch.EventLogs[id] = d
 				case *catalog.Namespace:
@@ -592,10 +569,6 @@ func (m *Model) Decode(e logentry.Entry) (*EntryChanges, error) {
 					ch.ConsumerNames[name] = target.ID
 					continue
 				}
-				if ns == catalog.PublicID && target.Kind == catalog.KindSchedule {
-					ch.ScheduleNames[name] = target.ID
-					continue
-				}
 				if ns != catalog.PublicID || target.Kind != catalog.KindTable {
 					ch.System = true
 					continue
@@ -623,8 +596,6 @@ func (m *Model) Decode(e logentry.Entry) (*EntryChanges, error) {
 				ch.EventEntries = append(ch.EventEntries, eff)
 			case checkcore.IsConsumerKey(eff.Key):
 				ch.CState = append(ch.CState, eff)
-			case bytes.HasPrefix(eff.Key, keys.ScheduleState.Tag()):
-				ch.SchedState = append(ch.SchedState, eff)
 			case bytes.HasPrefix(eff.Key, keys.TenantFence.Tag()):
 				ch.Fences = append(ch.Fences, checkcore.FenceWrite{Key: string(eff.Key), Value: eff.Value})
 			case checkcore.IsOutboxKey(eff.Key):
@@ -658,9 +629,6 @@ func (m *Model) Decode(e logentry.Entry) (*EntryChanges, error) {
 				continue
 			case checkcore.IsConsumerKey(eff.Key):
 				ch.CState = append(ch.CState, eff)
-				continue
-			case bytes.HasPrefix(eff.Key, keys.ScheduleState.Tag()):
-				ch.SchedState = append(ch.SchedState, eff)
 				continue
 			case bytes.HasPrefix(eff.Key, keys.IdempotencyKey.Tag()):
 				ch.RecordDeletes = append(ch.RecordDeletes, eff.Key)
@@ -884,7 +852,6 @@ func (ch *EntryChanges) HasNonStatsEffects() bool {
 		len(ch.Streams) > 0 || len(ch.StreamNames) > 0 || len(ch.Queues) > 0 || len(ch.Events) > 0 ||
 		len(ch.EventLogs) > 0 || len(ch.EventLogNames) > 0 || len(ch.EventEntries) > 0 ||
 		len(ch.Consumers) > 0 || len(ch.ConsumerNames) > 0 || len(ch.CState) > 0 || len(ch.Fences) > 0 ||
-		len(ch.Schedules) > 0 || len(ch.ScheduleNames) > 0 || len(ch.SchedState) > 0 ||
 		len(ch.Outbox) > 0 || len(ch.JobProgress) > 0 || len(ch.Jobs) > 0 || len(ch.TenantJobs) > 0 || len(ch.JobLeases) > 0 || len(ch.ActiveDMLJobs) > 0 || len(ch.JobData) > 0 || len(ch.Auth) > 0 ||
 		len(ch.Records) > 0 || len(ch.RecordDeletes) > 0
 }
@@ -977,7 +944,6 @@ func (m *Model) ApplyOnShard(shard opt.Val[ids.ShardID], lsn logentry.LSN, ch *E
 				delete(m.eventLogNames, name)
 				delete(m.typeNames, name)
 				delete(m.consumers, name)
-				delete(m.schedules, name)
 			}
 		case bytes.HasPrefix(key, keys.Descriptor.Tag()):
 			id, err := catalog.DecodeDescriptorKey(key)
@@ -1073,9 +1039,6 @@ func (m *Model) ApplyOnShard(shard opt.Val[ids.ShardID], lsn logentry.LSN, ch *E
 	}
 	for _, aw := range ch.Auth {
 		m.applyAuthWrite(aw)
-	}
-	for _, name := range slices.Sorted(maps.Keys(ch.ScheduleNames)) {
-		m.schedules[name] = ch.ScheduleNames[name]
 	}
 	for _, key := range slices.Sorted(maps.Keys(ch.Puts)) {
 		t := ch.RowTables[key]

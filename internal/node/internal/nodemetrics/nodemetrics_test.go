@@ -162,7 +162,6 @@ func TestCollectorStorageAggregatesUnverifiedOldestAgeAcrossShardsAndRefKV(t *te
 		RouterEpoch:     nil,
 		LagVersions:     nil,
 		ConsumerWorkers: nil,
-		ScheduleOverdue: nil,
 		Backup:          nil,
 	})
 	agg.ForShard("shard_1").WriteStalled(150 * time.Millisecond)
@@ -272,7 +271,6 @@ func TestCollectorBuffersPrunesDroppedEvents(t *testing.T) {
 		RouterEpoch:     nil,
 		LagVersions:     nil,
 		ConsumerWorkers: nil,
-		ScheduleOverdue: nil,
 		Backup:          nil,
 	})
 	bufs, err := c.Buffers()

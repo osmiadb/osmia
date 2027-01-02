@@ -231,18 +231,15 @@ func CheckEmit(op commitrequest.OutboxEmit) error {
 	return CheckTenant(op.Dst)
 }
 
-// CheckDeliver fails when op has an invalid group, event count, schedule
-// target, event tenant, event metadata, or oversized event. The caller checks
-// op.Limits with StreamEmit rules.
+// CheckDeliver fails when op has an invalid group, event count, event tenant,
+// event metadata, or oversized event. The caller checks op.Limits with
+// StreamEmit rules.
 func CheckDeliver(op commitrequest.OutboxDeliver) error {
 	if err := checkGroup(op.Group); err != nil {
 		return err
 	}
 	if err := CheckCount(len(op.Events), commitrequest.MaxOutboxEvents); err != nil {
 		return err
-	}
-	if op.Limits.IsSchedule {
-		return errors.New("delivers to a Schedule")
 	}
 	for i, e := range op.Events {
 		ev := e.Event
@@ -253,8 +250,8 @@ func CheckDeliver(op commitrequest.OutboxDeliver) error {
 		switch {
 		case tn != op.Group.Dst:
 			return fmt.Errorf("has the event %d with a tenant that is not the receiver of the group", i)
-		case ev.HasName || ev.HasTick || e.OriginShardID == "":
-			return fmt.Errorf("has the event %d with a name, a tick, or no shard", i)
+		case ev.HasName || e.OriginShardID == "":
+			return fmt.Errorf("has the event %d with a name or no shard", i)
 		case ev.Size() > math.MaxUint32:
 			return fmt.Errorf("has the event %d of %d bytes, more than %d", i, ev.Size(), uint64(math.MaxUint32))
 		}

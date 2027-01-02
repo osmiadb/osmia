@@ -507,7 +507,6 @@ func TestPrivilegeTargetValidationAndMatch(t *testing.T) {
 	eventsName := mustValidName(t, "stream", "events")
 	jobsName := mustValidName(t, "queue", "jobs")
 	c1Name := mustValidName(t, "consumer", "c1")
-	s1Name := mustValidName(t, "schedule", "s1")
 	tablesView := mustValidName(t, "system view", "tables")
 	upperSchema := mustQuotedOutputName(t, "Public")
 	upperTable := mustQuotedOutputName(t, "Orders")
@@ -526,7 +525,6 @@ func TestPrivilegeTargetValidationAndMatch(t *testing.T) {
 		{"stream_zero_name", StreamTarget(publicName, zeroName)},
 		{"queue_zero_name", QueueTarget(publicName, zeroName)},
 		{"consumer_zero_name", ConsumerTarget(publicName, zeroName)},
-		{"schedule_zero_name", ScheduleTarget(publicName, zeroName)},
 		{"sysview_zero", SystemViewTarget(zeroName)},
 		{"sysview_upper", SystemViewTarget(upperView)},
 	} {
@@ -543,7 +541,6 @@ func TestPrivilegeTargetValidationAndMatch(t *testing.T) {
 		Stream:     func(s, n types.ValidName) string { return "stream:" + s.String() + "." + n.String() },
 		Queue:      func(s, n types.ValidName) string { return "queue:" + s.String() + "." + n.String() },
 		Consumer:   func(s, n types.ValidName) string { return "consumer:" + s.String() + "." + n.String() },
-		Schedule:   func(s, n types.ValidName) string { return "schedule:" + s.String() + "." + n.String() },
 		Event:      func(s, n types.ValidName) string { return "event:" + s.String() + "." + n.String() },
 		SystemView: func(v types.ValidName) string { return "sysview:" + v.String() },
 	}
@@ -558,7 +555,6 @@ func TestPrivilegeTargetValidationAndMatch(t *testing.T) {
 		{StreamTarget(publicName, eventsName), "stream:public.events"},
 		{QueueTarget(publicName, jobsName), "queue:public.jobs"},
 		{ConsumerTarget(publicName, c1Name), "consumer:public.c1"},
-		{ScheduleTarget(publicName, s1Name), "schedule:public.s1"},
 		{EventTarget(publicName, eventsName), "event:public.events"},
 		{SystemViewTarget(tablesView), "sysview:tables"},
 	} {
@@ -597,7 +593,6 @@ func TestTargetKindAndCatalogObjectIdentity(t *testing.T) {
 		{TargetKindStream, StreamTarget(schema, obj)},
 		{TargetKindQueue, QueueTarget(schema, obj)},
 		{TargetKindConsumer, ConsumerTarget(schema, obj)},
-		{TargetKindSchedule, ScheduleTarget(schema, obj)},
 		{TargetKindEvent, EventTarget(schema, obj)},
 	} {
 		if !tc.kind.Valid() {

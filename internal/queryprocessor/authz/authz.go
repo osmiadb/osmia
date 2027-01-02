@@ -528,7 +528,6 @@ type privilegeTargetVisitor interface {
 	stream(schema, name types.ValidName)
 	queue(schema, name types.ValidName)
 	consumer(schema, name types.ValidName)
-	schedule(schema, name types.ValidName)
 	event(schema, name types.ValidName)
 	systemView(view types.ValidName)
 }
@@ -540,7 +539,6 @@ type tableTarget struct{ schema, name types.ValidName }
 type streamTarget struct{ schema, name types.ValidName }
 type queueTarget struct{ schema, name types.ValidName }
 type consumerTarget struct{ schema, name types.ValidName }
-type scheduleTarget struct{ schema, name types.ValidName }
 type eventTarget struct{ schema, name types.ValidName }
 type systemViewTarget struct{ view types.ValidName }
 
@@ -551,7 +549,6 @@ func (t tableTarget) acceptPrivilegeTarget(v privilegeTargetVisitor)      { v.ta
 func (t streamTarget) acceptPrivilegeTarget(v privilegeTargetVisitor)     { v.stream(t.schema, t.name) }
 func (t queueTarget) acceptPrivilegeTarget(v privilegeTargetVisitor)      { v.queue(t.schema, t.name) }
 func (t consumerTarget) acceptPrivilegeTarget(v privilegeTargetVisitor)   { v.consumer(t.schema, t.name) }
-func (t scheduleTarget) acceptPrivilegeTarget(v privilegeTargetVisitor)   { v.schedule(t.schema, t.name) }
 func (t eventTarget) acceptPrivilegeTarget(v privilegeTargetVisitor)      { v.event(t.schema, t.name) }
 func (t systemViewTarget) acceptPrivilegeTarget(v privilegeTargetVisitor) {
 	v.systemView(t.view)
@@ -568,7 +565,6 @@ type PrivilegeTargetCases[R any] struct {
 	Stream     func(schema, name types.ValidName) R
 	Queue      func(schema, name types.ValidName) R
 	Consumer   func(schema, name types.ValidName) R
-	Schedule   func(schema, name types.ValidName) R
 	Event      func(schema, name types.ValidName) R
 	SystemView func(view types.ValidName) R
 }
@@ -585,7 +581,6 @@ func (m *privilegeTargetMatcher[R]) table(s, n types.ValidName)     { m.out = m.
 func (m *privilegeTargetMatcher[R]) stream(s, n types.ValidName)    { m.out = m.cases.Stream(s, n) }
 func (m *privilegeTargetMatcher[R]) queue(s, n types.ValidName)     { m.out = m.cases.Queue(s, n) }
 func (m *privilegeTargetMatcher[R]) consumer(s, n types.ValidName)  { m.out = m.cases.Consumer(s, n) }
-func (m *privilegeTargetMatcher[R]) schedule(s, n types.ValidName)  { m.out = m.cases.Schedule(s, n) }
 func (m *privilegeTargetMatcher[R]) event(s, n types.ValidName)     { m.out = m.cases.Event(s, n) }
 func (m *privilegeTargetMatcher[R]) systemView(v types.ValidName)   { m.out = m.cases.SystemView(v) }
 
@@ -652,15 +647,6 @@ func ConsumerTarget(schema, name types.ValidName) PrivilegeTarget {
 		return PrivilegeTarget{}
 	}
 	return PrivilegeTarget{impl: consumerTarget{schema: schema, name: name}}
-}
-
-// ScheduleTarget returns a PrivilegeTarget for schema.name, or the zero value
-// if either name is zero or invalid.
-func ScheduleTarget(schema, name types.ValidName) PrivilegeTarget {
-	if !validSchemaObject(schema, "schedule", name) {
-		return PrivilegeTarget{}
-	}
-	return PrivilegeTarget{impl: scheduleTarget{schema: schema, name: name}}
 }
 
 // EventTarget returns a PrivilegeTarget for schema.name, or the zero value if
@@ -817,7 +803,6 @@ func (t PrivilegeTarget) TargetMsg() dberr.Msg {
 		Stream:   obj("stream"),
 		Queue:    obj("queue"),
 		Consumer: obj("consumer"),
-		Schedule: obj("schedule"),
 		Event:    obj("event"),
 		SystemView: func(v types.ValidName) dberr.Msg {
 			return dberr.Sprintf("system view system.%s", dberr.IdentOf(v))
@@ -964,7 +949,6 @@ const (
 	TargetKindStream
 	TargetKindQueue
 	TargetKindConsumer
-	TargetKindSchedule
 	TargetKindEvent
 )
 
@@ -985,8 +969,6 @@ func (k TargetKind) Target(schema, name types.ValidName) PrivilegeTarget {
 		return QueueTarget(schema, name)
 	case TargetKindConsumer:
 		return ConsumerTarget(schema, name)
-	case TargetKindSchedule:
-		return ScheduleTarget(schema, name)
 	case TargetKindEvent:
 		return EventTarget(schema, name)
 	case TargetKindUnspecified:

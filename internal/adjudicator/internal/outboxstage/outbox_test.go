@@ -209,9 +209,6 @@ func TestCheckFunctionsRejectInvalidOperations(t *testing.T) {
 	if err := CheckEmit(commitrequest.OutboxEmit{Dst: dst}); err == nil {
 		t.Error("CheckEmit accepted target 0")
 	}
-	if err := CheckDeliver(commitrequest.OutboxDeliver{Group: g, Limits: commitrequest.StreamLimits{IsSchedule: true}, Events: []commitrequest.OutboxDeliverEvent{{OriginShardID: "s1", Event: logentry.StreamEvent{HasTenant: true, TenantTypeID: 1, Tenant: "dst"}}}}); err == nil {
-		t.Error("CheckDeliver accepted schedule target")
-	}
 	pos := outboxkey.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: 1}
 	if err := CheckAck(commitrequest.OutboxAck{Group: g, Events: []commitrequest.OutboxAckEvent{{Pos: pos}, {Pos: pos}}}); err == nil {
 		t.Error("CheckAck accepted duplicate position")

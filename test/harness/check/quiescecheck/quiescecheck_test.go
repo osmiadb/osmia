@@ -58,7 +58,6 @@ func TestQuiesceCheckCatchesAllAutonomousEntryTypes(t *testing.T) {
 	cid := ids.ObjectID(10)
 	sid := ids.ObjectID(5)
 
-	schedPut := logentry.TablePut{Key: streamkey.ScheduleStateKey(sid), Value: streamkey.EncodeScheduleState(streamkey.ScheduleState{})}
 	deliverPut := inflightPut(t, cid, evID, 42, consumerkey.StateDelivering)
 	retryPut := inflightPut(t, cid, evID, 42, consumerkey.StateRetryWaiting)
 	dlqKey, err := consumerkey.ConsumerDLQKey(cid, keyspace.NoTenant(), 100, evID)
@@ -85,18 +84,11 @@ func TestQuiesceCheckCatchesAllAutonomousEntryTypes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tickBytes, err := logentry.EncodeStreamEvent(logentry.StreamEvent{HasTick: true, ScheduledAt: 1, Trigger: logentry.TickCron})
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	cases := []struct {
 		name  string
 		entry logentry.Entry
 		want  string
 	}{
-		{"schedule fire state", logentry.Entry{Mutations: []logentry.Mutation{schedPut}}, "ScheduleFire"},
-		{"schedule fire tick", logentry.Entry{Mutations: []logentry.Mutation{logentry.StreamAppend{Stream: sid, Events: [][]byte{tickBytes}}}}, "ScheduleFire"},
 		{"consumer deliver", logentry.Entry{Mutations: []logentry.Mutation{deliverPut}}, "ConsumerDeliver"},
 		{"consumer expire retry", logentry.Entry{Mutations: []logentry.Mutation{retryPut}}, "ConsumerExpire"},
 		{"consumer expire dlq put", logentry.Entry{Mutations: []logentry.Mutation{logentry.TablePut{Key: dlqKey, Value: []byte{}}}}, "ConsumerExpire"},
@@ -186,22 +178,14 @@ func TestQuiesceCheckAllowsValidSettlementsExtendAndNonAutonomousWork(t *testing
 	if err := c.Apply(&findings, shardmap.GlobalID, 4, nak, OriginAutonomous); err != nil {
 		t.Fatal(err)
 	}
-	// Physical retirement (StreamDelete) and catalog-changing ScheduleLiquidate are allowed.
+	// Physical retirement (StreamDelete) is allowed.
 	retire := logentry.Entry{Mutations: []logentry.Mutation{logentry.StreamDelete{Stream: 1, Erase: true}}}
 	if err := c.Apply(&findings, shardmap.GlobalID, 5, retire, OriginAutonomous); err != nil {
 		t.Fatal(err)
 	}
-	liq := logentry.Entry{CatalogVersion: 2, Mutations: []logentry.Mutation{logentry.TablePut{Key: streamkey.ScheduleStateKey(5), Value: streamkey.EncodeScheduleState(streamkey.ScheduleState{})}}}
-	if err := c.Apply(&findings, shardmap.GlobalID, 6, liq, OriginCatalogSync); err != nil {
-		t.Fatal(err)
-	}
 	// Client operation is allowed.
-	tickBytes, err := logentry.EncodeStreamEvent(logentry.StreamEvent{HasTick: true, ScheduledAt: 1, Trigger: logentry.TickCron})
-	if err != nil {
-		t.Fatal(err)
-	}
-	clientTick := logentry.Entry{Mutations: []logentry.Mutation{logentry.StreamAppend{Stream: 5, Events: [][]byte{tickBytes}}}}
-	if err := c.Apply(&findings, shardmap.GlobalID, 7, clientTick, OriginClient); err != nil {
+	clientAppend := logentry.Entry{Mutations: []logentry.Mutation{logentry.StreamAppend{Stream: 5, Events: [][]byte{[]byte("client")}}}}
+	if err := c.Apply(&findings, shardmap.GlobalID, 7, clientAppend, OriginClient); err != nil {
 		t.Fatal(err)
 	}
 	// InboxDedup cutoff (DROP OUTBOX) and outbox retirement delete are allowed.
@@ -260,63 +244,7 @@ func inflightDel(t *testing.T, cid ids.ObjectID, evID [16]byte) logentry.TableDe
 	return logentry.TableDelete{Key: k}
 }
 
-func TestQuiesceCheckAllowsValidAckTickLeftAndTermIntoFullDLQ(t *testing.T) {
-	t.Run("ack of last auto tick updating schedule state", func(t *testing.T) {
-		sid := ids.ObjectID(5)
-		evID := [16]byte{3, 1}
-		tok := uint64(51)
-		rcpt := mustReceipt(t, sid, evID, tok)
-		c := NewChecker([]history.ConsumeRecord{{
-			Kind: history.ConsumeSettle,
-			Settle: &history.SettleRecord{
-				Actions: []history.Settlement{{Receipt: rcpt, Action: history.SettleAck}},
-				Outcome: history.OK,
-				Reasons: []string{""},
-			},
-		}})
-		var findings checkcore.Findings
-		prior := streamkey.ScheduleState{
-			HasLastScheduled:    true,
-			LastScheduledMicros: 50,
-			HasLastAutoTick:     true,
-			LastAutoTickID:      evID,
-			LastAutoTickSeq:     1,
-		}
-		cleared := streamkey.ScheduleState{
-			HasLastScheduled:    true,
-			LastScheduledMicros: 50,
-		}
-		if err := c.Apply(&findings, shardmap.GlobalID, 1, logentry.Entry{Mutations: []logentry.Mutation{
-			logentry.TablePut{Key: streamkey.ScheduleStateKey(sid), Value: streamkey.EncodeScheduleState(prior)},
-			inflightPut(t, sid, evID, tok, consumerkey.StateDelivering),
-		}}, OriginAutonomous); err != nil {
-			t.Fatal(err)
-		}
-		if err := c.Apply(&findings, shardmap.GlobalID, 2, pauseEntry(t, true), OriginCatalogSync); err != nil {
-			t.Fatal(err)
-		}
-		if err := c.Apply(&findings, shardmap.GlobalID, 3, logentry.Entry{Mutations: []logentry.Mutation{
-			inflightDel(t, sid, evID),
-			logentry.TablePut{Key: streamkey.ScheduleStateKey(sid), Value: streamkey.EncodeScheduleState(cleared)},
-		}}, OriginAutonomous); err != nil {
-			t.Fatal(err)
-		}
-		if vs := findings.Violations(); len(vs) > 0 {
-			t.Fatalf("valid ACK clearing last auto tick reported %+v, want none", vs)
-		}
-		// A ScheduleState advance with no settlement must still report OP-4.
-		advanced := cleared
-		advanced.LastScheduledMicros = 110
-		if err := c.Apply(&findings, shardmap.GlobalID, 4, logentry.Entry{Mutations: []logentry.Mutation{
-			logentry.TablePut{Key: streamkey.ScheduleStateKey(sid), Value: streamkey.EncodeScheduleState(advanced)},
-		}}, OriginAutonomous); err != nil {
-			t.Fatal(err)
-		}
-		if vs := findings.Violations(); len(vs) != 1 || vs[0].Invariant != "OP-4" {
-			t.Fatalf("autonomous ScheduleState advance violations = %+v, want 1 OP-4", vs)
-		}
-	})
-
+func TestQuiesceCheckAllowsTermIntoFullDLQ(t *testing.T) {
 	t.Run("term into full dlq evicting oldest dlq key", func(t *testing.T) {
 		cid := ids.ObjectID(10)
 		evID := [16]byte{4, 1}

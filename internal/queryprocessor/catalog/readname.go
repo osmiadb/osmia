@@ -24,7 +24,6 @@ const (
 	ObjectEvent       = "EVENT"
 	ObjectQueue       = "QUEUE"
 	ObjectConsumer    = "CONSUMER"
-	ObjectSchedule    = "SCHEDULE"
 	ObjectColumn      = "COLUMN"
 	ObjectLink        = "LINK"
 	ObjectIndex       = "INDEX"

@@ -404,7 +404,7 @@ func (b ddlBinder) renameTable(s *syntax.SchemaAlteration, a *alteration) error 
 				return err
 			}
 			links = e.Links
-		case catalog.KindNamespace, catalog.KindTable, catalog.KindConsumer, catalog.KindType, catalog.KindSchedule, catalog.KindEvent:
+		case catalog.KindNamespace, catalog.KindTable, catalog.KindConsumer, catalog.KindType, catalog.KindEvent:
 			t, err := b.peer(a, in.Table, in.TableName)
 			if err != nil {
 				return err

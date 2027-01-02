@@ -31,10 +31,7 @@ type WantEvent struct {
 	Payload     string
 	// Cols is the text of the values of the columns of the event
 	// (EventValuesText), or "" for an event of an object of the changes.
-	Cols string
-	// Tick is the trigger of a tick of a Schedule (TickTrigger), or "" for
-	// an event of a Stream or a Queue.
-	Tick      string
+	Cols      string
 	Step      int
 	Vis       WantVis
 	DLQTarget string
@@ -203,14 +200,4 @@ func WholeRead(q *syntax.Query, step history.Step) bool {
 func CrossTenantRead(s syntax.Statement) bool {
 	q, ok := s.(*syntax.Query)
 	return ok && q.CrossTenant
-}
-
-// ScheduleQueue returns the synthetic Queue definition that delivers the ticks
-// of Schedule d.
-func ScheduleQueue(d *catalog.Schedule) *catalog.Queue {
-	return &catalog.Queue{
-		ID:             d.ID,
-		MaxSize:        opt.Some(d.MaxSizeBytes),
-		DeliveryPolicy: d.DeliveryPolicy,
-	}
 }

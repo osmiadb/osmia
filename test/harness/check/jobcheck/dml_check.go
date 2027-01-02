@@ -587,7 +587,7 @@ func (dt *dmlTracker) applyDataFrame(st *dmlShardState, fr RawFrame) error {
 					st.streams[oid] = v
 				case *catalog.Queue:
 					st.queues[oid] = v
-				case *catalog.Namespace, *catalog.Consumer, *catalog.Schedule, *catalog.Event:
+				case *catalog.Namespace, *catalog.Consumer, *catalog.Event:
 				}
 			case bytes.HasPrefix(mm.Key, keys.Name.Tag()):
 				ns, name, err := keyspace.DecodeNameKey(mm.Key)
@@ -611,7 +611,7 @@ func (dt *dmlTracker) applyDataFrame(st *dmlShardState, fr RawFrame) error {
 					}
 				case catalog.KindStream, catalog.KindQueue:
 					st.streamNames[name] = target.ID
-				case catalog.KindNamespace, catalog.KindConsumer, catalog.KindSchedule, catalog.KindEvent:
+				case catalog.KindNamespace, catalog.KindConsumer, catalog.KindEvent:
 				}
 			case bytes.HasPrefix(mm.Key, keys.TenantFence.Tag()):
 				kt, err := keyspace.DecodeTenantFenceKey(mm.Key)

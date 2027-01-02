@@ -396,8 +396,8 @@ func (sc *Checker) applyEventEntries(
 	var seenRanges []logentry.TableDeleteRange
 
 	for _, ce := range evAppended {
-		if ce.event.HasOrderingKey || ce.event.HasName || ce.event.HasTick {
-			env.Findings.AddViolation("TX-2", "the committed entry at LSN %d appends EVENT record %s with an ordering key, name, or schedule tick", lsn, ce.tag())
+		if ce.event.HasOrderingKey || ce.event.HasName {
+			env.Findings.AddViolation("TX-2", "the committed entry at LSN %d appends EVENT record %s with an ordering key or name", lsn, ce.tag())
 		}
 		if ce.event.VisibleAt != ce.event.EmittedAt {
 			env.Findings.AddViolation("TX-2", "the committed entry at LSN %d appends EVENT record %s with visible_at %d != emitted_at %d", lsn, ce.tag(), ce.event.VisibleAt, ce.event.EmittedAt)

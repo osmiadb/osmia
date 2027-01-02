@@ -132,7 +132,7 @@ func (b binder) eventTarget(name *syntax.ObjectName, stmt dberr.Msg, notFoundTyp
 		schema = &d.Schema
 	case *catalog.Stream:
 		schema = &d.Schema
-	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Schedule, *catalog.Event:
+	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Event:
 	}
 	if schema == nil {
 		return EventTarget{}, fmt.Errorf("the name of the object %d names no definition of a consumer, a queue, or a stream", target.ID)

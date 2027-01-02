@@ -312,7 +312,7 @@ func buildM33ObjectConfigs(layers map[ids.ShardID]history.Model, commitsByShard 
 		if _, name, err := catalog.DecodeNameKey(k); err == nil {
 			if target, terr := catalog.DecodeNameTarget(v); terr == nil {
 				switch target.Kind {
-				case catalog.KindConsumer, catalog.KindQueue, catalog.KindSchedule:
+				case catalog.KindConsumer, catalog.KindQueue:
 					byName[name] = ids.ObjectID(target.ID)
 				case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindType, catalog.KindEvent:
 				}

@@ -1114,7 +1114,6 @@ func eventLimits(c catalog.Reader, id catalog.ObjectID, kind catalog.ObjectKind,
 		Stream:      func(s *catalog.Stream) limited { return limited{&s.Schema, adjudicatorLimits(s.Limits())} },
 		Queue:       func(q *catalog.Queue) limited { return limited{&q.Schema, adjudicatorLimits(q.Limits())} },
 		Consumer:    func(*catalog.Consumer) limited { return none() },
-		Schedule:    func(s *catalog.Schedule) limited { return limited{s.Events(), adjudicatorLimits(s.Limits())} },
 		Event:       func(*catalog.Event) limited { return none() },
 	})
 	if l.events == nil {
@@ -1160,12 +1159,6 @@ func (t *Tx) eventAgain(stream catalog.ObjectID, name string, nameIdent dberr.Id
 	if *def == nil {
 		return fmt.Errorf("build the event of the %s %s again: the request of the transaction gave no definition that built it", objectKind, name)
 	}
-	if _, ok := d.def.(*catalog.Schedule); ok {
-		// A tick has no column, so a change of the Schedule builds it the
-		// same.
-		*def = d.def
-		return nil
-	}
 	same, known := d.same[*def]
 	if !known {
 		var err error
@@ -1202,8 +1195,8 @@ func (t *Tx) eventAgain(stream catalog.ObjectID, name string, nameIdent dberr.Id
 }
 
 // objectExists checks that the catalog c has the object id of the kind
-// kind, whose name with its namespace is name: a Stream, a Queue, a
-// Schedule, or a Consumer that an operation of the transaction writes. It
+// kind, whose name with its namespace is name: a Stream, a Queue, or a
+// Consumer that an operation of the transaction writes. It
 // fails with OBJECT_NOT_FOUND when c has no such object.
 func objectExists(c catalog.Reader, id catalog.ObjectID, kind catalog.ObjectKind, nameIdent dberr.Ident) error {
 	d, found, err := c.Descriptor(id)
@@ -1221,7 +1214,7 @@ func objectExists(c catalog.Reader, id catalog.ObjectID, kind catalog.ObjectKind
 func adjudicatorLimits(l catalog.Limits) commitrequest.StreamLimits {
 	return commitrequest.StreamLimits{
 		MaxAge: l.MaxAge, MaxSize: l.MaxSize, MaxSizePerTenant: l.MaxSizePerTenant,
-		DropOldest: l.DropOldest, IsQueue: l.IsQueue, IsSchedule: l.IsSchedule,
+		DropOldest: l.DropOldest, IsQueue: l.IsQueue,
 	}
 }
 
@@ -1283,7 +1276,7 @@ func objects(view State, c catalog.Reader) (catalogObjects, error) {
 			o.consumers = append(o.consumers, d)
 		case *catalog.Event:
 			o.events = append(o.events, d)
-		case *catalog.Namespace, *catalog.NominalType, *catalog.Schedule:
+		case *catalog.Namespace, *catalog.NominalType:
 		}
 	}
 	return o, nil

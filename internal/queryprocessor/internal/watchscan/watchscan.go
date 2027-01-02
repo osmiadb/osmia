@@ -610,7 +610,7 @@ func (w *privilegeWalker) walkTableRef(ref syntax.TableRef, rels []survivingRel,
 			}
 			return rel, true, nil
 		}
-		rel, _, err := w.resolveObject(r.Name, r.Alias, eventTableNone, catalog.KindTable, catalog.KindEvent, catalog.KindStream, catalog.KindQueue, catalog.KindConsumer, catalog.KindSchedule)
+		rel, _, err := w.resolveObject(r.Name, r.Alias, eventTableNone, catalog.KindTable, catalog.KindEvent, catalog.KindStream, catalog.KindQueue, catalog.KindConsumer)
 		if err != nil {
 			return survivingRel{}, false, err
 		}
@@ -638,7 +638,7 @@ func (w *privilegeWalker) walkTableRef(ref syntax.TableRef, rels []survivingRel,
 							}
 						case eventTableDeadLetters, eventTableUnsettled:
 							eventArg = name
-							rel, found, err := w.resolveObject(name, r.Alias, evKind, catalog.KindConsumer, catalog.KindQueue, catalog.KindSchedule)
+							rel, found, err := w.resolveObject(name, r.Alias, evKind, catalog.KindConsumer, catalog.KindQueue)
 							if err != nil {
 								return survivingRel{}, false, err
 							}
@@ -792,8 +792,6 @@ func (w *privilegeWalker) loadRelSchema(target catalog.NameTarget, evKind eventT
 					ev = &s.Schema
 				}
 			}
-		case *catalog.Schedule:
-			ev = def.Events()
 		case *catalog.Event:
 			sysCols = catalog.EventLogSystemColumns()
 			userCols = def.Columns

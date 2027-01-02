@@ -11,7 +11,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
-	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
@@ -74,7 +73,6 @@ func TestBuildEpochCommitsAndCheckRunTransactionsQuiescePipeline(t *testing.T) {
 	const (
 		streamID catalog.ObjectID = 800
 		consID   catalog.ObjectID = 801
-		schedID  catalog.ObjectID = 802
 	)
 	metaCatalogMuts := func(paused bool) []logentry.Mutation {
 		streamDesc, err := catalog.EncodeDescriptor(&catalog.Stream{ID: streamID, OnFull: catalog.OnFullReject})
@@ -107,44 +105,16 @@ func TestBuildEpochCommitsAndCheckRunTransactionsQuiescePipeline(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		schedDesc, err := catalog.EncodeDescriptor(&catalog.Schedule{
-			ID:           schedID,
-			Cron:         "* * * * *",
-			TimeZone:     "UTC",
-			Anchor:       catalog.CommitTimeAt(ids.EpochMicrosOf(base)),
-			MaxSizeBytes: 64 << 20,
-			DeliveryPolicy: catalog.DeliveryPolicy{
-				MaxInflight:   opt.Some[uint64](1),
-				AckWait:       workload.Micros(5 * time.Minute),
-				MaxDeliver:    5,
-				MaxDefer:      100,
-				RetryDelayMin: workload.Micros(5 * time.Second),
-				RetryDelayMax: workload.Micros(5 * time.Minute),
-			},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		schedName, err := catalog.EncodeNameTarget(catalog.NameTarget{Kind: catalog.KindSchedule, ID: schedID})
-		if err != nil {
-			t.Fatal(err)
-		}
 		return []logentry.Mutation{
 			logentry.TablePut{Key: catalog.DescriptorKey(streamID), Value: streamDesc},
 			logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "s_bg"), Value: streamName},
 			logentry.TablePut{Key: catalog.DescriptorKey(consID), Value: consDesc},
 			logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "c_bg"), Value: consName},
-			logentry.TablePut{Key: catalog.DescriptorKey(schedID), Value: schedDesc},
-			logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "sch_bg"), Value: schedName},
 			logentry.TablePut{Key: keyspace.ControlStateKey(), Value: mustControlBytes(paused)},
 		}
 	}
-	schedFirePut := logentry.TablePut{
-		Key:   streamkey.ScheduleStateKey(ids.ObjectID(schedID)),
-		Value: streamkey.EncodeScheduleState(streamkey.ScheduleState{}),
-	}
 
-	t.Run("paused Global reports OP-4 for ConsumerDeliver and ScheduleFire", func(t *testing.T) {
+	t.Run("paused Global reports OP-4 for ConsumerDeliver", func(t *testing.T) {
 		frames := []commitlog.FrameEntry{
 			mustFrame(shardmap.MetaID, 1, logentry.Entry{LeaderTime: ids.StampOf(base), Mutations: metaCatalogMuts(true)}),
 			mustFrame(shardmap.GlobalID, 1, logentry.Entry{
@@ -155,10 +125,6 @@ func TestBuildEpochCommitsAndCheckRunTransactionsQuiescePipeline(t *testing.T) {
 			mustFrame(shardmap.GlobalID, 2, logentry.Entry{
 				LeaderTime: ids.StampOf(base),
 				Mutations:  []logentry.Mutation{mustDeliverPut(ids.ObjectID(consID), 1, 11)},
-			}),
-			mustFrame(shardmap.GlobalID, 3, logentry.Entry{
-				LeaderTime: ids.StampOf(base),
-				Mutations:  []logentry.Mutation{schedFirePut},
 			}),
 		}
 		commits, shardOf, _, _, err := BuildEpochCommits(frames)
@@ -184,8 +150,8 @@ func TestBuildEpochCommitsAndCheckRunTransactionsQuiescePipeline(t *testing.T) {
 				return v.Invariant == "OP-4" && strings.Contains(v.Message, string(shardmap.GlobalID)) && strings.Contains(v.Message, sub)
 			})
 		}
-		if !hasOP4("ConsumerDeliver") || !hasOP4("ScheduleFire") {
-			t.Fatalf("violations = %+v, want OP-4 for ConsumerDeliver and ScheduleFire on %s", vs, shardmap.GlobalID)
+		if !hasOP4("ConsumerDeliver") {
+			t.Fatalf("violations = %+v, want OP-4 for ConsumerDeliver on %s", vs, shardmap.GlobalID)
 		}
 		scenes := c.Scenes()
 		if scenes[quiescecheck.SceneBackgroundPaused] != 2 {
@@ -217,10 +183,6 @@ func TestBuildEpochCommitsAndCheckRunTransactionsQuiescePipeline(t *testing.T) {
 				LeaderTime: ids.StampOf(base.Add(time.Minute)),
 				Mutations:  []logentry.Mutation{mustDeliverPut(ids.ObjectID(consID), 2, 12)},
 			}),
-			mustFrame(shardmap.GlobalID, 4, logentry.Entry{
-				LeaderTime: ids.StampOf(base.Add(time.Minute)),
-				Mutations:  []logentry.Mutation{schedFirePut},
-			}),
 		}
 		commits, shardOf, _, _, err := BuildEpochCommits(frames)
 		if err != nil {
@@ -236,37 +198,6 @@ func TestBuildEpochCommitsAndCheckRunTransactionsQuiescePipeline(t *testing.T) {
 		scenes := c.Scenes()
 		if scenes[quiescecheck.SceneBackgroundPaused] != 2 || scenes[quiescecheck.SceneBackgroundResumed] != 2 {
 			t.Fatalf("scenes = %+v, want paused=2 resumed=2", scenes)
-		}
-	})
-
-	t.Run("paused Global sync entry that liquidates a Schedule reports no OP-4", func(t *testing.T) {
-		frames := []commitlog.FrameEntry{
-			mustFrame(shardmap.MetaID, 1, logentry.Entry{LeaderTime: ids.StampOf(base), Mutations: metaCatalogMuts(true)}),
-			mustFrame(shardmap.GlobalID, 1, logentry.Entry{
-				LeaderTime:     ids.StampOf(base),
-				CatalogVersion: 1,
-				Mutations:      []logentry.Mutation{logentry.TablePut{Key: keyspace.ControlStateKey(), Value: mustControlBytes(true)}},
-			}),
-			mustFrame(shardmap.MetaID, 2, logentry.Entry{LeaderTime: ids.StampOf(base), Mutations: metaCatalogMuts(true)}),
-			mustFrame(shardmap.GlobalID, 2, logentry.Entry{
-				LeaderTime:     ids.StampOf(base),
-				CatalogVersion: 2,
-				Mutations: []logentry.Mutation{
-					logentry.TablePut{Key: keyspace.ControlStateKey(), Value: mustControlBytes(true)},
-					schedFirePut,
-				},
-			}),
-		}
-		commits, shardOf, _, _, err := BuildEpochCommits(frames)
-		if err != nil {
-			t.Fatalf("BuildEpochCommits: %v", err)
-		}
-		c, err := CheckRunTransactions(nil, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil, nil, nil, nil)
-		if err != nil {
-			t.Fatalf("CheckRunTransactions: %v", err)
-		}
-		if vs := c.Violations(); slices.ContainsFunc(vs, func(v history.Violation) bool { return v.Invariant == "OP-4" }) {
-			t.Fatalf("Global sync entry reported unexpected OP-4 violations: %+v", vs)
 		}
 	})
 

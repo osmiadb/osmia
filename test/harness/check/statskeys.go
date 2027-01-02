@@ -73,7 +73,6 @@ func statsRuleFor(kind keys.Kind) statsRule {
 		ColumnarMark:      none,
 		StreamEvent:       none,
 		StreamMeta:        none,
-		ScheduleState:     none,
 		TenantFence:       none,
 		OutboxMeta:        none,
 		OutboxPayload:     none,

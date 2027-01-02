@@ -66,7 +66,7 @@ func deadLetterKeys(d bind.DeadLetters, conds []*bind.Expr, place Place) DeadLet
 		return k
 	}
 	k.OrderingKey = streamKey(conds, place, catalog.OrderingKeyColumn).AsOptEval()
-	k.Lower, k.Upper = streamBounds(conds, place, catalog.DeadLetteredAtColumn+d.TickShift())
+	k.Lower, k.Upper = streamBounds(conds, place, catalog.DeadLetteredAtColumn)
 	return k
 }
 
@@ -135,7 +135,7 @@ func ownerType(kind catalog.ObjectKind) string {
 	switch kind {
 	case catalog.KindQueue:
 		return catalog.ObjectQueue
-	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindConsumer, catalog.KindType, catalog.KindSchedule, catalog.KindEvent:
+	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindConsumer, catalog.KindType, catalog.KindEvent:
 	}
 	return catalog.ObjectConsumer
 }
@@ -155,7 +155,7 @@ type DeadLetterPage struct {
 // and whose ORDER BY, with event_id at its end or before, is order.
 func deadLetterPage(s *DeadLetterScan, order []bind.SortKey) *DeadLetterPage {
 	p := &DeadLetterPage{Scan: s, AtKey: -1, IDKey: -1}
-	at := catalog.DeadLetteredAtColumn + s.Source.TickShift()
+	at := catalog.DeadLetteredAtColumn
 	for k, key := range order {
 		slot, ok := key.Value.LocalSlot()
 		if !ok {
@@ -179,7 +179,7 @@ func deadLetterPage(s *DeadLetterScan, order []bind.SortKey) *DeadLetterPage {
 func (p *DeadLetterPage) keyOrder(order []bind.SortKey) KeyOrder {
 	src := p.Scan.Source
 	keys := orderBesideTenant(order, tenantSlot(src.Events, len(src.DeadLetterColumns())))
-	index := []int{catalog.DeadLetteredAtColumn + src.TickShift(), catalog.EventIDColumn}
+	index := []int{catalog.DeadLetteredAtColumn, catalog.EventIDColumn}
 	if len(keys) != len(index) {
 		return NoKeyOrder
 	}

@@ -1026,7 +1026,6 @@ func asTablePeer(d Descriptor) (*Table, bool) {
 		Stream:      func(*Stream) *Table { return nil },
 		Queue:       func(*Queue) *Table { return nil },
 		Consumer:    func(*Consumer) *Table { return nil },
-		Schedule:    func(*Schedule) *Table { return nil },
 		Event:       func(*Event) *Table { return nil },
 	})
 	return tbl, tbl != nil
@@ -1040,7 +1039,6 @@ func cloneLinkPeer(d Descriptor) (Descriptor, bool) {
 		Stream:      func(s *Stream) Descriptor { return s.Clone() },
 		Queue:       func(q *Queue) Descriptor { return q.Clone() },
 		Consumer:    func(*Consumer) Descriptor { return nil },
-		Schedule:    func(*Schedule) Descriptor { return nil },
 		Event:       func(*Event) Descriptor { return nil },
 	})
 	return cp, cp != nil

@@ -97,6 +97,26 @@ func TestAuthKeysAndRecordsRoundTrip(t *testing.T) {
 	if _, err := GrantKey(GrantRecord{Role: role, Privilege: authz.PrivAnyTenant, Target: TableGrantTarget(mustValidName(t, "billing"), mustValidName(t, "invoices"))}); err == nil {
 		t.Error("expected GrantKey with mismatched privilege/target to return an error")
 	}
+	if GrantTargetKind(8).Valid() {
+		t.Error("GrantTargetKind(8).Valid() = true, want false (slot 8 reserved)")
+	}
+	if GrantTargetEvent != 9 {
+		t.Fatalf("GrantTargetEvent = %d, want 9", GrantTargetEvent)
+	}
+	eventGrant := GrantRecord{Role: role, Privilege: authz.PrivSelect, Target: EventGrantTarget(mustValidName(t, "billing"), mustValidName(t, "order_paid"))}
+	eventGrantKey, err := GrantKey(eventGrant)
+	if err != nil {
+		t.Fatalf("GrantKey(event): %v", err)
+	}
+	kindOffset := len(keys.Grant.Tag()) + len(role.String()) + 1
+	if eventGrantKey[kindOffset] != 9 {
+		t.Fatalf("event grant key target-kind byte = %d, want 9", eventGrantKey[kindOffset])
+	}
+	reservedGrantKey := bytes.Clone(eventGrantKey)
+	reservedGrantKey[kindOffset] = 8
+	if _, err := DecodeGrantKey(reservedGrantKey); err == nil {
+		t.Error("DecodeGrantKey accepted reserved target-kind byte 8")
+	}
 	for _, priv := range []authz.Privilege{authz.PrivSelect, authz.PrivEmit, authz.PrivTruncate} {
 		if !PrivilegeAllowedOn(priv, GrantTargetEvent) {
 			t.Errorf("PrivilegeAllowedOn(%s, GrantTargetEvent) = false, want true", priv)
@@ -252,9 +272,6 @@ func TestAuthSnapshotPrivilegesAndScanBytes(t *testing.T) {
 	}
 	// Built-in read_all covers user SELECT and CROSS TENANT SELECT, not system tables, INSERT, or ANY TENANT.
 	readAll := snap.ExpandRoles([]authz.RoleName{authz.RoleReadAll()})
-	if !snap.HasPrivilege(readAll, authz.RequiredPrivilege{Privilege: authz.PrivSelect, Target: authz.ScheduleTarget(billingSchema, mustValidName(t, "daily"))}) {
-		t.Error("expected read_all to grant SELECT on schedules")
-	}
 	if snap.HasPrivilege(readAll, authz.RequiredPrivilege{Privilege: authz.PrivSelect, Target: authz.TableTarget(systemSchemaName, sysTables)}) {
 		t.Error("read_all must not grant SELECT on TableTarget(system, ...)")
 	}
@@ -455,7 +472,6 @@ func TestAuthSnapshotObjectIdentityAcrossVersionsAndSingleNamespaceScan(t *testi
 		streamID   ObjectID = 11
 		queueID    ObjectID = 12
 		consumerID ObjectID = 13
-		scheduleID ObjectID = 14
 		eventID    ObjectID = 17
 		plainType  ObjectID = 15
 		tenantType ObjectID = 16
@@ -468,7 +484,6 @@ func TestAuthSnapshotObjectIdentityAcrossVersionsAndSingleNamespaceScan(t *testi
 	put(kv1, NameKey(nsID, "events"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindStream, ID: streamID})))
 	put(kv1, NameKey(nsID, "jobs"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindQueue, ID: queueID})))
 	put(kv1, NameKey(nsID, "worker"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindConsumer, ID: consumerID})))
-	put(kv1, NameKey(nsID, "daily"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindSchedule, ID: scheduleID})))
 	put(kv1, NameKey(nsID, "audit_ev"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindEvent, ID: eventID})))
 	put(kv1, NameKey(nsID, "currency"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindType, ID: plainType})))
 	put(kv1, NameKey(nsID, "workspace_id"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindType, ID: tenantType})))
@@ -500,7 +515,6 @@ func TestAuthSnapshotObjectIdentityAcrossVersionsAndSingleNamespaceScan(t *testi
 		{streamID, "events", authz.TargetKindStream},
 		{queueID, "jobs", authz.TargetKindQueue},
 		{consumerID, "worker", authz.TargetKindConsumer},
-		{scheduleID, "daily", authz.TargetKindSchedule},
 		{eventID, "audit_ev", authz.TargetKindEvent},
 	}
 	for _, tc := range wantV1 {
@@ -598,7 +612,6 @@ func TestAuthSnapshotObjectIdentityAcrossVersionsAndSingleNamespaceScan(t *testi
 	put(kv2, NameKey(nsID, "stream_v2"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindStream, ID: streamID})))
 	put(kv2, NameKey(nsID, "queue_v2"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindQueue, ID: queueID})))
 	put(kv2, NameKey(nsID, "consumer_v2"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindConsumer, ID: consumerID})))
-	put(kv2, NameKey(nsID, "schedule_v2"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindSchedule, ID: scheduleID})))
 	put(kv2, NameKey(nsID, "event_v2"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindEvent, ID: eventID})))
 	sc2, _, _, _ := makeCountingScan(kv2)
 	snap2, err := versions.Take(2).Auth(sc2)
@@ -618,7 +631,6 @@ func TestAuthSnapshotObjectIdentityAcrossVersionsAndSingleNamespaceScan(t *testi
 		{streamID, "stream_v2", authz.TargetKindStream},
 		{queueID, "queue_v2", authz.TargetKindQueue},
 		{consumerID, "consumer_v2", authz.TargetKindConsumer},
-		{scheduleID, "schedule_v2", authz.TargetKindSchedule},
 		{eventID, "event_v2", authz.TargetKindEvent},
 	} {
 		got, ok := snap2.ObjectIdentityByID(tc.id)
@@ -650,7 +662,7 @@ func TestAuthSnapshotObjectIdentityAcrossVersionsAndSingleNamespaceScan(t *testi
 	if _, ok := snap3.SchemaTargetByID(nsID); ok {
 		t.Fatal("v3 SchemaTargetByID returned dropped namespace")
 	}
-	for _, id := range []ObjectID{tableID, streamID, queueID, consumerID, scheduleID, eventID} {
+	for _, id := range []ObjectID{tableID, streamID, queueID, consumerID, eventID} {
 		if _, ok := snap3.ObjectIdentityByID(id); ok {
 			t.Fatalf("v3 ObjectIdentityByID(%d) returned dropped object", id)
 		}

@@ -370,3 +370,87 @@ func TestOpenRebuildBoundsMemtableMemory(t *testing.T) {
 		}
 	})
 }
+
+type stampedGlobal struct {
+	fakeGlobal
+	lt opt.Val[ids.Stamp]
+}
+
+func (g stampedGlobal) LeaderTime() opt.Val[ids.Stamp] { return g.lt }
+
+func TestStoreViewCopiesLeaderTimeUnderLockAndUpdatesMonotonically(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g1 := stampedGlobal{fakeGlobal: fakeGlobal{lsn: 5, catalog: 2}, lt: opt.Some(ids.Stamp(100))}
+		store, err := Open(vfs.NewMem(), Dir, kv.Options{Clock: clock.Real{}}, g1)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() {
+			if cerr := store.Close(); cerr != nil {
+				t.Error(cerr)
+			}
+		})
+		v1, err := store.View()
+		if err != nil {
+			t.Fatalf("View 1: %v", err)
+		}
+		defer func() {
+			if cerr := v1.Close(); cerr != nil {
+				t.Error(cerr)
+			}
+		}()
+		if got := v1.LeaderTime(); got != opt.Some(ids.Stamp(100)) {
+			t.Fatalf("v1.LeaderTime() = %v, want Some(100)", got)
+		}
+
+		// Advancing store via apply does not mutate already-pinned v1.
+		if _, err := store.apply(6, logentry.Entry{LeaderTime: 250}, change{}); err != nil {
+			t.Fatalf("apply(6): %v", err)
+		}
+		v2, err := store.View()
+		if err != nil {
+			t.Fatalf("View 2: %v", err)
+		}
+		defer func() {
+			if cerr := v2.Close(); cerr != nil {
+				t.Error(cerr)
+			}
+		}()
+		if got := v1.LeaderTime(); got != opt.Some(ids.Stamp(100)) {
+			t.Fatalf("v1.LeaderTime() changed after apply: %v, want Some(100)", got)
+		}
+		if got := v2.LeaderTime(); got != opt.Some(ids.Stamp(250)) {
+			t.Fatalf("v2.LeaderTime() = %v, want Some(250)", got)
+		}
+
+		// Rebuild with an older LeaderTime must not regress store's LeaderTime.
+		gOld := stampedGlobal{fakeGlobal: fakeGlobal{lsn: 6, catalog: 2}, lt: opt.Some(ids.Stamp(150))}
+		if err := store.Rebuild(gOld, false); err != nil {
+			t.Fatalf("Rebuild(older): %v", err)
+		}
+		if got := store.LeaderTime(); got != opt.Some(ids.Stamp(250)) {
+			t.Fatalf("store.LeaderTime() after older Rebuild = %v, want Some(250)", got)
+		}
+
+		// Rebuild with a newer LeaderTime advances it for subsequent views.
+		gNew := stampedGlobal{fakeGlobal: fakeGlobal{lsn: 7, catalog: 2}, lt: opt.Some(ids.Stamp(400))}
+		if err := store.Rebuild(gNew, false); err != nil {
+			t.Fatalf("Rebuild(newer): %v", err)
+		}
+		v3, err := store.View()
+		if err != nil {
+			t.Fatalf("View 3: %v", err)
+		}
+		defer func() {
+			if cerr := v3.Close(); cerr != nil {
+				t.Error(cerr)
+			}
+		}()
+		if got := v3.LeaderTime(); got != opt.Some(ids.Stamp(400)) {
+			t.Fatalf("v3.LeaderTime() = %v, want Some(400)", got)
+		}
+		if got := v2.LeaderTime(); got != opt.Some(ids.Stamp(250)) {
+			t.Fatalf("v2.LeaderTime() changed after Rebuild: %v, want Some(250)", got)
+		}
+	})
+}

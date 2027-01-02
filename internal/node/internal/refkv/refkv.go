@@ -573,7 +573,7 @@ func (s *Store) View() (queryprocessor.View, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &view{View: v, lsn: s.root.Published, catalog: s.root.Catalog}, nil
+	return &view{View: v, lsn: s.root.Published, catalog: s.root.Catalog, leaderTime: s.leaderTime}, nil
 }
 
 // PublishedLSN returns the latest Global Shard LSN held by the projection.
@@ -645,12 +645,14 @@ func (s *Store) Close() error {
 type view struct {
 	kv.View
 	lsn, catalog logentry.LSN
+	leaderTime   opt.Val[ids.Stamp]
 }
 
 var _ queryprocessor.View = (*view)(nil)
 
-func (v *view) LSN() logentry.LSN            { return v.lsn }
-func (v *view) CatalogVersion() logentry.LSN { return v.catalog }
+func (v *view) LSN() logentry.LSN              { return v.lsn }
+func (v *view) CatalogVersion() logentry.LSN   { return v.catalog }
+func (v *view) LeaderTime() opt.Val[ids.Stamp] { return v.leaderTime }
 func (v *view) CatalogChangesSince(logentry.LSN) ([][]byte, bool) {
 	return nil, false
 }

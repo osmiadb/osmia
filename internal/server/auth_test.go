@@ -643,6 +643,7 @@ func (emptyTenantView) Get([]byte) ([]byte, bool, error) { return nil, false, ni
 func (emptyTenantView) CatalogVersion() queryprocessor.LSN {
 	return 0
 }
+func (emptyTenantView) LeaderTime() opt.Val[ids.Stamp]                       { return opt.None[ids.Stamp]() }
 func (emptyTenantView) Scan(_, _ []byte, _ func([]byte, []byte) error) error { return nil }
 func (emptyTenantView) Close() error                                         { return nil }
 

@@ -60,6 +60,7 @@ func (s *databaseService) Query(ctx context.Context, req *osmiav1.QueryRequest, 
 	out := &queryParts{stream: stream}
 	ctx = queryprocessor.WithCatalogVersionReport(ctx, func(ver queryprocessor.LSN) { setCatalogVersionHeader(ctx, ver) })
 	ctx = queryprocessor.WithWatermarkReport(ctx, out.setWatermark)
+	ctx = queryprocessor.WithStampReport(ctx, out.setStamp)
 	ctx = queryprocessor.WithYieldReport(ctx, out.setYield)
 	tokens, err := l.FencedQueryPage(ctx, tn, fence, req.GetSql(), ps, req.GetPageSize(), req.GetPageToken(), out, qc)
 	if err != nil {
@@ -69,11 +70,15 @@ func (s *databaseService) Query(ctx context.Context, req *osmiav1.QueryRequest, 
 	return out.flush()
 }
 
+type queryStream interface {
+	Send(*osmiav1.QueryResponse) error
+}
+
 // queryParts is the queryprocessor.Rows of Query. It gathers the rows into
 // parts, and sends each part on the stream when its rows reach
 // queryPartBytes.
 type queryParts struct {
-	stream osmiav1connect.DatabaseServiceQueryServerStream
+	stream queryStream
 	// part is the part that is not sent yet, and size is the size of its
 	// rows. part is nil before the columns.
 	part *osmiav1.QueryResponse
@@ -84,6 +89,8 @@ type queryParts struct {
 	cols []queryprocessor.Column
 	// watermark is attached only to the final response frame after execution succeeds.
 	watermark string
+	// stamp is attached only to the final response frame after execution succeeds.
+	stamp string
 	// yield releases any held heavy-statement seat before blocking on stream.Send.
 	yield func()
 }
@@ -121,17 +128,25 @@ func (p *queryParts) setWatermark(wm string) {
 	p.watermark = wm
 }
 
+func (p *queryParts) setStamp(st string) {
+	p.stamp = st
+}
+
 func (p *queryParts) setYield(fn func()) {
 	p.yield = fn
 }
 
 // flush sends the part that has rows, the first part when nothing was sent,
-// or a final frame carrying pagination tokens or the response watermark.
+// or a final frame carrying pagination tokens, the response watermark, or the
+// response stamp.
 func (p *queryParts) flush() error {
 	if p.part != nil && p.watermark != "" {
 		p.part.Watermark = p.watermark
 	}
-	if p.part != nil && (len(p.part.Rows) > 0 || !p.sent || p.part.NextPageToken != "" || p.part.PrevPageToken != "" || p.part.Watermark != "") {
+	if p.part != nil && p.stamp != "" {
+		p.part.Stamp = p.stamp
+	}
+	if p.part != nil && (len(p.part.Rows) > 0 || !p.sent || p.part.NextPageToken != "" || p.part.PrevPageToken != "" || p.part.Watermark != "" || p.part.Stamp != "") {
 		return p.send()
 	}
 	return nil

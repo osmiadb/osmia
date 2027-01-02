@@ -94,8 +94,9 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 	}
 	var matchedTenants []boundary.TenantFilter
 	end := queryprocessor.Rollback
-	var wm string
+	var wm, st string
 	b.SetWatermark = func(w string) { wm = w }
+	b.SetStamp = func(s string) { st = s }
 	err = l.Transaction(ctx, b, func(tx *queryprocessor.Interactive) (queryprocessor.End, error) {
 		setCatalogVersionHeader(ctx, tx.CatalogVersion())
 		begun := &osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Begun{Begun: &osmiav1.BeginTxResult{}}}
@@ -137,6 +138,7 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 		if wm != "" {
 			replayed.Watermark = wm
 		}
+		replayed.Stamp = st
 		if cause := s.evictErr(ts); cause != nil {
 			return cause
 		}
@@ -150,7 +152,7 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 			return ierr
 		}
 	}
-	return stream.Send(&osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Committed{Committed: &osmiav1.CommitTxResult{Watermark: wm}}})
+	return stream.Send(&osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Committed{Committed: &osmiav1.CommitTxResult{Watermark: wm, Stamp: st}}})
 }
 
 type txStream interface {

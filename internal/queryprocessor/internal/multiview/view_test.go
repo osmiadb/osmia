@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
@@ -55,9 +56,10 @@ type trackedCloseView struct {
 	closed bool
 }
 
-func (v *trackedCloseView) LSN() logentry.LSN            { return 1 }
-func (v *trackedCloseView) CatalogVersion() logentry.LSN { return 1 }
-func (v *trackedCloseView) Close() error                 { v.closed = true; return nil }
+func (v *trackedCloseView) LSN() logentry.LSN              { return 1 }
+func (v *trackedCloseView) CatalogVersion() logentry.LSN   { return 1 }
+func (v *trackedCloseView) LeaderTime() opt.Val[ids.Stamp] { return opt.None[ids.Stamp]() }
+func (v *trackedCloseView) Close() error                   { v.closed = true; return nil }
 
 type openTestJournal struct{ err error }
 
@@ -374,13 +376,15 @@ func (s *jobTempStorage) View() (snapshots.View, error) {
 	return &jobScanView{id: s.id, val: string(s.id)}, nil
 }
 
-func (v *jobScanView) Close() error                 { return nil }
-func (v *jobScanView) CatalogVersion() logentry.LSN { return 1 }
+func (v *jobScanView) Close() error                   { return nil }
+func (v *jobScanView) CatalogVersion() logentry.LSN   { return 1 }
+func (v *jobScanView) LeaderTime() opt.Val[ids.Stamp] { return v.leaderTime }
 
 type jobScanView struct {
 	snapshots.View
-	id  ids.ShardID
-	val string
+	id         ids.ShardID
+	val        string
+	leaderTime opt.Val[ids.Stamp]
 }
 
 func (v *jobScanView) Scan(_, _ []byte, fn func(key, value []byte) error) error {

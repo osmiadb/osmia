@@ -155,8 +155,9 @@ func (p *Processor) admit(ctx context.Context, tx *txn.Tx, entry admitEntry) (ad
 		case admission.Replay:
 			switch e := entry.(type) {
 			case admitBatchEntry:
-				wm, done, rerr := p.replayPeeked(ctx, tx, e.batch, v.Record)
+				wm, st, done, rerr := p.replayPeeked(ctx, tx, e.batch, v.Record)
 				e.batch.watermark = wm
+				e.batch.stamp = st
 				return admitOut{replayed: done}, rerr
 			case admitJobEntry:
 				meta.key.replayed = true

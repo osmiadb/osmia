@@ -23,6 +23,7 @@ import (
 
 type minWatermarkKey struct{}
 type watermarkReportKey struct{}
+type stampReportKey struct{}
 
 // WithMinWatermark attaches the raw min_watermark token to ctx so Query
 // validates and waits for it after scope, fence, and non-single-shard checks
@@ -52,6 +53,73 @@ func reportWatermark(ctx context.Context, wm string) {
 	if report, ok := ctx.Value(watermarkReportKey{}).(func(string)); ok {
 		report(wm)
 	}
+}
+
+// WithStampReport attaches report to ctx so Query reports the signed response
+// stamp after execution succeeds.
+func WithStampReport(ctx context.Context, report func(string)) context.Context {
+	if report == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, stampReportKey{}, report)
+}
+
+func reportStamp(ctx context.Context, st string) {
+	if report, ok := ctx.Value(stampReportKey{}).(func(string)); ok {
+		report(st)
+	}
+}
+
+func signStamp(r ShardRouter, st ids.Stamp) (string, error) {
+	if _, err := requireDatabaseID(r); err != nil {
+		return "", err
+	}
+	tok, err := r.SignStamp(st)
+	if err != nil {
+		return "", dberr.Internal(err)
+	}
+	return tok, nil
+}
+
+func maxLeaderTime(a, b opt.Val[ids.Stamp]) ids.Stamp {
+	va, hasA := a.Get()
+	vb, hasB := b.Get()
+	switch {
+	case hasA && hasB:
+		return max(va, vb)
+	case hasA:
+		return va
+	case hasB:
+		return vb
+	default:
+		return 0
+	}
+}
+
+func sharedHandleLeaderTime(shared *snapshots.Handle) opt.Val[ids.Stamp] {
+	if shared == nil {
+		return opt.None[ids.Stamp]()
+	}
+	return shared.LeaderTime()
+}
+
+func signSnapshotStamp(r ShardRouter, sLT, sharedLT opt.Val[ids.Stamp]) (string, error) {
+	return signStamp(r, maxLeaderTime(sLT, sharedLT))
+}
+
+func signCommittedOrSnapshotStamp(r ShardRouter, cp opt.Val[commitrequest.CommitPos], sLT, sharedLT opt.Val[ids.Stamp]) (string, error) {
+	if pos, ok := cp.Get(); ok {
+		return signStamp(r, pos.Stamp)
+	}
+	return signSnapshotStamp(r, sLT, sharedLT)
+}
+
+func encodeReplayStamp(r ShardRouter, cp opt.Val[commitrequest.CommitPos]) (string, error) {
+	pos, ok := cp.Get()
+	if !ok {
+		return "", nil
+	}
+	return signStamp(r, pos.Stamp)
 }
 
 func requireDatabaseID(r ShardRouter) (ids.DatabaseHistory, error) {

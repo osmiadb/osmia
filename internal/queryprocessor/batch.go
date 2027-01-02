@@ -62,6 +62,9 @@ type TxMeta struct {
 	// Watermark is the opaque encoded causal watermark for a data batch, or
 	// empty for a catalog batch.
 	Watermark string
+	// Stamp is the signed ASCII ordering stamp for a data batch, or empty for
+	// a catalog batch.
+	Stamp string
 }
 
 // ExecuteTx runs steps as one batch transaction with the tenant ID tn, or
@@ -301,7 +304,7 @@ func (p *Processor) executeTxLocal(ctx context.Context, tn tenant.Key, b *batchR
 		if err != nil {
 			return nil, TxMeta{}, err
 		}
-		return results, TxMeta{DDL: hasDDL, CatalogVersion: ver, Watermark: b.watermark}, nil
+		return results, TxMeta{DDL: hasDDL, CatalogVersion: ver, Watermark: b.watermark, Stamp: b.stamp}, nil
 	}
 	if key != nil {
 		k, err := idempotency.RecordKey(tn, key.Key)
@@ -326,7 +329,7 @@ func (p *Processor) executeTxLocal(ctx context.Context, tn tenant.Key, b *batchR
 	if err != nil {
 		return nil, TxMeta{}, err
 	}
-	meta = TxMeta{DDL: hasDDL, CatalogVersion: b.catalogVersion, Watermark: b.watermark}
+	meta = TxMeta{DDL: hasDDL, CatalogVersion: b.catalogVersion, Watermark: b.watermark, Stamp: b.stamp}
 	if b.key != nil && b.key.replayed {
 		return nil, meta, nil
 	}
@@ -401,6 +404,7 @@ type batchRun struct {
 	minWatermark         string
 	setWatermark         func(string)
 	watermark            string
+	stamp                string
 	wmChecked            bool
 	minLSN               logentry.LSN
 	minCatVer            logentry.LSN
@@ -447,6 +451,7 @@ func (p *Processor) runUncommitted(ctx context.Context, b *batchRun, targetShard
 			}
 		}
 		ver := s.Catalog().Version()
+		sLT, sharedLT := s.LeaderTime(), sharedHandleLeaderTime(shared)
 		lead := &uncommittedLeader{ids: p.adj, state: s, numbers: map[string]uint64{}}
 		var tx *txn.Tx
 		if shared == nil {
@@ -488,6 +493,13 @@ func (p *Processor) runUncommitted(ctx context.Context, b *batchRun, targetShard
 		}()
 		if err = abort(tx, err); err != nil {
 			return nil, 0, err
+		}
+		if !b.hasDDL {
+			st, serr := signSnapshotStamp(p.router, sLT, sharedLT)
+			if serr != nil {
+				return nil, 0, serr
+			}
+			b.stamp = st
 		}
 		return results, ver, nil
 	}
@@ -544,6 +556,7 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun, targetShard 
 		}
 		sLSN := s.LSN()
 		sharedLSN := sharedHandleLSN(shared)
+		sLT, sharedLT := s.LeaderTime(), sharedHandleLeaderTime(shared)
 		snapCatalog := s.Catalog().Version()
 		tx := p.newTxWithShared(s, shared, b.req)
 		adm, err := p.admitBatchRun(ctx, tx, b)
@@ -624,7 +637,7 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun, targetShard 
 			nonLifecycle: b.nonLifecycle,
 			audits:       audits,
 		}
-		cr, err := p.commitCatalog(ctx, tx, p.adj.Commit, batchDiskFullPolicy(b), ca, commitEffects{events: commitEvents})
+		cr, err := p.commitCatalog(ctx, tx, p.adj.Commit, batchDiskFullPolicy(b), ca, commitEffects{events: commitEvents, minCommitTime: sharedLT})
 		if err != nil {
 			if c, ok := errors.AsType[conflictError](err); ok {
 				b.conflicted = tx.Preconditions()
@@ -650,6 +663,11 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun, targetShard 
 				return nil, werr
 			}
 			b.watermark = wm
+			st, serr := signCommittedOrSnapshotStamp(p.router, cr.commitPos, sLT, sharedLT)
+			if serr != nil {
+				return nil, serr
+			}
+			b.stamp = st
 		}
 		return results, nil
 	}
@@ -751,6 +769,7 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 		defer alone.End()
 		sLSN := s.LSN()
 		sharedLSN := sharedHandleLSN(shared)
+		sLT, sharedLT := s.LeaderTime(), sharedHandleLeaderTime(shared)
 		snapCatalog := s.Catalog().Version()
 		var tx *txn.Tx
 		if shared != nil {
@@ -810,7 +829,7 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 			nonLifecycle: b.nonLifecycle,
 			audits:       audits,
 		}
-		cr, err := p.commitCatalog(ctx, tx, send, batchDiskFullPolicy(b), ca, commitEffects{events: commitEvents})
+		cr, err := p.commitCatalog(ctx, tx, send, batchDiskFullPolicy(b), ca, commitEffects{events: commitEvents, minCommitTime: sharedLT})
 		if err != nil {
 			if c, ok := errors.AsType[conflictError](err); ok {
 				b.conflicted = tx.Preconditions()
@@ -836,6 +855,11 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 				return nil, werr
 			}
 			b.watermark = wm
+			st, serr := signCommittedOrSnapshotStamp(p.router, cr.commitPos, sLT, sharedLT)
+			if serr != nil {
+				return nil, serr
+			}
+			b.stamp = st
 		}
 		return results, nil
 	}

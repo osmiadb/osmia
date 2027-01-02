@@ -26,6 +26,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -100,6 +101,7 @@ type shardSnap struct {
 	view            snapshots.View
 	lsn             logentry.LSN
 	catVer          logentry.LSN
+	leaderTime      opt.Val[ids.Stamp]
 	taken           time.Time
 	takenMono       clock.Mono
 	releaseInFlight func()
@@ -228,6 +230,7 @@ func openShardSnapshot(ctx context.Context, sh Shard, minLSN logentry.LSN) (*sha
 		view:            view,
 		lsn:             view.LSN(),
 		catVer:          view.CatalogVersion(),
+		leaderTime:      view.LeaderTime(),
 		taken:           sh.LeaderTime(),
 		takenMono:       sh.MonoNow(),
 		releaseInFlight: release,
@@ -249,6 +252,7 @@ type MultiView struct {
 	cross      bool
 	byID       map[ids.ShardID]*shardSnap
 	all        []*shardSnap
+	leaderTime opt.Val[ids.Stamp]
 	taken      time.Time
 
 	snapshots *snapshots.Registry
@@ -306,7 +310,7 @@ func (mv *MultiView) ShardViews() []exec.ShardView {
 			router: mv.router, ctx: mv.ctx, cancel: mv.cancel,
 			meta: mv.meta, global: mv.global, shared: mv.shared,
 			dataShards: []*shardSnap{sn}, only: sn, cross: mv.cross,
-			byID: mv.byID, all: mv.all, taken: mv.taken,
+			byID: mv.byID, all: mv.all, leaderTime: mv.leaderTime, taken: mv.taken,
 			snapshots: mv.snapshots, catalog: mv.catalog, catalogs: mv.catalogs,
 			tableType: maps.Clone(mv.tableType),
 			acct:      acct,
@@ -531,6 +535,11 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 			if snap.taken.After(mv.taken) {
 				mv.taken = snap.taken
 			}
+			if lt, ok := snap.leaderTime.Get(); ok {
+				if cur, has := mv.leaderTime.Get(); !has || lt > cur {
+					mv.leaderTime = opt.Some(lt)
+				}
+			}
 		}
 		if global, ok := mv.byID[deps.Router.Global().ID()]; ok {
 			mv.global = global
@@ -607,7 +616,7 @@ func openCrossShards(ctx context.Context, ref sharedrefs.RefAccess, monoNow func
 			return nil, nil, errors.Join(err, g1.Close())
 		}
 		if _, _, moved := ref.Ref().Check(g1.LSN(), reads); !moved {
-			snap := &shardSnap{id: "ref", monoNow: monoNow, view: snapshots.HandleView{Handle: g1}, lsn: g1.LSN(), catVer: g1.CatalogVersion(), taken: g1.Taken(), takenMono: g1.TakenMono()}
+			snap := &shardSnap{id: "ref", monoNow: monoNow, view: snapshots.HandleView{Handle: g1}, lsn: g1.LSN(), catVer: g1.CatalogVersion(), leaderTime: g1.LeaderTime(), taken: g1.Taken(), takenMono: g1.TakenMono()}
 			return snap, opened, nil
 		}
 		for _, sn := range opened {
@@ -999,6 +1008,7 @@ func (mv *MultiView) Catalog() catalog.Reader         { return mv.catalog.Reader
 func (mv *MultiView) SnapshotCatalog() catalog.Reader { return mv.Catalog() }
 func (mv *MultiView) Tenant() tenant.Key              { return mv.acct.Request().Tenant() }
 func (mv *MultiView) Time() time.Time                 { return mv.taken }
+func (mv *MultiView) LeaderTime() opt.Val[ids.Stamp]  { return mv.leaderTime }
 
 // StreamEvent returns the bytes of the event at pos of the stream named by key.
 func (mv *MultiView) StreamEvent(key []byte, pos uint64) ([]byte, error) {

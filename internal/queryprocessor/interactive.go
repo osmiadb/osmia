@@ -50,6 +50,9 @@ type Begin struct {
 	// SetWatermark, when non-nil, receives the encoded commit or replay
 	// watermark of the transaction.
 	SetWatermark func(string)
+	// SetStamp, when non-nil, receives the signed commit, snapshot, or replay
+	// stamp of the transaction.
+	SetStamp func(string)
 	// Tag is the validated optional request tag of the begin.
 	Tag opt.Val[ids.Tag]
 	// Cap authorizes the interactive transaction.
@@ -102,7 +105,7 @@ func (p *Processor) Transaction(ctx context.Context, b Begin, run func(*Interact
 		h.Close()
 	}()
 	var ta tenantTxAccum
-	return interactive.Run(ctx, owner.interactiveDeps(h, targetShard, b.Tenant, b.SetWatermark, &ta), interactive.Begin{
+	return interactive.Run(ctx, owner.interactiveDeps(h, targetShard, b.Tenant, b.SetWatermark, b.SetStamp, &ta), interactive.Begin{
 		Tenant:       b.Tenant,
 		Key:          b.Key,
 		ReadOnly:     b.ReadOnly,
@@ -117,7 +120,7 @@ func (p *Processor) Transaction(ctx context.Context, b Begin, run func(*Interact
 
 var errInteractiveDeferred = dberr.New(reasons.InvalidRequest, "RETURNING of EMIT, of INSERT INTO dead_letters(), or of TRIGGER SCHEDULE in an interactive transaction cannot read _seq, _emitted_at, _visible_at, _dead_lettered_at, _caused_by, or _scheduled_at without AT, whose values the commit gives; send the statement in ExecuteTx to read them")
 
-func (p *Processor) interactiveDeps(h *inflight.Handle, targetShard ids.ShardID, tn tenant.Key, setWatermark func(string), ta *tenantTxAccum) interactive.Deps[Step] {
+func (p *Processor) interactiveDeps(h *inflight.Handle, targetShard ids.ShardID, tn tenant.Key, setWatermark, setStamp func(string), ta *tenantTxAccum) interactive.Deps[Step] {
 	return interactive.Deps[Step]{
 		Kind:              slotgate.KindInteractive,
 		CatchUpShard:      p.sharedRefs.CommitCatchUpShard(),
@@ -146,7 +149,7 @@ func (p *Processor) interactiveDeps(h *inflight.Handle, targetShard ids.ShardID,
 			ta.beginUnadmitted(s.LSN(), s.Taken())
 			return txn.NewInteractiveWithShared(s, shared, p.txLeader(nil), req)
 		},
-		CommitTx: func(ctx context.Context, tx *txn.Tx, policy commitrequest.DiskFullPolicy, ca interactive.CommitAuth) (opt.Val[commitrequest.CommitPos], logentry.LSN, error) {
+		CommitTx: func(ctx context.Context, tx *txn.Tx, policy commitrequest.DiskFullPolicy, ca interactive.CommitAuth, minCommitTime opt.Val[ids.Stamp]) (opt.Val[commitrequest.CommitPos], logentry.LSN, error) {
 			cr, err := p.commitCatalog(ctx, tx, p.adj.Commit, policy, &commitAuth{
 				principal:    ca.Principal,
 				tenant:       ca.Tenant,
@@ -154,7 +157,7 @@ func (p *Processor) interactiveDeps(h *inflight.Handle, targetShard ids.ShardID,
 				privileges:   ca.Privileges,
 				nonLifecycle: ca.NonLifecycle,
 				audits:       ca.Audits,
-			}, commitEffects{})
+			}, commitEffects{minCommitTime: minCommitTime})
 			if c, ok := errors.AsType[conflictError](err); ok {
 				return opt.None[commitrequest.CommitPos](), 0, p.conflicted(ctx, tx.Preconditions(), c, ta)
 			}
@@ -171,13 +174,20 @@ func (p *Processor) interactiveDeps(h *inflight.Handle, targetShard ids.ShardID,
 			wb, err := enforceMinWatermark(ctx, p, targetShard, p.journal, tn, raw)
 			return wb.minLSN, wb.minCatVer, wb.refLSN, err
 		},
-		OnCommitWatermark: func(commitPos opt.Val[commitrequest.CommitPos], sLSN, ansLSN logentry.LSN, sharedLSN opt.Val[logentry.LSN], catVer logentry.LSN) error {
+		OnCommitWatermark: func(commitPos opt.Val[commitrequest.CommitPos], sLSN, ansLSN logentry.LSN, sharedLSN opt.Val[logentry.LSN], catVer logentry.LSN, sLeaderTime, sharedLeaderTime opt.Val[ids.Stamp]) error {
 			wm, err := encodeCommittedOrSnapshotWatermark(p.router, tn, commitPos, sLSN, ansLSN, sharedLSN, catVer)
 			if err != nil {
 				return err
 			}
 			if setWatermark != nil {
 				setWatermark(wm)
+			}
+			st, err := signCommittedOrSnapshotStamp(p.router, commitPos, sLeaderTime, sharedLeaderTime)
+			if err != nil {
+				return err
+			}
+			if setStamp != nil {
+				setStamp(st)
 			}
 			return nil
 		},
@@ -188,6 +198,13 @@ func (p *Processor) interactiveDeps(h *inflight.Handle, targetShard ids.ShardID,
 			}
 			if setWatermark != nil {
 				setWatermark(wm)
+			}
+			st, err := encodeReplayStamp(p.router, commitPos)
+			if err != nil {
+				return err
+			}
+			if setStamp != nil {
+				setStamp(st)
 			}
 			return nil
 		},

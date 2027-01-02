@@ -192,10 +192,10 @@ type Deps[S any] struct {
 	CatchUpCatalog    func(ctx context.Context, target logentry.LSN, shardIDs ...ids.ShardID) error
 	NewTx             func(s, shared *snapshots.Handle, req *account.Request) *txn.Tx
 	NewTxCustomShared func(s *snapshots.Handle, shared txn.Snapshot, req *account.Request) *txn.Tx
-	CommitTx          func(ctx context.Context, tx *txn.Tx, policy commitrequest.DiskFullPolicy, ca CommitAuth) (opt.Val[commitrequest.CommitPos], logentry.LSN, error)
+	CommitTx          func(ctx context.Context, tx *txn.Tx, policy commitrequest.DiskFullPolicy, ca CommitAuth, minCommitTime opt.Val[ids.Stamp]) (opt.Val[commitrequest.CommitPos], logentry.LSN, error)
 	CheckDatabaseID   func() error
 	CheckMinWatermark func(ctx context.Context, tn tenant.Key, raw string) (minLSN, minCatVer logentry.LSN, refLSN opt.Val[logentry.LSN], err error)
-	OnCommitWatermark func(commitPos opt.Val[commitrequest.CommitPos], sLSN, ansLSN logentry.LSN, sharedLSN opt.Val[logentry.LSN], catVer logentry.LSN) error
+	OnCommitWatermark func(commitPos opt.Val[commitrequest.CommitPos], sLSN, ansLSN logentry.LSN, sharedLSN opt.Val[logentry.LSN], catVer logentry.LSN, sLeaderTime, sharedLeaderTime opt.Val[ids.Stamp]) error
 	OnReplayWatermark func(commitPos opt.Val[commitrequest.CommitPos]) error
 	PeekReplayAuth    func(ctx context.Context, principal authz.Principal, tn tenant.Key, minCatalog logentry.LSN, rec idempotency.Record) (admission.ReplayAuthOutcome, error)
 	VerifyCommitAuth  func(ctx context.Context, principal authz.Principal, tn tenant.Key, minCatalog logentry.LSN, privs []idempotency.PrivilegeEntry, nonLifecycle bool) error
@@ -311,15 +311,16 @@ func Run[S any](ctx context.Context, deps Deps[S], b Begin, run func(*Session[S]
 		return err
 	}
 	it := &Session[S]{
-		deps:      deps,
-		ctx:       ctx,
-		tx:        tx,
-		shared:    shared,
-		key:       key,
-		readOnly:  b.ReadOnly,
-		catalog:   s.Catalog().Version(),
-		cap:       b.Cap,
-		admission: admitOwn{},
+		deps:            deps,
+		ctx:             ctx,
+		tx:              tx,
+		shared:          shared,
+		key:             key,
+		readOnly:        b.ReadOnly,
+		catalog:         s.Catalog().Version(),
+		localLeaderTime: s.LeaderTime(),
+		cap:             b.Cap,
+		admission:       admitOwn{},
 	}
 	if shared != nil {
 		shared.expire = it.expire
@@ -377,6 +378,7 @@ func Run[S any](ctx context.Context, deps Deps[S], b Begin, run func(*Session[S]
 			it.tx = tx
 			it.shared = shared
 			it.catalog = s.Catalog().Version()
+			it.localLeaderTime = s.LeaderTime()
 			if err := it.admit(s, b.Fence, b.Cap); err != nil {
 				return err
 			}
@@ -451,22 +453,23 @@ type Session[S any] struct {
 	deps Deps[S]
 	ctx  context.Context
 
-	mu           sync.Mutex
-	tx           *txn.Tx
-	shared       *lazyShared
-	err          error
-	steps        int
-	key          *keyOfInteractive
-	readOnly     bool
-	catalog      logentry.LSN
-	admission    admissionState
-	cap          auth.DataTxCap
-	diskFull     diskfull.TxSummary
-	privs        []idempotency.PrivilegeEntry
-	privKeys     []string
-	nonLifecycle bool
-	audits       []countedAudit
-	auditIdx     map[auditKey]int
+	mu              sync.Mutex
+	tx              *txn.Tx
+	shared          *lazyShared
+	err             error
+	steps           int
+	key             *keyOfInteractive
+	readOnly        bool
+	catalog         logentry.LSN
+	localLeaderTime opt.Val[ids.Stamp]
+	admission       admissionState
+	cap             auth.DataTxCap
+	diskFull        diskfull.TxSummary
+	privs           []idempotency.PrivilegeEntry
+	privKeys        []string
+	nonLifecycle    bool
+	audits          []countedAudit
+	auditIdx        map[auditKey]int
 }
 
 // CatalogVersion returns the catalog version of the snapshot of the session.
@@ -691,18 +694,20 @@ func (it *Session[S]) commit(ctx context.Context) error {
 	sLSN := snap.LSN()
 	catVer := snap.Catalog().Version()
 	var sharedLSN opt.Val[logentry.LSN]
+	var sharedLT opt.Val[ids.Stamp]
 	if it.shared != nil && it.shared.pinned != nil {
 		sharedLSN = opt.Some(it.shared.pinned.LSN())
+		sharedLT = it.shared.pinned.LeaderTime()
 	}
 	var (
 		commitPos opt.Val[commitrequest.CommitPos]
 		ansLSN    logentry.LSN
 	)
 	if err == nil {
-		commitPos, ansLSN, err = it.deps.CommitTx(ctx, tx, policy, ca)
+		commitPos, ansLSN, err = it.deps.CommitTx(ctx, tx, policy, ca, sharedLT)
 	}
 	if err == nil {
-		err = it.deps.OnCommitWatermark(commitPos, sLSN, ansLSN, sharedLSN, catVer)
+		err = it.deps.OnCommitWatermark(commitPos, sLSN, ansLSN, sharedLSN, catVer, it.localLeaderTime, sharedLT)
 	}
 	if err != nil {
 		err = it.deps.MapErr(err)

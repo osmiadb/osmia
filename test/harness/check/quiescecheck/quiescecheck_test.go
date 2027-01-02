@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/eventkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -940,5 +941,47 @@ func TestQuiesceCheckTableTTLChunk(t *testing.T) {
 	}
 	if len(fResumed.Violations()) != 0 {
 		t.Fatalf("resumed TableTTLChunk violations = %+v, want none", fResumed.Violations())
+	}
+}
+
+func TestQuiesceCheckEventExpire(t *testing.T) {
+	const evID ids.ObjectID = 90
+	bySeqKey, err := eventkey.EventBySeqKey(evID, keyspace.NoTenant(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byEmittedKey, err := eventkey.EventByEmittedAtKey(evID, keyspace.NoTenant(), 100, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		origin EntryOrigin
+		muts   []logentry.Mutation
+		wantOP bool
+	}{
+		{"autonomous EventBySeq delete", OriginAutonomous, []logentry.Mutation{logentry.TableDelete{Key: bySeqKey}}, true},
+		{"autonomous EventByEmittedAt delete", OriginAutonomous, []logentry.Mutation{logentry.TableDelete{Key: byEmittedKey}}, true},
+		{"client EventTruncate range delete", OriginClient, []logentry.Mutation{logentry.TableDeleteRange{Lower: bySeqKey, Upper: append(bySeqKey, 0)}}, false},
+		{"autonomous physical StreamDelete", OriginAutonomous, []logentry.Mutation{logentry.StreamDelete{Stream: evID, Ranges: []logentry.StreamPosRange{{Start: 0, End: 1}}, Erase: true}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var findings checkcore.Findings
+			c := NewChecker(nil)
+			if err := c.Apply(&findings, shardmap.GlobalID, 1, pauseEntry(t, true), OriginCatalogSync); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Apply(&findings, shardmap.GlobalID, 2, logentry.Entry{Mutations: tc.muts}, tc.origin); err != nil {
+				t.Fatal(err)
+			}
+			vs := findings.Violations()
+			if tc.wantOP {
+				if len(vs) != 1 || vs[0].Invariant != "OP-4" || !strings.Contains(vs[0].Message, "EventExpire") {
+					t.Fatalf("violations = %+v, want 1 OP-4 naming EventExpire", vs)
+				}
+			} else if len(vs) != 0 {
+				t.Fatalf("violations = %+v, want none", vs)
+			}
+		})
 	}
 }

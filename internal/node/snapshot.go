@@ -293,6 +293,8 @@ func (n *Node) installed(sh *shardUnit, v *statemachine.View) error {
 		if !stale {
 			n.syncer.Reset(v.CatalogVersion())
 			n.streamUpkeep.WakeRetirement()
+			n.eventUpkeep.WakeRetirement()
+			n.eventUpkeep.WakeTransitions()
 			err := n.consumers.DetachInvalid(func(id ids.ObjectID, kind catalog.ObjectKind, schema, object string) (bool, error) {
 				return delivery.SubscriptionValid(v.Get, id, kind, schema, object)
 			})
@@ -316,6 +318,7 @@ func (n *Node) installed(sh *shardUnit, v *statemachine.View) error {
 		n.uptime.ReplaceShardSegs(sh.id, entries)
 	}
 	n.streamUpkeep.ResetShard(sh.id)
+	n.eventUpkeep.ResetShard(sh.id)
 	n.consumerUpkeep.ResetShard(sh.id)
 	n.outbox.Reset(sh.id)
 	n.outbox.WakeShard(sh.id)

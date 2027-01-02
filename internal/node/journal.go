@@ -421,11 +421,18 @@ func (a *shardApplier) apply(ctx context.Context, ticket logentry.Ticket, data [
 		// change of a Schedule, which Meta applied now.
 		n.streamUpkeep.WakeTransitions()
 	}
+	if effects.Events {
+		// Event upkeep catches Data Shards up with EVENT descriptor and
+		// ControlState changes applied on Meta.
+		n.eventUpkeep.WakeTransitions()
+	}
 	if effects.Drops || effects.ControlState {
 		// The pass of the retirement catches every Data Shard up with the
-		// drop of a Stream, Queue, Consumer, Schedule, or TableDeleteRange
-		// span, or with a ControlState change, which Meta applied now.
+		// drop of a Stream, Queue, Consumer, Schedule, Event, or
+		// TableDeleteRange span, or with a ControlState change, which Meta
+		// applied now.
 		n.streamUpkeep.WakeRetirement()
+		n.eventUpkeep.WakeRetirement()
 	}
 	if catalogChanged && sh != n.meta {
 		if err := n.syncer.WakeUnpaused(sh.id, lsn, data); err != nil {

@@ -27,6 +27,7 @@ import (
 	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
 	"github.com/osmiadb/osmia/internal/node/internal/dbid"
 	"github.com/osmiadb/osmia/internal/node/internal/diskmon"
+	"github.com/osmiadb/osmia/internal/node/internal/eventupkeep"
 	"github.com/osmiadb/osmia/internal/node/internal/jwks"
 	"github.com/osmiadb/osmia/internal/node/internal/nodemetrics"
 	"github.com/osmiadb/osmia/internal/node/internal/refkv"
@@ -245,6 +246,7 @@ func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimi
 	catShards := make([]catsync.Shard, len(n.dataShards))
 	colShards := make([]colbuild.Shard, len(n.dataShards))
 	streamShards := make([]streamupkeep.Shard, len(n.dataShards))
+	eventShards := make([]eventupkeep.Shard, len(n.dataShards))
 	consumerShards := make([]consumerupkeep.Shard, len(n.dataShards))
 	metricDataShards := make([]nodemetrics.Shard, len(n.dataShards))
 	cpShards := make([]checkpointer.Shard, len(n.shards))
@@ -313,6 +315,14 @@ func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimi
 			},
 			HasLeader:   func() bool { return sh.currentAdj() != nil },
 			WaitApplied: func(ctx context.Context) error { return n.waitShardApplied(ctx, sh) },
+		}
+		eventShards[i] = eventupkeep.Shard{
+			ID:           sh.id,
+			Machine:      sh.machine,
+			CommittedLSN: sh.log.CommittedLSN,
+			Leading:      func() (shardcommit.Leader, error) { return sh.leading() },
+			HasLeader:    func() bool { return sh.currentAdj() != nil },
+			WaitApplied:  func(ctx context.Context) error { return n.waitShardApplied(ctx, sh) },
 		}
 		consumerShards[i] = consumerupkeep.Shard{
 			ID:             sh.id,
@@ -399,14 +409,52 @@ func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimi
 		RunConsumers: n.consumerUpkeep.RunConsumers,
 		RunSchedules: n.consumerUpkeep.RunSchedules,
 	})
+	n.eventUpkeep = eventupkeep.New(eventupkeep.Config{
+		Clock:         o.Clock,
+		DeletableUpTo: n.uptime.DeletableUpTo,
+		WaitFor:       n.uptime.WaitFor,
+		Executor:      o.Executor,
+		DataShards:    eventShards,
+		StopOnFailure: n.stopOnFailure,
+		SyncEvents: func(ctx context.Context, shardID ids.ShardID) error {
+			target := n.syncer.EventVersion()
+			sh := n.byID[shardID]
+			if sh == nil || sh.catalogVersion() >= target {
+				return nil
+			}
+			return n.syncer.SyncShardsTo(ctx, target, shardID)
+		},
+		SyncControlState: func(ctx context.Context, shardID ids.ShardID) error {
+			target := n.syncer.ControlStateVersion()
+			sh := n.byID[shardID]
+			if sh == nil || sh.catalogVersion() >= target {
+				return nil
+			}
+			return n.syncer.SyncShardsTo(ctx, target, shardID)
+		},
+		SyncDrops: func(ctx context.Context, shardID ids.ShardID) error {
+			target := n.syncer.DropVersion()
+			sh := n.byID[shardID]
+			if sh == nil || sh.catalogVersion() >= target {
+				return nil
+			}
+			return n.syncer.SyncShardsTo(ctx, target, shardID)
+		},
+	})
 	onEraseStamp.Bind(n.streamUpkeep.ScheduleErase)
 	onReclaim.Bind(n.diskMon.Wake)
 	n.syncer = catsync.New(catsync.Config{
-		BaseVersion:     n.meta.catalogVersion(),
-		Meta:            metaSyncShard(n),
-		DataShards:      catShards,
-		WakeTransitions: n.streamUpkeep.WakeTransitions,
-		WakeRetirement:  n.streamUpkeep.WakeRetirement,
+		BaseVersion: n.meta.catalogVersion(),
+		Meta:        metaSyncShard(n),
+		DataShards:  catShards,
+		WakeTransitions: func() {
+			n.streamUpkeep.WakeTransitions()
+			n.eventUpkeep.WakeTransitions()
+		},
+		WakeRetirement: func() {
+			n.streamUpkeep.WakeRetirement()
+			n.eventUpkeep.WakeRetirement()
+		},
 		WakeOutboxRetry: n.outbox.WakeRetry,
 		ConsumersReady:  n.consumers.Ready,
 		OnDroppedTables: func(v *statemachine.View, shardID ids.ShardID, dropped []ids.ObjectID) (catsync.DropJobKillPlan, error) {
@@ -484,6 +532,7 @@ func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimi
 		StopOnFailure: n.stopOnFailure,
 	})
 	n.diskMon.OnRecover(n.streamUpkeep.WakeTransitions)
+	n.diskMon.OnRecover(n.eventUpkeep.WakeTransitions)
 	n.diskMon.OnRecover(n.consumers.WakeAll)
 	n.diskMon.OnRecover(n.columnar.Wake)
 	n.jobs = newJobRunnerShell(n)

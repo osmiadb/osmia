@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/eventkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
@@ -50,7 +51,7 @@ func IsCatalogKey(key []byte) bool {
 // INTO. Each shard that holds events, consumer state, or an outbox keeps
 // these under the same keys.
 func isShardStreamKey(key []byte) bool {
-	if bytes.HasPrefix(key, keys.StreamEnd.Tag()) || bytes.HasPrefix(key, keys.StreamMeta.Tag()) {
+	if bytes.HasPrefix(key, keys.StreamEnd.Tag()) || bytes.HasPrefix(key, keys.StreamMeta.Tag()) || bytes.HasPrefix(key, keys.EventMeta.Tag()) {
 		return true
 	}
 	if _, err := consumerkey.DecodeConsumerShardMetaKey(key); err == nil {
@@ -169,6 +170,8 @@ func MergeShardLayers(byShard map[ids.ShardID]history.Model) (history.Model, []h
 					pendingDropSpans = append(pendingDropSpans,
 						streamkey.StreamEventGroupSpan(id),
 						streamkey.StreamMetaGroupSpan(id),
+						eventkey.EventEntryGroupSpan(id),
+						eventkey.EventMetaGroupSpan(id),
 						tablekey.ColumnarPartGroupSpan(id),
 						tablekey.ColumnarWatermarkGroupSpan(id),
 						tablekey.ColumnarMarkGroupSpan(id),
@@ -629,6 +632,24 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 			}
 			if shardID != want {
 				vs = append(vs, ShardViolation("SH-1", "consumer_state key %x %s is on shard %q (%s), want %q", key, checkcore.DescribeTenant(hasTenant, tenantID), shardID, where, want))
+			}
+		case bytes.HasPrefix(key, keys.EventEntry.Tag()):
+			_, tn, _, derr := eventkey.DecodeEventEntryPrefix(key)
+			if derr != nil {
+				vs = append(vs, ShardViolation("SH-1", "shard %q (%s) has the event_entry key %x, which does not decode: %v", shardID, where, key, derr))
+				return
+			}
+			want := shardmap.GlobalID
+			tenantID, hasTenant := tn.ID()
+			if hasTenant {
+				want = sm.ShardForTenant(tn.TypeID(), tenantID)
+			}
+			if shardID != want {
+				vs = append(vs, ShardViolation("SH-1", "the event_entry key %x %s is on shard %q (%s), want %q", key, checkcore.DescribeTenant(hasTenant, tenantID), shardID, where, want))
+			}
+		case bytes.HasPrefix(key, keys.EventMeta.Tag()):
+			if shardID == shardmap.MetaID {
+				vs = append(vs, ShardViolation("SH-1", "event metadata key %x placed on %q (%s)", key, shardID, where))
 			}
 		case bytes.HasPrefix(key, keys.StreamEnd.Tag()), bytes.HasPrefix(key, keys.StreamMeta.Tag()):
 			if shardID == shardmap.MetaID {

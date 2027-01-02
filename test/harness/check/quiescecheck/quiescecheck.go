@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/eventkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -349,6 +350,7 @@ func (c *Checker) Apply(findings *checkcore.Findings, shard ids.ShardID, lsn log
 		schedDel          bool
 		visPut            bool
 		visDel            bool
+		eventDel          bool
 		pendPut           bool
 		pendDel           bool
 	)
@@ -385,6 +387,15 @@ func (c *Checker) Apply(findings *checkcore.Findings, shard ids.ShardID, lsn log
 					if dk, err := outboxkey.DecodeInboxDedupKey(m.Key); err == nil && !dk.Cutoff {
 						outboxDeliver = true
 					}
+				}
+			case bytes.HasPrefix(m.Key, keys.EventEntry.Tag()):
+				if !checkAuto {
+					continue
+				}
+				if _, _, _, err := eventkey.DecodeEventBySeqKey(m.Key); err == nil {
+					eventDel = true
+				} else if _, _, _, _, err := eventkey.DecodeEventByEmittedAtKey(m.Key); err == nil {
+					eventDel = true
 				}
 			case bytes.HasPrefix(m.Key, keys.StreamEvent.Tag()):
 				if checkAuto {
@@ -427,6 +438,15 @@ func (c *Checker) Apply(findings *checkcore.Findings, shard ids.ShardID, lsn log
 			case bytes.HasPrefix(m.Key, keys.ScheduleState.Tag()):
 				if id, err := streamkey.DecodeScheduleStateKey(m.Key); err == nil {
 					schedDels = append(schedDels, id)
+				}
+			case bytes.HasPrefix(m.Key, keys.EventEntry.Tag()):
+				if !checkAuto {
+					continue
+				}
+				if _, _, _, err := eventkey.DecodeEventBySeqKey(m.Key); err == nil {
+					eventDel = true
+				} else if _, _, _, _, err := eventkey.DecodeEventByEmittedAtKey(m.Key); err == nil {
+					eventDel = true
 				}
 			case bytes.HasPrefix(m.Key, keys.StreamEvent.Tag()):
 				if !checkAuto {
@@ -554,6 +574,9 @@ func (c *Checker) Apply(findings *checkcore.Findings, shard ids.ShardID, lsn log
 			}
 			if visDel || (pendDel && !delivered) {
 				findings.AddViolation("OP-4", "shard %s LSN %d committed StreamExpire while background_paused is true", shard, lsn)
+			}
+			if eventDel {
+				findings.AddViolation("OP-4", "shard %s LSN %d committed EventExpire while background_paused is true", shard, lsn)
 			}
 		}
 	}

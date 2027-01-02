@@ -301,7 +301,7 @@ func TestJobsM33JoinTagQueriesStatsAndKillIsolation(t *testing.T) {
 }
 
 // TestJobsM33JoinCLIRestoreCloneAuth verifies 3-mode osmia jobs / osmia jobs
-// wait CLI interoperability across osmia restore, osmia restore --quiesce, and
+// wait CLI interoperability across default-quiesced osmia restore and
 // authenticated online osmia clone (where FixupClone scrubs source credentials).
 func TestJobsM33JoinCLIRestoreCloneAuth(t *testing.T) {
 	parallel(t)
@@ -366,10 +366,6 @@ func TestJobsM33JoinCLIRestoreCloneAuth(t *testing.T) {
 	if r := runCLI(t, []string{"restore", "--from", "file://" + frozenBdir, "--data-dir", restoreDir}, nil, ""); r.code != 0 {
 		t.Fatalf("osmia restore exit = %d, stderr = %q", r.code, r.stderr)
 	}
-	quiesceDir := filepath.Join(t.TempDir(), "restore-quiesce")
-	if r := runCLI(t, []string{"restore", "--from", "file://" + frozenBdir, "--quiesce", "--data-dir", quiesceDir}, nil, ""); r.code != 0 {
-		t.Fatalf("osmia restore --quiesce exit = %d, stderr = %q", r.code, r.stderr)
-	}
 
 	for _, tc := range []struct {
 		name     string
@@ -377,8 +373,7 @@ func TestJobsM33JoinCLIRestoreCloneAuth(t *testing.T) {
 		quiesced bool
 		cloned   bool
 	}{
-		{name: "restore", dataDir: restoreDir, quiesced: false, cloned: false},
-		{name: "restore_quiesce", dataDir: quiesceDir, quiesced: true, cloned: false},
+		{name: "restore", dataDir: restoreDir, quiesced: true, cloned: false},
 		{name: "clone", dataDir: cloneDir, quiesced: true, cloned: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

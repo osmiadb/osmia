@@ -105,18 +105,13 @@ func TestBackupJobsRestoreAndClone(t *testing.T) {
 	if r := runCLI(t, []string{"restore", "--from", "file://" + frozenBdir, "--data-dir", restoreDir}, nil, ""); r.code != 0 {
 		t.Fatalf("osmia restore exit = %d, stderr = %q", r.code, r.stderr)
 	}
-	quiesceDir := filepath.Join(t.TempDir(), "restore-quiesce")
-	if r := runCLI(t, []string{"restore", "--from", "file://" + frozenBdir, "--quiesce", "--data-dir", quiesceDir}, nil, ""); r.code != 0 {
-		t.Fatalf("osmia restore --quiesce exit = %d, stderr = %q", r.code, r.stderr)
-	}
 
 	cases := []struct {
 		name     string
 		dataDir  string
 		quiesced bool
 	}{
-		{name: "restore", dataDir: restoreDir, quiesced: false},
-		{name: "restore_quiesce", dataDir: quiesceDir, quiesced: true},
+		{name: "restore", dataDir: restoreDir, quiesced: true},
 		{name: "clone", dataDir: cloneDir, quiesced: true},
 	}
 	for _, tc := range cases {

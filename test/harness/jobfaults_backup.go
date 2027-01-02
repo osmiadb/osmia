@@ -324,9 +324,8 @@ func verifyBackupSourceTxAndCatalog(ctx context.Context, dir, dataDir, keepWAL s
 // jobBackupDestinationFaultRun joins online DDL jobs with FaultBackupDestination:
 // a RUNNING job holds a committed CursorAfterRow chunk while the backup
 // destination is unreachable, then the destination heals and drains, then
-// restore, restore --quiesce, and authenticated online clone are booted (with
-// fresh credentials on the clone), resumed, and verified under jobcheck and
-// state checks.
+// restore and authenticated online clone are booted (with fresh credentials on
+// the clone), resumed, and verified under jobcheck and state checks.
 func jobBackupDestinationFaultRun(ctx context.Context, dir string, s Seed, defects []string, res *Result) (int, error) {
 	srcSeed := uint64(s)
 	cloneSeed := uint64(s) ^ 0x5a5a5a5a5a5a5a5a
@@ -506,15 +505,6 @@ func jobBackupDestinationFaultRun(ctx context.Context, dir string, s Seed, defec
 	}); err != nil {
 		return 0, fmt.Errorf("offline restore: %w", err)
 	}
-	quiesceDir := filepath.Join(dir, "restore-quiesce")
-	if _, err := boot.Restore(ctx, boot.RestoreOptions{
-		From:       "file://" + frozenDir,
-		DataDir:    quiesceDir,
-		Quiesce:    true,
-		IsolateEnv: true,
-	}); err != nil {
-		return 0, fmt.Errorf("offline restore --quiesce: %w", err)
-	}
 
 	cases := []struct {
 		name     string
@@ -524,8 +514,7 @@ func jobBackupDestinationFaultRun(ctx context.Context, dir string, s Seed, defec
 		auth     authIdentity
 		cloned   bool
 	}{
-		{name: "restore", dataDir: restoreDir, quiesced: false, auth: srcAuth},
-		{name: "restore_quiesce", dataDir: quiesceDir, quiesced: true, auth: srcAuth},
+		{name: "restore", dataDir: restoreDir, quiesced: true, auth: srcAuth},
 		{name: "clone", dataDir: cloneDir, quiesced: true, authSeed: opt.Some(cloneSeed), auth: cloneAuth, cloned: true},
 	}
 	for i, tc := range cases {

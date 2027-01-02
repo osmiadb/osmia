@@ -72,7 +72,7 @@ func TestLeadSyncsThePausedPendingDDLOfTheFixupToDataShards(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := backup.ApplyPreStartFixup(vfs.OS{}, dir, shardIDs, newHistory, backup.FixupRestore{}, clock.Real{}); err != nil {
+	if _, err := backup.ApplyPreStartFixup(vfs.OS{}, dir, shardIDs, newHistory, backup.FixupRestore{PausedAt: ids.EpochMicrosOf((clock.Real{}).WallNow().Time())}, clock.Real{}); err != nil {
 		t.Fatalf("ApplyPreStartFixup: %v", err)
 	}
 

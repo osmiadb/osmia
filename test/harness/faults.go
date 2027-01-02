@@ -311,7 +311,7 @@ func faultVariants(fault string) []faultVariant {
 			{"inter-shard clock skew across SHARED ref_lsn and Outbox with destination stall and PITR restore", pitrScenes, ignoreOcc(runBackupFaultVariant(backupClockSkewRefLSNPITRFaultRun))},
 			{"PAUSE BACKGROUND and --quiesce with SIGKILL, overdue INFLIGHT settlement, and RESUME BACKGROUND", check.QuiesceSceneNames(), ignoreOcc(quiesceDestinationFaultRun)},
 			{"an aborted online clone followed by a live concurrent clone booted quiesced with a fresh admin credential", []string{SceneCloneOnlineQuiesced}, ignoreOcc(runBackupFaultVariant(cloneOnlineQuiescedFaultRun))},
-			{"a RUNNING online DDL job with a committed chunk across an unreachable backup destination, recovery, restore, restore --quiesce, and authenticated clone", jobBackupDestinationScenes(), ignoreOcc(runBackupFaultVariant(jobBackupDestinationFaultRun))},
+			{"a RUNNING online DDL job with a committed chunk across an unreachable backup destination, recovery, restore, and authenticated clone", jobBackupDestinationScenes(), ignoreOcc(runBackupFaultVariant(jobBackupDestinationFaultRun))},
 			{"a copy of the data directory started next to a running server after idle keepalive", []string{SceneBackupCopyRefused}, ignoreOcc(runBackupFaultVariant(backupCopyNextToServerFaultRun))},
 			{"a data directory rolled back to an earlier snapshot on the same backup destination", []string{SceneBackupRollbackRefused}, ignoreOcc(runBackupFaultVariant(backupRollbackToSnapshotFaultRun))},
 			{"takeovers mixed with kills, copies, and retention checked by archive reader", []string{SceneBackupTakeover}, ignoreOcc(runBackupFaultVariant(backupTakeoverFaultRun))},

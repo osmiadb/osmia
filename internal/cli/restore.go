@@ -21,7 +21,6 @@ type RestoreRequest struct {
 	From    string
 	DataDir string
 	ToTime  opt.Val[time.Time]
-	Quiesce bool
 }
 
 // RestoreResult summarizes a completed offline restore for CLI output.
@@ -43,17 +42,14 @@ func NewUsageError(err error) error {
 
 func runRestore(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 	var (
-		from       string
-		fromSet    bool
-		toTimeRaw  string
-		toTimeSet  bool
-		quiesceRaw string
-		quiesceSet bool
+		from      string
+		fromSet   bool
+		toTimeRaw string
+		toTimeSet bool
 	)
 	own := []commandFlag{
 		{name: "--from", value: &from, set: &fromSet},
 		{name: "--to-time", value: &toTimeRaw, set: &toTimeSet},
-		{name: "--quiesce", value: &quiesceRaw, set: &quiesceSet, boolean: true},
 	}
 	po, _, err := parseCommandOptions(clidefs.CommandRestore, args, own, localBuiltOptions, sys.LookupEnv)
 	if errors.Is(err, errHelp) {
@@ -83,7 +79,6 @@ func runRestore(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 		From:    from,
 		DataDir: valueOr(po.values, clidefs.OptionDataDir),
 		ToTime:  toTime,
-		Quiesce: quiesceSet && quiesceRaw == "true",
 	})
 	if err != nil {
 		return fail(sys, restoreName, err)
@@ -116,11 +111,10 @@ func parseRFC3339Time(raw string) (time.Time, error) {
 
 func writeRestoreHelp(w io.Writer) error {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Usage: %s --from <URL> [--to-time <timestamp>] [--quiesce] [flags]\n\n%s.\n%s.\n\nFlags:\n",
+	fmt.Fprintf(&b, "Usage: %s --from <URL> [--to-time <timestamp>] [flags]\n\n%s.\n%s.\n\nFlags:\n",
 		restoreName, clidefs.CommandRestore.Description(), clidefs.CommandRestore.ServerState())
 	b.WriteString("  --from <URL>          Backup destination URL (required)\n")
 	b.WriteString("  --to-time <timestamp> Point in time to restore in RFC 3339 format\n")
-	b.WriteString("  --quiesce             Restore with background_paused = TRUE\n")
 	b.WriteString("  --help, -h            Show this help message\n")
 	writeCommonOptions(&b, clidefs.CommandRestore)
 	_, err := io.WriteString(w, b.String())

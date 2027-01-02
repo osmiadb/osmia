@@ -446,12 +446,15 @@ func TestRestoreBeforeDDLRejectsOldCatalogVersionUntilReached(t *testing.T) {
 	clk.step(time.Minute + 2*time.Second)
 	tBeforeDDL := waitRestorablePast(t, cl, afterInsert.Add(time.Minute))
 
-	// Run a DDL after the restore cut so its catalog version exceeds the
-	// restored history's version.
+	// Run two DDLs after the restore cut so the second catalog version still
+	// exceeds the restored Meta's post-fixup CatalogVersion (+1 for 0x23 control_state).
 	clk.step(10 * time.Second)
-	oldVerGot, _, oldVerHeaders := cl.execTxWithHeaders(t, sqlBatch("CREATE TABLE later_t (id INT64, PRIMARY KEY (id))"))
+	if got, _, _ := cl.execTxWithHeaders(t, sqlBatch("CREATE TABLE later_t1 (id INT64, PRIMARY KEY (id))")); got.code != 0 {
+		t.Fatalf("first post-cut DDL = %v, want ok", got)
+	}
+	oldVerGot, _, oldVerHeaders := cl.execTxWithHeaders(t, sqlBatch("CREATE TABLE later_t2 (id INT64, PRIMARY KEY (id))"))
 	if oldVerGot.code != 0 {
-		t.Fatalf("post-cut DDL = %v, want ok", oldVerGot)
+		t.Fatalf("second post-cut DDL = %v, want ok", oldVerGot)
 	}
 	oldCatVerNum := parseCatalogVersionHeader(t, "post-cut DDL", oldVerHeaders)
 	oldCatVer := oldVerHeaders[0]

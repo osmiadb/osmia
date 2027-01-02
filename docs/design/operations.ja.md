@@ -179,14 +179,14 @@
 * 書き込みがない間も、送り先に届いている限り 1 分に 1 件、WAL を持たず切り口の時刻だけを進める確定を書く。書き込みがなくても戻せる時刻（`system.server` の `backup_restorable_to`）が進み、また本番が送り先に届いている間に写して 1 分以上たってから起動した写しが起動時に断られるようにするためである（これがないと、写しが次の位置を先に取り、本番の送信が止まる）。あわせて数秒ごとに送り先の状態を読んで生存と所有を確かめる。
 * 既定で 14 日分を残す（`--backup-retention`）。この期間の中の任意の時点に戻せる。
 * 保持の期間を過ぎた範囲は送り先で「閉じた」と記録し、どの時点への復元にも使わないファイルを消す。過ぎたかどうかは、[時刻](transactions.ja.md#時刻)の 4 で決める。一度閉じた範囲は、後から `--backup-retention` を長い値に変えても再び開かない。自分の設定と違う保持期間で書かれた閉鎖を送り先から読んだ場合は、それを受け入れて `backup_closed_with_different_retention` を出す。
-* 復元は `osmia restore --from <URL> [--to-time <時刻>] [--quiesce] --data-dir <ディレクトリ>` で行う。`<ディレクトリ>` は存在しないパス、空のディレクトリ、または `lost+found` などの空のシステムディレクトリだけがあるマウント直下でなければならず、それ以外では既存のデータを壊さないため終了コード `1` で失敗する。途中で止まった復元か複製が残したディレクトリには、同じコマンドをもう一度使える。それが終わるまで、サーバーはそのディレクトリで起動しない（終了コード `3`）。`--to-time` には RFC 3339 形式の `TIMESTAMP` を指定し、書式が不正な場合は終了コード `3` とする。時刻を省略すると、送り先で確定している最後の戻せる切り口（そのコミット時刻が、[`system.server`](system-views.ja.md#systemserver) の `backup_restorable_to`）までを戻す。
+* 復元は `osmia restore --from <URL> [--to-time <時刻>] --data-dir <ディレクトリ>` で行う。`<ディレクトリ>` は存在しないパス、空のディレクトリ、または `lost+found` などの空のシステムディレクトリだけがあるマウント直下でなければならず、それ以外では既存のデータを壊さないため終了コード `1` で失敗する。途中で止まった復元か複製が残したディレクトリには、同じコマンドをもう一度使える。それが終わるまで、サーバーはそのディレクトリで起動しない（終了コード `3`）。`--to-time` には RFC 3339 形式の `TIMESTAMP` を指定し、書式が不正な場合は終了コード `3` とする。時刻を省略すると、送り先で確定している最後の戻せる切り口（そのコミット時刻が、[`system.server`](system-views.ja.md#systemserver) の `backup_restorable_to`）までを戻す。
 * Multi-Raft 構成では、Meta Shard、Global Shard、および各 Tenant Shard のリーダーがベースチェックポイントと WAL を送り先へ退避し、全体の確定と期限切れバックアップの削除は Meta リーダーが担う。
 * バックアップの各確定（送り先へ 1 回分の書き込みと整合状態をまとめて公開する記録）は、その時点の全有効シャード（Meta Shard、Global Shard、および全有効 Tenant Shard）に共通の切り口時刻 `T_cut`（論理時刻。[時刻](transactions.ja.md#時刻)の 1）を持ち、論理時刻が `T_cut` 以下の記録をすべて含んで閉じる（後の確定に `T_cut` 以下の記録が足されることはない）。各データシャードのエントリには実行時の `catalog_version`、`shard_map_epoch`、および参照した `RefKV` の `ref_lsn` を記録する。時刻 `T` への復元（`osmia restore --to-time T`。何を時刻 `T` 以前とするかは、次の項目にある）または時刻省略での最新復元は、各 Tenant Shard を時刻 `T` 以前のエントリまで再生し、Global Shard を「時刻 `T` 以前」かつ「復元された全 Tenant Shard が参照する最大の `ref_lsn` を含む位置」まで、Meta Shard を「時刻 `T` 以前」かつ「復元された全データシャードが参照する最大の `catalog_version` と `shard_map_epoch` を含む位置」まで整合復元する。そのうえで起動完了前に、復元時点の `ShardMap` で `epoch` がすでに切り替わっているハンドオフがあれば移動先の隔離ステージング（`handoff_staging`）の本番昇格と移動元の不要範囲回収を前進完遂し、まだ切り替わっていない `'PREPARING'` のハンドオフがあれば移動先の隔離ステージングと予約枠を破棄して移動元のハンドオフ遮断を解除する。シャード分割・`PIN` / `UNPIN`・カタログ同期・`RefKV` 投影・Outbox 配送の各段階は論理時計（HLC）を引き継ぐため、わずかな時計ずれや WAL 退避遅延の差があっても存在しないテーブル ID の行が残ったり、同一テナントが新旧シャードに分裂・消失したり、時刻 `T` より後の書き込みが巻き込まれたりする事故を防ぐ。各シャード内はコミット順と一致するが、異なるシャード間の厳密な同時点は約束しない（[保証](../guarantees.ja.md#同一テナント内での順序)）。なお、[`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) は送信元コミットの論理時刻 $T_1$、宛先格納の論理時刻 $T_3$、送信元での ACK 削除の論理時刻 $T_4$ が厳密単調な $T_1 < T_3 < T_4$ を満たすため、時刻 $T$ で巻き戻された送信元トランザクションのイベントが宛先シャードに孤児として残ることはなく、時刻 $T$ 以前に送信元でコミットされ時刻 $T$ の時点では未削除だったイベントは復元後の送信元 Outbox から通常どおり（`T` 以前に宛先へ格納済みだった分は `inbox_dedup` で重複排除されて）配送される。
 * 時刻 `T` への復元は、時刻が `T` 以前のエントリと確定の切り口のうち、論理時刻が最も大きいものを選び、論理時刻がそれ以下のエントリを、すべて適用した状態を作る（[時刻](transactions.ja.md#時刻)）。ベースのチェックポイントの時刻は、その位置のエントリの時刻である。
   * OS の時計が、たとえば 10:00 から 9:00 へ戻ったときは、9:00 から 10:00 までが 2 回ある。その間の時刻を指定すると、2 回目のほうに戻し、時計が後ろへ動いたことをコマンドの出力で示す。1 回目の途中の時点は、選べない。次の確定（ふつうは 1 分以内）より前に時計が元へ戻ったときは、その間のコミットが、指定した時刻の状態に入らないことがある。
   * 時計が進んでいた間に、送り先へ最初のベースを送ったときは、時計を直した後、進んでいた長さの間、`backup_restorable_from` が `backup_restorable_to` と同じ時刻を示す。その間も、それより前の時刻へ戻せる。
 * 復元は、時刻が `T` 以前のベースのチェックポイントのうち、最も新しいものから始める。その後のエントリを、`T` まで再生する。
-* **既定の静止復元（計画：[ロードマップ](../roadmap.ja.md)）：** [`stamp` と安全な復元既定](transactions.ja.md#シャードを跨ぐ順序stamp-と-after_stamp)を実装する Milestone 以降、`osmia restore` は `osmia clone` と同じく**既定で `background_paused = TRUE`（背景処理を静止した状態）のデータディレクトリを作成**し、`osmia restore` の `--quiesce` フラグは廃止する（サーバー起動フラグの `osmia --quiesce` は維持する）。復元後に中身を確かめてから `RESUME BACKGROUND` で背景処理を再開する。静止は `osmia takeover` の後も残る。
+* **既定の静止復元：** `osmia restore` は `osmia clone` と同じく**既定で `background_paused = TRUE`（背景処理を静止した状態）のデータディレクトリを作成**し、`osmia restore` の `--quiesce` フラグは持たない（サーバー起動フラグの `osmia --quiesce` は維持する）。復元後に中身を確かめてから `RESUME BACKGROUND` で背景処理を再開する。静止は `osmia takeover` の後も残る。
 * `--to-time` で指定できる時刻の範囲は、送り先でまだ閉じられていない最も古い戻せる時刻（`system.server` の `backup_restorable_from`）から、最後の戻せる切り口のコミット時刻（`backup_restorable_to`）まで（両端を含む）のうち、手元の WAL の欠損による戻せない区間を除いた範囲である。欠損により戻せない区間が始まったときは `backup_unrestorable_started` を、新しいベースがそろって回復したときは `backup_unrestorable_recovered` を出し、未回復の間は `osmia_backup_unrestorable` が `1` になる（欠損の直後やベースの公開直後は、安全側に戻せないと扱うことがある）。戻せない区間の中の時刻を指定した場合は、前後の最も近い戻せる時刻を示して終了コード `1` で断る。まだ 1 件も戻せる確定がない送り先では、その旨を示して終了コード `1` で断る。
   * [引き継ぎ](#引き継ぎ)の切り口より後で、新しい歴史の最初の確定の切り口より前の時刻は、切り口の時刻と同じ状態に戻す。その間にデータディレクトリで変わったものは、新しい歴史の最初の確定に、まとめて入っているためである。切り口が、戻せない区間の中か、もう閉じられた範囲にあるときは、上の規則で断る。
   * 切り口を持たない引き継ぎ（[切り口と、捨てるもの](#切り口と捨てるもの)）があれば、それより前の時刻は範囲の外である。
@@ -224,7 +224,7 @@
 * 失敗した復元は、サーバーが起動できるデータを、`--data-dir` に残さない。頼んだ時点と違う状態で、サーバーが起動するのを防ぐためである。
 * 理由：違う DB のファイル、欠けたエントリ、送り先にない時刻から、黙って別の時点の状態を作ると、OP-2（[不変条件](architecture.ja.md#不変条件)）を破る。復元は、急ぐ場面で人が行う。運用者はその結果を正しいと思って使い、失ったことに気づくのは、WAL が保持の期間を過ぎた後になる。
 * 元の構成が高可用性・複数ノード構成（合計シャード数が 1 ノードの通常配置上限 `64` を超える構成を含む）であっても、`osmia restore` は古い Raft メンバー構成を引き継がず**全シャードを保持する単一ノード構成として復元する**（復元ノードが本番クラスタへ誤接続する事故やシャード数上限で災害復旧が不能になる事態を防ぐため。高可用性・複数ノード構成に戻す場合は、復元後にノードを追加してシャードを再配置する。[高可用性構成](high-availability.ja.md)）。
-* 復元した DB では、未完了の **DDL ジョブと DML ジョブの双方**（および対応する `system.migrations` の状態）が、一時停止（`'PAUSED'`）の状態で始まる（[状態と操作](jobs.ja.md#状態と操作)）。さらに `--quiesce` を付けて復元した場合は、初回起動時からインスタンス全体のバックグラウンド静止（`background_paused = TRUE`）が有効な状態で復元される。
+* 復元した DB では、未完了の **DDL ジョブと DML ジョブの双方**（および対応する `system.migrations` の状態）が、一時停止（`'PAUSED'`）の状態で始まり（[状態と操作](jobs.ja.md#状態と操作)）、初回起動時からインスタンス全体のバックグラウンド静止（`background_paused = TRUE`）が有効な状態で復元される。
 
 ### 起動を断るときのエラー
 
@@ -376,7 +376,7 @@ backup destination "s3://my-bucket/prod" lost records that this data directory c
 #### ディスクの故障
 
 1. 古い機械を止める。
-2. 復元し、引き継ぎ、起動する。未完了だったジョブは一時停止で始まるので、`system.jobs` を確かめる。
+2. 復元し、引き継ぎ、起動する。復元した DB は静止状態（`background_paused = TRUE`）で起動し、未完了だったジョブも一時停止で始まる。`system.jobs` と中身を確かめてから、`RESUME BACKGROUND` を実行する（`RESUME BACKGROUND` はクライアントの書き込みに当たるため、必ず `osmia takeover` とサーバー起動の後に実行する）。
    ```sh
    osmia restore --from s3://my-bucket/prod --data-dir /var/lib/osmia/data
    osmia takeover --to s3://my-bucket/prod --data-dir /var/lib/osmia/data
@@ -384,7 +384,7 @@ backup destination "s3://my-bucket/prod" lost records that this data directory c
    ```
 3. 失われた範囲で DDL を実行していたアプリは、マイグレーションをやり直してから再起動する（[接続・認証・機能レベル](sdk.ja.md#接続認証機能レベル)）。
 
-* **古い機械が止まったことを確かめられないとき：** 古いサーバーが、送り先に届かないまま動いていると、Schedule の発火と配信が二重に起きる。`osmia restore --quiesce` で復元し、引き継いで起動する。古い機械を止めるか、通信を遮断してから、`RESUME BACKGROUND` を実行する。
+* **古い機械が止まったことを確かめられないとき：** 古いサーバーが、送り先に届かないまま動いていると、Schedule の発火と配信が二重に起きる。`osmia restore` は既定で静止状態のまま復元するため、引き継いで起動した後も古い機械を止めるか通信を遮断するまで `RESUME BACKGROUND` を実行しない。
 
 #### 機械の引っ越し
 
@@ -422,13 +422,17 @@ docker run -d --name osmia-prod --restart on-failure -p 7600:7600 \
   -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_REGION \
   osmia:latest --data-dir /var/lib/osmia/data --backup-url s3://my-bucket/prod --listen 0.0.0.0:7600 --insecure
 docker exec osmia-prod osmia ready --addr 127.0.0.1:7600
+
+# 5. 復元した DB は静止状態（background_paused = TRUE）で起動するため、
+#    古いインスタンスの停止と中身を確認してから Control RPC で RESUME BACKGROUND を実行する。
+#    osmia takeover の前には実行しない（クライアントの書き込みとして扱われる）。
 ```
 
 #### 過去の時点に戻す
 
 1. 静止した状態で復元する。
    ```sh
-   osmia restore --from s3://my-bucket/prod --to-time 2026-12-28T14:00:00Z --quiesce --data-dir /var/lib/osmia-rollback
+   osmia restore --from s3://my-bucket/prod --to-time 2026-12-28T14:00:00Z --data-dir /var/lib/osmia-rollback
    ```
 2. `--backup-url` を付けず、本番とぶつからないアドレスで起動し、中身を確かめる。切り口より後の変更は、引き継いだ後には取り戻せない。必ず先に確かめる。
    ```sh
@@ -464,7 +468,7 @@ docker exec osmia-prod osmia ready --addr 127.0.0.1:7600
 
 ```sh
 osmia --data-dir ./osmia-staging --quiesce
-osmia restore --from s3://my-bucket/prod --quiesce --data-dir ./osmia-investigate
+osmia restore --from s3://my-bucket/prod --data-dir ./osmia-investigate
 osmia clone --from 127.0.0.1:7600 --data-dir ./osmia-clone
 ```
 
@@ -473,7 +477,7 @@ osmia clone --from 127.0.0.1:7600 --data-dir ./osmia-clone
 * **バックグラウンド静止（`PAUSE BACKGROUND` / `RESUME BACKGROUND`、`--quiesce`）：**
   * `PAUSE BACKGROUND` と `RESUME BACKGROUND` は運用制御の文であり、`Control` RPC で送る（[文の送り方](sql.ja.md#文の送り方)）。必要な権限はテナントに縛られていない認証情報の `admin` ロール（テナントに縛られた JWT からは `PERMISSION_DENIED`。[トランザクションの外の RPC](tenants.ja.md#トランザクションの外の-rpc)）とし、実際に状態が切り替わったとき（`changed = true`）は監査イベントを出力する。
   * `PAUSE BACKGROUND` は Meta Shard のカタログで `background_paused = TRUE` を確定した後、全データシャード（Global Shard および全 Tenant Shard）へ通知して適用を確認（応答しないシャードがある場合は Schema Lease の満了を待つ）してから成功を返す。すでに静止中の `PAUSE BACKGROUND` と、すでに静止が解けているときの `RESUME BACKGROUND` はエラーとせず（すでに動いているときに Schedule の再開起点を書き換えることもせず）、現在のカタログ版が全データシャードへ適用済みであることを確認してから `changed = false` で成功を返す（新たに切り替えたときは `changed = true`）。
-  * サーバー起動フラグ `--quiesce` を指定して起動した場合、または `osmia restore --quiesce` / `osmia clone` で作られたデータディレクトリを起動した場合は、RPC 待ち受けやワーカーを起動する前の時点で `background_paused = TRUE` となっており、1 件の自律遷移も走らない。状態は再起動やリーダー交代を挟んでも保たれ、[`system.server`](system-views.ja.md#systemserver) の `background_paused` と `osmia_background_paused` 指標で確認できる。
+  * サーバー起動フラグ `--quiesce` を指定して起動した場合、または `osmia restore` / `osmia clone` で作られたデータディレクトリを起動した場合は、RPC 待ち受けやワーカーを起動する前の時点で `background_paused = TRUE` となっており、1 件の自律遷移も走らない。状態は再起動やリーダー交代を挟んでも保たれ、[`system.server`](system-views.ja.md#systemserver) の `background_paused` と `osmia_background_paused` 指標で確認できる。
   * **`background_paused = TRUE` の間に止まる処理と動く処理：**
     * **止まる自律遷移（`OP-4`）：** Consumer、Queue、および Schedule への新規・再配信と `ack_wait` 期限切れ遷移（すでに配信中だった `'INFLIGHT'` イベントの `receipt` は静止中に期限切れ遷移が確定しないため、再開後に期限切れ遷移が確定するまで決着や `Extend` を受け付ける）、Schedule の自動発火（静止へ切り替わる前の有効期間中に過ぎていた未発火予定時刻を `skipped_count` に清算したうえで、静止中に過ぎた予定時刻は [`PAUSE SCHEDULE`](schedules.ja.md#一時停止) と同じく `skipped_count` に数えず、`RESUME BACKGROUND` で永続化した再開起点時刻より後の最初の予定時刻から出す）、Outbox のバックグラウンド配送（宛先 Adjudicator での着信格納の一時拒否を含む）、DDL / DML ジョブのチャンク実行、および論理的な時間遷移（テーブルの行の `TTL`、Stream の `max_age` 削除、DLQ の `dead_letter_max_age` 削除、未可視時刻指定イベントの可視化）。
     * **[`EVENT`](events.ja.md) と [`TASK`](tasks.ja.md) で静止中に止まる自律遷移：** `background_paused = TRUE` の間は、`TASK` の新規・再貸出（`Pull`・`Consume` とも、`fence_token` 付き保守受信を含む）と `ack_wait` 期限切れ遷移、`ON EVENT` の背景写し、定期の自動発火（停止中の予定は `skipped_count` に数えず、`RESUME BACKGROUND` の再開コミット時刻より後の最初の予定から出す）、`EVENT` の背景 `max_age` 削除、および `TASK` の `dead_max_age` / `settled_max_*` 背景削除もすべて止まる。
@@ -481,7 +485,7 @@ osmia clone --from 127.0.0.1:7600 --data-dir ./osmia-clone
 * **物理インスタンス複製（`osmia clone`）：**
   * `osmia clone --from <接続先アドレスまたは停止中データディレクトリ> --data-dir <新しいディレクトリ>` は、バックアップストレージ（`--backup-url`）を経由せずに、稼働中のサーバー（`admin` ロールが必要）または停止中のローカルデータディレクトリから、新しい独立インスタンスのデータディレクトリを直接作成する（[CLI](cli.ja.md#osmia-clone)）。
   * 稼働中サーバーからのオンライン複製では、各シャードのチェックポイントと追従 WAL を転送し、Global Shard を全 Tenant Shard が参照する最大の `ref_lsn` 以上、Meta Shard を全データシャードが参照する最大の `catalog_version` と `shard_map_epoch` を含む整合位置まで揃えて再生し、`osmia restore` と同じく進行中ハンドオフの前進完遂または巻き戻しを行う（元のサーバーの読み書きは止めず、元のクラスタの合計シャード数が `64` を超えていても単一ノードへ複製できる）。オンラインの `Clone` ストリームは 1 ノードあたり同時 `1` 本までとし、実行中に別の `Clone` が来た場合は `SERVER_BUSY` で断る。送信の無進捗が `60` 秒続いた場合、複製のピン留めによって保持する WAL が `4 GiB` を超えた場合、または最も古い保持セグメントの経過時間が `55` 分に達した場合（WAL の消去上限 `1` 時間の手前）は、保持を解除してストリームを中断する。`SIGTERM` や認証情報の失効・期限切れが起きた場合も、25 秒の停止猶予を待たずに保持を解除して即座にストリームを終える。
-  * 複製された DB は **`osmia restore` の安全分離に加えて認証情報の初期化**を自動で適用する。すなわち、① **新しい DB ID** を採番し（元の `--backup-url` を誤指定しても DB の ID の不一致で起動を拒否する）、② 高可用性構成であっても古い Raft ピア情報を除去して**単一ノード構成**に書き換え、③ カタログの **`background_paused = TRUE`**（および未完了の DDL・DML ジョブと対応する `system.migrations` 状態の `'PAUSED'`）を永続化し、④ カタログ内の**すべての静的トークン（`system.tokens`）とトークン発行元（`system.token_issuers`）を空に消去**した状態で完成させる（同一環境の災害復旧である `osmia restore` が認証情報を保持するのとは対照的に、別インスタンスを作る `osmia clone` では元の環境の認証情報を引き継がない）。これにより、複製先を起動した瞬間に本番クラスタへ合流したり、未処理イベントの配信や Schedule 発火が暴発したり、複製先で本番トークン・本番 JWT が有効になったり、既存の `admin` が残っているために複製先用の `--admin-token` が無視されたりする事故を構造的に防ぐ（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。複製先を認証有効で起動すると[最初の管理者](security.ja.md#最初の管理者)として新しい `admin` トークンが登録され、静止状態の間に [`osmia auth sync`](cli.ja.md#osmia-auth) でその環境の認証マニフェスト（`auth.toml`）を同期してから `RESUME BACKGROUND` を実行できる（`osmia restore --quiesce` でバックアップを別環境へ一時復元した場合も、静止中に `osmia auth sync` を行えば `admin` 以外の本番トークンと発行元はその環境のマニフェストへ一括で置き換わる）。
+  * 複製された DB は **`osmia restore` の安全分離に加えて認証情報の初期化**を自動で適用する。すなわち、① **新しい DB ID** を採番し（元の `--backup-url` を誤指定しても DB の ID の不一致で起動を拒否する）、② 高可用性構成であっても古い Raft ピア情報を除去して**単一ノード構成**に書き換え、③ カタログの **`background_paused = TRUE`**（および未完了の DDL・DML ジョブと対応する `system.migrations` 状態の `'PAUSED'`）を永続化し、④ カタログ内の**すべての静的トークン（`system.tokens`）とトークン発行元（`system.token_issuers`）を空に消去**した状態で完成させる（同一環境の災害復旧である `osmia restore` が認証情報を保持するのとは対照的に、別インスタンスを作る `osmia clone` では元の環境の認証情報を引き継がない）。これにより、複製先を起動した瞬間に本番クラスタへ合流したり、未処理イベントの配信や Schedule 発火が暴発したり、複製先で本番トークン・本番 JWT が有効になったり、既存の `admin` が残っているために複製先用の `--admin-token` が無視されたりする事故を構造的に防ぐ（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。複製先を認証有効で起動すると[最初の管理者](security.ja.md#最初の管理者)として新しい `admin` トークンが登録され、静止状態の間に [`osmia auth sync`](cli.ja.md#osmia-auth) でその環境の認証マニフェスト（`auth.toml`）を同期してから `RESUME BACKGROUND` を実行できる（`osmia restore` でバックアップを別環境へ一時復元した場合も、静止中に `osmia auth sync` を行えば `admin` 以外の本番トークンと発行元はその環境のマニフェストへ一括で置き換わる）。
 
 ## 消したデータが残る時間
 

@@ -198,11 +198,13 @@ func TestTakeoverRefusedStartAndTokensEndToEnd(t *testing.T) {
 	s2.dataDir = restoredDir
 	cl2 := newClient(t, s2, entryGRPC)
 
-	// system.server reports history_number = 2 and matching history_id.
+	// system.server reports history_number = 2 and matching history_id, and
+	// taking over a restored directory preserves background_paused = TRUE.
 	rows := cl2.queryNotRecorded(t, "", "SELECT history_number, history_id FROM system.server")
 	if len(rows) != 1 || rows[0].GetValues()[0].GetUint64Value() != 2 {
 		t.Fatalf("system.server after takeover = %+v, want history_number=2", rows)
 	}
+	waitServerBackgroundPaused(t, s2, cl2, true)
 
 	checkTokensRefused := func(label string, cl *client) {
 		outQ, _ := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT 1", MinWatermark: oldWatermark})
@@ -256,13 +258,25 @@ func TestTakeoverRefusedStartAndTokensEndToEnd(t *testing.T) {
 	betweenRes := runCLIProc(t, []string{"restore", "--from", "file://" + bdir, "--to-time", betweenTime.UTC().Format(time.RFC3339Nano), "--data-dir", betweenDir}, nil)
 	betweenRes.wantExit(t, 0)
 
-	// Restart restored directory and re-check old tokens stay refused.
+	// Restart restored directory: background_paused stays TRUE and old tokens stay refused.
 	if code := s2.stop(t); code != 0 {
 		t.Fatalf("new server stop exit = %d, want 0", code)
 	}
 	s2r, _ := startBackupServer(t, restoredDir, "file://"+bdir, nil, nil, true)
 	cl2r := newClient(t, s2r, entryGRPC)
+	waitServerBackgroundPaused(t, s2r, cl2r, true)
 	checkTokensRefused("after_restart", cl2r)
+
+	// RESUME BACKGROUND clears background_paused to FALSE and resumes autonomous delivery.
+	cl2r.batch(t, sqlStep("EMIT INTO tk_s (id) VALUES (30)"))
+	controlled(t, cl2r, "RESUME BACKGROUND", true)
+	waitServerBackgroundPaused(t, s2r, cl2r, false)
+	csAfter := cl2r.consume(t, "tk_c")
+	csAfter.credit(t, 1)
+	if got := csAfter.next(t).GetValues()[0].GetInt64Value(); got != 30 {
+		t.Fatalf("delivered event after RESUME BACKGROUND = %d, want 30", got)
+	}
+	csAfter.close(t)
 
 	// Refused takeover (wrong expected history) exits 1.
 	bad := runCLIProc(t, append(clidefs.CommandTakeover.Words(), "--to", "file://"+bdir, "--data-dir", prodDir, "--expected-history", "9", "--yes"), nil)
@@ -408,9 +422,10 @@ func TestTakeoverProdTokensAndAfterCloseParentHistoryNumber(t *testing.T) {
 		t.Fatalf("parent_history_number after Close = %v, want 1 (not log index 2)", tkJSON["parent_history_number"])
 	}
 
-	// Production dir first start refuses old watermark and keeps refusing after restart.
+	// Production dir first start stays unpaused, refuses old watermark, and keeps refusing after restart.
 	s2, _ := startBackupServer(t, prodDir, backupURL, nil, env, true)
 	cl2 := newClient(t, s2, entryGRPC)
+	waitServerBackgroundPaused(t, s2, cl2, false)
 	if out, _ := cl2.query(t, &osmiav1.QueryRequest{Sql: "SELECT 1", MinWatermark: oldWM}); out.reason != "WATERMARK_INVALID" || out.metadata["watermarkCause"] != "server_newer" {
 		t.Errorf("prod first start old watermark = (%s, %v), want WATERMARK_INVALID/server_newer", out.reason, out.metadata)
 	}

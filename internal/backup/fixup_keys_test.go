@@ -112,15 +112,7 @@ func TestApplyPreStartFixupAuthClearingByMode(t *testing.T) {
 	}{
 		{
 			name:         "restore",
-			mode:         FixupRestore{},
-			wantAuthKept: true,
-			wantBgPaused: false,
-			wantPausedAt: opt.None[ids.EpochMicros](),
-			wantDataLSN:  1,
-		},
-		{
-			name:         "restore_quiesced",
-			mode:         FixupRestoreQuiesced{PausedAt: pausedAt},
+			mode:         FixupRestore{PausedAt: pausedAt},
 			wantAuthKept: true,
 			wantBgPaused: true,
 			wantPausedAt: opt.Some(pausedAt),
@@ -224,4 +216,57 @@ func TestApplyPreStartFixupAuthClearingByMode(t *testing.T) {
 			}
 		})
 	}
+
+	// When the archive already has background_paused = true, both FixupRestore
+	// and FixupClone preserve the archived BackgroundPausedAtMicros.
+	t.Run("preserves_archived_paused_at", func(t *testing.T) {
+		earlier := ids.EpochMicrosOf(tBase.Add(-time.Hour))
+		pausedCtrl, err := catalog.EncodeControlState(catalog.ControlState{
+			OutboxPaused:             true,
+			BackgroundPaused:         true,
+			BackgroundPausedAtMicros: opt.Some(earlier),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name string
+			mode FixupMode
+		}{
+			{name: "restore", mode: FixupRestore{PausedAt: pausedAt}},
+			{name: "clone", mode: FixupClone{PausedAt: pausedAt}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mem, _ := stageFourShardDB(t, oldID, tBase, map[ids.ShardID][]logentry.Mutation{
+					shardmap.MetaID: {logentry.TablePut{Key: keyspace.ControlStateKey(), Value: pausedCtrl}},
+				})
+				if _, err := ApplyPreStartFixup(mem, "/stage", allShards, newHistory, tc.mode, fixed); err != nil {
+					t.Fatalf("ApplyPreStartFixup: %v", err)
+				}
+				ex := background.New(background.Options{Clock: fixed, Stepped: true})
+				defer func() { _ = ex.Close() }()
+				m, err := statemachine.Open(mem, "/stage/shards/meta", statemachine.Options{
+					CatalogOnly: true,
+					Tables:      kv.Options{Clock: fixed, Executor: ex},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				v, err := m.Views().View()
+				if err != nil {
+					_ = m.Close()
+					t.Fatal(err)
+				}
+				ctrl, cerr := catalog.Get(v.Get).ControlState()
+				_ = v.Close()
+				_ = m.Close()
+				if cerr != nil {
+					t.Fatal(cerr)
+				}
+				if !ctrl.OutboxPaused || !ctrl.BackgroundPaused || ctrl.BackgroundPausedAtMicros != opt.Some(earlier) {
+					t.Fatalf("control_state = %+v, want OutboxPaused=true BackgroundPaused=true BackgroundPausedAtMicros=%d", ctrl, earlier)
+				}
+			})
+		}
+	})
 }

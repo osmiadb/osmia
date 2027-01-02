@@ -1479,7 +1479,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 * WAL とベースチェックポイント（単一 `checkpoint_lsn` で揃った KV Store・Columnar Store・Stream Store の 3 系統）の送信、保持、共通安全復元上限 $T_{\text{safe}} = \min_s H_s$ と `ref_lsn` / `catalog_version` / `shard_map_epoch` 整合による `osmia restore`（64 シャード超の複数ノードバックアップからの単一ノード復元許容を含む。[バックアップと復元](design/operations.ja.md#バックアップと復元)）。
 * 消したデータが、送り先から消えるまでの上限（[消したデータが残る時間](design/operations.ja.md#消したデータが残る時間)）。範囲の削除と、単一行の更新と削除の両方の上限を含む。
 * 単一ノードの、データの破損からの復旧の手順（[止まり続けるときの復旧](design/errors-and-logs.ja.md#止まり続けるときの復旧)）。
-* バックグラウンドの静止（`--quiesce`、`osmia restore --quiesce`、`Control` の `PAUSE BACKGROUND` / `RESUME BACKGROUND`、`system.server.background_paused`、`osmia_background_paused`、Schedule 再開起点時刻のカタログ永続化、および静止中の確定状態ベース `receipt` 有効性）と物理インスタンス複製 `osmia clone --from <アドレスまたはパス> --data-dir <新しいディレクトリ>`（新しい DB ID、単一ノード構成、`background_paused = TRUE`、およびカタログ内のトークン・トークン発行元キー範囲の空初期化での完成）（[バックグラウンドの静止と複製](design/operations.ja.md#バックグラウンドの静止と複製)、[`osmia clone`](design/cli.ja.md#osmia-clone)）。定義ファイルの更新：`defs/serverflags.txtpb`（`--quiesce`）、`defs/statements.txtpb`（`PAUSE BACKGROUND`、`RESUME BACKGROUND`）、`defs/cli.txtpb`（`clone`）、`defs/systemviews.txtpb`（`system.server.background_paused`）、`defs/metrics.txtpb`（`osmia_background_paused`）。
+* バックグラウンドの静止（`--quiesce`、既定で静止復元する `osmia restore`、`Control` の `PAUSE BACKGROUND` / `RESUME BACKGROUND`、`system.server.background_paused`、`osmia_background_paused`、Schedule 再開起点時刻のカタログ永続化、および静止中の確定状態ベース `receipt` 有効性）と物理インスタンス複製 `osmia clone --from <アドレスまたはパス> --data-dir <新しいディレクトリ>`（新しい DB ID、単一ノード構成、`background_paused = TRUE`、およびカタログ内のトークン・トークン発行元キー範囲の空初期化での完成）（[バックグラウンドの静止と複製](design/operations.ja.md#バックグラウンドの静止と複製)、[`osmia clone`](design/cli.ja.md#osmia-clone)）。定義ファイルの更新：`defs/serverflags.txtpb`（`--quiesce`）、`defs/statements.txtpb`（`PAUSE BACKGROUND`、`RESUME BACKGROUND`）、`defs/cli.txtpb`（`clone`）、`defs/systemviews.txtpb`（`system.server.background_paused`）、`defs/metrics.txtpb`（`osmia_background_paused`）。
 
 **後に回すもの**
 
@@ -1497,7 +1497,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 * 保持の期間は、時計の注入で確かめる。
 * 消したデータにだけ現れるバイト列が、上限の時間の後に、送り先のどのファイルにも現れない。上限の前は、消す前の時点への復元が、そのデータを戻す。時計の注入で確かめる。
 * 場面：チェックポイントの送信の途中での、プロセスの強制終了。送り先に届かない間のコミット。保持の期間の端の時点への復元。復元した DB での、書き込みと配信の再開。
-* OP-4 の照合を始める。`--quiesce`・`osmia restore --quiesce`・`osmia clone`（稼働中サーバーおよび停止中データディレクトリの両方）・`PAUSE BACKGROUND` のいずれでも、静止中は Consumer 配信・期限切れ、Schedule 自動発火、Outbox 配送、論理 TTL・可視化が一切確定せず、通常の読み書き・マイグレーション検証は行え、`RESUME BACKGROUND` で再開し、かつ `osmia clone` が元の稼働中 DB のコミットを止めないことを確かめる。
+* OP-4 の照合を始める。`--quiesce`・`osmia restore`・`osmia clone`（稼働中サーバーおよび停止中データディレクトリの両方）・`PAUSE BACKGROUND` のいずれでも、静止中は Consumer 配信・期限切れ、Schedule 自動発火、Outbox 配送、論理 TTL・可視化が一切確定せず、通常の読み書き・マイグレーション検証は行え、`RESUME BACKGROUND` で再開し、かつ `osmia clone` が元の稼働中 DB のコミットを止めないことを確かめる。
 
 ## 段階 5：認証、権限、観測
 

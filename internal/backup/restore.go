@@ -36,8 +36,7 @@ type RestoreOptions struct {
 	// A value below TMin is accepted when a dated commit at or before ToTime
 	// exists. When None, Restore replays up to the cut stamp of the last
 	// restorable commit.
-	ToTime  opt.Val[time.Time]
-	Quiesce bool
+	ToTime opt.Val[time.Time]
 	// Clock supplies the clock used by restored State Machine KV engines.
 	// When nil, clock.Real{} is used.
 	Clock clock.Clock
@@ -54,6 +53,7 @@ type RestoreResult struct {
 	TMin             backupfmt.UnixNanos
 	TSafe            backupfmt.UnixNanos
 	ClockWentBack    bool
+	PausedAt         ids.EpochMicros
 	Shards           []ids.ShardID
 	SeedLSNs         []commitlog.SeedShard
 }
@@ -77,9 +77,8 @@ func CheckDataDirReady(fsys vfs.FS, dir string) error {
 
 // Restore validates the archive in opts.Store, replays a consistent cross-shard
 // cut into a staging directory inside opts.DataDir confined through
-// vfs.OpenRoot, applies the sealed FixupRestore or FixupRestoreQuiesced fixup,
-// seeds a fresh CommitLog from post-fixup AppliedLSN values, and publishes the
-// result into opts.DataDir via internal/backup/internal/newdir. Any failure
+// vfs.OpenRoot, applies the sealed FixupRestore fixup, seeds a fresh CommitLog
+// from post-fixup AppliedLSN values, and publishes the result into opts.DataDir via internal/backup/internal/newdir. Any failure
 // cleans up the staging directory and, when Restore created opts.DataDir,
 // removes opts.DataDir so no bootable data remains.
 func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retErr error) {
@@ -278,11 +277,9 @@ func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retEr
 	if err != nil {
 		return RestoreResult{}, fmt.Errorf("restore backup: %w", err)
 	}
-	var mode FixupMode = FixupRestore{}
-	if opts.Quiesce {
-		mode = FixupRestoreQuiesced{
-			PausedAt: clk.WallNow().EpochMicros(),
-		}
+	pausedAt := clk.WallNow().EpochMicros()
+	mode := FixupRestore{
+		PausedAt: pausedAt,
 	}
 	seedLSNs, err := ApplyPreStartFixup(opts.FS, stagingDir, finalShards, newHistory, mode, clk)
 	if err != nil {
@@ -312,6 +309,7 @@ func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retEr
 		TMin:             reader.Window().TMin,
 		TSafe:            reader.Window().TSafe,
 		ClockWentBack:    reader.ClockWentBack(),
+		PausedAt:         pausedAt,
 		Shards:           finalShards,
 		SeedLSNs:         seedLSNs,
 	}, nil

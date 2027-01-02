@@ -266,6 +266,7 @@ func TestRestorePointInTimeValidationAndQuiesce(t *testing.T) {
 		args []string
 	}{
 		{"malformed_to_time", []string{"restore", "--from", "file://" + bdir, "--to-time", "bad-time", "--data-dir", t.TempDir()}},
+		{"reject_quiesce", []string{"restore", "--from", "file://" + bdir, "--quiesce", "--data-dir", t.TempDir()}},
 		{"reject_tenant", []string{"restore", "--from", "file://" + bdir, "--tenant", "t1", "--data-dir", t.TempDir()}},
 		{"reject_fence_token", []string{"restore", "--from", "file://" + bdir, "--fence-token", "osmia_fence_x", "--data-dir", t.TempDir()}},
 	} {
@@ -573,12 +574,12 @@ func TestRestorePointInTimeValidationAndQuiesce(t *testing.T) {
 		}
 	})
 
-	// 9. restore --quiesce boots paused and accepts explicit writes (post-fixup commitlog.Seed).
-	t.Run("restore_quiesce_boot_and_commit", func(t *testing.T) {
+	// 9. default restore boots paused and accepts explicit writes (post-fixup commitlog.Seed).
+	t.Run("restore_default_paused_boot_and_commit", func(t *testing.T) {
 		rdir := filepath.Join(t.TempDir(), "restored")
-		r := runCLI(t, []string{"restore", "--from", "file://" + bdir, "--quiesce", "--data-dir", rdir}, nil, "")
+		r := runCLI(t, []string{"restore", "--from", "file://" + bdir, "--data-dir", rdir}, nil, "")
 		if r.code != 0 {
-			t.Fatalf("restore --quiesce exit = %d, stderr = %q", r.code, r.stderr)
+			t.Fatalf("restore exit = %d, stderr = %q", r.code, r.stderr)
 		}
 		rs, _ := startBackupServer(t, rdir, "file://"+t.TempDir(), nil, nil, false)
 		rcl := newClient(t, rs, entryGRPC)
@@ -590,7 +591,7 @@ func TestRestorePointInTimeValidationAndQuiesce(t *testing.T) {
 		controlled(t, rcl, "RESUME BACKGROUND", true)
 		waitServerBackgroundPaused(t, rs, rcl, false)
 		if code := rs.stop(t); code != 0 {
-			t.Fatalf("quiesced server exit = %d, want 0", code)
+			t.Fatalf("restored server exit = %d, want 0", code)
 		}
 	})
 
@@ -729,11 +730,26 @@ func TestRestoreScheduleAndConsumerRecovery(t *testing.T) {
 	rclk := &outboxClock{control: func(req string) { rask(req) }, ask: rask, t0: t0, now: t0}
 	rcl := newClient(t, rs, entryGRPC)
 	checkPaused(rcl)
+	waitServerBackgroundPaused(t, rs, rcl, true)
 
-	// Advance past 1 minute schedule interval: sc_active fires, sc_paused does not.
+	// While background_paused = TRUE, sc_active does not fire or skip any tick.
+	basePending := rcl.scheduleStat(t, "sc_active", "pending_count")[0].GetUint64Value()
+	baseSkipped := rcl.scheduleStat(t, "sc_active", "skipped_count")[0].GetUint64Value()
 	rclk.step(90 * time.Second)
-	eventually(t, "active schedule fires after restore", func() bool {
-		return rcl.scheduleStat(t, "sc_active", "pending_count")[0].GetUint64Value() >= 1
+	procrunner.AssertQuietFor(t, time.Second, "sc_active transitioned while restore is paused", func() bool {
+		return rcl.scheduleStat(t, "sc_active", "pending_count")[0].GetUint64Value() == basePending &&
+			rcl.scheduleStat(t, "sc_active", "skipped_count")[0].GetUint64Value() == baseSkipped
+	})
+
+	// Resume background work; advance past the next minute: sc_active runs
+	// (firing a new tick or recording a skip when a pre-cut tick is still
+	// pending), while sc_paused does not.
+	controlled(t, rcl, "RESUME BACKGROUND", true)
+	waitServerBackgroundPaused(t, rs, rcl, false)
+	rclk.step(90 * time.Second)
+	eventually(t, "active schedule advances after RESUME BACKGROUND", func() bool {
+		return rcl.scheduleStat(t, "sc_active", "pending_count")[0].GetUint64Value() > basePending ||
+			rcl.scheduleStat(t, "sc_active", "skipped_count")[0].GetUint64Value() > baseSkipped
 	})
 	if got := rcl.scheduleStat(t, "sc_paused", "pending_count")[0].GetUint64Value(); got != 0 {
 		t.Fatalf("sc_paused pending_count = %d after restore, want 0", got)

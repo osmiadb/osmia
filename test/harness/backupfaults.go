@@ -583,7 +583,7 @@ func verifyBackupPITRRestore(
 		IsolateEnv: true,
 	})
 	if rerr != nil {
-		obsMode := history.RestoreMode{Kind: history.RestoreModePlain{}}
+		obsMode := history.RestoreMode{Kind: history.RestoreModeRestore{PausedAt: opt.None[ids.EpochMicros]()}}
 		if gap, ok := errors.AsType[*backup.LSNGapError](rerr); ok {
 			sw.sidecar.Observations = append(sw.sidecar.Observations, history.BackupObservation{
 				Kind: history.RestoreObservation{
@@ -625,7 +625,7 @@ func verifyBackupPITRRestore(
 			Life:   sw.sidecar.Life,
 			At:     len(res.History),
 			Target: targetNanos,
-			Mode:   history.RestoreMode{Kind: history.RestoreModePlain{}},
+			Mode:   history.RestoreMode{Kind: history.RestoreModeRestore{PausedAt: opt.Some(restoreRes.PausedAt)}},
 			Outcome: history.RestoreOutcome{Kind: history.RestorePublished{
 				NewDBID: restoreRes.DatabaseHistory.DatabaseID(), RestoredDir: restoredDir,
 			}},
@@ -649,7 +649,7 @@ func verifyBackupPITRRestore(
 		RestoredDir:    restoredDir,
 		Target:         targetNanos,
 		NewHistory:     restoreRes.DatabaseHistory,
-		Mode:           backupcheck.ModeRestore{},
+		Mode:           backupcheck.ModeRestore{PausedAt: restoreRes.PausedAt},
 		Prefix:         opt.Some(prefix),
 		Layout:         layout,
 		Findings:       findings,

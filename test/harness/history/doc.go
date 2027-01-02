@@ -29,8 +29,8 @@
 //   - BackupObservation is a sealed union of ArchiveObservation,
 //     RestoreObservation, and QuiesceObservation; JSON decoding rejects
 //     unknown tags and cross-variant fields.
-//   - RestoreObservation.Mode (RestoreModePlain, RestoreModeQuiesced,
-//     RestoreModeClone) and RestoreObservation.Outcome (RestorePublished,
+//   - RestoreObservation.Mode (RestoreModeRestore, RestoreModeClone) and
+//     RestoreObservation.Outcome (RestorePublished,
 //     RestoreRefusedGap, RestoreRefusedArchive) are sealed unions; JSON
 //     decoding and Validate reject missing tags, empty required fields, and
 //     cross-variant fields.

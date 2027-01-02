@@ -20,7 +20,6 @@ type RestoreOptions struct {
 	From       string
 	DataDir    string
 	ToTime     opt.Val[time.Time]
-	Quiesce    bool
 	LookupEnv  func(string) (string, bool)
 	IsolateEnv bool
 }
@@ -29,6 +28,7 @@ type RestoreOptions struct {
 type RestoreResult struct {
 	DatabaseHistory ids.DatabaseHistory
 	CutTime         time.Time
+	PausedAt        ids.EpochMicros
 	ShardCount      int
 	ClockWentBack   bool
 }
@@ -61,7 +61,6 @@ func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retEr
 		Store:   store,
 		DataDir: absDir,
 		ToTime:  opts.ToTime,
-		Quiesce: opts.Quiesce,
 		Clock:   clock.Real{},
 	})
 	if err != nil {
@@ -70,6 +69,7 @@ func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retEr
 	return RestoreResult{
 		DatabaseHistory: r.DatabaseHistory,
 		CutTime:         time.Unix(0, int64(r.CutTime)).UTC(),
+		PausedAt:        r.PausedAt,
 		ShardCount:      len(r.Shards),
 		ClockWentBack:   r.ClockWentBack,
 	}, nil

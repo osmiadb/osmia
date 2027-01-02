@@ -46,15 +46,14 @@ func applyModelFixup(machines map[ids.ShardID]*statemachine.Machine, shardIDs []
 		return errors.New("invalid restored stamp signing key")
 	}
 	var (
-		pauseAt   opt.Val[ids.EpochMicros]
+		pauseAt   ids.EpochMicros
 		clearAuth bool
 	)
 	switch m := mode.(type) {
 	case ModeRestore:
-	case ModeRestoreQuiesced:
-		pauseAt = opt.Some(m.PausedAt)
+		pauseAt = m.PausedAt
 	case ModeClone:
-		pauseAt = opt.Some(m.PausedAt)
+		pauseAt = m.PausedAt
 		clearAuth = true
 	default:
 		return fmt.Errorf("unknown fixup mode %T", mode)
@@ -100,28 +99,26 @@ func applyModelFixup(machines map[ids.ShardID]*statemachine.Machine, shardIDs []
 		logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: raw[:]},
 		logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: rawKey[:]},
 	}
-	if pat, ok := pauseAt.Get(); ok {
-		prev, found, err := readKey(mm, keyspace.ControlStateKey())
-		if err != nil {
-			return err
-		}
-		var st catalog.ControlState
-		if found {
-			st, err = catalog.DecodeControlState(prev)
-			if err != nil {
-				return err
-			}
-		}
-		if !st.BackgroundPaused {
-			st.BackgroundPaused = true
-			st.BackgroundPausedAtMicros = opt.Some(pat)
-		}
-		enc, err := catalog.EncodeControlState(st)
-		if err != nil {
-			return err
-		}
-		metaMuts = append(metaMuts, logentry.TablePut{Key: keyspace.ControlStateKey(), Value: enc})
+	prev, found, err := readKey(mm, keyspace.ControlStateKey())
+	if err != nil {
+		return err
 	}
+	var st catalog.ControlState
+	if found {
+		st, err = catalog.DecodeControlState(prev)
+		if err != nil {
+			return err
+		}
+	}
+	if !st.BackgroundPaused {
+		st.BackgroundPaused = true
+		st.BackgroundPausedAtMicros = opt.Some(pauseAt)
+	}
+	enc, err := catalog.EncodeControlState(st)
+	if err != nil {
+		return err
+	}
+	metaMuts = append(metaMuts, logentry.TablePut{Key: keyspace.ControlStateKey(), Value: enc})
 	if clearAuth {
 		metaMuts = append(metaMuts, cloneAuthClear()...)
 	}

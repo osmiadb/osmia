@@ -228,7 +228,7 @@
 // .osmia-restore-in-progress until the final publish step), replays tenant
 // shards <= cutTime, Global >= maxRefLSN, and Meta >= (maxCatVer,
 // maxShardMapEpoch) while verifying WAL continuity and frame LSNs, applies
-// FixupRestore or FixupRestoreQuiesced via ApplyPreStartFixup in two passes,
+// FixupRestore via ApplyPreStartFixup in two passes,
 // seeds CommitLog from post-fixup AppliedLSN values, and publishes through
 // newdir.Staging.Commit (moving top-level entries up, removing the empty
 // staging dir, and removing the mark as the commit point). On error,

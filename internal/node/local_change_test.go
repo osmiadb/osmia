@@ -20,6 +20,7 @@ import (
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/backup"
 	"github.com/osmiadb/osmia/internal/backup/objstore"
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -33,6 +34,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
 	"github.com/osmiadb/osmia/internal/node/internal/statstore"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/process/halt"
@@ -387,18 +389,85 @@ func seedUpkeepWork(t *testing.T, n *Node, p *queryprocessor.Processor) {
 	}
 }
 
-func restoreCopy(t *testing.T, store objstore.Store, quiesce bool) string {
+func restoreCopy(t *testing.T, store objstore.Store) string {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "restored-copy")
 	if _, err := backup.Restore(t.Context(), backup.RestoreOptions{
 		FS:      vfs.OS{},
 		Store:   store,
 		DataDir: dir,
-		Quiesce: quiesce,
 	}); err != nil {
-		t.Fatalf("Restore(quiesce=%t): %v", quiesce, err)
+		t.Fatalf("Restore: %v", err)
 	}
 	return dir
+}
+
+// clearBackgroundPausedInternal clears background_paused via an internal Meta
+// shard commit and syncs data shards without invoking p.onClientWrite, so
+// FirstLocalChange stays unset.
+func clearBackgroundPausedInternal(t *testing.T, n *Node) {
+	t.Helper()
+	key := keyspace.ControlStateKey()
+	for {
+		view, err := n.meta.machine.Views().View()
+		if err != nil {
+			t.Fatalf("open meta view: %v", err)
+		}
+		state, serr := catalog.Get(view.Get).ControlState()
+		catVer := view.CatalogVersion()
+		lsn := view.LSN()
+		cerr := view.Close()
+		if err := errors.Join(serr, cerr); err != nil {
+			t.Fatalf("read control_state: %v", err)
+		}
+		if !state.BackgroundPaused {
+			return
+		}
+		state.BackgroundPaused = false
+		state.BackgroundPausedAtMicros = opt.None[ids.EpochMicros]()
+		enc, err := catalog.EncodeControlState(state)
+		if err != nil {
+			t.Fatalf("encode control_state: %v", err)
+		}
+		req := commitrequest.Request{
+			Snapshot:           lsn,
+			Reads:              []commitrequest.Range{commitrequest.Point(key)},
+			Writes:             []commitrequest.Range{commitrequest.Point(key)},
+			Mutations:          []logentry.Mutation{logentry.TablePut{Key: key, Value: enc}},
+			BaseCatalogVersion: ids.CatalogVersion(catVer),
+			CatalogChange:      opt.Some(commitrequest.CatalogChange{}),
+			DiskFullPolicy:     commitrequest.DiskFullAllowInternal,
+		}
+		var retry bool
+		ans, err := (shardcommit.Committer{
+			Leading: func() (shardcommit.Leader, error) { return n.meta.leading() },
+			Build:   func(context.Context) (commitrequest.Request, error) { return req, nil },
+			Committed: func(_ context.Context, ans commitrequest.Answer) error {
+				<-n.meta.run.waitPassed(ans.LSN)
+				return nil
+			},
+			Unknown:      shardcommit.UnknownErr,
+			BeforeCommit: nil,
+		}).CommitOnce(t.Context(), shardcommit.SingleShot{
+			OnAborted: func(commitrequest.Answer) error {
+				retry = true
+				return nil
+			},
+			OnBuildAgain: func(ctx context.Context, _ commitrequest.Answer) error {
+				retry = true
+				return n.waitShardCatalogApplied(ctx, n.meta)
+			},
+		})
+		if err != nil {
+			t.Fatalf("clear background_paused on meta: %v", err)
+		}
+		if !retry {
+			if err := n.syncer.SyncAllTo(t.Context(), ans.LSN); err != nil {
+				t.Fatalf("sync cleared control_state to data shards: %v", err)
+			}
+			return
+		}
+	}
 }
 
 // requireUnmarkedTakeover checks that dir has a source and no mark, and that
@@ -439,7 +508,7 @@ func requireUnmarkedTakeover(t *testing.T, store objstore.Store, dir string, clk
 // pending TRUNCATE STREAM, an unfinished job, and an unsettled delivery,
 // running SELECT and upkeep, writes each kind of upkeep yet leaves
 // FirstLocalChange unset so takeover succeeds without --allow-local-changes.
-// A restore with --quiesce and a start with --quiesce set no mark either.
+// Default-paused restores and starts with --quiesce set no mark either.
 func TestLocalChangeUpkeepAndReadsStayUnmarked(t *testing.T) {
 	seeded := func(t *testing.T) (*clock.Virtual, objstore.Store, string) {
 		t.Helper()
@@ -476,6 +545,9 @@ func TestLocalChangeUpkeepAndReadsStayUnmarked(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clk, store, dir := seeded(t)
 			run(t, dir, clk, false, func(n *Node, p *queryprocessor.Processor, upkeep func()) {
+				// Restore pauses background work by default; clear it via an
+				// internal Meta commit so upkeep runs without setting FirstLocalChange.
+				clearBackgroundPausedInternal(t, n)
 				before := readUpkeepEffects(t, n, p)
 				upkeep()
 				after := readUpkeepEffects(t, n, p)
@@ -502,19 +574,33 @@ func TestLocalChangeUpkeepAndReadsStayUnmarked(t *testing.T) {
 
 	t.Run("quiesce_restore", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			clk, store, _ := seeded(t)
-			dir := restoreCopy(t, store, true)
-			run(t, dir, clk, true, func(_ *Node, _ *queryprocessor.Processor, upkeep func()) { upkeep() })
+			clk, store, dir := seeded(t)
+			run(t, dir, clk, false, func(n *Node, _ *queryprocessor.Processor, upkeep func()) {
+				paused := readState(t, n.meta, func(v *statemachine.View) (bool, error) {
+					state, err := catalog.Get(v.Get).ControlState()
+					return state.BackgroundPaused, err
+				})
+				if !paused {
+					t.Fatal("default restore did not boot with background_paused = true")
+				}
+				upkeep()
+			})
 			requireUnmarkedTakeover(t, store, dir, clk)
 		})
 	})
 
-	// A start with --quiesce of a directory that was restored without it
-	// commits the pause itself.
+	// A start with --quiesce of an unpaused directory commits the pause itself.
 	t.Run("quiesce_start", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clk, store, plainDir := seeded(t)
-			dir := restoreCopy(t, store, false)
+			dir := restoreCopy(t, store)
+			for _, d := range []string{plainDir, dir} {
+				n, _, _, _, _, closeN := openLocalChangeNode(t, d, clk, nil)
+				clearBackgroundPausedInternal(t, n)
+				if err := closeN(); err != nil {
+					t.Fatalf("close cleared %s: %v", d, err)
+				}
+			}
 			paused := func(n *Node) bool {
 				return readState(t, n.meta, func(v *statemachine.View) (bool, error) {
 					state, err := catalog.Get(v.Get).ControlState()

@@ -483,7 +483,7 @@ func TestBackupCheckAgainstRealBackupRestore(t *testing.T) {
 		f := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
 			ArchiveObjects: objs, RestoredFS: mem, RestoredDir: rdir,
-			Target: opt.Some(tCut), NewHistory: res.DatabaseHistory, Mode: backupcheck.ModeRestore{}, Findings: f,
+			Target: opt.Some(tCut), NewHistory: res.DatabaseHistory, Mode: backupcheck.ModeRestore{PausedAt: res.PausedAt}, Findings: f,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -493,43 +493,13 @@ func TestBackupCheckAgainstRealBackupRestore(t *testing.T) {
 		scenes := f.Scenes()
 		for _, want := range []string{
 			backupcheck.SceneRestoreExactCut,
+			backupcheck.SceneRestoreQuiesced,
 			backupcheck.SceneRestoreOver64Shards,
 			backupcheck.SceneRestoreOutboxCausal,
 		} {
 			if scenes[want] == 0 {
 				t.Errorf("scene %q not recorded: %+v", want, scenes)
 			}
-		}
-	})
-
-	t.Run("quiesced", func(t *testing.T) {
-		mem := vfs.NewMem()
-		rdir := "/restored/quiesced"
-		restoreClk := clock.NewVirtual(clock.Real{})
-		restoreAt := restoreClk.Freeze().Now
-		res, err := backup.Restore(ctx, backup.RestoreOptions{
-			FS: mem, Store: store, DataDir: rdir,
-			ToTime:  opt.Some(time.Unix(0, int64(tCut)).UTC()),
-			Quiesce: true,
-			Clock:   restoreClk,
-			NewDBID: opt.Some(newID),
-		})
-		if err != nil {
-			t.Fatalf("backup.Restore --quiesce: %v", err)
-		}
-		pausedAt := ids.EpochMicrosOf(restoreAt.Time())
-		f := checkcore.NewFindings(nil, nil)
-		if err := backupcheck.CheckRestore(backupcheck.Input{
-			ArchiveObjects: objs, RestoredFS: mem, RestoredDir: rdir,
-			Target: opt.Some(tCut), NewHistory: res.DatabaseHistory, Mode: backupcheck.ModeRestoreQuiesced{PausedAt: pausedAt}, Findings: f,
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if vs := f.Violations(); len(vs) != 0 {
-			t.Fatalf("unexpected violations: %+v", vs)
-		}
-		if f.Scenes()[backupcheck.SceneRestoreQuiesced] == 0 {
-			t.Fatalf("expected %s recorded", backupcheck.SceneRestoreQuiesced)
 		}
 	})
 
@@ -791,8 +761,7 @@ func TestDMLJobFixupMatchesBackupCheck(t *testing.T) {
 		fixupMode backup.FixupMode
 		checkMode backupcheck.FixupMode
 	}{
-		{"restore", backup.FixupRestore{}, backupcheck.ModeRestore{}},
-		{"restore_quiesced", backup.FixupRestoreQuiesced{PausedAt: pausedAt}, backupcheck.ModeRestoreQuiesced{PausedAt: pausedAt}},
+		{"restore", backup.FixupRestore{PausedAt: pausedAt}, backupcheck.ModeRestore{PausedAt: pausedAt}},
 		{"clone", backup.FixupClone{PausedAt: pausedAt}, backupcheck.ModeClone{PausedAt: pausedAt}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -934,12 +903,12 @@ func TestDMLJobFixupMatchesBackupCheck(t *testing.T) {
 		dir := "/stage/meta_dml_stop_seq_exhausted"
 		shards, _ := stageArchiveForClone(t, exStore, mem, dir)
 		newHist := testHistoryFromDBID(t, newID, 1)
-		if _, err := backup.ApplyPreStartFixup(mem, dir, shards, newHist, backup.FixupRestore{}, clock.Real{}); err == nil || !strings.Contains(err.Error(), "stop_seq exhausted") {
+		if _, err := backup.ApplyPreStartFixup(mem, dir, shards, newHist, backup.FixupRestore{PausedAt: pausedAt}, clock.Real{}); err == nil || !strings.Contains(err.Error(), "stop_seq exhausted") {
 			t.Fatalf("ApplyPreStartFixup err = %v, want substring %q", err, "stop_seq exhausted")
 		}
 		f := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
-			ArchiveObjects: exObjs, RestoredFS: mem, RestoredDir: dir, NewHistory: newHist, Mode: backupcheck.ModeRestore{}, Findings: f,
+			ArchiveObjects: exObjs, RestoredFS: mem, RestoredDir: dir, NewHistory: newHist, Mode: backupcheck.ModeRestore{PausedAt: pausedAt}, Findings: f,
 		}); err != nil {
 			t.Fatal(err)
 		}

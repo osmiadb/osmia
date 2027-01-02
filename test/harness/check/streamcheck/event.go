@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -72,14 +73,99 @@ type orderedEventElem struct {
 	wants     []wantEvent
 }
 
+type eventApplyLiveness struct {
+	liveNow        bool
+	hasIndexOrDrop bool
+}
+
 type orderedEventMiddle struct {
-	recs    []*committedEvent
-	recKeys []wantEvent
-	elems   []orderedEventElem
+	evName       string
+	recs         []*committedEvent
+	recKeys      []wantEvent
+	elems        []orderedEventElem
+	cuts         []truncation
+	liveness     []eventApplyLiveness
+	liveMismatch bool
 }
 
 func (m orderedEventMiddle) hasStep(step int) bool {
 	return slices.ContainsFunc(m.elems, func(e orderedEventElem) bool { return e.step == step })
+}
+
+func (m orderedEventMiddle) cutAfter(step int, ce *committedEvent) bool {
+	return slices.ContainsFunc(m.cuts, func(t truncation) bool {
+		return step < t.step && t.covers(m.evName, ce.event)
+	})
+}
+
+func (m orderedEventMiddle) allowsLiveness(elemIdx, recIdx int) bool {
+	if len(m.cuts) == 0 {
+		return true
+	}
+	lv := m.liveness[recIdx]
+	if m.cutAfter(m.elems[elemIdx].step, m.recs[recIdx]) {
+		return !lv.liveNow
+	}
+	return lv.hasIndexOrDrop
+}
+
+// midStepConstraint constrains the slice of orderedEventMiddle.recs that one
+// RETURNING step may consume.
+type midStepConstraint interface {
+	isMidStepConstraint()
+	exactLen() int
+	acceptSlice(recs []*committedEvent, start int) bool
+}
+
+type exactSetConstraint struct {
+	set map[*committedEvent]bool
+}
+
+func (exactSetConstraint) isMidStepConstraint() {}
+func (c exactSetConstraint) exactLen() int      { return len(c.set) }
+func (c exactSetConstraint) acceptSlice(recs []*committedEvent, start int) bool {
+	for _, ce := range recs[start : start+len(c.set)] {
+		if !c.set[ce] {
+			return false
+		}
+	}
+	return true
+}
+
+type rowSigsConstraint struct {
+	count  int
+	want   map[string]int
+	recSig map[*committedEvent]string
+}
+
+func (rowSigsConstraint) isMidStepConstraint() {}
+func (c rowSigsConstraint) exactLen() int      { return c.count }
+func (c rowSigsConstraint) acceptSlice(recs []*committedEvent, start int) bool {
+	rem := maps.Clone(c.want)
+	for _, ce := range recs[start : start+c.count] {
+		sig, ok := c.recSig[ce]
+		if !ok || rem[sig] == 0 {
+			return false
+		}
+		rem[sig]--
+	}
+	return true
+}
+
+func newRowSigsConstraint(res history.StepResult, tbl *catalog.Table, recs []*committedEvent) rowSigsConstraint {
+	want := make(map[string]int, len(res.Rows))
+	for _, row := range res.Rows {
+		if sig, ok := returnedEventRowKey(res.Columns, row, tbl); ok {
+			want[sig]++
+		}
+	}
+	recSig := make(map[*committedEvent]string, len(recs))
+	for _, ce := range recs {
+		if sig, err := candidateEventRowKey(res.Columns, ce, tbl); err == nil {
+			recSig[ce] = sig
+		}
+	}
+	return rowSigsConstraint{count: len(res.Rows), want: want, recSig: recSig}
 }
 
 type eventBatchCapture struct {
@@ -570,6 +656,12 @@ func (sc *Checker) checkEventReturning(
 	}
 	idCol, seqCol := colIdx("_event_id"), colIdx("_seq")
 	tbl := stepCap.table
+	type rowCandidate struct {
+		sig string
+		err error
+	}
+	var candKeys []rowCandidate
+	var candKeysReady bool
 	for rIdx, row := range res.Rows {
 		var ce *committedEvent
 		if idCol >= 0 && idCol < len(row) && row[idCol].UUID != nil {
@@ -605,28 +697,55 @@ func (sc *Checker) checkEventReturning(
 				add("EV-1", "statement %d of operation %d returns row %d duplicating EVENT record %s at commit LSN %d", j, op.ID, rIdx, ce.tag(), lsn)
 				continue
 			}
+		} else if stepCap.unmodeled && idCol < 0 && seqCol < 0 {
+			if !candKeysReady {
+				candKeys = make([]rowCandidate, len(candidates))
+				for cIdx, cand := range candidates {
+					candKeys[cIdx].sig, candKeys[cIdx].err = candidateEventRowKey(res.Columns, cand, tbl)
+				}
+				candKeysReady = true
+			}
+			if rowKey, ok := returnedEventRowKey(res.Columns, row, tbl); ok {
+				var firstDecodeErr error
+				var firstDecodeCE *committedEvent
+				for cIdx, cand := range candidates {
+					if used[cand] {
+						continue
+					}
+					if candKeys[cIdx].err != nil {
+						if firstDecodeErr == nil {
+							firstDecodeErr = candKeys[cIdx].err
+							firstDecodeCE = cand
+						}
+						continue
+					}
+					if candKeys[cIdx].sig == rowKey {
+						ce = cand
+						break
+					}
+				}
+				if ce == nil && firstDecodeErr != nil {
+					add("EV-1", "statement %d of operation %d commits EVENT record %s whose columns do not decode: %v", j, op.ID, firstDecodeCE.tag(), firstDecodeErr)
+					continue
+				}
+			}
+			if ce == nil {
+				add("EV-1", "statement %d of operation %d returns row %d for EVENT %s matching no event of commit LSN %d", j, op.ID, rIdx, evName, lsn)
+				continue
+			}
+			used[ce] = true
+			continue
 		}
 		if ce == nil {
 			add("EV-1", "statement %d of operation %d returns row %d for EVENT %s matching no event of commit LSN %d", j, op.ID, rIdx, evName, lsn)
 			continue
 		}
 		used[ce] = true
-		var userVals []history.Value
-		if tbl != nil {
-			var derr error
-			if userVals, derr = checkcore.DecodeEventValues(tbl.Columns, ce.event.Payload.Bytes()); derr != nil {
-				add("EV-1", "statement %d of operation %d commits EVENT record %s whose columns do not decode: %v", j, op.ID, ce.tag(), derr)
-				continue
-			}
-			if gPos, ok := tbl.ColumnIndexByName("g"); ok && ce.event.HasTenant && int(gPos) < len(userVals) {
-				userVals[gPos] = history.StringValue(rawTenant(ce.event.Tenant))
-			}
+		userVals, wantHeaders, derr := decodeEventReturnFields(tbl, ce)
+		if derr != nil {
+			add("EV-1", "statement %d of operation %d commits EVENT record %s whose columns do not decode: %v", j, op.ID, ce.tag(), derr)
+			continue
 		}
-		headers := map[string]string{}
-		for _, h := range ce.event.Headers {
-			headers[h.Name] = h.Value.Raw()
-		}
-		wantHeaders := checkcore.HeadersText(headers)
 		for cIdx, col := range res.Columns {
 			if cIdx >= len(row) {
 				add("EV-1", "statement %d of operation %d row %d omits column %s for EVENT record %s", j, op.ID, rIdx, col.Name, ce.tag())
@@ -686,6 +805,123 @@ func (sc *Checker) checkEventReturning(
 			}
 		}
 	}
+}
+
+func appendRowKeyPart(b *strings.Builder, s string) {
+	b.WriteString(strconv.Itoa(len(s)))
+	b.WriteByte(':')
+	b.WriteString(s)
+	b.WriteByte(',')
+}
+
+func decodeEventReturnFields(tbl *catalog.Table, ce *committedEvent) (userVals []history.Value, wantHeaders string, err error) {
+	if tbl != nil {
+		userVals, err = checkcore.DecodeEventValues(tbl.Columns, ce.event.Payload.Bytes())
+		if err != nil {
+			return nil, "", err
+		}
+		if gPos, ok := tbl.ColumnIndexByName("g"); ok && ce.event.HasTenant && int(gPos) < len(userVals) {
+			userVals[gPos] = history.StringValue(rawTenant(ce.event.Tenant))
+		}
+	}
+	headers := make(map[string]string, len(ce.event.Headers))
+	for _, h := range ce.event.Headers {
+		headers[h.Name] = h.Value.Raw()
+	}
+	return userVals, checkcore.HeadersText(headers), nil
+}
+
+func returnedEventRowKey(cols []history.Column, row []history.Value, tbl *catalog.Table) (string, bool) {
+	var b strings.Builder
+	for cIdx, col := range cols {
+		if cIdx >= len(row) {
+			return "", false
+		}
+		gotVal := row[cIdx]
+		switch col.Name {
+		case "_event_id":
+			if gotVal.UUID == nil {
+				return "", false
+			}
+			id, err := uuidvalue.Parse(*gotVal.UUID)
+			if err != nil {
+				return "", false
+			}
+			appendRowKeyPart(&b, checkcore.EventIDText(id))
+		case "_seq":
+			if gotVal.Uint64 == nil {
+				return "", false
+			}
+			appendRowKeyPart(&b, strconv.FormatUint(*gotVal.Uint64, 10))
+		case "_emitted_at":
+			if gotVal.Timestamp == nil {
+				return "", false
+			}
+			tm, err := history.ParseTimestamp(*gotVal.Timestamp)
+			if err != nil {
+				return "", false
+			}
+			appendRowKeyPart(&b, strconv.FormatInt(int64(ids.EpochMicrosOf(tm)), 10))
+		case "_headers":
+			if gotVal.Map == nil {
+				return "", false
+			}
+			gotHdr, err := checkcore.MapHeaders(*gotVal.Map)
+			if err != nil {
+				return "", false
+			}
+			appendRowKeyPart(&b, gotHdr)
+		case "_caused_by":
+			if gotVal.Array == nil || len(*gotVal.Array) != 0 {
+				return "", false
+			}
+			appendRowKeyPart(&b, "")
+		default:
+			if tbl == nil {
+				continue
+			}
+			if _, ok := tbl.ColumnIndexByName(col.Name); !ok {
+				continue
+			}
+			appendRowKeyPart(&b, history.RowText([]history.Value{gotVal}))
+		}
+	}
+	return b.String(), true
+}
+
+func candidateEventRowKey(cols []history.Column, ce *committedEvent, tbl *catalog.Table) (string, error) {
+	userVals, wantHeaders, err := decodeEventReturnFields(tbl, ce)
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	for _, col := range cols {
+		switch col.Name {
+		case "_event_id":
+			appendRowKeyPart(&b, checkcore.EventIDText(ce.event.EventID))
+		case "_seq":
+			appendRowKeyPart(&b, strconv.FormatUint(uint64(ce.event.Seq), 10))
+		case "_emitted_at":
+			appendRowKeyPart(&b, strconv.FormatInt(int64(ce.event.EmittedAt), 10))
+		case "_headers":
+			appendRowKeyPart(&b, wantHeaders)
+		case "_caused_by":
+			appendRowKeyPart(&b, "")
+		default:
+			if tbl == nil {
+				continue
+			}
+			pos, ok := tbl.ColumnIndexByName(col.Name)
+			if !ok {
+				continue
+			}
+			if int(pos) >= len(userVals) {
+				return "", fmt.Errorf("decoded %d columns, missing column %s at index %d", len(userVals), col.Name, pos)
+			}
+			appendRowKeyPart(&b, history.RowText([]history.Value{userVals[pos]}))
+		}
+	}
+	return b.String(), nil
 }
 
 func eventRecordTenant(ce *committedEvent) opt.Val[string] {
@@ -1007,6 +1243,7 @@ func matchMiddleSlice(
 	recs []*committedEvent,
 	accept func(elemIdx int, ce *committedEvent, want opt.Val[wantEvent]) bool,
 	exactLen func(elemIdx int) opt.Val[int],
+	acceptSlice func(elemIdx, start, length int) bool,
 ) ([][]*committedEvent, bool) {
 	nE, nR := len(elems), len(recs)
 	failed := make([][]bool, nE)
@@ -1026,6 +1263,10 @@ func matchMiddleSlice(
 		el := elems[e]
 		if l, ok := exactLen(e).Get(); ok {
 			if r+l > nR {
+				failed[e][r] = true
+				return false
+			}
+			if acceptSlice != nil && !acceptSlice(e, r, l) {
 				failed[e][r] = true
 				return false
 			}
@@ -1154,7 +1395,7 @@ func (sc *Checker) matchOrderedEventLogBatch(
 		}
 		elems = append(elems, orderedEventElem{step: uStep, unmodeled: true})
 	}
-	mid := orderedEventMiddle{recs: midRecs, recKeys: midKeys, elems: elems}
+	mid := orderedEventMiddle{evName: evName, recs: midRecs, recKeys: midKeys, elems: elems}
 	recIdx := make(map[*committedEvent]int, len(midRecs))
 	for k, ce := range midRecs {
 		recIdx[ce] = k
@@ -1169,43 +1410,45 @@ func (sc *Checker) matchOrderedEventLogBatch(
 		}
 		return opt.Some(len(elems[e].wants))
 	}
-	cutAfter := func(step int, ce *committedEvent) bool {
-		return slices.ContainsFunc(cuts, func(t truncation) bool {
-			return step < t.step && t.covers(evName, ce.event)
-		})
-	}
 	var evCuts []truncation
 	for _, t := range cuts {
 		if t.stream == "" || t.stream == evName {
 			evCuts = append(evCuts, t)
 		}
 	}
+	if len(evCuts) > 0 {
+		mid.cuts = evCuts
+		mid.liveness = make([]eventApplyLiveness, len(midRecs))
+		for k, ce := range midRecs {
+			p := eventPlace{shard: shard, stream: ce.stream, pos: ce.pos}
+			mid.liveness[k] = eventApplyLiveness{
+				liveNow:        sc.eventLiveNow(ce),
+				hasIndexOrDrop: sc.ev.dropped[ce.stream] || ce.heldAt != 0 || sc.ev.bySeqPlace[p] != "",
+			}
+		}
+	}
 	var assign [][]*committedEvent
 	var ok bool
+	liveOK := false
 	exemptUnmatched := map[*committedEvent]bool{}
 	if len(evCuts) > 0 {
 		livenessOK := func(e int, ce *committedEvent, want opt.Val[wantEvent]) bool {
-			if !contentOK(e, ce, want) {
-				return false
-			}
-			if cutAfter(elems[e].step, ce) {
-				return !sc.eventLiveNow(ce)
-			}
-			p := eventPlace{shard: shard, stream: ce.stream, pos: ce.pos}
-			return sc.ev.dropped[ce.stream] || ce.heldAt != 0 || sc.ev.bySeqPlace[p] != ""
+			return contentOK(e, ce, want) && mid.allowsLiveness(e, recIdx[ce])
 		}
-		assign, ok = matchMiddleSlice(elems, midRecs, livenessOK, exactModeled)
+		assign, ok = matchMiddleSlice(elems, midRecs, livenessOK, exactModeled, nil)
+		liveOK = ok
 	}
 	if !ok {
-		assign, ok = matchMiddleSlice(elems, midRecs, contentOK, exactModeled)
+		assign, ok = matchMiddleSlice(elems, midRecs, contentOK, exactModeled, nil)
 	}
+	mid.liveMismatch = len(evCuts) > 0 && ok && !liveOK
 	var unmatched []*committedEvent
 	if ok {
 		for e, el := range elems {
 			if el.unmodeled {
 				unmatched = append(unmatched, assign[e]...)
 				for _, ce := range assign[e] {
-					if cutAfter(el.step, ce) {
+					if mid.cutAfter(el.step, ce) {
 						exemptUnmatched[ce] = true
 					}
 				}
@@ -1242,7 +1485,7 @@ func (sc *Checker) matchOrderedEventLogBatch(
 		if !usedMid[k] {
 			unmatched = append(unmatched, ce)
 			for _, uStep := range unmodeledSteps {
-				if cutAfter(uStep, ce) {
+				if mid.cutAfter(uStep, ce) {
 					exemptUnmatched[ce] = true
 					break
 				}

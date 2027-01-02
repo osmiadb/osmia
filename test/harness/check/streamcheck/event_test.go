@@ -1196,4 +1196,69 @@ func TestEventTruncateAndReturningEdgeCases(t *testing.T) {
 	t.Run("modeled two rows RETURNING duplicate _seq reports EV-1", func(t *testing.T) {
 		assertInvariant(t, run(t, []history.Step{valsTwoStep(" RETURNING _seq")}, []history.StepResult{resOf("_seq", history.Uint64Value(1), history.Uint64Value(1))}, []string{"a", "b"}, nil, opt.None[ids.ObjectID](), nil), "EV-1")
 	})
+
+	t.Run("sandwiched unmodeled liveness reports TX-2 at apply and RETURNING", func(t *testing.T) {
+		t.Run("EMIT SELECT, VALUES b, TRUNCATE, SELECT rejects live pre-truncate record", func(t *testing.T) {
+			steps := []history.Step{selStep(""), valsStep("b"), truncSelf, selStep("")}
+			assertClean(t, runWithLive(t, steps, nil, []string{"a", "b", "a"}, nil, opt.Some(evID), []int{2}, nil))
+			assertInvariant(t, runWithLive(t, steps, nil, []string{"a", "b", "a"}, nil, opt.Some(evID), []int{0, 2}, nil), "TX-2")
+		})
+		t.Run("EMIT SELECT, TRUNCATE, SELECT RETURNING _seq rejects unindexed returned record", func(t *testing.T) {
+			steps := []history.Step{selStep(""), truncSelf, selStep(" RETURNING _seq")}
+			res := []history.StepResult{{}, {}, resOf("_seq", history.Uint64Value(1))}
+			assertClean(t, runWithLive(t, steps, res, []string{"b"}, nil, opt.Some(evID), []int{0}, nil))
+			assertInvariant(t, runWithLive(t, steps, res, []string{"b"}, nil, opt.Some(evID), nil, nil), "TX-2")
+		})
+		t.Run("EMIT SELECT, TRUNCATE, SELECT RETURNING _seq empty rejects live record", func(t *testing.T) {
+			steps := []history.Step{selStep(""), truncSelf, selStep(" RETURNING _seq")}
+			res := []history.StepResult{{}, {}, resOf("_seq")}
+			assertClean(t, runWithLive(t, steps, res, []string{"a", "b"}, nil, opt.Some(evID), nil, nil))
+			assertInvariant(t, runWithLive(t, steps, res, []string{"a", "b"}, nil, opt.Some(evID), []int{1}, nil), "TX-2")
+		})
+	})
+
+	t.Run("unmodeled EMIT SELECT RETURNING user column without _event_id or _seq", func(t *testing.T) {
+		bVal := func(s string) history.Value { return history.BytesValue([]byte(s)) }
+		pRes := func(vs ...string) history.StepResult {
+			vals := make([]history.Value, len(vs))
+			for k, s := range vs {
+				vals[k] = bVal(s)
+			}
+			return resOf("payload", vals...)
+		}
+		t.Run("single EMIT SELECT RETURNING payload matches and rejects wrong value or count", func(t *testing.T) {
+			s := selStep(" RETURNING payload")
+			assertClean(t, run(t, []history.Step{s}, []history.StepResult{pRes("a")}, []string{"a"}, nil, opt.None[ids.ObjectID](), nil))
+			assertInvariant(t, run(t, []history.Step{s}, []history.StepResult{pRes("wrong")}, []string{"a"}, nil, opt.None[ids.ObjectID](), nil), "EV-1")
+			assertClean(t, run(t, []history.Step{s}, []history.StepResult{pRes("b", "a")}, []string{"a", "b"}, nil, opt.None[ids.ObjectID](), nil))
+			assertInvariant(t, run(t, []history.Step{s}, []history.StepResult{pRes("a", "a")}, []string{"a", "b"}, nil, opt.None[ids.ObjectID](), nil), "EV-1")
+			assertInvariant(t, run(t, []history.Step{s}, []history.StepResult{pRes("a")}, []string{"a", "b"}, nil, opt.None[ids.ObjectID](), nil), "EV-1")
+		})
+		t.Run("multiple unmodeled EMIT SELECT RETURNING payload match flexibly and reject conflicts", func(t *testing.T) {
+			sp := selStep(" RETURNING payload")
+			assertClean(t, run(t, []history.Step{sp, sp}, []history.StepResult{pRes("a"), pRes("a", "b")}, []string{"a", "a", "b"}, nil, opt.None[ids.ObjectID](), nil))
+			assertInvariant(t, run(t, []history.Step{sp, sp}, []history.StepResult{pRes("a"), pRes("a")}, []string{"a", "b"}, nil, opt.None[ids.ObjectID](), nil), "EV-1")
+			assertInvariant(t, run(t, []history.Step{sp, sp}, []history.StepResult{pRes("b"), pRes("a")}, []string{"a", "b"}, nil, opt.None[ids.ObjectID](), nil), "EV-1")
+			// Equal records must not fix an arbitrary candidate choice before final matching.
+			assertClean(t, run(t,
+				[]history.Step{selStep(""), selStep(" RETURNING _event_id"), sp},
+				[]history.StepResult{{}, resOf("_event_id", uuidVal(2)), pRes("a")},
+				[]string{"a", "a", "a"}, nil, opt.None[ids.ObjectID](), nil,
+			))
+		})
+		t.Run("payload-only RETURNING enforces TRUNCATE liveness across unmodeled steps", func(t *testing.T) {
+			assertClean(t, runWithLive(t, []history.Step{selStep(""), truncSelf, selStep(" RETURNING payload")}, []history.StepResult{{}, {}, pRes("a")}, []string{"a", "a"}, nil, opt.Some(evID), []int{1}, nil))
+			assertInvariant(t, runWithLive(t, []history.Step{selStep(""), truncSelf, selStep(" RETURNING payload")}, []history.StepResult{{}, {}, pRes("a")}, []string{"a", "a"}, nil, opt.Some(evID), nil, nil), "TX-2")
+			assertClean(t, runWithLive(t, []history.Step{selStep(" RETURNING payload"), truncSelf, selStep("")}, []history.StepResult{pRes(), {}, {}}, []string{"a"}, nil, opt.Some(evID), []int{0}, nil))
+			assertInvariant(t, runWithLive(t, []history.Step{selStep(" RETURNING payload"), truncSelf, selStep("")}, []history.StepResult{pRes(), {}, {}}, []string{"a"}, nil, opt.Some(evID), nil, nil), "TX-2")
+		})
+		t.Run("RETURNING _event_id with null UUID does not fall back to payload matching", func(t *testing.T) {
+			s := selStep(" RETURNING _event_id, payload")
+			bad := history.StepResult{
+				Columns: []history.Column{{Name: "_event_id"}, {Name: "payload"}},
+				Rows:    [][]history.Value{{history.NullValue(), bVal("a")}},
+			}
+			assertInvariant(t, run(t, []history.Step{s}, []history.StepResult{bad}, []string{"a"}, nil, opt.None[ids.ObjectID](), nil), "EV-1")
+		})
+	})
 }

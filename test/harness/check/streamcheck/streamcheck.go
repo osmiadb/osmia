@@ -1246,6 +1246,9 @@ func (sc *Checker) checkBatchEvents(env Env, lsn logentry.LSN, i int, shard ids.
 		unmatchedByEvent[evName] = res.unmatched
 		maps.Copy(exemptByTrunc, res.exemptUnmatched)
 		if mid, ok := res.middle.Get(); ok {
+			if mid.liveMismatch {
+				add("TX-2", "leaves events of EVENT %s that no statement-order assignment around its TRUNCATE explains", evName)
+			}
 			middleByEvent[evName] = mid
 		}
 	}
@@ -1545,7 +1548,7 @@ func (sc *Checker) checkReturnedReceiptsAt(env Env, i int, lsn logentry.LSN, res
 	unmodeledReturnedCount := map[string]int{}
 	unmodeledReturnedRows := map[string]int{}
 	usedUnmatched := map[*committedEvent]bool{}
-	midAssigned := map[string]map[int]map[*committedEvent]bool{}
+	midConstraints := map[string]map[int]midStepConstraint{}
 	midHadErr := map[string]bool{}
 	if evCap != nil {
 		for step, cs := range evCap.steps {
@@ -1585,10 +1588,14 @@ func (sc *Checker) checkReturnedReceiptsAt(env Env, i int, lsn logentry.LSN, res
 					if hadErr {
 						midHadErr[stepCap.eventName] = true
 					} else if stepCap.unmodeled || hasIDOrSeq {
-						if midAssigned[stepCap.eventName] == nil {
-							midAssigned[stepCap.eventName] = map[int]map[*committedEvent]bool{}
+						if midConstraints[stepCap.eventName] == nil {
+							midConstraints[stepCap.eventName] = map[int]midStepConstraint{}
 						}
-						midAssigned[stepCap.eventName][j] = stepUsed
+						if stepCap.unmodeled && !hasIDOrSeq && len(res[j].Rows) > 0 {
+							midConstraints[stepCap.eventName][j] = newRowSigsConstraint(res[j], stepCap.table, mid.recs)
+						} else {
+							midConstraints[stepCap.eventName][j] = exactSetConstraint{set: stepUsed}
+						}
 					}
 					if stepCap.unmodeled {
 						unmodeledReturnedRows[stepCap.eventName] += len(res[j].Rows)
@@ -1645,8 +1652,8 @@ func (sc *Checker) checkReturnedReceiptsAt(env Env, i int, lsn logentry.LSN, res
 	}
 	if evCap != nil {
 		for _, evName := range slices.Sorted(maps.Keys(evCap.middle)) {
-			assigned := midAssigned[evName]
-			if midHadErr[evName] || len(assigned) == 0 {
+			constraints := midConstraints[evName]
+			if midHadErr[evName] || len(constraints) == 0 {
 				continue
 			}
 			mid := evCap.middle[evName]
@@ -1654,31 +1661,37 @@ func (sc *Checker) checkReturnedReceiptsAt(env Env, i int, lsn logentry.LSN, res
 			for k, ce := range mid.recs {
 				recIdx[ce] = k
 			}
-			_, ok := matchMiddleSlice(
-				mid.elems,
-				mid.recs,
-				func(e int, ce *committedEvent, want opt.Val[wantEvent]) bool {
-					if w, isModeled := want.Get(); isModeled && mid.recKeys[recIdx[ce]] != w.Content() {
-						return false
-					}
-					if set, exact := assigned[mid.elems[e].step]; exact {
-						return set[ce]
-					}
-					return true
-				},
-				func(e int) opt.Val[int] {
-					el := mid.elems[e]
-					if set, exact := assigned[el.step]; exact {
-						return opt.Some(len(set))
-					}
-					if !el.unmodeled {
-						return opt.Some(len(el.wants))
-					}
-					return opt.None[int]()
-				},
-			)
-			if !ok {
+			exactLen := func(e int) opt.Val[int] {
+				el := mid.elems[e]
+				if c, ok := constraints[el.step]; ok {
+					return opt.Some(c.exactLen())
+				}
+				if !el.unmodeled {
+					return opt.Some(len(el.wants))
+				}
+				return opt.None[int]()
+			}
+			acceptSlice := func(e, start, _ int) bool {
+				if c, ok := constraints[mid.elems[e].step]; ok {
+					return c.acceptSlice(mid.recs, start)
+				}
+				return true
+			}
+			contentAccept := func(_ int, ce *committedEvent, want opt.Val[wantEvent]) bool {
+				w, isModeled := want.Get()
+				return !isModeled || mid.recKeys[recIdx[ce]] == w.Content()
+			}
+			if _, ok := matchMiddleSlice(mid.elems, mid.recs, contentAccept, exactLen, acceptSlice); !ok {
 				add("EV-1", "operation %d returns rows for EVENT %s inconsistent with any order-preserving assignment of commit LSN %d", op.ID, evName, lsn)
+				continue
+			}
+			if len(mid.cuts) > 0 && !mid.liveMismatch {
+				liveAccept := func(e int, ce *committedEvent, want opt.Val[wantEvent]) bool {
+					return contentAccept(e, ce, want) && mid.allowsLiveness(e, recIdx[ce])
+				}
+				if _, ok := matchMiddleSlice(mid.elems, mid.recs, liveAccept, exactLen, acceptSlice); !ok {
+					add("TX-2", "operation %d returns rows for EVENT %s inconsistent with any liveness-valid order-preserving assignment around TRUNCATE of commit LSN %d", op.ID, evName, lsn)
+				}
 			}
 		}
 	}

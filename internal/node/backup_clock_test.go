@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/node/internal/uptime"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
@@ -433,6 +434,115 @@ func TestPlannedStopCloseCutRecordsWallDateWhenClockSteppedBack(t *testing.T) {
 		safeTime := time.Unix(0, int64(res.TSafe)).UTC()
 		if safeTime.Before(tBack.Add(-time.Second)) || safeTime.After(tBack.Add(time.Minute)) {
 			t.Fatalf("TSafe = %s, want near stepped-back wall time %s", safeTime, tBack)
+		}
+	})
+}
+
+func TestPITRSequentialTwoShardWritesPreserveCausalOrderAcrossClockSkew(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sc := &wallShiftClock{base: clock.Real{}}
+		v := clock.NewVirtual(sc)
+		mem := vfs.NewMem()
+		store := objstore.NewMem()
+		h, _, codes := testHalter()
+
+		ex := backgroundtest.New(t, v)
+		n, err := Open(Options{
+			FS: mem, Dir: "/data", Clock: v, Stop: h.Stop, Executor: ex,
+			SegmentSize: 1,
+			Backup:      &backup.Options{Store: store, URL: "mem://dest", Retention: 24 * time.Hour},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := n.Lead(t.Context())
+		if err != nil {
+			t.Fatal(errors.Join(err, n.Close(context.Background(), false)))
+		}
+		tk, _, shard := oneShardTenants(t, p)
+		if ids.ShardID(shard) == shardmap.GlobalID {
+			t.Fatalf("expected tenant shard distinct from global, got %q", shard)
+		}
+		mustRun(t, p, tenant.Key{},
+			"CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING",
+			"CREATE TABLE src (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)",
+			"CREATE TABLE dst (id INT64, PRIMARY KEY (id)) SHARED",
+		)
+		backgroundtest.RunFor(t, ex, v, 2*time.Second)
+
+		const rounds = 8
+		var srcDates [rounds + 1]time.Time
+		var dstDates [rounds + 1]time.Time
+		advanceAndRun := func(d time.Duration) {
+			if _, err := v.Advance(d); err != nil {
+				t.Fatal(err)
+			}
+			ex.RunUntilQuiet()
+		}
+		for r := 1; r <= rounds; r++ {
+			if r == 4 {
+				sc.setOffset(-30 * time.Minute)
+				advanceAndRun(2 * time.Second)
+			}
+			advanceAndRun(500 * time.Millisecond)
+			mustRun(t, p, tk, fmt.Sprintf("INSERT INTO src (id) VALUES (%d)", r))
+			srcDates[r] = ids.EpochMicrosOf(v.WallNow().Time()).Time().UTC()
+
+			advanceAndRun(500 * time.Millisecond)
+			mustRun(t, p, tenant.Key{}, fmt.Sprintf("INSERT INTO dst (id) VALUES (%d)", r))
+			dstDates[r] = ids.EpochMicrosOf(v.WallNow().Time()).Time().UTC()
+		}
+		advanceAndRun(5 * time.Second)
+		if err := n.Close(context.Background(), true); err != nil {
+			t.Fatal(err)
+		}
+		if len(*codes) != 0 {
+			t.Fatalf("node stopped with codes %v", *codes)
+		}
+
+		makeRange := func(n int) []int64 {
+			out := make([]int64, n)
+			for i := range n {
+				out[i] = int64(i + 1)
+			}
+			return out
+		}
+		checkCut := func(label string, target time.Time, wantSrc, wantDst []int64) {
+			rfs := vfs.NewMem()
+			if _, err := backup.Restore(t.Context(), backup.RestoreOptions{
+				FS: rfs, Store: store, DataDir: "/r",
+				ToTime: opt.Some(target), Clock: v,
+			}); err != nil {
+				t.Fatalf("%s: restore to %s: %v", label, target, err)
+			}
+			hr, _, _ := testHalter()
+			exR := background.New(background.Options{Clock: v, Stepped: true})
+			nR, err := Open(Options{
+				FS: rfs, Dir: "/r", Clock: v, Stop: hr.Stop, Executor: exR,
+				SegmentSize: 1,
+			})
+			if err != nil {
+				t.Fatal(errors.Join(err, exR.Close()))
+			}
+			pR, err := nR.Lead(t.Context())
+			if err != nil {
+				t.Fatal(errors.Join(err, nR.Close(context.Background(), false), exR.Close()))
+			}
+			gotSrc, srcErr := queryInts(t.Context(), pR, tk, "SELECT id FROM src ORDER BY id")
+			gotDst, dstErr := queryInts(t.Context(), pR, tenant.Key{}, "SELECT id FROM dst ORDER BY id")
+			closeErr := errors.Join(nR.Close(context.Background(), true), exR.Close())
+			if err := errors.Join(srcErr, dstErr, closeErr); err != nil {
+				t.Fatalf("%s: query restored state: %v", label, err)
+			}
+			if !slices.Equal(gotSrc, wantSrc) || !slices.Equal(gotDst, wantDst) {
+				t.Fatalf("%s (target=%s): got src=%v dst=%v, want src=%v dst=%v",
+					label, target, gotSrc, gotDst, wantSrc, wantDst)
+			}
+		}
+
+		for r := 4; r <= rounds; r++ {
+			checkCut(fmt.Sprintf("round %d src", r), srcDates[r], makeRange(r), makeRange(r-1))
+			checkCut(fmt.Sprintf("round %d dst", r), dstDates[r], makeRange(r), makeRange(r))
 		}
 	})
 }

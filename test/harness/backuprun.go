@@ -298,7 +298,7 @@ func executeBackupFaultRun(
 
 	layout := sqlmodel.DefaultTenantLayout()
 	plan := workload.BackupBuildWorkload(uint64(s), layout, workload.BackupMarkerBase)
-	for _, step := range plan.Steps {
+	for _, step := range plan.AllSteps() {
 		if err := recordPreSend(step.PreSend, burstAt); err != nil {
 			_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
 			return 0, errors.Join(err, serr)

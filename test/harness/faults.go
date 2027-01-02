@@ -15,6 +15,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/check/authcheck"
+	"github.com/osmiadb/osmia/test/harness/check/backupcheck"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/check/clockcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
@@ -309,7 +310,7 @@ func faultVariants(fault string) []faultVariant {
 			{"an unreachable backup destination at boot and mid-load with recovery drain and PITR restore", []string{SceneBackupUnreachableRecovered, pitrScenes[0]}, ignoreOcc(runBackupFaultVariant(backupUnreachableFaultRun))},
 			{"a SIGKILL during a backup base upload followed by torn upload cleanup, retention GC, and PITR restore", []string{SceneBackupKillInBaseUpload, SceneBackupRetentionGC, pitrScenes[0]}, ignoreOcc(runBackupFaultVariant(backupKillInBaseUploadFaultRun))},
 			{"a torn mid-body backup PUT retry and If-None-Match marker contention refusal", []string{SceneBackupTornUploadRetried, SceneBackupDestinationInUse}, ignoreOcc(runBackupFaultVariant(backupTornUploadAndContentionFaultRun))},
-			{"inter-shard clock skew across SHARED ref_lsn and Outbox with destination stall and PITR restore", pitrScenes, ignoreOcc(runBackupFaultVariant(backupClockSkewRefLSNPITRFaultRun))},
+			{"inter-shard clock skew across SHARED ref_lsn and Outbox with destination stall and PITR restore", append(slices.Clone(pitrScenes), backupcheck.SceneRestoreCausalPairSplit), ignoreOcc(runBackupFaultVariant(backupClockSkewRefLSNPITRFaultRun))},
 			{"PAUSE BACKGROUND and --quiesce with SIGKILL, overdue INFLIGHT settlement, and RESUME BACKGROUND", check.QuiesceSceneNames(), ignoreOcc(quiesceDestinationFaultRun)},
 			{"an aborted online clone followed by a live concurrent clone booted quiesced with a fresh admin credential", []string{SceneCloneOnlineQuiesced}, ignoreOcc(runBackupFaultVariant(cloneOnlineQuiescedFaultRun))},
 			{"a RUNNING online DDL job with a committed chunk across an unreachable backup destination, recovery, restore, and authenticated clone", jobBackupDestinationScenes(), ignoreOcc(runBackupFaultVariant(jobBackupDestinationFaultRun))},

@@ -821,13 +821,43 @@ func (o *BackupObservation) UnmarshalJSON(data []byte) error {
 	return o.Validate()
 }
 
+// BackupCausalPairRecord links a sequential tenant table write (First) with
+// the Global SHARED table write (Second) that follows it, along with their
+// respective marker IDs.
+type BackupCausalPairRecord struct {
+	First        BackupTableWrite `json:"first"`
+	FirstMarker  int64            `json:"first_marker"`
+	Second       BackupTableWrite `json:"second"`
+	SecondMarker int64            `json:"second_marker"`
+}
+
+// Validate checks that First targets a tenant table, Second targets a SHARED
+// table, both specify non-empty table names, and both carry non-zero markers.
+func (r BackupCausalPairRecord) Validate() error {
+	tenant, hasTenant := r.First.Tenant.Get()
+	if !hasTenant || tenant == "" {
+		return errors.New("backup causal pair first write requires a non-empty tenant")
+	}
+	if r.Second.Tenant.IsSome() {
+		return errors.New("backup causal pair second write must target a SHARED table")
+	}
+	if r.First.Table == "" || r.Second.Table == "" {
+		return errors.New("backup causal pair requires non-empty table names")
+	}
+	if r.FirstMarker == 0 || r.SecondMarker == 0 {
+		return errors.New("backup causal pair requires non-zero markers")
+	}
+	return nil
+}
+
 // BackupSidecar persists pre-send commit-verification inputs and
 // archive/restore/quiesce observations for one server life alongside its
 // JSONL event stream.
 type BackupSidecar struct {
-	Life         int                   `json:"life"`
-	PreSend      []BackupPreSendRecord `json:"pre_send,omitempty"`
-	Observations []BackupObservation   `json:"observations,omitempty"`
+	Life         int                      `json:"life"`
+	PreSend      []BackupPreSendRecord    `json:"pre_send,omitempty"`
+	CausalPairs  []BackupCausalPairRecord `json:"causal_pairs,omitempty"`
+	Observations []BackupObservation      `json:"observations,omitempty"`
 }
 
 // Validate checks record ordering, action variants, and observations.
@@ -850,6 +880,11 @@ func (sc BackupSidecar) Validate() error {
 		}
 		if err := p.Action.Validate(); err != nil {
 			return fmt.Errorf("backup sidecar pre_send[%d]: %w", i, err)
+		}
+	}
+	for i, cp := range sc.CausalPairs {
+		if err := cp.Validate(); err != nil {
+			return fmt.Errorf("backup sidecar causal_pairs[%d]: %w", i, err)
 		}
 	}
 	for i, obs := range sc.Observations {
@@ -931,6 +966,7 @@ func ReadBackupSidecarFile(path string) (BackupSidecar, error) {
 type BackupPrefix struct {
 	Ops          []Op
 	PreSendByOp  map[int][]BackupPreSendRecord
+	CausalPairs  []BackupCausalPairRecord
 	UnendedOps   []int
 	Observations []BackupObservation
 }
@@ -962,6 +998,7 @@ func ReconstructBackupPrefix(events []Event, sidecar BackupSidecar) (BackupPrefi
 	return BackupPrefix{
 		Ops:          ops,
 		PreSendByOp:  byOp,
+		CausalPairs:  slices.Clone(sidecar.CausalPairs),
 		UnendedOps:   unended,
 		Observations: slices.Clone(sidecar.Observations),
 	}, nil

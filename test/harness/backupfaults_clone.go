@@ -188,7 +188,7 @@ func cloneOnlineQuiescedFaultRun(ctx context.Context, dir string, s Seed, defect
 	}
 	layout := sqlmodel.DefaultTenantLayout()
 	plan := workload.BackupBuildWorkload(uint64(s), layout, workload.BackupMarkerBase)
-	for _, step := range plan.Steps {
+	for _, step := range plan.AllSteps() {
 		if err := sendCheckedOp(ctx, srcClient, 0, step.Op, rec, nil); err != nil {
 			_, _, serr := endServer(pSrc, dir, 0, syscall.SIGTERM)
 			return 0, errors.Join(err, serr)

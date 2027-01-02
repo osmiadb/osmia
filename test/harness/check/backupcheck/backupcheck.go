@@ -55,7 +55,8 @@ const (
 	SceneRestoreOver64Shards    = "restore_over_64_shards"
 	SceneRestoreOutboxCausal    = "restore_outbox_causal"
 	SceneRestorePITR            = "restore_pitr"
-	SceneRestoreRefLSNAndOutbox = "restore_ref_lsn_and_outbox"
+	SceneRestoreRefLSN          = "restore_ref_lsn"
+	SceneRestoreCausalPairSplit = "restore_causal_pair_split"
 )
 
 // SceneNames lists the OP-2 restore scenes tracked by backupcheck.
@@ -66,14 +67,15 @@ var SceneNames = []string{
 	SceneRestoreOver64Shards,
 	SceneRestoreOutboxCausal,
 	SceneRestorePITR,
-	SceneRestoreRefLSNAndOutbox,
+	SceneRestoreRefLSN,
+	SceneRestoreCausalPairSplit,
 }
 
 // CompletionSceneNames lists the backupcheck scenes guaranteed by the
 // completion destination-fault runs.
 var CompletionSceneNames = []string{
 	SceneRestorePITR,
-	SceneRestoreRefLSNAndOutbox,
+	SceneRestoreRefLSN,
 }
 
 // FixupMode is the oracle's independent sealed representation of pre-start
@@ -575,8 +577,11 @@ func CheckRestore(in Input) (retErr error) {
 		if in.Target.IsSome() {
 			in.Findings.RecordScene(SceneRestorePITR, 1)
 		}
-		if maxRefLSN > 0 && sawOutbox {
-			in.Findings.RecordScene(SceneRestoreRefLSNAndOutbox, 1)
+		if maxRefLSN > 0 {
+			in.Findings.RecordScene(SceneRestoreRefLSN, 1)
+		}
+		if preSend != nil && preSend.sawCausalPairSplit {
+			in.Findings.RecordScene(SceneRestoreCausalPairSplit, 1)
 		}
 	}
 	return nil

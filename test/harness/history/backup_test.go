@@ -396,3 +396,130 @@ func TestBackupEventEmitJSONRoundTripAndValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestBackupCausalPairRecordRoundTripAndValidation(t *testing.T) {
+	pair := BackupCausalPairRecord{
+		First: BackupTableWrite{
+			Tenant: opt.Some("bk-src"),
+			Table:  "bk_out",
+			Key:    11,
+			Value:  "cp-t0",
+		},
+		FirstMarker: 101,
+		Second: BackupTableWrite{
+			Table: "bk_cfg",
+			Key:   11,
+			Value: "cp-g0",
+		},
+		SecondMarker: 102,
+	}
+	sc := BackupSidecar{
+		Life:        1,
+		CausalPairs: []BackupCausalPairRecord{pair},
+	}
+	path := filepath.Join(t.TempDir(), "life-1.backup.json")
+	if err := WriteBackupSidecarFile(path, sc); err != nil {
+		t.Fatalf("WriteBackupSidecarFile: %v", err)
+	}
+	got, err := ReadBackupSidecarFile(path)
+	if err != nil {
+		t.Fatalf("ReadBackupSidecarFile: %v", err)
+	}
+	if !reflect.DeepEqual(got, sc) {
+		t.Fatalf("sidecar round-trip mismatch:\ngot:  %+v\nwant: %+v", got, sc)
+	}
+	prefix, err := ReconstructBackupPrefix(nil, got)
+	if err != nil {
+		t.Fatalf("ReconstructBackupPrefix: %v", err)
+	}
+	if !reflect.DeepEqual(prefix.CausalPairs, sc.CausalPairs) {
+		t.Fatalf("prefix CausalPairs = %+v, want %+v", prefix.CausalPairs, sc.CausalPairs)
+	}
+
+	invalid := []struct {
+		name string
+		pair BackupCausalPairRecord
+	}{
+		{
+			name: "first missing tenant",
+			pair: BackupCausalPairRecord{
+				First:        BackupTableWrite{Table: "bk_out", Key: 11, Value: "t"},
+				FirstMarker:  101,
+				Second:       BackupTableWrite{Table: "bk_cfg", Key: 11, Value: "g"},
+				SecondMarker: 102,
+			},
+		},
+		{
+			name: "first empty tenant",
+			pair: BackupCausalPairRecord{
+				First:        BackupTableWrite{Tenant: opt.Some(""), Table: "bk_out", Key: 11, Value: "t"},
+				FirstMarker:  101,
+				Second:       BackupTableWrite{Table: "bk_cfg", Key: 11, Value: "g"},
+				SecondMarker: 102,
+			},
+		},
+		{
+			name: "second has tenant",
+			pair: BackupCausalPairRecord{
+				First:        BackupTableWrite{Tenant: opt.Some("bk-src"), Table: "bk_out", Key: 11, Value: "t"},
+				FirstMarker:  101,
+				Second:       BackupTableWrite{Tenant: opt.Some("bk-src"), Table: "bk_cfg", Key: 11, Value: "g"},
+				SecondMarker: 102,
+			},
+		},
+		{
+			name: "empty first table",
+			pair: BackupCausalPairRecord{
+				First:        BackupTableWrite{Tenant: opt.Some("bk-src"), Table: "", Key: 11, Value: "t"},
+				FirstMarker:  101,
+				Second:       BackupTableWrite{Table: "bk_cfg", Key: 11, Value: "g"},
+				SecondMarker: 102,
+			},
+		},
+		{
+			name: "empty second table",
+			pair: BackupCausalPairRecord{
+				First:        BackupTableWrite{Tenant: opt.Some("bk-src"), Table: "bk_out", Key: 11, Value: "t"},
+				FirstMarker:  101,
+				Second:       BackupTableWrite{Table: "", Key: 11, Value: "g"},
+				SecondMarker: 102,
+			},
+		},
+		{
+			name: "zero first marker",
+			pair: BackupCausalPairRecord{
+				First:        BackupTableWrite{Tenant: opt.Some("bk-src"), Table: "bk_out", Key: 11, Value: "t"},
+				FirstMarker:  0,
+				Second:       BackupTableWrite{Table: "bk_cfg", Key: 11, Value: "g"},
+				SecondMarker: 102,
+			},
+		},
+		{
+			name: "zero second marker",
+			pair: BackupCausalPairRecord{
+				First:        BackupTableWrite{Tenant: opt.Some("bk-src"), Table: "bk_out", Key: 11, Value: "t"},
+				FirstMarker:  101,
+				Second:       BackupTableWrite{Table: "bk_cfg", Key: 11, Value: "g"},
+				SecondMarker: 0,
+			},
+		},
+	}
+	for _, tc := range invalid {
+		t.Run("reject "+tc.name, func(t *testing.T) {
+			bad := BackupSidecar{Life: 1, CausalPairs: []BackupCausalPairRecord{tc.pair}}
+			var buf bytes.Buffer
+			if err := WriteBackupSidecar(&buf, bad); err == nil {
+				t.Fatalf("WriteBackupSidecar accepted invalid causal pair %+v", tc.pair)
+			}
+			if _, err := ReconstructBackupPrefix(nil, bad); err == nil {
+				t.Fatalf("ReconstructBackupPrefix accepted invalid causal pair %+v", tc.pair)
+			}
+		})
+	}
+	t.Run("reject unknown member", func(t *testing.T) {
+		raw := `{"life":1,"causal_pairs":[{"first":{"tenant":"bk-src","table":"bk_out","key":11,"value":"t"},"first_marker":101,"second":{"table":"bk_cfg","key":11,"value":"g"},"second_marker":102,"extra":true}]}`
+		if _, err := ReadBackupSidecar(strings.NewReader(raw)); err == nil {
+			t.Fatalf("ReadBackupSidecar accepted unknown causal pair member: %s", raw)
+		}
+	})
+}

@@ -178,6 +178,7 @@ var checkInternal = []string{
 	"testkit/backgroundtest",
 	"testkit/leakcheck",
 	"testkit/testport",
+	"testkit/workmeter",
 }
 
 // checkAllowedInternal reports whether test/harness/check may import

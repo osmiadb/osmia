@@ -449,7 +449,7 @@ func jobKillFaultRun(ctx context.Context, root string, s Seed, defects []string)
 			env.opRec.answer(opID, env.life, endOfM33Err(err))
 			return err
 		}
-		_, cerr := st.Receive()
+		msg, cerr := st.Receive()
 		if cerr != nil {
 			end := endOfM33Err(cerr)
 			end.Finish = opt.Some(history.FinishCommit)
@@ -459,7 +459,7 @@ func jobKillFaultRun(ctx context.Context, root string, s Seed, defects []string)
 			env.opRec.answer(opID, env.life, history.EndRequestEvent{
 				Outcome:  history.OK,
 				Finish:   opt.Some(history.FinishCommit),
-				Response: opt.Some(history.Response{Results: stepResults}),
+				Response: opt.Some(history.Response{Results: stepResults, Stamp: optString(msg.GetCommitted().GetStamp())}),
 			})
 		}
 		isConflict, reason := interactiveCommitConflict(cerr)

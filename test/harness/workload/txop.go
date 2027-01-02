@@ -26,6 +26,10 @@ type TxOp struct {
 	// MinLatestCatalog asks the worker to attach the latest catalog version
 	// seen from a prior DDL response via x-osmia-min-catalog-version.
 	MinLatestCatalog bool
+	// AfterLastStamp asks the worker to attach the signed stamp from the
+	// previous OK response in the same worker as ExecuteTx.after_stamp or
+	// CommitTx.after_stamp.
+	AfterLastStamp bool
 	// Planned says that the request belongs to the online-change worker, whose
 	// client neither cuts it nor assigns it a generated idempotency key.
 	Planned bool

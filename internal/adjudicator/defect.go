@@ -114,6 +114,10 @@ const (
 	// defectSkipsHLCAdvance makes the receiver of a delivery not advance
 	// its clock past the stamps of the events of the sender (EV-11).
 	defectSkipsHLCAdvance = testport.OutboxSkipsHlcAdvance
+	// defectAfterStampSkipsHLCAdvance makes a non-catalog, non-outbox commit
+	// whose MinCommitTime is after the shard's previous stamp use
+	// MinCommitTime as its stamp instead of advancing strictly past it (TX-7).
+	defectAfterStampSkipsHLCAdvance = testport.AfterStampSkipsHlcAdvance
 )
 
 // The defects of the leader clock:

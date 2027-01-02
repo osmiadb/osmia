@@ -1140,6 +1140,9 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if defectOn(defectSkipsHLCAdvance) {
 		et.stamp = unadvancedReceiverStamp(req.StreamOps, a.appender.receiver.last(), et.stamp)
 	}
+	if defectOn(defectAfterStampSkipsHLCAdvance) {
+		et = unadvancedAfterStamp(req.MinCommitTime, changesCatalog, req.StreamOps, a.appender.receiver.last(), et)
+	}
 	stamp, date := et.stamp, et.date
 	now := date.Time()
 	deletable = min(deletable, date)

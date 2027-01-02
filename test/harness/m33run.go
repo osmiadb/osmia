@@ -465,7 +465,7 @@ func sendM33TxRequest(ctx context.Context, cl *serverClient, worker int, req his
 			}
 			return nil
 		}
-		res, serr := buildM33TxResponse(resp.GetReplayed(), resp.GetResults())
+		res, serr := buildM33TxResponse(resp.GetReplayed(), "", resp.GetResults())
 		if serr != nil {
 			rec.answer(opID, worker, endOfM33Err(serr))
 			return serr
@@ -487,7 +487,7 @@ func sendM33TxRequest(ctx context.Context, cl *serverClient, worker int, req his
 		}
 		return nil
 	}
-	res, serr := buildM33TxResponse(resp.GetReplayed(), resp.GetResults())
+	res, serr := buildM33TxResponse(resp.GetReplayed(), resp.GetStamp(), resp.GetResults())
 	if serr != nil {
 		rec.answer(opID, worker, endOfM33Err(serr))
 		return serr
@@ -496,8 +496,8 @@ func sendM33TxRequest(ctx context.Context, cl *serverClient, worker int, req his
 	return nil
 }
 
-func buildM33TxResponse(replayed bool, results []*osmiav1.StepResult) (*history.Response, error) {
-	res := &history.Response{Replayed: replayed}
+func buildM33TxResponse(replayed bool, stamp string, results []*osmiav1.StepResult) (*history.Response, error) {
+	res := &history.Response{Replayed: replayed, Stamp: optString(stamp)}
 	for _, r := range results {
 		sr, err := stepResultOf(r)
 		if err != nil {
@@ -541,6 +541,7 @@ func execM33Query(ctx context.Context, cl *serverClient, tenant, tag, sql string
 	}
 	var cols []*osmiav1.Column
 	var rows []*osmiav1.Row
+	var stamp string
 	for first := true; ; first = false {
 		part, rerr := stream.Receive()
 		if errors.Is(rerr, io.EOF) {
@@ -553,6 +554,7 @@ func execM33Query(ctx context.Context, cl *serverClient, tenant, tag, sql string
 			cols = part.GetColumns()
 		}
 		rows = append(rows, part.GetRows()...)
+		stamp = part.GetStamp()
 	}
 	if err := stream.Close(); err != nil {
 		return nil, err
@@ -561,7 +563,7 @@ func execM33Query(ctx context.Context, cl *serverClient, tenant, tag, sql string
 	if err != nil {
 		return nil, err
 	}
-	return &history.Response{Results: []history.StepResult{sr}}, nil
+	return &history.Response{Results: []history.StepResult{sr}, Stamp: optString(stamp)}, nil
 }
 
 func endOfM33KillTargetErr(err error) (history.EndRequestEvent, string) {

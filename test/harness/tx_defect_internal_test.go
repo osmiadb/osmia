@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/workload"
 )
@@ -222,6 +223,27 @@ func clockBack(ctx context.Context, root string, s Seed, defects []string) (*Res
 // the entries of the second life go back, and the harness reports TX-7.
 func TestRunFaultsReportsALeaderTimeThatGoesBack(t *testing.T) {
 	checkDefect(t, "leader_time_goes_back", ofInvariant("TX-7"), clockBack)
+}
+
+// TestRunFaultsReportsAfterStampSkipsHLCAdvance runs the sequential 2-shard
+// after_stamp workload with after_stamp_skips_hlc_advance enabled. Shard B
+// commits at minCommitTime instead of strictly advancing past Shard A's
+// stamp, and clockcheck reports TX-7. Each case keeps the after_stamp of the
+// requests of one method only, so that its violation comes from that path.
+func TestRunFaultsReportsAfterStampSkipsHLCAdvance(t *testing.T) {
+	for _, method := range []string{history.MethodExecuteTx, history.MethodTransaction} {
+		t.Run(method, func(t *testing.T) {
+			checkDefect(t, testport.AfterStampSkipsHlcAdvance, ofViolation("TX-7", "which is not after after_stamp"), serverScript(func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
+				ops := workload.AfterStampPlan(p)
+				for i := range ops {
+					if ops[i].Method() != method {
+						ops[i].AfterLastStamp = false
+					}
+				}
+				return ops
+			}))
+		})
+	}
 }
 
 // TestRunFaultsReportsAUUIDv7ThatGoesBack runs a server whose clock goes

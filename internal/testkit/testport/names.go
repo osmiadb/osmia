@@ -141,6 +141,7 @@ const (
 	OutboxSkipsInboxDedup                     = "outbox_skips_inbox_dedup"
 	OutboxReordersGroupEvents                 = "outbox_reorders_group_events"
 	OutboxSkipsHlcAdvance                     = "outbox_skips_hlc_advance"
+	AfterStampSkipsHlcAdvance                 = "after_stamp_skips_hlc_advance"
 	OutboxDeliversWhilePaused                 = "outbox_delivers_while_paused"
 	OutboxDeliversToFencedTenant              = "outbox_delivers_to_fenced_tenant"
 	PurgeKeepsOutboxOrDedup                   = "purge_keeps_outbox_or_dedup"

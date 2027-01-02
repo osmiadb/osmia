@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/format/stamp"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -2837,4 +2838,527 @@ func TestAssignWindowsUnionsCandidateSends(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireViolation(t, vsOut, "TX-7", "outside every reachable harness clock interval")
+}
+
+func testStampIdentity(t *testing.T, seed byte) stamp.Identity {
+	t.Helper()
+	var dbRaw [ids.DatabaseIDSize]byte
+	var histRaw [ids.HistoryIDSize]byte
+	var keyRaw [stamp.SigningKeySize]byte
+	for i := range dbRaw {
+		dbRaw[i] = seed + byte(i+1)
+	}
+	for i := range histRaw {
+		histRaw[i] = seed ^ byte(0xa5+i)
+		if histRaw[i] == 0 {
+			histRaw[i] = 1
+		}
+	}
+	for i := range keyRaw {
+		keyRaw[i] = seed + byte(i*17+31)
+		if keyRaw[i] == 0 {
+			keyRaw[i] = 0x5a
+		}
+	}
+	dbID, err := ids.DatabaseIDFromBytes(dbRaw[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	histID, err := ids.HistoryIDFromBytes(histRaw[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	dh, err := ids.NewDatabaseHistory(dbID, 1, histID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sk, err := stamp.DecodeSigningKey(keyRaw[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	ident, err := stamp.NewIdentity(dh, sk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ident
+}
+
+func mustMetaIdentityCommit(t *testing.T, ident stamp.Identity, lsn logentry.LSN, at time.Time) history.Commit {
+	t.Helper()
+	dhBytes := ident.History().Bytes()
+	skBytes := ident.SigningKey().Bytes()
+	return history.Commit{
+		LSN: lsn,
+		Data: mustEncodeEntry(t, at, at,
+			logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: dhBytes[:]},
+			logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: skBytes[:]},
+		),
+	}
+}
+
+func mustSignStamp(t *testing.T, ident stamp.Identity, at time.Time) string {
+	t.Helper()
+	tok, err := ident.Sign(ids.StampOf(at))
+	if err != nil {
+		t.Fatalf("ident.Sign: %v", err)
+	}
+	return tok
+}
+
+func TestSignedStampAndAfterStampChecks(t *testing.T) {
+	ident := testStampIdentity(t, 1)
+	otherIdent := testStampIdentity(t, 9)
+	t1 := baseTime
+	t2 := baseTime.Add(10 * time.Microsecond)
+	t3 := baseTime.Add(20 * time.Microsecond)
+	t4 := baseTime.Add(30 * time.Microsecond)
+	s1 := mustSignStamp(t, ident, t1)
+	s2 := mustSignStamp(t, ident, t2)
+	s3 := mustSignStamp(t, ident, t3)
+	s4 := mustSignStamp(t, ident, t4)
+	metaCommits := []history.Commit{mustMetaIdentityCommit(t, ident, 1, t1)}
+
+	shardA := shardmap.Default().Ranges[0].ShardID
+	shardB := shardmap.Default().Ranges[1].ShardID
+
+	t.Run("valid cross-shard after_stamp chain passes", func(t *testing.T) {
+		ops := []history.Op{
+			{ID: 0, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("ta"), Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "INSERT INTO t VALUES (1)"}}}}, Response: &history.Response{Stamp: opt.Some(s1)}},
+			{ID: 1, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("tb"), Body: history.ExecuteTxRequest{AfterStamp: opt.Some(s1), Steps: []history.Step{{SQL: "INSERT INTO t VALUES (2)"}}}}, Response: &history.Response{Stamp: opt.Some(s2)}},
+			{ID: 2, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("ta"), Body: history.QueryRequest{Step: history.Step{SQL: "SELECT 1"}}}, Response: &history.Response{Stamp: opt.Some(s3)}},
+			{ID: 3, Outcome: history.OK, Finish: history.FinishCommit, Request: &history.Request{Tenant: opt.Some("tb"), Body: history.TransactionRequest{AfterStamp: opt.Some(s3), Steps: []history.Step{{SQL: "INSERT INTO t VALUES (3)"}}}}, Response: &history.Response{Stamp: opt.Some(s4)}},
+		}
+		vs, err := clockcheck.Check(clockcheck.Input{
+			CommitsByShard: map[ids.ShardID][]history.Commit{
+				shardmap.MetaID: metaCommits,
+				shardA:          {{LSN: 1, Data: mustEncodeEntry(t, t1, t1)}},
+				shardB: {
+					{LSN: 1, Data: mustEncodeEntry(t, t2, t2)},
+					{LSN: 2, Data: mustEncodeEntry(t, t4, t4)},
+				},
+			},
+			Ops: ops,
+			CommitOps: oneSend(map[checkcore.CommitRef]int{
+				{Shard: shardA, LSN: 1}: 0,
+				{Shard: shardB, LSN: 1}: 1,
+				{Shard: shardB, LSN: 2}: 3,
+			}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireNoViolations(t, vs)
+	})
+
+	t.Run("after_stamp equal to and greater than commit stamp rejected", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			commit time.Time
+			after  string
+		}{
+			{"equal", t2, s2},
+			{"less", t1, s2},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ops := []history.Op{{
+					ID:       0,
+					Outcome:  history.OK,
+					Request:  &history.Request{Tenant: opt.Some("tb"), Body: history.ExecuteTxRequest{AfterStamp: opt.Some(tc.after), Steps: []history.Step{{SQL: "INSERT INTO t VALUES (1)"}}}},
+					Response: &history.Response{Stamp: opt.Some(mustSignStamp(t, ident, tc.commit))},
+				}}
+				vs, err := clockcheck.Check(clockcheck.Input{
+					CommitsByShard: map[ids.ShardID][]history.Commit{
+						shardmap.MetaID: metaCommits,
+						shardB:          {{LSN: 1, Data: mustEncodeEntry(t, tc.commit, tc.commit)}},
+					},
+					Ops:       ops,
+					CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shardB, LSN: 1}: 0}),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				requireViolation(t, vs, "TX-7", "which is not after after_stamp")
+			})
+		}
+	})
+
+	t.Run("multi-candidate opCands uses minimum after_stamp and skips mixed", func(t *testing.T) {
+		ops := []history.Op{
+			{ID: 0, Outcome: history.Unknown, Request: &history.Request{Tenant: opt.Some("tb"), Body: history.ExecuteTxRequest{AfterStamp: opt.Some(s3), Steps: []history.Step{{SQL: "INSERT INTO t VALUES (1)"}}}}},
+			{ID: 1, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("tb"), Body: history.ExecuteTxRequest{AfterStamp: opt.Some(s1), Steps: []history.Step{{SQL: "INSERT INTO t VALUES (1)"}}}}, Response: &history.Response{Stamp: opt.Some(s2)}},
+		}
+		// commit at t2 is > min(s3, s1) == s1, so valid.
+		vs, err := clockcheck.Check(clockcheck.Input{
+			CommitsByShard: map[ids.ShardID][]history.Commit{
+				shardmap.MetaID: metaCommits,
+				shardB:          {{LSN: 1, Data: mustEncodeEntry(t, t2, t2)}},
+			},
+			Ops:       ops,
+			CommitOps: candidates(map[checkcore.CommitRef][]int{{Shard: shardB, LSN: 1}: {0, 1}}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireNoViolations(t, vs)
+
+		// commit at t1 is == min(s3, s1) == s1, so violated.
+		ops[1].Response = &history.Response{Stamp: opt.Some(s1)}
+		vsBad, err := clockcheck.Check(clockcheck.Input{
+			CommitsByShard: map[ids.ShardID][]history.Commit{
+				shardmap.MetaID: metaCommits,
+				shardB:          {{LSN: 1, Data: mustEncodeEntry(t, t1, t1)}},
+			},
+			Ops:       ops,
+			CommitOps: candidates(map[checkcore.CommitRef][]int{{Shard: shardB, LSN: 1}: {0, 1}}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireViolation(t, vsBad, "TX-7", "which is not after after_stamp")
+
+		// Candidate 0 missing AfterStamp skips the entry check cleanly.
+		ops[0].Request.Body = history.ExecuteTxRequest{Steps: []history.Step{{SQL: "INSERT INTO t VALUES (1)"}}}
+		vsSkip, err := clockcheck.Check(clockcheck.Input{
+			CommitsByShard: map[ids.ShardID][]history.Commit{
+				shardmap.MetaID: metaCommits,
+				shardB:          {{LSN: 1, Data: mustEncodeEntry(t, t1, t1)}},
+			},
+			Ops:       ops,
+			CommitOps: candidates(map[checkcore.CommitRef][]int{{Shard: shardB, LSN: 1}: {0, 1}}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireNoViolations(t, vsSkip)
+	})
+
+	t.Run("missing forged wrong-history and mismatched response stamps rejected", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			resp   *history.Response
+			commit *history.Commit
+			substr string
+		}{
+			{"missing", &history.Response{}, nil, "without a response stamp"},
+			{"empty", &history.Response{Stamp: opt.Some("")}, nil, "without a response stamp"},
+			{"corrupt", &history.Response{Stamp: opt.Some("s1.bad")}, nil, "invalid response stamp"},
+			{"wrong_key", &history.Response{Stamp: opt.Some(mustSignStamp(t, otherIdent, t1))}, nil, "invalid response stamp"},
+			{"mismatch_entry", &history.Response{Stamp: opt.Some(s2)}, &history.Commit{LSN: 1, Data: mustEncodeEntry(t, t1, t1)}, "does not match response stamp"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				commits := map[ids.ShardID][]history.Commit{shardmap.MetaID: metaCommits}
+				var cfunc func(ids.ShardID, logentry.LSN) ([]int, bool)
+				if tc.commit != nil {
+					commits[shardA] = []history.Commit{*tc.commit}
+					cfunc = oneSend(map[checkcore.CommitRef]int{{Shard: shardA, LSN: 1}: 0})
+				}
+				vs, err := clockcheck.Check(clockcheck.Input{
+					CommitsByShard: commits,
+					Ops: []history.Op{{
+						ID:       0,
+						Outcome:  history.OK,
+						Request:  &history.Request{Tenant: opt.Some("ta"), Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "INSERT INTO t VALUES (1)"}}}},
+						Response: tc.resp,
+					}},
+					CommitOps: cfunc,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				requireViolation(t, vs, "TX-7", tc.substr)
+			})
+		}
+	})
+
+	t.Run("replayed response allowed to differ from commit entry stamp", func(t *testing.T) {
+		vs, err := clockcheck.Check(clockcheck.Input{
+			CommitsByShard: map[ids.ShardID][]history.Commit{
+				shardmap.MetaID: metaCommits,
+				shardA:          {{LSN: 1, Data: mustEncodeEntry(t, t1, t1)}},
+			},
+			Ops: []history.Op{{
+				ID:       0,
+				Outcome:  history.OK,
+				Request:  &history.Request{Tenant: opt.Some("ta"), Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "INSERT INTO t VALUES (1)"}}}},
+				Response: &history.Response{Replayed: true, Stamp: opt.Some(s2)},
+			}},
+			CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shardA, LSN: 1}: 0}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireNoViolations(t, vs)
+	})
+
+	t.Run("catalog DDL excluded, ALTER CLUSTER and tenanted CREATE checked, nil response skipped", func(t *testing.T) {
+		ops := []history.Op{
+			{ID: 0, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "CREATE TABLE t (k INT64, PRIMARY KEY (k))"}}}}, Response: &history.Response{}},
+			{ID: 1, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "DROP TABLE t"}}}}, Response: &history.Response{}},
+			{ID: 2, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "GRANT SELECT ON t TO r"}}}}, Response: &history.Response{}},
+			{ID: 3, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "REVOKE SELECT ON t FROM r"}}}}, Response: &history.Response{}},
+			{ID: 4, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "alter table t add column x INT64"}}}}, Response: &history.Response{}},
+			{ID: 5, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Response: nil},
+		}
+		vs, err := clockcheck.Check(clockcheck.Input{
+			CommitsByShard: map[ids.ShardID][]history.Commit{shardmap.MetaID: metaCommits},
+			Ops:            ops,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireNoViolations(t, vs)
+
+		// ALTER CLUSTER and tenanted CREATE are NOT catalog RPC exclusions.
+		for _, tc := range []struct {
+			name string
+			req  history.Request
+		}{
+			{"alter_cluster", history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "ALTER CLUSTER SET x = 1"}}}}},
+			{"tenanted_create", history.Request{Tenant: opt.Some("ta"), Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "CREATE TABLE t (k INT64)"}}}}},
+		} {
+			vs, err := clockcheck.Check(clockcheck.Input{
+				CommitsByShard: map[ids.ShardID][]history.Commit{shardmap.MetaID: metaCommits},
+				Ops:            []history.Op{{ID: 0, Outcome: history.OK, Request: &tc.req, Response: &history.Response{}}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireViolation(t, vs, "TX-7", "without a response stamp")
+		}
+	})
+
+	t.Run("missing Meta commits or missing 0x2d key skips signed stamp checks", func(t *testing.T) {
+		op := history.Op{ID: 0, Outcome: history.OK, Request: &history.Request{Body: history.QueryRequest{Step: history.Step{SQL: "SELECT 1"}}}, Response: &history.Response{}}
+		vsNoMeta, err := clockcheck.Check(clockcheck.Input{
+			CommitsByShard: map[ids.ShardID][]history.Commit{shardmap.GlobalID: {{LSN: 1, Data: mustEncodeEntry(t, t1, t1)}}},
+			Ops:            []history.Op{op},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireNoViolations(t, vsNoMeta)
+
+		dhBytes := ident.History().Bytes()
+		skBytes := ident.SigningKey().Bytes()
+		sigKey := keyspace.StampSigningKeyKey()
+		sigUpper := append(append([]byte(nil), sigKey...), 0xff)
+
+		for name, meta := range map[string][]history.Commit{
+			"only_0x24": {{LSN: 1, Data: mustEncodeEntry(t, t1, t1, logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: dhBytes[:]})}},
+			"deleted_0x2d": {
+				mustMetaIdentityCommit(t, ident, 1, t1),
+				{LSN: 2, Data: mustEncodeEntry(t, t2, t2, logentry.TableDelete{Key: sigKey})},
+			},
+			"range_deleted_0x2d": {
+				mustMetaIdentityCommit(t, ident, 1, t1),
+				{LSN: 2, Data: mustEncodeEntry(t, t2, t2, logentry.TableDeleteRange{Lower: sigKey, Upper: sigUpper})},
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				vs, err := clockcheck.Check(clockcheck.Input{
+					CommitsByShard: map[ids.ShardID][]history.Commit{shardmap.MetaID: meta},
+					Ops:            []history.Op{op},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				requireNoViolations(t, vs)
+			})
+		}
+
+		// 0x2d without 0x24 is a malformed Meta identity.
+		vsBadMeta, err := clockcheck.Check(clockcheck.Input{
+			CommitsByShard: map[ids.ShardID][]history.Commit{
+				shardmap.MetaID: {{LSN: 1, Data: mustEncodeEntry(t, t1, t1, logentry.TablePut{Key: sigKey, Value: skBytes[:]})}},
+			},
+			Ops: []history.Op{op},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireViolation(t, vsBadMeta, "TX-7", "meta stamp identity is invalid")
+	})
+
+	t.Run("crash-truncated history without EndRequestEvent still checks after_stamp", func(t *testing.T) {
+		hist := []history.Event{
+			{Index: 0, Op: 0, Worker: 0, Kind: history.InvokeRequestEvent{
+				Request: history.Request{Tenant: opt.Some("tb"), Body: history.ExecuteTxRequest{AfterStamp: opt.Some(s2), Steps: []history.Step{{SQL: "INSERT INTO t VALUES (1)"}}}},
+			}},
+		}
+		ops, err := history.Ops(hist)
+		if err != nil {
+			t.Fatalf("history.Ops: %v", err)
+		}
+		vs, err := clockcheck.Check(clockcheck.Input{
+			CommitsByShard: map[ids.ShardID][]history.Commit{
+				shardmap.MetaID: metaCommits,
+				shardB:          {{LSN: 1, Data: mustEncodeEntry(t, t2, t2)}},
+			},
+			Ops:       ops,
+			History:   hist,
+			CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shardB, LSN: 1}: 0}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireViolation(t, vs, "TX-7", "which is not after after_stamp")
+	})
+
+	t.Run("invalid after_stamp ignored on Fail and reported on OK or committed Unknown", func(t *testing.T) {
+		failOp := history.Op{ID: 0, Outcome: history.Fail, Request: &history.Request{Body: history.ExecuteTxRequest{AfterStamp: opt.Some("s1.bad"), Steps: []history.Step{{SQL: "INSERT INTO t VALUES (1)"}}}}}
+		vsFail, err := clockcheck.Check(clockcheck.Input{
+			CommitsByShard: map[ids.ShardID][]history.Commit{shardmap.MetaID: metaCommits},
+			Ops:            []history.Op{failOp},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireNoViolations(t, vsFail)
+
+		okOp := history.Op{ID: 0, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{AfterStamp: opt.Some("s1.bad"), Steps: []history.Step{{SQL: "INSERT INTO t VALUES (1)"}}}}, Response: &history.Response{Stamp: opt.Some(s1)}}
+		vsOK, err := clockcheck.Check(clockcheck.Input{
+			CommitsByShard: map[ids.ShardID][]history.Commit{shardmap.MetaID: metaCommits},
+			Ops:            []history.Op{okOp},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireViolation(t, vsOK, "TX-7", "invalid after_stamp")
+
+		unkOp := history.Op{ID: 0, Outcome: history.Unknown, Request: &history.Request{Body: history.ExecuteTxRequest{AfterStamp: opt.Some("s1.bad"), Steps: []history.Step{{SQL: "INSERT INTO t VALUES (1)"}}}}}
+		vsUnk, err := clockcheck.Check(clockcheck.Input{
+			CommitsByShard: map[ids.ShardID][]history.Commit{
+				shardmap.MetaID: metaCommits,
+				shardB:          {{LSN: 1, Data: mustEncodeEntry(t, t2, t2)}},
+			},
+			Ops:       []history.Op{unkOp},
+			CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shardB, LSN: 1}: 0}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireViolation(t, vsUnk, "TX-7", "invalid after_stamp")
+	})
+}
+
+// stampCase is a run of one Data Shard under the identity of Meta.
+type stampCase struct {
+	ops     []history.Op
+	commits []history.Commit
+	cands   map[checkcore.CommitRef][]int
+	meta    []history.Commit
+}
+
+func checkStampCase(t *testing.T, ident stamp.Identity, shard ids.ShardID, c stampCase) []history.Violation {
+	t.Helper()
+	meta := append([]history.Commit{mustMetaIdentityCommit(t, ident, 1, baseTime)}, c.meta...)
+	vs, err := clockcheck.Check(clockcheck.Input{
+		CommitsByShard: map[ids.ShardID][]history.Commit{shardmap.MetaID: meta, shard: c.commits},
+		Ops:            c.ops,
+		CommitOps:      candidates(c.cands),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return vs
+}
+
+func TestSignedStampGuards(t *testing.T) {
+	ident := testStampIdentity(t, 1)
+	t1, t2, t3 := baseTime, baseTime.Add(10*time.Microsecond), baseTime.Add(20*time.Microsecond)
+	s1 := mustSignStamp(t, ident, t1)
+	s2 := mustSignStamp(t, ident, t2)
+	s3 := mustSignStamp(t, ident, t3)
+	shard := shardmap.Default().Ranges[0].ShardID
+	first := checkcore.CommitRef{Shard: shard, LSN: 1}
+	second := checkcore.CommitRef{Shard: shard, LSN: 2}
+	commit := func(lsn logentry.LSN, at time.Time) history.Commit {
+		return history.Commit{LSN: lsn, Data: mustEncodeEntry(t, at, at)}
+	}
+	// exec returns an ExecuteTx with the id, the outcome, the after_stamp when
+	// after is not empty, and the response stamp when resp is not empty.
+	exec := func(id int, outcome history.Outcome, after, resp string) history.Op {
+		body := history.ExecuteTxRequest{Steps: []history.Step{{SQL: "INSERT INTO t VALUES (1)"}}}
+		if after != "" {
+			body.AfterStamp = opt.Some(after)
+		}
+		op := history.Op{ID: id, Outcome: outcome, Request: &history.Request{Tenant: opt.Some("ta"), Body: body}}
+		if resp != "" {
+			op.Response = &history.Response{Stamp: opt.Some(resp)}
+		}
+		return op
+	}
+	replayed := exec(0, history.OK, "s1.bad", s2)
+	replayed.Response.Replayed = true
+	rollback := func(after opt.Val[string]) history.Op {
+		return history.Op{Outcome: history.OK, Finish: history.FinishRollback, Request: &history.Request{Tenant: opt.Some("ta"), Body: history.TransactionRequest{AfterStamp: after}}, Response: &history.Response{}}
+	}
+
+	for name, c := range map[string]stampCase{
+		"rollback without a response stamp":           {ops: []history.Op{rollback(opt.None[string]())}},
+		"rollback with an invalid after_stamp":        {ops: []history.Op{rollback(opt.Some("s1.bad"))}},
+		"replayed answer with an invalid after_stamp": {ops: []history.Op{replayed}},
+		"one operation of two entries": {
+			ops:     []history.Op{exec(0, history.OK, "", s2)},
+			commits: []history.Commit{commit(1, t1), commit(2, t2)},
+			cands:   map[checkcore.CommitRef][]int{first: {0}, second: {0}},
+		},
+		"two operations of one entry": {
+			ops:     []history.Op{exec(0, history.OK, "", s2), exec(1, history.Unknown, "", "")},
+			commits: []history.Commit{commit(1, t1)},
+			cands:   map[checkcore.CommitRef][]int{first: {0, 1}},
+		},
+		"valid candidate beside an unknown one with an invalid after_stamp": {
+			ops:     []history.Op{exec(0, history.Unknown, "s1.bad", ""), exec(1, history.OK, s1, s2)},
+			commits: []history.Commit{commit(1, t2)},
+			cands:   map[checkcore.CommitRef][]int{first: {0, 1}},
+		},
+		"candidate without after_stamp beside an unknown invalid one": {
+			ops:     []history.Op{exec(0, history.Unknown, "s1.bad", ""), exec(1, history.OK, "", s2)},
+			commits: []history.Commit{commit(1, t2)},
+			cands:   map[checkcore.CommitRef][]int{first: {0, 1}},
+		},
+		"later candidate after its after_stamp explains the entry": {
+			ops:     []history.Op{exec(0, history.Unknown, s3, ""), exec(1, history.OK, s1, s2)},
+			commits: []history.Commit{commit(1, t2)},
+			cands:   map[checkcore.CommitRef][]int{first: {0, 1}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			requireNoViolations(t, checkStampCase(t, ident, shard, c))
+		})
+	}
+
+	for name, tc := range map[string]struct {
+		c      stampCase
+		substr string
+	}{
+		"every candidate invalid": {
+			c: stampCase{
+				ops:     []history.Op{exec(0, history.Unknown, "s1.bad", ""), exec(1, history.Unknown, "s1.worse", "")},
+				commits: []history.Commit{commit(1, t2)},
+				cands:   map[checkcore.CommitRef][]int{first: {0, 1}},
+			},
+			substr: "invalid after_stamp",
+		},
+		"invalid candidate beside one that is too early": {
+			c: stampCase{
+				ops:     []history.Op{exec(0, history.Unknown, "s1.bad", ""), exec(1, history.Unknown, s3, "")},
+				commits: []history.Commit{commit(1, t2)},
+				cands:   map[checkcore.CommitRef][]int{first: {0, 1}},
+			},
+			substr: "which is not after after_stamp",
+		},
+		"range delete of the database ID": {
+			c: stampCase{meta: []history.Commit{{LSN: 2, Data: mustEncodeEntry(t, t2, t2, logentry.TableDeleteRange{
+				Lower: keyspace.DatabaseIdKey(),
+				Upper: append(slices.Clone(keyspace.DatabaseIdKey()), 0),
+			})}}},
+			substr: "meta stamp identity is invalid",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			requireViolation(t, checkStampCase(t, ident, shard, tc.c), "TX-7", tc.substr)
+		})
+	}
 }

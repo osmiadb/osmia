@@ -174,7 +174,8 @@ func sendSerial(ctx context.Context, addr string, auth authIdentity, request fun
 	}()
 	for k := range steps {
 		// The serial run sends each transaction once, and so with no
-		// idempotency key.
+		// idempotency key. It preserves AfterStamp so cross-shard ordering
+		// verifies against the seeded 0x24 and 0x2d database identity.
 		req := request(steps[k])
 		req.MinCatalogVersion = opt.None[string]()
 		req.Body = req.Match(history.RequestBodyCases[history.RequestBody]{

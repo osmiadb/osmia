@@ -159,11 +159,17 @@ func (c *serverClient) trySendPageWalk(ctx context.Context, life, w int, p workl
 	g := p.Match(workload.TxOpBodyCases[walkRes]{
 		ExecuteTx: func(workload.ExecuteTxBody) walkRes { return walkRes{} },
 		ExecuteTxPageWalk: func(b workload.ExecuteTxPageWalkBody) walkRes {
+			if p.AfterLastStamp {
+				return walkRes{handled: true, err: errPageWalkAfterStamp(w)}
+			}
 			v, e := c.sendExecPageWalk(ctx, life, w, p, b, minCatalogVersion, rec)
 			return walkRes{handled: true, ver: v, err: e}
 		},
 		Query: func(workload.QueryBody) walkRes { return walkRes{} },
 		QueryPageWalk: func(b workload.QueryPageWalkBody) walkRes {
+			if p.AfterLastStamp {
+				return walkRes{handled: true, err: errPageWalkAfterStamp(w)}
+			}
 			v, e := c.sendQueryPageWalk(ctx, life, w, p, b, minCatalogVersion, rec)
 			return walkRes{handled: true, ver: v, err: e}
 		},
@@ -171,6 +177,12 @@ func (c *serverClient) trySendPageWalk(ctx context.Context, life, w int, p workl
 		TransactionPageWalk: func(workload.TransactionPageWalkBody) walkRes { return walkRes{} },
 	})
 	return g.handled, g.ver, g.err
+}
+
+// errPageWalkAfterStamp is the error of a page walk that asks for the last
+// stamp. It is returned before the walk sends or records a request.
+func errPageWalkAfterStamp(w int) error {
+	return fmt.Errorf("worker %d: AfterLastStamp is not supported on page walks", w)
 }
 
 // awaitOpPreconditions waits for p's pre-send delay and live .cpart count

@@ -358,7 +358,7 @@ func (c *serverClient) send(ctx context.Context, req *history.Request) (*history
 				tenant:            tenant,
 				fenceToken:        fenceToken,
 				minCatalogVersion: minCat,
-				afterStamp:        valOrZero(b.AfterStamp),
+				afterStamp:        b.AfterStamp,
 				body: txDirectRun{
 					mode:        mode,
 					steps:       b.Steps,
@@ -374,7 +374,7 @@ func (c *serverClient) send(ctx context.Context, req *history.Request) (*history
 			if run.err != nil {
 				return sendResult{err: run.err}
 			}
-			return sendResult{res: &history.Response{Results: run.results, Replayed: run.replayed, Stamp: optString(run.stamp)}}
+			return sendResult{res: &history.Response{Results: run.results, Replayed: run.replayed, Stamp: run.stamp}}
 		},
 		ExecuteTx: func(b history.ExecuteTxRequest) sendResult {
 			settlements, err := settlementSteps(b.Settlements)
@@ -725,7 +725,10 @@ func sendAll(ctx context.Context, addr, entry string, auth authIdentity, life, w
 			c.close()
 		}
 	}()
-	var lastCatalogVersion, lastStamp string
+	var lastCatalogVersion string
+	// lastStamp is the stamp of the last request of the worker that was
+	// answered OK with one.
+	lastStamp := opt.None[string]()
 	receipts := receiptKeeper{}
 	for _, p := range ops {
 		e := entry
@@ -743,16 +746,13 @@ func sendAll(ctx context.Context, addr, entry string, auth authIdentity, life, w
 		if p.MinLatestCatalog {
 			minCat = lastCatalogVersion
 		}
-		afterStamp := ""
+		afterStamp := opt.None[string]()
 		if p.AfterLastStamp {
 			afterStamp = lastStamp
 		}
 		if handled, ver, err := c.trySendPageWalk(ctx, life, w, p, minCat, rec); err != nil {
 			return err
 		} else if handled {
-			if p.AfterLastStamp {
-				return fmt.Errorf("worker %d: AfterLastStamp is not supported on page walks", w)
-			}
 			if ver != "" {
 				lastCatalogVersion = ver
 			}
@@ -767,10 +767,8 @@ func sendAll(ctx context.Context, addr, entry string, auth authIdentity, life, w
 		if ver != "" {
 			lastCatalogVersion = ver
 		}
-		if o == history.OK && res != nil {
-			if st, ok := res.Stamp.Get(); ok && st != "" {
-				lastStamp = st
-			}
+		if o == history.OK && res != nil && res.Stamp.IsSome() {
+			lastStamp = res.Stamp
 		}
 		again := clearOpCutAndWait(p)
 		key := p.IdempotencyKey()
@@ -787,10 +785,8 @@ func sendAll(ctx context.Context, addr, entry string, auth authIdentity, life, w
 			if rver != "" {
 				lastCatalogVersion = rver
 			}
-			if o == history.OK && rres != nil {
-				if st, ok := rres.Stamp.Get(); ok && st != "" {
-					lastStamp = st
-				}
+			if o == history.OK && rres != nil && rres.Stamp.IsSome() {
+				lastStamp = rres.Stamp
 			}
 		}
 	}
@@ -832,7 +828,7 @@ func (c *serverClient) sendOp(ctx context.Context, life, w int, p workload.TxOp,
 	return c.sendOpCausal(ctx, life, w, p, minCatalogVersion, rec, nil)
 }
 
-func (c *serverClient) sendOpWithStamp(ctx context.Context, life, w int, p workload.TxOp, minCatalogVersion, afterStamp string, rec *recorder) (history.Outcome, string, *history.Response, error) {
+func (c *serverClient) sendOpWithStamp(ctx context.Context, life, w int, p workload.TxOp, minCatalogVersion string, afterStamp opt.Val[string], rec *recorder) (history.Outcome, string, *history.Response, error) {
 	end, ver, err := c.sendOpEndCausal(ctx, life, w, p, minCatalogVersion, afterStamp, rec, nil)
 	var res *history.Response
 	if r, ok := end.Response.Get(); ok {
@@ -845,7 +841,7 @@ func (c *serverClient) sendOpWithStamp(ctx context.Context, life, w int, p workl
 // CausalSettlements on the ExecuteTx request or the first recorded step of a
 // Transaction.
 func (c *serverClient) sendOpCausal(ctx context.Context, life, w int, p workload.TxOp, minCatalogVersion string, rec *recorder, causal []history.CausalSettlement) (history.Outcome, string, *history.Response, error) {
-	end, ver, err := c.sendOpEndCausal(ctx, life, w, p, minCatalogVersion, "", rec, causal)
+	end, ver, err := c.sendOpEndCausal(ctx, life, w, p, minCatalogVersion, opt.None[string](), rec, causal)
 	var res *history.Response
 	if r, ok := end.Response.Get(); ok {
 		res = &r
@@ -857,21 +853,31 @@ func (c *serverClient) sendOpCausal(ctx context.Context, life, w int, p workload
 // request that it records, with the reason of its error, and the catalog
 // version header.
 func (c *serverClient) sendOpEnd(ctx context.Context, life, w int, p workload.TxOp, minCatalogVersion string, rec *recorder) (history.EndRequestEvent, string, error) {
-	return c.sendOpEndCausal(ctx, life, w, p, minCatalogVersion, "", rec, nil)
+	return c.sendOpEndCausal(ctx, life, w, p, minCatalogVersion, opt.None[string](), rec, nil)
 }
 
-func applyAfterStamp(req *history.Request, afterStamp string) error {
+// applyAfterStamp sets afterStamp as the after_stamp of req, a batch or a
+// Transaction.
+func applyAfterStamp(req *history.Request, afterStamp opt.Val[string]) error {
 	var err error
 	req.Body = req.Match(history.RequestBodyCases[history.RequestBody]{
 		ExecuteTx: func(b history.ExecuteTxRequest) history.RequestBody {
-			if afterStamp != "" {
-				b.AfterStamp = opt.Some(afterStamp)
+			// None means that no earlier request of the worker was answered
+			// OK with a stamp, as when each one ended unknown or failed in a
+			// fault run. The request then has no token to send, and goes
+			// without after_stamp, so no check expects an order of it.
+			if afterStamp.IsSome() {
+				b.AfterStamp = afterStamp
 			}
 			return b
 		},
 		Transaction: func(b history.TransactionRequest) history.RequestBody {
-			if afterStamp != "" {
-				b.AfterStamp = opt.Some(afterStamp)
+			// None means that no earlier request of the worker was answered
+			// OK with a stamp, as when each one ended unknown or failed in a
+			// fault run. The request then has no token to send, and goes
+			// without after_stamp, so no check expects an order of it.
+			if afterStamp.IsSome() {
+				b.AfterStamp = afterStamp
 			}
 			return b
 		},
@@ -887,7 +893,7 @@ func applyAfterStamp(req *history.Request, afterStamp string) error {
 	return err
 }
 
-func (c *serverClient) sendOpEndCausal(ctx context.Context, life, w int, p workload.TxOp, minCatalogVersion, afterStamp string, rec *recorder, causal []history.CausalSettlement) (history.EndRequestEvent, string, error) {
+func (c *serverClient) sendOpEndCausal(ctx context.Context, life, w int, p workload.TxOp, minCatalogVersion string, afterStamp opt.Val[string], rec *recorder, causal []history.CausalSettlement) (history.EndRequestEvent, string, error) {
 	req, err := requestOfTxOp(c.entry, life, p, minCatalogVersion)
 	if err != nil {
 		return history.EndRequestEvent{}, "", fmt.Errorf("worker %d: build request: %w", w, err)
@@ -922,7 +928,7 @@ func (c *serverClient) sendOpEndCausal(ctx context.Context, life, w int, p workl
 	runTx := func(spec txRunSpec, btw opt.Val[workload.TxBetween]) sendOut {
 		spec.stepCausal = causal
 		if txReq, ok := req.Transaction(); ok {
-			spec.afterStamp = valOrZero(txReq.AfterStamp)
+			spec.afterStamp = txReq.AfterStamp
 		}
 		var ver string
 		skipped := btw

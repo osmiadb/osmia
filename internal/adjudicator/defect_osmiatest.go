@@ -72,9 +72,9 @@ func (d *scheduleDecider) blockingTick(sched ids.ObjectID, id [16]byte, seq ids.
 }
 
 // receiverStamps holds the stamp of the last entry of the shard, for
-// defectSkipsHLCAdvance: the one of the last entry that the Journal took, or
-// before the first, the one of the last entry before the term. Only the
-// holder of serial reads or writes it.
+// defectSkipsHLCAdvance and defectAfterStampSkipsHLCAdvance: the one of the
+// last entry that the Journal took, or before the first, the one of the last
+// entry before the term. Only the holder of serial reads or writes it.
 type receiverStamps struct {
 	stamp opt.Val[ids.Stamp]
 }

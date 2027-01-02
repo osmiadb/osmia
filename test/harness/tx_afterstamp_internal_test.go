@@ -136,12 +136,21 @@ func TestSendSerialPreservesAfterStampAndStripsKeys(t *testing.T) {
 
 	// Verify applyAfterStamp rejects Query and Control requests.
 	qReq := history.Request{Body: history.QueryRequest{Step: history.Step{SQL: "SELECT 1"}}}
-	if err := applyAfterStamp(&qReq, afterTok); err == nil {
+	if err := applyAfterStamp(&qReq, opt.Some(afterTok)); err == nil {
 		t.Fatal("applyAfterStamp accepted QueryRequest")
 	}
 	cReq := history.Request{Body: history.ControlRequest{SQL: "PAUSE BACKGROUND"}}
-	if err := applyAfterStamp(&cReq, afterTok); err == nil {
+	if err := applyAfterStamp(&cReq, opt.Some(afterTok)); err == nil {
 		t.Fatal("applyAfterStamp accepted ControlRequest")
+	}
+
+	// A missing stamp leaves the request without after_stamp.
+	noStamp := history.Request{Body: history.ExecuteTxRequest{}}
+	if err := applyAfterStamp(&noStamp, opt.None[string]()); err != nil {
+		t.Fatalf("applyAfterStamp(None): %v", err)
+	}
+	if ex, ok := noStamp.ExecuteTx(); !ok || ex.AfterStamp.IsSome() {
+		t.Fatalf("applyAfterStamp(None) set AfterStamp = %v", ex.AfterStamp)
 	}
 
 	// Verify sendAll forwards the prior OK response Stamp on ExecuteTx and CommitTx.
@@ -176,5 +185,32 @@ func TestSendSerialPreservesAfterStampAndStripsKeys(t *testing.T) {
 		if op.Response == nil || op.Response.Stamp != opt.Some(respTok) {
 			t.Fatalf("recorded op %d Response.Stamp = %+v, want Some(%q)", i, op.Response, respTok)
 		}
+	}
+}
+
+// TestSendAllRejectsAfterStampOnPageWalksBeforeSending checks that a page walk
+// that asks for the last stamp fails before it sends or records a request.
+func TestSendAllRejectsAfterStampOnPageWalksBeforeSending(t *testing.T) {
+	step := history.Step{SQL: "SELECT 1", PageSize: 1}
+	for name, body := range map[string]workload.TxOpBody{
+		"query": workload.QueryPageWalkBody{
+			Step: step, ChainID: opt.None[int](), Backward: false, MaxPages: 1, Yield: false,
+			Between: opt.None[workload.TxOp](), FollowUp: opt.None[workload.QueryPageFollowUp](),
+		},
+		"execute_tx": workload.ExecuteTxPageWalkBody{
+			Step: step, Backward: false, Finish: workload.PageWalkReadOnly(), Cut: opt.None[workload.BatchCut](),
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := &recorder{}
+			op := workload.TxOp{AfterLastStamp: true, Body: body}
+			err := sendAll(t.Context(), "127.0.0.1:1", history.EntryGRPC, authIdentity{}, 0, 0, []workload.TxOp{op}, rec)
+			if err == nil || !strings.Contains(err.Error(), "not supported on page walks") {
+				t.Fatalf("sendAll = %v, want the refusal of AfterLastStamp", err)
+			}
+			if n := len(rec.history()); n != 0 {
+				t.Fatalf("sendAll recorded %d events, want 0", n)
+			}
+		})
 	}
 }

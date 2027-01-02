@@ -111,6 +111,8 @@ func extractMetaIdentity(metaEntries []decodedShardEntry, f *checkcore.Findings)
 
 // checkSignedStamps verifies signed response stamps and cross-shard
 // after_stamp < commit_stamp ordering under TX-7 in O(|Ops| + |Commits|) time.
+// An invalid after_stamp of a send that was answered OK is a violation, except
+// on a replayed answer and on a rollback, whose token the server does not read.
 func checkSignedStamps(shardIDs []ids.ShardID, decoded map[ids.ShardID][]decodedShardEntry, ops []history.Op, metaIdent stamp.Identity, verify stampVerifier, f *checkcore.Findings) {
 	opRespStamp := make([]opt.Val[ids.Stamp], len(ops))
 	opAfterStamp := make([]opt.Val[ids.Stamp], len(ops))
@@ -159,7 +161,8 @@ func checkSignedStamps(shardIDs []ids.ShardID, decoded map[ids.ShardID][]decoded
 			st, err := parseAndVerifyStamp(raw, metaIdent, verify)
 			if err != nil {
 				opBadAfter[i] = err
-				if op.Outcome == history.OK {
+				replayed := op.Response != nil && op.Response.Replayed
+				if op.Outcome == history.OK && !replayed && op.Finish != history.FinishRollback {
 					reportedBadAfter[i] = true
 					f.AddViolation("TX-7", "operation %d (%s) has invalid after_stamp: %v", op.ID, op.Request.Method(), err)
 				}
@@ -193,37 +196,43 @@ func checkSignedStamps(shardIDs []ids.ShardID, decoded map[ids.ShardID][]decoded
 					}
 				}
 			}
-			if len(de.opCands) == 0 {
-				continue
-			}
-			allHaveAfter := true
-			var minAfter ids.Stamp
-			hasMin := false
-			for _, idx := range de.opCands {
-				if idx < 0 || idx >= len(ops) {
-					allHaveAfter = false
-					continue
-				}
-				if err := opBadAfter[idx]; err != nil {
-					if !reportedBadAfter[idx] {
-						reportedBadAfter[idx] = true
-						f.AddViolation("TX-7", "operation %d (%s) has invalid after_stamp: %v", ops[idx].ID, ops[idx].Request.Method(), err)
-					}
-					allHaveAfter = false
-					continue
-				}
-				st, ok := opAfterStamp[idx].Get()
-				if !ok {
-					allHaveAfter = false
-					continue
-				}
-				if !hasMin || st < minAfter {
-					minAfter, hasMin = st, true
-				}
-			}
-			if allHaveAfter && hasMin && de.entry.LeaderTime <= minAfter {
-				f.AddViolation("TX-7", "shard %q entry at LSN %d has stamp %d, which is not after after_stamp %d", de.shard, de.commit.LSN, de.entry.LeaderTime, minAfter)
-			}
+			checkAfterStamp(de, ops, opAfterStamp, opBadAfter, reportedBadAfter, f)
+		}
+	}
+}
+
+// checkAfterStamp reports the entry de when none of its candidate sends
+// explains it. A candidate explains de when its after_stamp is not invalid and
+// de is after it, if it has one. A candidate outside ops is unknown, and
+// explains de.
+func checkAfterStamp(de decodedShardEntry, ops []history.Op, opAfterStamp []opt.Val[ids.Stamp], opBadAfter []error, reportedBadAfter []bool, f *checkcore.Findings) {
+	if len(de.opCands) == 0 {
+		return
+	}
+	minAfter := opt.None[ids.Stamp]()
+	for _, idx := range de.opCands {
+		if idx < 0 || idx >= len(ops) {
+			return
+		}
+		if opBadAfter[idx] != nil {
+			continue
+		}
+		after, ok := opAfterStamp[idx].Get()
+		if !ok || de.entry.LeaderTime > after {
+			return
+		}
+		if least, has := minAfter.Get(); !has || after < least {
+			minAfter = opt.Some(after)
+		}
+	}
+	if least, ok := minAfter.Get(); ok {
+		f.AddViolation("TX-7", "shard %q entry at LSN %d has stamp %d, which is not after after_stamp %d", de.shard, de.commit.LSN, de.entry.LeaderTime, least)
+		return
+	}
+	for _, idx := range de.opCands {
+		if !reportedBadAfter[idx] {
+			reportedBadAfter[idx] = true
+			f.AddViolation("TX-7", "operation %d (%s) has invalid after_stamp: %v", ops[idx].ID, ops[idx].Request.Method(), opBadAfter[idx])
 		}
 	}
 }

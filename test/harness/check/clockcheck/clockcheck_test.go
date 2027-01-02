@@ -3240,3 +3240,125 @@ func TestSignedStampAndAfterStampChecks(t *testing.T) {
 		requireViolation(t, vsUnk, "TX-7", "invalid after_stamp")
 	})
 }
+
+// stampCase is a run of one Data Shard under the identity of Meta.
+type stampCase struct {
+	ops     []history.Op
+	commits []history.Commit
+	cands   map[checkcore.CommitRef][]int
+	meta    []history.Commit
+}
+
+func checkStampCase(t *testing.T, ident stamp.Identity, shard ids.ShardID, c stampCase) []history.Violation {
+	t.Helper()
+	meta := append([]history.Commit{mustMetaIdentityCommit(t, ident, 1, baseTime)}, c.meta...)
+	vs, err := clockcheck.Check(clockcheck.Input{
+		CommitsByShard: map[ids.ShardID][]history.Commit{shardmap.MetaID: meta, shard: c.commits},
+		Ops:            c.ops,
+		CommitOps:      candidates(c.cands),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return vs
+}
+
+func TestSignedStampGuards(t *testing.T) {
+	ident := testStampIdentity(t, 1)
+	t1, t2, t3 := baseTime, baseTime.Add(10*time.Microsecond), baseTime.Add(20*time.Microsecond)
+	s1 := mustSignStamp(t, ident, t1)
+	s2 := mustSignStamp(t, ident, t2)
+	s3 := mustSignStamp(t, ident, t3)
+	shard := shardmap.Default().Ranges[0].ShardID
+	first := checkcore.CommitRef{Shard: shard, LSN: 1}
+	second := checkcore.CommitRef{Shard: shard, LSN: 2}
+	commit := func(lsn logentry.LSN, at time.Time) history.Commit {
+		return history.Commit{LSN: lsn, Data: mustEncodeEntry(t, at, at)}
+	}
+	// exec returns an ExecuteTx with the id, the outcome, the after_stamp when
+	// after is not empty, and the response stamp when resp is not empty.
+	exec := func(id int, outcome history.Outcome, after, resp string) history.Op {
+		body := history.ExecuteTxRequest{Steps: []history.Step{{SQL: "INSERT INTO t VALUES (1)"}}}
+		if after != "" {
+			body.AfterStamp = opt.Some(after)
+		}
+		op := history.Op{ID: id, Outcome: outcome, Request: &history.Request{Tenant: opt.Some("ta"), Body: body}}
+		if resp != "" {
+			op.Response = &history.Response{Stamp: opt.Some(resp)}
+		}
+		return op
+	}
+	replayed := exec(0, history.OK, "s1.bad", s2)
+	replayed.Response.Replayed = true
+	rollback := func(after opt.Val[string]) history.Op {
+		return history.Op{Outcome: history.OK, Finish: history.FinishRollback, Request: &history.Request{Tenant: opt.Some("ta"), Body: history.TransactionRequest{AfterStamp: after}}, Response: &history.Response{}}
+	}
+
+	for name, c := range map[string]stampCase{
+		"rollback without a response stamp":           {ops: []history.Op{rollback(opt.None[string]())}},
+		"rollback with an invalid after_stamp":        {ops: []history.Op{rollback(opt.Some("s1.bad"))}},
+		"replayed answer with an invalid after_stamp": {ops: []history.Op{replayed}},
+		"one operation of two entries": {
+			ops:     []history.Op{exec(0, history.OK, "", s2)},
+			commits: []history.Commit{commit(1, t1), commit(2, t2)},
+			cands:   map[checkcore.CommitRef][]int{first: {0}, second: {0}},
+		},
+		"two operations of one entry": {
+			ops:     []history.Op{exec(0, history.OK, "", s2), exec(1, history.Unknown, "", "")},
+			commits: []history.Commit{commit(1, t1)},
+			cands:   map[checkcore.CommitRef][]int{first: {0, 1}},
+		},
+		"valid candidate beside an unknown one with an invalid after_stamp": {
+			ops:     []history.Op{exec(0, history.Unknown, "s1.bad", ""), exec(1, history.OK, s1, s2)},
+			commits: []history.Commit{commit(1, t2)},
+			cands:   map[checkcore.CommitRef][]int{first: {0, 1}},
+		},
+		"candidate without after_stamp beside an unknown invalid one": {
+			ops:     []history.Op{exec(0, history.Unknown, "s1.bad", ""), exec(1, history.OK, "", s2)},
+			commits: []history.Commit{commit(1, t2)},
+			cands:   map[checkcore.CommitRef][]int{first: {0, 1}},
+		},
+		"later candidate after its after_stamp explains the entry": {
+			ops:     []history.Op{exec(0, history.Unknown, s3, ""), exec(1, history.OK, s1, s2)},
+			commits: []history.Commit{commit(1, t2)},
+			cands:   map[checkcore.CommitRef][]int{first: {0, 1}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			requireNoViolations(t, checkStampCase(t, ident, shard, c))
+		})
+	}
+
+	for name, tc := range map[string]struct {
+		c      stampCase
+		substr string
+	}{
+		"every candidate invalid": {
+			c: stampCase{
+				ops:     []history.Op{exec(0, history.Unknown, "s1.bad", ""), exec(1, history.Unknown, "s1.worse", "")},
+				commits: []history.Commit{commit(1, t2)},
+				cands:   map[checkcore.CommitRef][]int{first: {0, 1}},
+			},
+			substr: "invalid after_stamp",
+		},
+		"invalid candidate beside one that is too early": {
+			c: stampCase{
+				ops:     []history.Op{exec(0, history.Unknown, "s1.bad", ""), exec(1, history.Unknown, s3, "")},
+				commits: []history.Commit{commit(1, t2)},
+				cands:   map[checkcore.CommitRef][]int{first: {0, 1}},
+			},
+			substr: "which is not after after_stamp",
+		},
+		"range delete of the database ID": {
+			c: stampCase{meta: []history.Commit{{LSN: 2, Data: mustEncodeEntry(t, t2, t2, logentry.TableDeleteRange{
+				Lower: keyspace.DatabaseIdKey(),
+				Upper: append(slices.Clone(keyspace.DatabaseIdKey()), 0),
+			})}}},
+			substr: "meta stamp identity is invalid",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			requireViolation(t, checkStampCase(t, ident, shard, tc.c), "TX-7", tc.substr)
+		})
+	}
+}

@@ -228,11 +228,22 @@ func TestRunFaultsReportsALeaderTimeThatGoesBack(t *testing.T) {
 // TestRunFaultsReportsAfterStampSkipsHLCAdvance runs the sequential 2-shard
 // after_stamp workload with after_stamp_skips_hlc_advance enabled. Shard B
 // commits at minCommitTime instead of strictly advancing past Shard A's
-// stamp, and clockcheck reports TX-7.
+// stamp, and clockcheck reports TX-7. Each case keeps the after_stamp of the
+// requests of one method only, so that its violation comes from that path.
 func TestRunFaultsReportsAfterStampSkipsHLCAdvance(t *testing.T) {
-	checkDefect(t, testport.AfterStampSkipsHlcAdvance, ofViolation("TX-7", "which is not after after_stamp"), serverScript(func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
-		return workload.AfterStampPlan(p)
-	}))
+	for _, method := range []string{history.MethodExecuteTx, history.MethodTransaction} {
+		t.Run(method, func(t *testing.T) {
+			checkDefect(t, testport.AfterStampSkipsHlcAdvance, ofViolation("TX-7", "which is not after after_stamp"), serverScript(func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
+				ops := workload.AfterStampPlan(p)
+				for i := range ops {
+					if ops[i].Method() != method {
+						ops[i].AfterLastStamp = false
+					}
+				}
+				return ops
+			}))
+		})
+	}
 }
 
 // TestRunFaultsReportsAUUIDv7ThatGoesBack runs a server whose clock goes

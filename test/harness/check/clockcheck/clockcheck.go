@@ -14,8 +14,9 @@
 //     leader_time; when Meta commits hold a 0x2d signing key, OK responses from
 //     Query, Transaction, and non-catalog ExecuteTx carry a valid signed stamp
 //     (matching LeaderTime on uniquely attributed non-replayed commits) and
-//     every committed entry whose candidate sends all carry verified
-//     after_stamp tokens has LeaderTime strictly greater than their minimum.
+//     every committed entry has a candidate send that explains it: one with
+//     no invalid after_stamp, whose verified after_stamp, if it has one, is
+//     before LeaderTime.
 //   - Bounded age deletion: every age-based deletion (table TTL via
 //     TTLDeletions, Stream max_age, DLQ dead_letter_max_age, and idempotency
 //     record deletion or second execution)
@@ -153,15 +154,10 @@ func CanSnapshotExpireRecorded(lives []workload.LifeClock, events []workload.Eve
 // Check runs all three clock rule families over in and returns the collected
 // violations (or appends them to in.Findings when non-nil).
 func Check(in Input) ([]history.Violation, error) {
-	return checkWithVerifier(in, nil)
+	return checkWithVerifier(in, stamp.Identity.Verify)
 }
 
 func checkWithVerifier(in Input, verify stampVerifier) ([]history.Violation, error) {
-	if verify == nil {
-		verify = func(id stamp.Identity, p stamp.Parsed) (ids.Stamp, error) {
-			return id.Verify(p)
-		}
-	}
 	f := in.Findings
 	if f == nil {
 		f = checkcore.NewFindings(nil, nil)

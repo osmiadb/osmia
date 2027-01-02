@@ -41,9 +41,12 @@ func DistinctShardTenants(layout sqlmodel.TenantLayout, tenants []string) (tnA, 
 
 // AfterStampPlan returns a deterministic 2-shard sequential workload that
 // writes on Shard A, writes on Shard B with ExecuteTx.after_stamp set to the
-// Shard A response stamp, queries Shard A, and commits an interactive
-// Transaction on Shard B with CommitTx.after_stamp set to the Query response
-// stamp. It is a free function so Planner gains no methods.
+// Shard A response stamp, writes on Shard A, queries Shard A, and commits an
+// interactive Transaction on Shard B with CommitTx.after_stamp set to the Query
+// response stamp. The second write on Shard A puts the Query stamp after the
+// last stamp of Shard B, so that the order of each after_stamp write does not
+// follow from the stamps of its own shard. It is a free function so Planner
+// gains no methods.
 func AfterStampPlan(p *Planner) []TxOp {
 	tnA, tnB := DistinctShardTenants(p.Layout, p.Tenants)
 	tbl := p.TenantTables[0]
@@ -61,12 +64,15 @@ func AfterStampPlan(p *Planner) []TxOp {
 	op1.MinLatestCatalog = true
 	op1.AfterLastStamp = true
 
-	op2 := QueryStepOp(tnA, PointRead(tbl, 0))
+	op2 := ExecuteTxOp(tnA, insert(tnA)...)
 	op2.MinLatestCatalog = true
 
-	op3 := InteractiveTxOp(tnB, insert(tnB)...)
+	op3 := QueryStepOp(tnA, PointRead(tbl, 0))
 	op3.MinLatestCatalog = true
-	op3.AfterLastStamp = true
 
-	return []TxOp{op0, op1, op2, op3}
+	op4 := InteractiveTxOp(tnB, insert(tnB)...)
+	op4.MinLatestCatalog = true
+	op4.AfterLastStamp = true
+
+	return []TxOp{op0, op1, op2, op3, op4}
 }

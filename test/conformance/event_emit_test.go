@@ -438,3 +438,52 @@ func TestEventCoexistenceRejectionsAndPurgeTenant(t *testing.T) {
 		},
 	})
 }
+
+// An interactive transaction that wrote, and that emitted into an EVENT or
+// explained an EMIT into it, fails its commit with TX_CONFLICT, which names
+// the EVENT, and writes nothing, when another client changed a part of a
+// column that the statement used after its begin: it dropped a column that
+// EXPLAIN named, or changed the DEFAULT of a column that an EMIT left out.
+// It commits across ADD COLUMN, and across a change of the DEFAULT of a
+// column that the EMIT wrote.
+func TestAChangeOfAnEventDecidesTheCommitOfAnInteractiveTransaction(t *testing.T) {
+	parallel(t)
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
+		s := startIn(t, c.configuration)
+		cl := newClient(t, s, c.entryPoint)
+		cl.execDDL(t, sqlStep("CREATE TABLE src (id INT64, PRIMARY KEY (id))"))
+		const (
+			explain    = "EXPLAIN EMIT INTO ev (n, x) VALUES (1, 2)"
+			emitAll    = "EMIT INTO ev (n, x) VALUES (1, 2)"
+			emitNoX    = "EMIT INTO ev (n) VALUES (1)"
+			addColumn  = "ADD COLUMN y INT64 DEFAULT 7"
+			setDefault = "ALTER COLUMN x SET DEFAULT 9"
+		)
+		conflict := eventsConflict("EVENT")
+		for i, tc := range []struct {
+			emit, change string
+			want         failure
+		}{
+			{explain, addColumn, failure{}},
+			{emitAll, addColumn, failure{}},
+			{emitNoX, addColumn, failure{}},
+			{emitAll, setDefault, failure{}},
+			{explain, "DROP COLUMN x", conflict},
+			{emitNoX, setDefault, conflict},
+		} {
+			cl.execDDL(t, sqlStep("CREATE EVENT ev (n INT64, x INT64 DEFAULT 1)"))
+			tx := cl.begin(t, &osmiav1.BeginTx{})
+			tx.run(t, sqlStep(tc.emit))
+			tx.run(t, sqlStep("INSERT INTO src (id) VALUES ($p1)", int64Value(int64(i))))
+			cl.execDDL(t, sqlStep("ALTER EVENT ev "+tc.change))
+			checkFailure(t, "the commit of a transaction of "+tc.emit+" across "+tc.change, tx.commit(t), tc.want)
+			var rows []*osmiav1.Row
+			if tc.want.reason == "" {
+				rows = []*osmiav1.Row{values(int64Value(int64(i)))}
+			}
+			cl.checkBoth(t, fmt.Sprintf("SELECT id FROM src WHERE id = %d", i), nil,
+				[]*osmiav1.Column{{Name: "id", Type: "INT64"}}, rows, false)
+			cl.execDDL(t, sqlStep("DROP EVENT ev"))
+		}
+	}))
+}

@@ -68,7 +68,6 @@ type EventRef struct {
 	Name      string
 	NameIdent dberr.Ident
 	Tenant    tenant.Key
-	Every     bool
 }
 
 // ObjectType returns ObjectEvent.

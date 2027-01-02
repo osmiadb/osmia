@@ -333,102 +333,34 @@ func TestEventLogEmitTruncatePurgeAndRebuild(t *testing.T) {
 	})
 }
 
-func TestEventEmitExplainAndOpenEmitColumnConflicts(t *testing.T) {
-	t.Run("explain_emit_drop_column_tx_conflict", func(t *testing.T) {
-		e := newEnv(t, true)
-		p, _ := startEventLogProcessor(t, e, nil)
-		if _, _, err := p.ExecuteCatalogTx(t.Context(), []Step{
-			step("CREATE TABLE t (id INT64, PRIMARY KEY (id))"),
-			step("CREATE EVENT ev (n INT64, x INT64)"),
-		}, nil, nil); err != nil {
-			t.Fatalf("DDL: %v", err)
+func TestEventEmitOpenEmitDropColumn(t *testing.T) {
+	e := newEnv(t, true)
+	p, _ := startEventLogProcessor(t, e, nil)
+	if _, _, err := p.ExecuteCatalogTx(t.Context(), []Step{
+		step("CREATE EVENT ev (n INT64, x INT64)"),
+	}, nil, nil); err != nil {
+		t.Fatalf("DDL: %v", err)
+	}
+	err := p.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(tx *Interactive) (End, error) {
+		if _, serr := tx.Execute(step("EMIT INTO ev (n, x) VALUES (1, 2)")); serr != nil {
+			return Rollback, serr
 		}
-		err := p.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(tx *Interactive) (End, error) {
-			if _, serr := tx.Execute(step("EXPLAIN EMIT INTO ev (n, x) VALUES (1, 2)")); serr != nil {
-				return Rollback, serr
-			}
-			if _, serr := tx.Execute(step("INSERT INTO t (id) VALUES (1)")); serr != nil {
-				return Rollback, serr
-			}
-			if _, _, serr := p.ExecuteCatalogTx(t.Context(), []Step{step("ALTER EVENT ev DROP COLUMN x")}, nil, nil); serr != nil {
-				return Rollback, serr
-			}
-			return Commit, nil
-		})
-		if got := errorReason(err); got != reasons.TxConflict {
-			t.Fatalf("EXPLAIN EMIT + DROP COLUMN commit err = %v, want TX_CONFLICT", err)
+		if _, _, serr := p.ExecuteCatalogTx(t.Context(), []Step{step("ALTER EVENT ev DROP COLUMN x")}, nil, nil); serr != nil {
+			return Rollback, serr
 		}
-		de, ok := errors.AsType[*dberr.Error](err)
-		if !ok {
-			t.Fatalf("error = %T, want *dberr.Error", err)
-		}
-		md := metadataOf(t, de)
-		if md[reasons.MetadataObjectType.Name()] != catalog.ObjectEvent || md[reasons.MetadataObjectName.Name()] != "public.ev" {
-			t.Fatalf("TX_CONFLICT metadata = %v, want EVENT public.ev", md)
-		}
-		if !strings.Contains(de.Error(), "the definition of the event public.ev") {
-			t.Fatalf("TX_CONFLICT message = %q, want it to contain %q", de.Error(), "the definition of the event public.ev")
-		}
+		return Commit, nil
 	})
-
-	t.Run("open_emit_drop_column_object_not_found", func(t *testing.T) {
-		e := newEnv(t, true)
-		p, _ := startEventLogProcessor(t, e, nil)
-		if _, _, err := p.ExecuteCatalogTx(t.Context(), []Step{
-			step("CREATE EVENT ev (n INT64, x INT64)"),
-		}, nil, nil); err != nil {
-			t.Fatalf("DDL: %v", err)
-		}
-		err := p.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(tx *Interactive) (End, error) {
-			if _, serr := tx.Execute(step("EMIT INTO ev (n, x) VALUES (1, 2)")); serr != nil {
-				return Rollback, serr
-			}
-			if _, _, serr := p.ExecuteCatalogTx(t.Context(), []Step{step("ALTER EVENT ev DROP COLUMN x")}, nil, nil); serr != nil {
-				return Rollback, serr
-			}
-			return Commit, nil
-		})
-		if got := errorReason(err); got != reasons.ObjectNotFound {
-			t.Fatalf("open EMIT + DROP COLUMN commit err = %v, want OBJECT_NOT_FOUND", err)
-		}
-		de, ok := errors.AsType[*dberr.Error](err)
-		if !ok {
-			t.Fatalf("error = %T, want *dberr.Error", err)
-		}
-		md := metadataOf(t, de)
-		if md[reasons.MetadataObjectType.Name()] != catalog.ObjectColumn || md[reasons.MetadataObjectName.Name()] != "public.ev.x" {
-			t.Fatalf("OBJECT_NOT_FOUND metadata = %v, want COLUMN public.ev.x", md)
-		}
-	})
-
-	t.Run("open_emit_change_default_tx_conflict", func(t *testing.T) {
-		e := newEnv(t, true)
-		p, _ := startEventLogProcessor(t, e, nil)
-		if _, _, err := p.ExecuteCatalogTx(t.Context(), []Step{
-			step("CREATE EVENT ev (n INT64, label STRING DEFAULT 'd')"),
-		}, nil, nil); err != nil {
-			t.Fatalf("DDL: %v", err)
-		}
-		err := p.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(tx *Interactive) (End, error) {
-			if _, serr := tx.Execute(step("EMIT INTO ev (n) VALUES (1)")); serr != nil {
-				return Rollback, serr
-			}
-			if _, _, serr := p.ExecuteCatalogTx(t.Context(), []Step{step("ALTER EVENT ev ALTER COLUMN label SET DEFAULT 'z'")}, nil, nil); serr != nil {
-				return Rollback, serr
-			}
-			return Commit, nil
-		})
-		if got := errorReason(err); got != reasons.TxConflict {
-			t.Fatalf("open EMIT + SET DEFAULT commit err = %v, want TX_CONFLICT", err)
-		}
-		de, ok := errors.AsType[*dberr.Error](err)
-		if !ok {
-			t.Fatalf("error = %T, want *dberr.Error", err)
-		}
-		if !strings.Contains(de.Error(), "the definition of the event public.ev") {
-			t.Fatalf("TX_CONFLICT message = %q, want it to contain %q", de.Error(), "the definition of the event public.ev")
-		}
-	})
+	if got := errorReason(err); got != reasons.ObjectNotFound {
+		t.Fatalf("open EMIT + DROP COLUMN commit err = %v, want OBJECT_NOT_FOUND", err)
+	}
+	de, ok := errors.AsType[*dberr.Error](err)
+	if !ok {
+		t.Fatalf("error = %T, want *dberr.Error", err)
+	}
+	md := metadataOf(t, de)
+	if md[reasons.MetadataObjectType.Name()] != catalog.ObjectColumn || md[reasons.MetadataObjectName.Name()] != "public.ev.x" {
+		t.Fatalf("OBJECT_NOT_FOUND metadata = %v, want COLUMN public.ev.x", md)
+	}
 }
 
 func TestWorkEmitIntoEventSelectScaling(t *testing.T) {

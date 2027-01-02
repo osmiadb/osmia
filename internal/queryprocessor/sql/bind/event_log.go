@@ -16,11 +16,8 @@ import (
 // Event is an EVENT log whose events a statement reads or writes.
 type Event struct {
 	catalog.EventRef
-	Schema, Object           string
-	SchemaIdent, ObjectIdent dberr.Ident
-	As                       string
-	AsIdent                  dberr.Ident
-	Reads                    *ColumnSet
+	Schema, Object string
+	Reads          *ColumnSet
 }
 
 // TruncateEvent is a bound TRUNCATE EVENT statement.
@@ -93,14 +90,10 @@ func (b binder) useEvent(name *syntax.ObjectName) (Event, error) {
 		return Event{}, err
 	}
 	return Event{
-		EventRef:    ref,
-		Schema:      nsName,
-		Object:      name.Name.Name,
-		SchemaIdent: schemaIdent(name.Schema),
-		ObjectIdent: dberr.IdentOf(name.Name),
-		As:          name.Name.Name,
-		AsIdent:     dberr.IdentOf(name.Name),
-		Reads:       newColumnSet(len(def.Columns)),
+		EventRef: ref,
+		Schema:   nsName,
+		Object:   name.Name.Name,
+		Reads:    newColumnSet(len(def.Columns)),
 	}, nil
 }
 

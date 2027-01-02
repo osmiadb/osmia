@@ -149,7 +149,6 @@ func (c *TxChecker) Ops() []history.Op { return c.ops }
 //   - streams holds Stream check state, and consumers holds Consumer check
 //     state with the record of the Consumers consumes.
 //   - fences holds tenant fence check state.
-//   - schedules holds Schedule check state.
 //   - outbox holds outbox check state, or nil when the history has no outbox
 //     request (outboxcheck.UsesOutbox).
 //   - ttl holds table TTL check state, or nil when no committed entry carries
@@ -268,8 +267,8 @@ func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf ma
 			c.findings.AddViolation("TX-3", "%v", ErrSharedOrderCycle)
 		}
 	}
-	// Pass 3: the reads, the pages, the Streams, the Consumers, the
-	// Schedules, and the plan of the serial run.
+	// Pass 3: the reads, the pages, the Streams, the Consumers, and
+	// the plan of the serial run.
 	c.probes.SetTokenBounds(tablecheck.BuildTokenBounds(c.historyIndex(), c.modelView(), &c.findings))
 	pe := c.probeEnv()
 	c.probes.CheckEntryReads(pe)

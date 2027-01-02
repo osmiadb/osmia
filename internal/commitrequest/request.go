@@ -1042,7 +1042,7 @@ const (
 
 // NextDue holds the earliest deadlines left by a transition or held in
 // memory for a Consumer: Date is the earliest wall-clock deadline (scheduled
-// promotion, redelivery, schedule fire, or immediate size eviction),
+// promotion, redelivery, or immediate size eviction),
 // DeleteDate is the earliest age-deletion deadline gated by DeletableUpTo,
 // and Mono is the earliest end of an ack_wait on clock.Mono.
 type NextDue struct {

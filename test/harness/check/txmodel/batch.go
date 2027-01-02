@@ -77,8 +77,8 @@ type RowChange struct {
 // it on the state of the batch by the IDs of its tables and columns
 // (sqlmodel.Tx). The checks run the statements that depend on the committed
 // entry: CREATE TABLE, DROP TABLE, ALTER TABLE, TRUNCATE TABLE, PURGE TENANT,
-// and the statements of the types, the Streams, the Queues, the Consumers,
-// and the Schedules. A batch with a tenant ID sees only the rows of that
+// and the statements of the types, the Streams, the Queues, and the
+// Consumers. A batch with a tenant ID sees only the rows of that
 // tenant of a table with a tenant column.
 //
 // The checks name a row by its table and by the text of its key

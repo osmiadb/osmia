@@ -160,8 +160,8 @@ func (c *Checker) Apply(lsn logentry.LSN, ch ApplyChanges) ([]sqlmodel.Rename, e
 
 // EventsCatalog returns the catalog of the tables tables with the Streams and
 // the Queues of the state at at (sqlmodel.Catalog.PutEvents): each object of
-// the changes with its name and its definition at at, and each other Stream,
-// Queue, and Schedule of the load with its definition now.
+// the changes with its name and its definition at at, and each other Stream
+// and Queue of the load with its definition now.
 func (c *Checker) EventsCatalog(
 	tables *sqlmodel.Catalog,
 	at logentry.LSN,

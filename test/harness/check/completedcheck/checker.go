@@ -1,5 +1,5 @@
 // Package completedcheck independently validates EV-11 (ordered deduplicated
-// _caused_by across Stream, Queue, Schedule, Outbox, and DLQ including
+// _caused_by across Stream, Queue, Outbox, and DLQ including
 // interactive Transaction StepEvents, zero-settlement batches, Outbox
 // destination preservation, and crash-truncated histories).
 //

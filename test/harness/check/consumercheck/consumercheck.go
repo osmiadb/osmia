@@ -364,7 +364,7 @@ type policyEntry struct {
 
 // deliveryStart is a delivery that the committed entry at lsn started, with
 // its record f, whose deadline an EXTEND moves, the max_deliver of its
-// Consumer, Queue, or Schedule at that entry, and end the LSN of the entry
+// Consumer or Queue at that entry, and end the LSN of the entry
 // that ended it, or 0.
 type deliveryStart struct {
 	lsn, end   logentry.LSN

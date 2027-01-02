@@ -8,7 +8,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
-// States of a Consumer, Queue, or Schedule in its view.
+// States of a Consumer or Queue in its view.
 const (
 	StatePaused = "PAUSED"
 	StateActive = "ACTIVE"

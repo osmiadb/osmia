@@ -465,8 +465,8 @@ func (c *Collector) Shards() metrics.Shards {
 	}
 }
 
-// Buffers returns Stream, Event, Queue, and Schedule buffer metrics across Data
-// Shards.
+// Buffers returns Stream, Event, and Queue buffer metrics across
+// Data Shards.
 func (c *Collector) Buffers() ([]metrics.Buffer, error) {
 	highest, err := queryprocessor.HighestObjectID(viewSource{c.meta.Machine.Views()})
 	if err != nil {

@@ -294,7 +294,7 @@ func mergeShortPartReports(dir string) (*shortMergedReport, error) {
 // seeds also reach each scene of the online changes of the definitions of tables, and the runs on
 // a server each scene of the probes of the limits, of the unsettled events,
 // and of ON ROW ERROR SKIP, and the runs of the faults each scene of the
-// Schedules and of the outboxes. Each run of the fences (harness.FenceRun)
+// outboxes. Each run of the fences (harness.FenceRun)
 // of a seed reaches each scene of harness.FenceRunSceneNames.
 func TestShortRun(t *testing.T) {
 	harness.NeedProcesses(t)

@@ -227,8 +227,6 @@ type ConsumerView interface {
 	HasOneTenant(name string) bool
 	AckedAt(consumer ids.ObjectID, id [16]byte) (logentry.LSN, bool)
 	DeadAt(consumer ids.ObjectID, id [16]byte) (logentry.LSN, bool)
-	UnsettledTick(sched catalog.ObjectID, id [16]byte) bool
-	UnsettledTicks(sched catalog.ObjectID) int
 }
 
 // TenantSharedSource returns a table Source serving SHARED tables from s0LSN

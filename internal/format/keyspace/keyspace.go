@@ -15,7 +15,7 @@
 // controls, and Group and GroupID, which read the first part of a key of any
 // kind. The packages under it hold the kinds of one domain each: tablekey
 // the rows, the index entries, and the columnar layer of the tables;
-// streamkey the events and the schedules of the Streams; consumerkey the
+// streamkey the events of the Streams; consumerkey the
 // state of the Consumers; and outboxkey the events of EMIT ASYNC INTO. A
 // package that reads or writes the keys of some domains imports the codecs of
 // those domains alone, and the rules of the imports name each of them.

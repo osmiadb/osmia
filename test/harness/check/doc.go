@@ -174,8 +174,8 @@
 //     floor of the reads of the SHARED tables of a commit starts at the send
 //     that the first pass gave it (idempotency.Tracker.CommitterStart).
 //  3. The checks of the reads, of the pages, of the Streams, of the
-//     outbox, of the Consumers, and of the Schedules, and the plan of the
-//     serial run (SerialPlan), read the state of every commit.
+//     outbox, and of the Consumers, and the plan of the serial run
+//     (SerialPlan), read the state of every commit.
 //
 // The checks of the outbox (package outboxcheck) read the entries only of a
 // run whose history holds a request of the outbox (outboxcheck.UsesOutbox):

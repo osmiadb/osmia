@@ -131,7 +131,7 @@ func (e *Event) ColumnIndexByName(name string) (ColPos, bool) {
 }
 
 // Limits returns the retention and capacity limits of e. EVENT logs never use
-// DropOldest, Queue, or Schedule semantics.
+// DropOldest or Queue semantics.
 func (e *Event) Limits() Limits {
 	return Limits{
 		MaxAge:           e.MaxAge,

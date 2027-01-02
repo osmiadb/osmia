@@ -11,7 +11,7 @@
 // tools/archcheck enforces these boundaries.
 //
 // White-box crash-point and fault runners (such as the Journal boundary load,
-// server crash loads, and fence/outbox/schedule/unsettled fault drives) stay
+// server crash loads, and fence/outbox/unsettled fault drives) stay
 // in test/harness, separate from TxLoad.
 //
 // # Invariants

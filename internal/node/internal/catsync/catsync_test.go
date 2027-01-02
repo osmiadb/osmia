@@ -150,7 +150,14 @@ func TestRecordDeltaRejectsCorruptAndInvalidTableDescriptors(t *testing.T) {
 		value []byte
 	}{
 		{"corrupt outer wire bytes", []byte{0xff}},
+		{"corrupt inner namespace payload", []byte{0x0a, 0x01, 0xff}},
 		{"corrupt inner table payload", []byte{0x12, 0x01, 0xff}},
+		{"corrupt inner stream payload", []byte{0x1a, 0x01, 0xff}},
+		{"corrupt inner consumer payload", []byte{0x22, 0x01, 0xff}},
+		{"corrupt inner nominal type payload", []byte{0x2a, 0x01, 0xff}},
+		{"corrupt inner queue payload", []byte{0x32, 0x01, 0xff}},
+		{"corrupt inner event payload", []byte{0x42, 0x01, 0xff}},
+		{"retired wire field 7", []byte{0x3a, 0x00}},
 		{"key version zero", []byte{0x12, 0x00}},
 	} {
 		if _, err := s.RecordDelta(1, opt.None[ids.Stamp](), []logentry.Mutation{

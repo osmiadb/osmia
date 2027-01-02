@@ -186,7 +186,7 @@ func checkColumnTypes(t *catalog.Table) error {
 // the change of the size of the definition, as catalog.CheckGrowth checks.
 // Nothing is written when a limit fails.
 //
-// A Schedule with a pending anchor, or a Consumer with a pending START AT
+// A Consumer with a pending START AT
 // TIMESTAMP commit time, goes through PutOnCommit: the commit writes the
 // definition with its commit-time value in that fixed-size field, so the
 // definition has the size that the limits checked.

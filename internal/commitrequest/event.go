@@ -14,7 +14,7 @@ type DomainKind uint8
 
 const (
 	// DomainLegacyStream identifies operations and emits owned by the legacy
-	// Stream, Queue, Consumer, Schedule, and Outbox path.
+	// Stream, Queue, Consumer, and Outbox path.
 	DomainLegacyStream DomainKind = 0
 	// DomainEvent identifies operations and emits owned by the EVENT
 	// append-only fact log domain extension.

@@ -644,7 +644,7 @@ func Start(c Config) *Adjudicator {
 		ids:             objectIDs{highest: c.ObjectIDs},
 		counters:        counters{held: map[string]*counter{}, max: heldMax, flush: flushMax, floor: c.Floor, deleteBudget: delBudget, deletesFrom: c.Floor},
 		bitmaps:         newBitmapCache(c.Floor, bmMax),
-		streams:         newStreamCache(c.Floor, streamMax, lc.NewV7, c.IsDiskFull),
+		streams:         newStreamCache(c.Floor, streamMax),
 		extensions:      newDomainExtensions(c.Extensions),
 		readChunk:       c.ReadChunk,
 		readState:       c.ReadState,

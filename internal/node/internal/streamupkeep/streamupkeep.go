@@ -452,38 +452,27 @@ type eventObject struct {
 }
 
 type streamCatalog struct {
-	mu         sync.Mutex
-	version    logentry.LSN
-	read       bool
-	defs       []eventObject
-	retireDefs []eventObject
+	mu      sync.Mutex
+	version logentry.LSN
+	read    bool
+	defs    []eventObject
 }
 
 func (c *streamCatalog) of(v *statemachine.View) ([]eventObject, error) {
-	defs, _, err := c.load(v)
-	return defs, err
-}
-
-func (c *streamCatalog) retireObjects(v *statemachine.View) ([]eventObject, error) {
-	_, rdefs, err := c.load(v)
-	return rdefs, err
-}
-
-func (c *streamCatalog) load(v *statemachine.View) (defs, retireDefs []eventObject, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.read && c.version == v.CatalogVersion() {
-		return c.defs, c.retireDefs, nil
+		return c.defs, nil
 	}
 	streams, err := catalog.ListObjects[*catalog.Stream](v.Scan, v.Get)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	queues, err := catalog.ListObjects[*catalog.Queue](v.Scan, v.Get)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	defs = make([]eventObject, 0, len(streams)+len(queues))
+	defs := make([]eventObject, 0, len(streams)+len(queues))
 	for _, d := range streams {
 		cids := make([]ids.ObjectID, len(d.Def.Consumers))
 		for i, c := range d.Def.Consumers {
@@ -494,15 +483,14 @@ func (c *streamCatalog) load(v *statemachine.View) (defs, retireDefs []eventObje
 	for _, q := range queues {
 		defs = append(defs, eventObject{id: q.Def.ID, isQueue: true, consumers: []ids.ObjectID{q.Def.ID}})
 	}
-	retireDefs = defs
-	c.version, c.read, c.defs, c.retireDefs = v.CatalogVersion(), true, defs, retireDefs
-	return defs, retireDefs, nil
+	c.version, c.read, c.defs = v.CatalogVersion(), true, defs
+	return defs, nil
 }
 
 func (c *streamCatalog) reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.read, c.defs, c.retireDefs = false, nil, nil
+	c.read, c.defs = false, nil
 }
 
 func writesDiffPending(mutations []logentry.Mutation) bool {
@@ -840,7 +828,7 @@ func (r *Runner) shardRetire(ctx context.Context, st *shardState) (bool, error) 
 
 func (r *Runner) retireFirst(ctx context.Context, st *shardState, v *statemachine.View) (bool, error) {
 	sh := st.shard
-	defs, err := r.streamDefs.retireObjects(v)
+	defs, err := r.streamDefs.of(v)
 	if err != nil {
 		return false, err
 	}

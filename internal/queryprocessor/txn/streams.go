@@ -96,7 +96,7 @@ type emitCompletionHook struct {
 	response func() ([]byte, error)
 }
 
-// eventTxBuffer holds the uncommitted Stream, Queue, Schedule, Consumer, DLQ,
+// eventTxBuffer holds the uncommitted Stream, Queue, Consumer, DLQ,
 // EVENT log, and outbox operations of a transaction, along with their
 // accounted size, scheduled-event name state, named receipts, and optional
 // commit completion hook. causedEmits counts only legacy emit operations that
@@ -117,7 +117,7 @@ type eventTxBuffer struct {
 }
 
 // eventOp is a sealed sum interface of uncommitted operations on Streams,
-// Queues, Schedules, Consumers, DLQs, and the outbox.
+// Queues, Consumers, DLQs, and the outbox.
 type eventOp interface {
 	acceptEvent(v eventOpVisitor)
 }
@@ -1086,8 +1086,7 @@ type eventDef struct {
 	same   map[catalog.Descriptor]bool
 }
 
-// eventLimits returns the definition of the Stream, the Queue, or the
-// Schedule id, of the kind kind, whose name with its namespace is name, in
+// eventLimits returns the definition of the Stream or the Queue id, of the kind kind, whose name with its namespace is name, in
 // the catalog c, with the limits of its events as the Adjudicator takes them.
 // An object that a statement of the transaction used and that c does not
 // have was dropped after the snapshot: the drop wrote the definition, which

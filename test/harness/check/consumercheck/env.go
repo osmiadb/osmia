@@ -4,7 +4,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -98,34 +97,6 @@ func (cc *Checker) AckedAt(consumer ids.ObjectID, id [16]byte) (logentry.LSN, bo
 func (cc *Checker) DeadAt(consumer ids.ObjectID, id [16]byte) (logentry.LSN, bool) {
 	lsn, ok := cc.dead[cevent{consumer: consumer, id: id}]
 	return lsn, ok
-}
-
-// UnsettledTick reports whether tick id of Schedule sched is pending or
-// inflight on the Global Shard.
-func (cc *Checker) UnsettledTick(sched catalog.ObjectID, id [16]byte) bool {
-	s := cc.shards[shardmap.GlobalID]
-	if s == nil {
-		return false
-	}
-	g := s.groups[cgroup{consumer: ids.ObjectID(sched)}]
-	if g == nil {
-		return false
-	}
-	return g.pending[id] != nil || g.inflight[id] != nil
-}
-
-// UnsettledTicks returns the count of pending and inflight ticks of Schedule
-// sched on the Global Shard.
-func (cc *Checker) UnsettledTicks(sched catalog.ObjectID) int {
-	s := cc.shards[shardmap.GlobalID]
-	if s == nil {
-		return 0
-	}
-	g := s.groups[cgroup{consumer: ids.ObjectID(sched)}]
-	if g == nil {
-		return 0
-	}
-	return len(g.pending) + len(g.inflight)
 }
 
 func eventTagOf(streams checkcore.StreamView, id [16]byte) string {

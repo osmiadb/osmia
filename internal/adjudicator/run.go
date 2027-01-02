@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"slices"
-	"uuid"
 
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/outboxstage"
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -32,28 +31,18 @@ const (
 
 // streamCache holds the state of the Streams of the shard that the decisions
 // read: a kvstage.Cache of its points and windows, the Consumers of the shard,
-// the tick UUID generator, and the outbox configuration.
+// and the outbox configuration.
 type streamCache struct {
 	cache *kvstage.Cache
 	// cons holds the Consumers of the shard. Only the holder of the token
 	// of serial uses it.
 	cons consumers
-	// newID gives the event IDs of the ticks of the automatic firing of the
-	// Schedules: UUIDs of version 7 of the leader clock.
-	newID func() uuid.UUID
 	// outbox is what the operations of EMIT ASYNC INTO need of the shard.
 	outbox outboxstage.Config
-	// diskFull reports whether free disk space is currently below
-	// disk_write_stop_bytes.
-	diskFull func() bool
 }
 
-func newStreamCache(floor logentry.LSN, maxBytes int64, newID func() uuid.UUID, diskFull func() bool) streamCache {
-	return streamCache{
-		cache:    kvstage.NewCache(floor, maxBytes),
-		newID:    newID,
-		diskFull: diskFull,
-	}
+func newStreamCache(floor logentry.LSN, maxBytes int64) streamCache {
+	return streamCache{cache: kvstage.NewCache(floor, maxBytes)}
 }
 
 // streamLoads holds what the decisions of one request need, and what preload

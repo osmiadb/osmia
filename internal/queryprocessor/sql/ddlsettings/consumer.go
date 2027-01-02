@@ -57,8 +57,8 @@ func CheckConsumer(op Op, list []*syntax.Setting, perTenant bool) (map[string]Va
 }
 
 // CheckRetryDelays checks that retry_delay_min, minMicros, is at most
-// retry_delay_max, maxMicros, in the definition of a Consumer, Queue, or
-// Schedule after a CREATE or an ALTER. A retry_delay_min above retry_delay_max
+// retry_delay_max, maxMicros, in the definition of a Consumer or Queue
+// after a CREATE or an ALTER. A retry_delay_min above retry_delay_max
 // fails with INVALID_VALUE.
 func CheckRetryDelays(minMicros, maxMicros ids.DurationMicros) error {
 	if minMicros > maxMicros {

@@ -121,10 +121,10 @@ type consumerUnits struct {
 // runCoord coordinates the domain deciders of one request run over a shared
 // kvstage.Stage without modifying the cache until commit:
 //
-//   - str decides Stream/Queue state (including outbox delivery capacity and append).
-//   - con bundles the Consumer domain units and run fence transition state.
-//   - str decides Stream/Queue state and lifecycle operations.
-//   - con decides Consumer/Queue delivery state and lifecycle operations.
+//   - str decides Stream/Queue state and lifecycle operations, including
+//     outbox delivery capacity and append.
+//   - con bundles the Consumer domain units and run fence transition state,
+//     and decides Consumer/Queue delivery state and lifecycle operations.
 //   - ob decides EMIT ASYNC INTO outbox and inbox/retired dedup state.
 type runCoord struct {
 	kv        *kvstage.Stage

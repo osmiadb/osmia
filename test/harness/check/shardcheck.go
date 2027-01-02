@@ -745,10 +745,8 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 //   - Before Meta commits catalog version V_{k+1}, every Data Shard already committed >= V_k.
 //   - Data Shard catalog sync entries carry strictly increasing CatalogVersion <= metaCatalogVer
 //     and mutate only catalog keys, the TableDeleteRange spans of dropped
-//     tables and of the keys that a change of a definition takes away, the
-//     StreamDelete of a dropped Stream, the delete of the state of the
-//     firing of a dropped Schedule, and the state of the firing of a
-//     Schedule on the Global Shard.
+//     tables and of the keys that a change of a definition takes away, and
+//     the StreamDelete of a dropped Stream.
 //   - A Data Shard op starting after a CREATE TABLE succeeded, or carrying
 //     x-osmia-min-catalog-version, never fails with OBJECT_NOT_FOUND of a
 //     table unless a DROP TABLE, or an ALTER TABLE ... RENAME TO that took the
@@ -1061,8 +1059,8 @@ func missingTableFromError(errMsg string) (string, bool) {
 //
 // CatalogSyncer entries on Data Shards (CatalogVersion strictly greater than
 // the shard's previous catalog version) are omitted from the unified model
-// commit stream unless they change control_state (OP-4) or, on the Global
-// Shard, change Schedules, in which case Commit.CatalogSync is true. Non-sync
+// commit stream unless they change control_state (OP-4), in which case
+// Commit.CatalogSync is true. Non-sync
 // Data Shard entries are kept with Commit.CatalogSync false. Meta's entry in
 // that epoch already applied the catalog changes and dropped-table spans, and
 // CheckCatalogSync + per-shard CheckReplay validate the sync entries directly.

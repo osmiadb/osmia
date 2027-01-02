@@ -18,10 +18,11 @@ const (
 	SceneJWTTenantBoundFenced           = testport.JWTTenantBoundFenced
 )
 
-// Oracle scene names recorded by authcheck on verified successful reads.
+// Oracle scene names recorded by authcheck and authrun on verified checks.
 const (
-	SceneLinkPKShortcutReadOK = "auth_link_pk_shortcut_read_ok"
-	SceneMode3SysviewReadOK   = "auth_mode3_sysview_read_ok"
+	SceneLinkPKShortcutReadOK     = "auth_link_pk_shortcut_read_ok"
+	SceneMode3SysviewReadOK       = "auth_mode3_sysview_read_ok"
+	SceneControlBackgroundAudited = "auth_control_background_audited"
 )
 
 // SceneNames lists the six auth testport scenes verified across short and
@@ -33,6 +34,13 @@ var SceneNames = []string{
 	SceneCommitDeniedAfterRevoke,
 	SceneReplayDenied,
 	SceneDropOutboxAudited,
+}
+
+// OracleSceneNames lists the authcheck and authrun oracle scenes verified
+// across short and completion harness runs.
+var OracleSceneNames = []string{
+	SceneMode3SysviewReadOK,
+	SceneControlBackgroundAudited,
 }
 
 // JWTSceneNames lists the four external JWT/JWKS testport scenes verified

@@ -497,9 +497,8 @@ CREATE QUEUE delete_blob (
   object_key   STRING
 ) TENANT KEY (workspace_id);
 
--- テナント横断で削除を遅らせるグローバル Queue（EMIT ASYNC INTO は VISIBLE AFTER を取れず、
--- テナントの Queue に待つイベントがあると PURGE TENANT を止めるため 2 段にする）
-CREATE QUEUE blob_gc_intake (
+-- テナント横断で削除を遅らせるグローバル Queue（Global Shard）
+CREATE QUEUE blob_gc_delete (
   prefix     Nullable(STRING),
   object_key Nullable(STRING),
   CHECK (
@@ -508,13 +507,10 @@ CREATE QUEUE blob_gc_intake (
   )
 );
 
-CREATE QUEUE blob_gc_delete (
-  prefix     Nullable(STRING),
-  object_key Nullable(STRING),
-  CHECK (
-    (prefix IS NOT NULL AND object_key IS NULL)
-    OR (prefix IS NULL AND object_key IS NOT NULL)
-  )
+-- テナント解約の仕事を受けるグローバル Queue（Global Shard）
+CREATE QUEUE close_workspace (
+  workspace_id workspace_id,
+  prefix       STRING
 );
 
 -- プランに応じて寿命が変わる確定済みの行に、行の TTL は付けない
@@ -571,53 +567,64 @@ BEGIN FOR TENANT workspace_id '019512ef-0000-7000-8000-000000000001';
     VALUES ($object_key);
 COMMIT;
 
--- 4. delete_blob のワーカー（テナント指定トランザクション）
---    グローバルの blob_gc_intake へ非同期で渡し、テナントの Queue には待機を残さない
---    （CANCEL を使わない設計では、ここで attachments の行がまだ残っていないか確認してもよい）
+-- 4. delete_blob のワーカー
+--    QUEUE の配信には stamp が付かないため、先に送信元シャードへ Query を送って stamp を得る
+--    （CANCEL を使わない設計では、ここで attachments の行がまだ残っていないか確認する）
+SELECT confirmed_at FROM attachments WHERE object_key = $object_key;
+
+--    次に Global Shard へ after_stamp（上の Query の stamp）付きで VISIBLE AFTER 14d を積み、応答の stamp を控える
+BEGIN;
+  EMIT INTO blob_gc_delete (prefix, object_key)
+    VALUES (NULL, $object_key)
+    VISIBLE AFTER 14d;
+COMMIT;
+
+--    最後に送信元シャードで after_stamp（Global Shard の応答の stamp）付きで ACK する
 BEGIN FOR TENANT workspace_id '019512ef-0000-7000-8000-000000000001';
-  EMIT ASYNC INTO blob_gc_intake (object_key)
-    VALUES ($object_key);
   ACK ON delete_blob $receipt;
 COMMIT;
 
--- 5. blob_gc_intake のワーカー（テナントなしトランザクション）
---    VISIBLE AFTER に --backup-retention 以上の期間（既定は 14d）を指定する
-BEGIN;
-  EMIT INTO blob_gc_delete (prefix, object_key)
-    VALUES ($prefix, $object_key)
-    VISIBLE AFTER 14d;
-  ACK ON blob_gc_intake $receipt;
-COMMIT;
-
--- 6. blob_gc_delete のワーカー（テナントなしトランザクション）
+-- 5. blob_gc_delete のワーカー（テナントなしトランザクション）
 --    ワーカー設定のバケットから prefix 配下の全オブジェクトの全版、または object_key の全版を消してから ACK する
 BEGIN;
   ACK ON blob_gc_delete $receipt;
 COMMIT;
 
--- 7. テナントの解約（テナント指定トランザクション）
---    PURGE TENANT を先に、EMIT ASYNC INTO を後に並べて 1 トランザクションで確定する
-BEGIN FOR TENANT workspace_id '019512ef-0000-7000-8000-000000000001';
-  PURGE TENANT;
-  EMIT ASYNC INTO blob_gc_intake (prefix)
-    VALUES ('019512ef-0000-7000-8000-000000000001/');
+-- 6. テナントの解約（Global Shard の close_workspace へ解約仕事を積む）
+BEGIN;
+  EMIT INTO close_workspace (workspace_id, prefix)
+    VALUES ('019512ef-0000-7000-8000-000000000001', '019512ef-0000-7000-8000-000000000001/');
 COMMIT;
 
--- 8. 復元後の照合（テナントなしトランザクション）
---    どの行も指していない実体を即座には消さず、blob_gc_intake へ積む
+--    close_workspace のワーカーは先にテナントシャードで PURGE TENANT を実行し、その stamp を控える
+BEGIN FOR TENANT workspace_id '019512ef-0000-7000-8000-000000000001';
+  PURGE TENANT;
+COMMIT;
+
+--    次に Global Shard で after_stamp（PURGE TENANT の stamp）付きで遅延削除と ACK を 1 トランザクションで確定する
 BEGIN;
-  EMIT INTO blob_gc_intake (object_key)
-    VALUES ($object_key);
+  EMIT INTO blob_gc_delete (prefix, object_key)
+    VALUES ('019512ef-0000-7000-8000-000000000001/', NULL)
+    VISIBLE AFTER 14d;
+  ACK ON close_workspace $receipt;
+COMMIT;
+
+-- 7. 復元後の照合（テナントなしトランザクション）
+--    どの行も指していない実体を即座には消さず、VISIBLE AFTER 14d 付きで blob_gc_delete へ積む
+BEGIN;
+  EMIT INTO blob_gc_delete (prefix, object_key)
+    VALUES (NULL, $object_key)
+    VISIBLE AFTER 14d;
 COMMIT;
 ```
 
 * **未確定のアップロードの予約と取り消し：** アップロードの前に `confirmed_at` を `NULL` にして予約行を作り、同じトランザクションで `VISIBLE AFTER 1h NAMED <オブジェクトキー>` を付けた遅延削除イベントを `delete_blob` へ積む。アップロード完了後の確定トランザクションでは、`UPDATE` と `CANCEL ON delete_blob NAMED <オブジェクトキー>` を実行し、両方のステップで変更件数が `1` でなければロールバックする（または `delete_blob` のワーカーが実体を消す前に行の有無を確認する）。確定の `UPDATE` または `CANCEL` が `0` 件だった場合はすでに予約が切れているか削除ジョブが動き出しているため、アプリはそのアップロードを失敗として扱う。失敗したアップロードのやり直しを含め、予約のたびに必ず新しい `file_id` を割り当て、`object_key`（`<テナント ID>/<ファイル ID>`）を再利用しない。
 * **`PURGE TENANT` との関係：** テナントの `delete_blob` Queue に未処理の予約イベントが残っている間、`FORCE` なしの `PURGE TENANT` は `TENANT_NOT_DRAINED` で拒否される。解約前に予約を取り消すか処理し終えてから実行するか、`PURGE TENANT FORCE` を使う（[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)）。
 * **プランに応じて寿命が変わる外部ファイル：** 確定済みの `attachments` 行には行の `TTL` を宣言しない。アプリの定期ジョブが期限切れの行を選び、1 つのトランザクションで `DELETE` と `EMIT INTO delete_blob` を実行する。`INSERT` 時に無条件の遅延削除を積まないのは、確定済みの行の実体を消したり、プラン変更後の期限切れ行の実体を取りこぼしたりするのを防ぐためである。
-* **バケット名は行に持たない：** `attachments`、`delete_blob`、`blob_gc_intake`、`blob_gc_delete` はバケット名を持たず、ワーカーが環境設定から読む。そのため、データベースのコピーを開発環境へ持ち込んでも本番バケットを指さない。
-* **`--backup-retention` 以上の遅延削除と 2 段のグローバル Queue：** 実体は行の削除と同時に消さず、`--backup-retention`（既定は `14d`。[バックアップと復元](operations.ja.md#バックアップと復元)）以上待ってから消す。`delete_blob` のワーカーは仕事を `EMIT ASYNC INTO` でテナントなしの `blob_gc_intake` へ渡して `ACK` し、`blob_gc_intake` のワーカーはそれを `VISIBLE AFTER` 付きで `blob_gc_delete` へ出し直して `ACK` する。2 段に分けるのは、`EMIT ASYNC INTO` が `VISIBLE AFTER` を取れず（[パーティションをまたぐ非同期発行（`EMIT ASYNC INTO`）](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into)）、テナントの Queue に待つイベントがあると `FORCE` なしの `PURGE TENANT` を止めるためである。`blob_gc_delete` のワーカーは、`prefix` が非 `NULL` ならその接頭辞配下のすべてのオブジェクトのすべての版を消し、そうでなければ `object_key` のすべての版を消してから `ACK` する。すでに消えている対象に対する削除は成功扱いとして `ACK` する。
-* **解約時の原子的な削除：** 解約したテナント ID を再利用しない前提で、末尾に `/` を付けた接頭辞（`'019512ef-0000-7000-8000-000000000001/'`）を使い、`PURGE TENANT` と `EMIT ASYNC INTO blob_gc_intake (prefix)` を 1 つのトランザクションで送る。途中の停止で外部ストレージの実体だけが残ることを防ぎ、実体も遅延の間は保持される。`PURGE TENANT` は実行時点のトランザクション内状態を検査するため、必ず `PURGE TENANT` を先に置く。
-* **復元後の照合：** `--backup-retention` の期間内の任意の時点へ復元しても、削除した行の実体は遅延の間残っているため、復元した行は実体を失わない。復元後は、外部ストレージの実体とデータベースの行を 1 回突き合わせ、どの行も指していない実体を即座には消さず、`blob_gc_intake`（`object_key` 列）へ積む。照合では、先に外部ストレージの実体を列挙し終えてからデータベースの行を読む。
+* **バケット名は行に持たない：** `attachments`、`delete_blob`、`blob_gc_delete`、`close_workspace` はバケット名を持たず、ワーカーが環境設定から読む。そのため、データベースのコピーを開発環境へ持ち込んでも本番バケットを指さない。
+* **`--backup-retention` 以上の遅延削除と単一のグローバル Queue：** 実体は行の削除と同時に消さず、`--backup-retention`（既定は `14d`。[バックアップと復元](operations.ja.md#バックアップと復元)）以上待ってから消す。`QUEUE` の配信には `stamp` が付かないため、`delete_blob` のワーカーは先に送信元シャードへ `Query` を送って `stamp` を取得し、`after_stamp` 付きで Global Shard の `blob_gc_delete` へ `VISIBLE AFTER 14d` の仕事を直接積み、その応答の `stamp` を `after_stamp` に付けて送信元シャードの `ACK ON delete_blob` を確定する（テナント側の Queue に遅延を残さないため、`PURGE TENANT` を妨げない。[`stamp` と `after_stamp`](transactions.ja.md#シャードを跨ぐ順序stamp-と-after_stamp)）。`blob_gc_delete` のワーカーは、`prefix` が非 `NULL` ならその接頭辞配下のすべてのオブジェクトのすべての版を消し、そうでなければ `object_key` のすべての版を消してから `ACK` する。すでに消えている対象に対する削除は成功扱いとして `ACK` する。
+* **解約時の削除：** 解約したテナント ID を再利用しない前提で、末尾に `/` を付けた接頭辞（`'019512ef-0000-7000-8000-000000000001/'`）を使う。`close_workspace` のワーカーは先にテナントシャードで `PURGE TENANT;` を確定してその `stamp` を受け取り、続けて Global Shard でその `stamp` を `after_stamp` に付けて `EMIT INTO blob_gc_delete ... VISIBLE AFTER 14d;` と `ACK ON close_workspace` を 1 トランザクションで確定する。途中の停止で `ACK` の前に落ちた場合は再配信時に空のテナントへ `PURGE TENANT;` を再実行して完了できるため、外部ストレージの実体だけが取り残されることを防げる。
+* **復元後の照合：** `--backup-retention` の期間内の任意の時点へ復元しても、削除した行の実体は遅延の間残っているため、復元した行は実体を失わない。復元後は、外部ストレージの実体とデータベースの行を 1 回突き合わせ、どの行も指していない実体を即座には消さず、`VISIBLE AFTER 14d` 付きで `blob_gc_delete`（`prefix` に `NULL`、`object_key` にキー）へ積む。照合では、先に外部ストレージの実体を列挙し終えてからデータベースの行を読む。
 
 ## テーブルのデータを消す
 

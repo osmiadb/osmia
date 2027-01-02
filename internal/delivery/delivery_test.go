@@ -299,7 +299,7 @@ func fakeTenantKey(t *testing.T, id string) tenant.Key {
 	return k
 }
 
-func encodeTestEvent(t *testing.T, cols []catalog.Column, payload []byte, tick bool) []byte {
+func encodeTestEvent(t *testing.T, cols []catalog.Column, payload []byte) []byte {
 	t.Helper()
 	var vals []types.Value
 	if payload != nil {
@@ -316,7 +316,6 @@ func encodeTestEvent(t *testing.T, cols []catalog.Column, payload []byte, tick b
 	ev := logentry.StreamEvent{
 		EventID: [16]byte{1, 2, 3},
 		Payload: logentry.NewEventBytes(buf),
-		HasTick: tick,
 	}
 	raw, err := logentry.EncodeStreamEvent(ev)
 	if err != nil {
@@ -329,7 +328,7 @@ func TestDeliveryDecodesAndSkipsMissingEvent(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fs := newFakeShards(t)
 		fs.events[fakeStreamID] = map[uint64][]byte{
-			2: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("ok"), false),
+			2: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("ok")),
 		}
 		delivered := false
 		fs.commitFn = func(_ context.Context, shardID ids.ShardID, op commitrequest.StreamOp, _ keyspace.Tenant, _ commitrequest.DiskFullPolicy) (commitrequest.Answer, error) {
@@ -396,7 +395,7 @@ func TestWorkerDetachBetweenCommitAndGive(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fs := newFakeShards(t)
 		fs.events[fakeStreamID] = map[uint64][]byte{
-			1: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("ev"), false),
+			1: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("ev")),
 		}
 		ex := backgroundtest.New(t, clock.Real{})
 		svc := New(Config{Shards: fs, Executor: ex, StopOnFailure: func(err error) { t.Errorf("stop: %v", err) }})
@@ -549,7 +548,7 @@ func TestDeliveryStreamEventErrorAbortsAndDetaches(t *testing.T) {
 		streamErr := errors.New("stream event read failed")
 		fs := newFakeShards(t)
 		fs.events[fakeStreamID] = map[uint64][]byte{
-			2: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("after"), false),
+			2: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("after")),
 		}
 		fs.streamErrFn = func(stream logentry.StreamID, pos uint64) error {
 			if stream == fakeStreamID && pos == 1 {

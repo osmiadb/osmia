@@ -35,7 +35,7 @@ func (s *databaseService) Extend(ctx context.Context, req *osmiav1.ExtendRequest
 	case *osmiav1.ExtendRequest_Scheduled:
 		ext.Kind, ext.Target = delivery.ScheduledExtension, t.Scheduled
 	default:
-		return nil, dberr.New(reasons.InvalidRequest, "ExtendRequest sets no target; set delivery to a consumer, a queue, or a schedule, or scheduled to a stream or a queue")
+		return nil, dberr.New(reasons.InvalidRequest, "ExtendRequest sets no target; set delivery to a consumer or a queue, or scheduled to a stream or a queue")
 	}
 	l, err := s.gate.Leader()
 	if err != nil {

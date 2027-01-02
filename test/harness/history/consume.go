@@ -121,13 +121,8 @@ type DeliveryRecord struct {
 	RedriveCount  uint64 `json:"redrive_count,omitempty"`
 	AckWaitMicros int64  `json:"ack_wait_micros"`
 	MaxDeliver    uint64 `json:"max_deliver"`
-	// Tag is the tag at the start of the payload of the event, or the tag
-	// of a tick of a Schedule.
+	// Tag is the tag at the start of the payload of the event.
 	Tag string `json:"tag"`
-	// Trigger and ScheduledAt are _trigger and _scheduled_at of a tick of a
-	// Schedule, in microseconds since the Unix epoch.
-	Trigger     string `json:"trigger,omitempty"`
-	ScheduledAt int64  `json:"scheduled_at,omitempty"`
 }
 
 // SettleRecord is a lone settlement that a worker sent: its action, where

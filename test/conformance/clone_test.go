@@ -239,8 +239,14 @@ func TestCloneOfflineFirstAdminLockedSourceAndFlags(t *testing.T) {
 		t.Fatalf("clone with source backup-url exit = %d, want 3", code)
 	}
 
-	// Boot clone with --auth: first-admin rule must register a brand-new admin token.
-	cs := awaitServer(t, startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", cloneDir, "--auth"}, nil))
+	// Boot clone with --auth: first-admin rule must register a brand-new admin
+	// token. The clock of the clone is past the _visible_at of the event of
+	// q_due, so only the pause of background work keeps the event scheduled.
+	cloneProc, askClone := startAskedEnv(t, []string{"--listen", listenAnyPort, "--data-dir", cloneDir, "--auth"}, nil)
+	askClone(`{"op":"clock","name":"` + faultOSClock + `","set":"` + t0.Add(3*time.Minute).Format(time.RFC3339) + `"}`)
+	askClone(`{"op":"resume"}`)
+	cs := awaitServer(t, cloneProc)
+	controlClone := func(req string) { askClone(req) }
 	cloneTokPath := filepath.Join(cloneDir, "admin-token")
 	info, err := os.Stat(cloneTokPath)
 	if err != nil {
@@ -284,14 +290,35 @@ func TestCloneOfflineFirstAdminLockedSourceAndFlags(t *testing.T) {
 	if len(itemRows) != 2 || itemRows[0].GetValues()[1].GetStringValue() != "alpha" {
 		t.Fatalf("clone items = %v, want 2 rows", itemRows)
 	}
-	// Ensure zero autonomous delivery/promotion occurred while paused.
-	qRows := ccl.queryNotRecorded(t, "", "SELECT pending_count, scheduled_event_count FROM system.queue_stats WHERE queue_name = 'q_due'")
-	if len(qRows) != 1 || qRows[0].GetValues()[0].GetUint64Value() != 0 || qRows[0].GetValues()[1].GetUint64Value() != 1 {
-		t.Fatalf("clone queue_stats(q_due) = %v, want (pending=0, scheduled=1) while paused", qRows)
+	// Ensure zero autonomous delivery/promotion occurred while paused, also
+	// after the clock and real time pass.
+	dueStats := func() (pending, scheduled uint64) {
+		rows := ccl.queryNotRecorded(t, "", "SELECT pending_count, scheduled_event_count FROM system.queue_stats WHERE queue_name = 'q_due'")
+		if len(rows) != 1 {
+			t.Fatalf("clone queue_stats(q_due) = %v, want 1 row", rows)
+		}
+		return rows[0].GetValues()[0].GetUint64Value(), rows[0].GetValues()[1].GetUint64Value()
+	}
+	for range 5 {
+		advanceClock(controlClone, time.Second)
+		procrunner.WaitWallClockAdvance(t, 200*time.Millisecond)
+		if pending, scheduled := dueStats(); pending != 0 || scheduled != 1 {
+			t.Fatalf("clone queue_stats(q_due) = (pending=%d, scheduled=%d), want (pending=0, scheduled=1) while paused", pending, scheduled)
+		}
 	}
 	evRows := ccl.queryNotRecorded(t, "", "SELECT kind FROM evs")
 	if len(evRows) != 1 || evRows[0].GetValues()[0].GetStringValue() != "boot" {
 		t.Fatalf("clone stream evs = %v, want [boot]", evRows)
+	}
+	// RESUME BACKGROUND makes the due event visible.
+	controlled(t, ccl, "RESUME BACKGROUND", true)
+	if !procrunner.Until(processLimit, func() bool {
+		advanceClock(controlClone, time.Second)
+		pending, scheduled := dueStats()
+		return pending == 1 && scheduled == 0
+	}) {
+		pending, scheduled := dueStats()
+		t.Fatalf("clone queue_stats(q_due) = (pending=%d, scheduled=%d), want (pending=1, scheduled=0) after RESUME BACKGROUND", pending, scheduled)
 	}
 	if code := cs.stop(t); code != 0 {
 		t.Fatalf("clone stop exit = %d, want 0", code)

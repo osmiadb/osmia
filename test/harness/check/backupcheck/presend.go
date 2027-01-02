@@ -422,7 +422,7 @@ func (o *observedBackupState) ingestMutations(cat *preSendCatalog, layout sqlmod
 				}
 				continue
 			}
-			if _, err := o.ingestKV(cat, layout, m.Key, m.Value); err != nil {
+			if err := o.ingestKV(cat, layout, m.Key, m.Value); err != nil {
 				return err
 			}
 		case logentry.StreamAppend:
@@ -461,8 +461,7 @@ func (o *observedBackupState) ingestMachine(cat *preSendCatalog, layout sqlmodel
 			o.recordEventBySeq(cat, evBySeq, k, v)
 			return nil
 		}
-		_, err := o.ingestKV(cat, layout, k, v)
-		return err
+		return o.ingestKV(cat, layout, k, v)
 	}); err != nil {
 		return err
 	}
@@ -496,20 +495,20 @@ func (o *observedBackupState) ingestMachine(cat *preSendCatalog, layout sqlmodel
 	return nil
 }
 
-func (o *observedBackupState) ingestKV(cat *preSendCatalog, layout sqlmodel.TenantLayout, key, val []byte) (opt.Val[int64], error) {
+func (o *observedBackupState) ingestKV(cat *preSendCatalog, layout sqlmodel.TenantLayout, key, val []byte) error {
 	switch {
 	case bytes.HasPrefix(key, keys.TableRow.Tag()):
 		tid, err := checkcore.RowTable(key)
 		if err != nil {
-			return opt.None[int64](), nil
+			return nil
 		}
 		def := cat.tableByID[tid]
 		if def == nil {
-			return opt.None[int64](), nil
+			return nil
 		}
 		name, ok := cat.tableName(tid)
 		if !ok {
-			return opt.None[int64](), nil
+			return nil
 		}
 		nb := codec.NewNeed(len(def.Columns))
 		for _, cname := range []string{"id", "label", "cfg_k"} {
@@ -519,7 +518,7 @@ func (o *observedBackupState) ingestKV(cat *preSendCatalog, layout sqlmodel.Tena
 		}
 		_, row, _, err := checkcore.DecodeRowValues(def, key, val, nil, nb.Build())
 		if err != nil {
-			return opt.None[int64](), fmt.Errorf("decode row of table %s: %w", name, err)
+			return fmt.Errorf("decode row of table %s: %w", name, err)
 		}
 		var tn opt.Val[string]
 		if def.HasTenant() {
@@ -530,11 +529,8 @@ func (o *observedBackupState) ingestKV(cat *preSendCatalog, layout sqlmodel.Tena
 		if name == workload.MarkerTable || name == workload.TenantMarkerTable {
 			if id, ok := int64Col(def, row, "id"); ok {
 				o.markers[markerObs{tenant: tn, marker: id}] = true
-				if name == workload.MarkerTable {
-					return opt.Some(id), nil
-				}
 			}
-			return opt.None[int64](), nil
+			return nil
 		}
 		if len(def.PrimaryKey.Columns) == 1 {
 			pkCol, found := def.ColumnIndex(def.PrimaryKey.Columns[0])
@@ -560,28 +556,28 @@ func (o *observedBackupState) ingestKV(cat *preSendCatalog, layout sqlmodel.Tena
 	case bytes.HasPrefix(key, keys.OutboxPayload.Tag()):
 		_, grp, _, err := outboxkey.DecodeOutboxPayloadKey(key)
 		if err != nil {
-			return opt.None[int64](), fmt.Errorf("decode outbox_payload key: %w", err)
+			return fmt.Errorf("decode outbox_payload key: %w", err)
 		}
 		p, err := outboxkey.DecodeOutboxPayload(val)
 		if err != nil {
-			return opt.None[int64](), fmt.Errorf("decode outbox_payload value: %w", err)
+			return fmt.Errorf("decode outbox_payload value: %w", err)
 		}
 		def := cat.streamByID[grp.Target]
 		if def == nil {
-			return opt.None[int64](), nil
+			return nil
 		}
 		name, ok := cat.streamName(grp.Target)
 		if !ok {
-			return opt.None[int64](), nil
+			return nil
 		}
 		payload, ok := bytesCol(def.Schema.Columns, p.Columns, "payload")
 		if !ok {
-			return opt.None[int64](), nil
+			return nil
 		}
 		srcID, hasSrc := grp.Src.ID()
 		dstID, hasDst := grp.Dst.ID()
 		if !hasSrc || !hasDst {
-			return opt.None[int64](), nil
+			return nil
 		}
 		o.outboxEmits[outboxEmitObs{
 			tenant:    layout.Ref(grp.Src.TypeID(), srcID),
@@ -590,7 +586,7 @@ func (o *observedBackupState) ingestKV(cat *preSendCatalog, layout sqlmodel.Tena
 			payload:   payload,
 		}] = true
 	}
-	return opt.None[int64](), nil
+	return nil
 }
 
 func (o *observedBackupState) ingestStreamEvent(cat *preSendCatalog, layout sqlmodel.TenantLayout, sid logentry.StreamID, raw []byte) error {

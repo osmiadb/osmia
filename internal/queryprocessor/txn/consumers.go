@@ -160,7 +160,7 @@ type DeadLetterOwner struct {
 	// object ID of its Stream: the Stream of a Consumer, and the Queue
 	// itself.
 	ID, Stream catalog.ObjectID
-	// Kind is KindConsumer, KindQueue, or KindSchedule, and Name the name of
+	// Kind is KindConsumer or KindQueue, and Name the name of
 	// the object with its namespace, as an error names it. NameIdent carries
 	// the validated qualified identifier for errors and logs.
 	Kind      catalog.ObjectKind

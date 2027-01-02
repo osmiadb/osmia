@@ -160,7 +160,7 @@ CREATE TOKEN ISSUER billing_bff_workload FOR 'https://accounts.google.com' SET
 CREATE ROLE [IF NOT EXISTS] <ロール>;
 DROP ROLE [IF EXISTS] <ロール>;
 
-GRANT <権限>, ... ON { SCHEMA | TENANT TYPE | TABLE | STREAM | QUEUE | CONSUMER | SCHEDULE } <名前> TO <ロール>;
+GRANT <権限>, ... ON { SCHEMA | TENANT TYPE | TABLE | STREAM | QUEUE | CONSUMER } <名前> TO <ロール>;
 GRANT <権限>, ... TO <ロール>;
 GRANT <ロール> TO <ロール>;
 ```
@@ -194,7 +194,7 @@ REVOKE CONSUME ON CONSUMER shipping.billing_listener FROM shipping_worker;
 * 新しく作ったロールは、`system.*` システムビューに対する読み取りを含めて、何の権限も持たない。全員に自動で与えられる既定の権限は持たない。
 * `system` 名前空間の各システムビューに対する読み取り権限は、テーブルと同じ形の `GRANT SELECT ON TABLE system.<ビュー名> TO <ロール>`（取り消しは `REVOKE SELECT ON TABLE system.<ビュー名> FROM <ロール>`）で個別に付与できる（存在しないビュー名は `OBJECT_NOT_FOUND`、`system` 名前空間またはシステムビューに対する `SELECT` 以外の権限の `GRANT` / `REVOKE` は `INVALID_REQUEST`）。
 * 与えた権限（`system.<ビュー名>` への `SELECT` を含む）は [`system.grants`](system-views.ja.md#systemgrants) で、ロールの入れ子は [`system.roles`](system-views.ja.md#systemroles) で見られる。
-* 名前空間、テナント型、テーブル、Stream、Queue、Consumer、または Schedule を `DROP` すると、そのオブジェクトに付与されていた権限は同じトランザクションの中で自動で削除される。
+* 名前空間、テナント型、テーブル、Stream、Queue、または Consumer を `DROP` すると、そのオブジェクトに付与されていた権限は同じトランザクションの中で自動で削除される。
 * **認証情報のスコープとロール権限の直交性：**
   * 認証済みの各接続は、① **パーティションのスコープ**（テナント非束縛：[静的トークン](#静的トークン)、`tenant_type IS NULL` の `TOKEN ISSUER`、および認証なし起動時の接続。または単一テナント `(T_0, id_0)` 束縛：`tenant_type` と `tenant_claim` を持つ `TOKEN ISSUER` の JWT）と、② **ロールの権限**（付与されたロールの継承閉包および組み込みロール）の独立した 2 軸を持つ。
   * 実行できる操作は常に**スコープとロール権限の積集合（`Scope ∩ Role`）**で決まる。スコープは外側のパーティション到達境界（テナント `(T_0, id_0)` に縛られた JWT は、たとえ `admin` や `monitor` ロールを持っていても `(T_0, id_0)` の外にある別テナント・Global Shard の直接操作・Meta Shard の `ExecuteCatalogTx` / `ApplyMigration`・非テナントまたは横断の `StartJob` / `ControlJob`・`tenant` 省略の共通 `Consume`・インスタンス／シャード横断の `Control`・`Clone`・`/metrics`・非テナントおよび横断のシステムビューには一切触れられない）だけを定め、その単一テナント `(T_0, id_0)` 内に完全に閉じる操作（モード ① の `Query`［`system.jobs` を含む］・`Watch`・`ExecuteTx`・`Transaction`［`FENCE TENANT` / `UNFENCE TENANT` / `PURGE TENANT` を含む］・`Extend`・単一テナント `StartJob` / `ControlJob`・`SubscribeInit.tenant = (T_0, id_0)` 指定の単一テナント `Consume`）の中でどの文・対象を実行できるかはロールの権限だけで決まる（JWT であること自体を理由に特定の単一テナント操作を一律拒否する例外規則は持たない。[設計原則](../principles.ja.md#設計原則)）。
@@ -202,7 +202,7 @@ REVOKE CONSUME ON CONSUMER shipping.billing_listener FROM shipping_worker;
 | 対象 | 権限 |
 | --- | --- |
 | インスタンス | `CREATE SCHEMA`（名前空間を作る） |
-| 名前空間 | `CREATE`（その中に名目型、テナント型、テーブル、Stream、Queue、Consumer、Schedule を作る）、`ALTER`（その中のオブジェクトを変更する。外部キー制約を含む制約の追加と削除、リンクの追加と削除、索引の作成、作り直し、削除と、ユニーク制約の作り直しを含む）、`DROP`（その中のオブジェクトを削除する）、`ALL`（その中の全オブジェクトへの全権限。`EMIT ASYNC` と `JOB` を含み、`ON TENANT TYPE` の権限は含まない） |
+| 名前空間 | `CREATE`（その中に名目型、テナント型、テーブル、Stream、Queue、Consumer を作る）、`ALTER`（その中のオブジェクトを変更する。外部キー制約を含む制約の追加と削除、リンクの追加と削除、索引の作成、作り直し、削除と、ユニーク制約の作り直しを含む）、`DROP`（その中のオブジェクトを削除する）、`ALL`（その中の全オブジェクトへの全権限。`EMIT ASYNC` と `JOB` を含み、`ON TENANT TYPE` の権限は含まない） |
 | テナント型（`TENANT TYPE`） | `ANY TENANT`、`CROSS TENANT SELECT`、`FENCE`、`PURGE`（下表） |
 | テーブル | `SELECT`、`INSERT`（`SET AUTO_INCREMENT` を含む）、`UPDATE`、`DELETE`、`TRUNCATE`、`JOB`（そのテーブルの DML ジョブ枠を使うバックグラウンド DML ジョブ `START JOB` — `UPDATE` / `DELETE` の対象、および `INSERT ... SELECT` の入れる先と `FROM` 先頭の読む元の両方 — の登録・実行・非 `admin` による `ControlJob` に通常の DML 権限とあわせて要る） |
 | Stream | `EMIT`（同一パーティションへの同期 `EMIT INTO`、およびまだ見えていないイベントの `CANCEL` と `EXTEND`）、`EMIT ASYNC`（パーティションをまたぐ非同期 `EMIT ASYNC INTO`。宛先 Stream が `TENANT KEY` 付きであっても宛先テナント型の `ANY TENANT` は要らない）、`SUBSCRIBE`（その Stream に `CREATE CONSUMER` で Consumer を作れる。Consumer を置く名前空間の `CREATE` も必要）、`SELECT`（`FROM <stream>` および `scheduled_events(<stream>)` で読む）、`TRUNCATE` |

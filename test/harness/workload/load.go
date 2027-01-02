@@ -321,15 +321,6 @@ const (
 // Compile-time guard: ClockPatternMargin must exceed ClockPatternMaxForward.
 const _ = uint(ClockPatternMargin - ClockPatternMaxForward - 1)
 
-// ValueTime returns the time of the TIMESTAMP v, and false for NULL.
-func ValueTime(v history.Value) (time.Time, bool) {
-	if v.Timestamp == nil {
-		return time.Time{}, false
-	}
-	t, err := time.Parse(time.RFC3339Nano, *v.Timestamp)
-	return t, err == nil
-}
-
 // StreamSpec is a Stream or a Queue of the load: its name, the shape of its
 // events, the settings of its CREATE STREAM or CREATE QUEUE, and the limits
 // that the settings give.

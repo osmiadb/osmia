@@ -43,7 +43,7 @@ func TestTransientErrorKeepsReadyAndRetriesAfterBackoff(t *testing.T) {
 		ex := backgroundtest.New(t, clk)
 		fs := newFakeShards(t)
 		fs.events[fakeStreamID] = map[uint64][]byte{
-			1: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("ev"), false),
+			1: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("ev")),
 		}
 		var calls atomic.Int32
 		fs.commitFn = func(_ context.Context, shardID ids.ShardID, op commitrequest.StreamOp, _ keyspace.Tenant, _ commitrequest.DiskFullPolicy) (commitrequest.Answer, error) {
@@ -598,8 +598,8 @@ func TestGiveReleasesReservationWhenNoWorkerHasCredits(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fs := newFakeShards(t)
 		fs.events[fakeStreamID] = map[uint64][]byte{
-			1: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("ev1"), false),
-			2: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("ev2"), false),
+			1: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("ev1")),
+			2: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("ev2")),
 		}
 		ex := background.New(background.Options{Clock: clock.Real{}})
 		t.Cleanup(func() {
@@ -771,7 +771,7 @@ func TestAddCreditsWakesIdleSubscription(t *testing.T) {
 		ex := backgroundtest.New(t, clk)
 		fs := newFakeShards(t)
 		fs.events[fakeStreamID] = map[uint64][]byte{
-			1: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("ev"), false),
+			1: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("ev")),
 		}
 		var calls atomic.Int32
 		fs.commitFn = func(_ context.Context, shardID ids.ShardID, op commitrequest.StreamOp, _ keyspace.Tenant, _ commitrequest.DiskFullPolicy) (commitrequest.Answer, error) {
@@ -823,7 +823,7 @@ func TestMoreTrueContinuesWithoutReadySignal(t *testing.T) {
 		ex := backgroundtest.New(t, clk)
 		fs := newFakeShards(t)
 		fs.events[fakeStreamID] = map[uint64][]byte{
-			1: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("ev"), false),
+			1: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("ev")),
 		}
 		var calls atomic.Int32
 		fs.commitFn = func(_ context.Context, shardID ids.ShardID, op commitrequest.StreamOp, _ keyspace.Tenant, _ commitrequest.DiskFullPolicy) (commitrequest.Answer, error) {
@@ -1345,7 +1345,7 @@ func TestDispatchedGuardPreventsAddCreditsBypassingBackoff(t *testing.T) {
 			})
 			fs := newFakeShards(t)
 			fs.events[fakeStreamID] = map[uint64][]byte{
-				1: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("ev"), false),
+				1: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("ev")),
 			}
 			relCheck := make(chan struct{})
 			closeCheck := sync.OnceFunc(func() { close(relCheck) })
@@ -2365,7 +2365,7 @@ func deliveredAnswer(receipt string) commitrequest.Answer {
 func newDeliverTest(t *testing.T, stepped bool, full func() bool, commit func(max int) (commitrequest.Answer, error)) (*background.Executor, *Service) {
 	t.Helper()
 	fs := newFakeShards(t)
-	fs.events[fakeStreamID] = map[uint64][]byte{1: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("ev"), false)}
+	fs.events[fakeStreamID] = map[uint64][]byte{1: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("ev"))}
 	fs.commitFn = func(_ context.Context, _ ids.ShardID, op commitrequest.StreamOp, _ keyspace.Tenant, _ commitrequest.DiskFullPolicy) (commitrequest.Answer, error) {
 		if d, ok := op.(commitrequest.ConsumerDeliver); ok {
 			return commit(d.Max)

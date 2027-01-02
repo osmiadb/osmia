@@ -54,7 +54,7 @@
 // and colgroup.go (groupExecutor), and sort.go (sortExecutor).
 // row_pipeline.go unifies DML input evaluation and ON ROW ERROR SKIP across
 // INSERT, UPSERT, EMIT, EMIT ASYNC, and INSERT INTO dead_letters().
-// write.go and upsert.go hold tableDML, stream.go and schedule_dml.go hold
+// write.go and upsert.go hold tableDML, stream.go holds
 // eventDML, consumer_dml.go and deadletters.go hold consumerDML, tenant.go
 // holds tenantAdmin, and ddlExecutor handles catalog DDL statements.
 // fenced_tenants.go checks the fences of the tenants that a read of every

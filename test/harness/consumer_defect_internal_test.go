@@ -844,7 +844,7 @@ func assertDLQMaxDeliver(ctx context.Context, t *testing.T, c *serverClient, tar
 }
 
 // TestConsumeOnlineAlterMaxDeliverAndDLQBoundaries exercises online
-// ALTER { CONSUMER | QUEUE | SCHEDULE } SET max_deliver = ... raising and
+// ALTER { CONSUMER | QUEUE } SET max_deliver = ... raising and
 // lowering max_deliver while deliveries are in flight against a real server,
 // checking SubscribeResult, DeliveredMessage.max_deliver, and DLQ transitions.
 func TestConsumeOnlineAlterMaxDeliverAndDLQBoundaries(t *testing.T) {
@@ -856,7 +856,6 @@ func TestConsumeOnlineAlterMaxDeliverAndDLQBoundaries(t *testing.T) {
 		history.Step{SQL: "CREATE STREAM s_md " + eventCols},
 		history.Step{SQL: "CREATE CONSUMER c_md ON s_md START AT EARLIEST SET ack_wait = 1m, max_deliver = 2, retry_delay_min = 1ms, retry_delay_max = 2ms"},
 		history.Step{SQL: "CREATE QUEUE q_md " + eventCols + " SET ack_wait = 1m, max_deliver = 2, retry_delay_min = 1ms, retry_delay_max = 2ms"},
-		history.Step{SQL: "CREATE SCHEDULE sc_md SET cron = '0 0 1 1 *', ack_wait = 1m, max_deliver = 2, retry_delay_min = 1ms, retry_delay_max = 2ms"},
 	)
 
 	cases := []struct {
@@ -879,14 +878,6 @@ func TestConsumeOnlineAlterMaxDeliverAndDLQBoundaries(t *testing.T) {
 			target: "q_md",
 			enqueue: func(payload string) history.Step {
 				return history.Step{SQL: "EMIT INTO q_md (type, payload) VALUES ('job', $p1)", Params: []history.Value{history.BytesValue([]byte(payload))}}
-			},
-		},
-		{
-			name:   "schedule",
-			kind:   "SCHEDULE",
-			target: "sc_md",
-			enqueue: func(string) history.Step {
-				return history.Step{SQL: "TRIGGER SCHEDULE sc_md"}
 			},
 		},
 	}

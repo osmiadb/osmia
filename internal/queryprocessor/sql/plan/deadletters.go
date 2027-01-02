@@ -8,12 +8,12 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 )
 
-// dead_letters(<consumer|queue|schedule>) reads the DLQ of a Consumer, a
-// Queue, or a Schedule. A read of every tenant, which a CROSS TENANT query
+// dead_letters(<consumer|queue>) reads the DLQ of a Consumer or a Queue. A
+// read of every tenant, which a CROSS TENANT query
 // makes, reads the DLQ of each tenant, unless a term compares the column of
 // TENANT KEY with a value that is fixed for the read: then it reads the DLQ
-// of that tenant. Its row of EXPLAIN names the Consumer, the Queue, or the
-// Schedule, with the key DEAD_LETTERED_AT.
+// of that tenant. Its row of EXPLAIN names the Consumer or the Queue, with
+// the key DEAD_LETTERED_AT.
 //
 // The terms of the outermost AND of WHERE narrow the read of the DLQ of a
 // tenant by one of its three indexes, in this order of preference: a term
@@ -94,8 +94,8 @@ func (k DeadLetterKeys) rangeColumns(e *catalog.EventSchema) ([]string, []dberr.
 	return out, idents
 }
 
-// DeadLetterScan gives the events of the DLQ of a Consumer, a Queue, or a
-// Schedule, each with the columns of its DeadLetterColumns and then the
+// DeadLetterScan gives the events of the DLQ of a Consumer or a Queue,
+// each with the columns of its DeadLetterColumns and then the
 // columns of the events.
 type DeadLetterScan struct {
 	Source bind.DeadLetters

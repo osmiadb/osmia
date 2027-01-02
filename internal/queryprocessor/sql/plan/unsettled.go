@@ -10,8 +10,8 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
-// unsettled_events(<consumer|queue|schedule>) reads the unsettled events of
-// a Consumer, a Queue, or a Schedule by one of three indexes, which the
+// unsettled_events(<consumer|queue>) reads the unsettled events of a
+// Consumer or a Queue by one of three indexes, which the
 // terms of the outermost AND of WHERE choose, in this order of preference,
 // from the text of the statement alone:
 //
@@ -289,8 +289,8 @@ func (k UnsettledKeys) rangeColumns(e *catalog.EventSchema) ([]string, []dberr.I
 	return out, idents
 }
 
-// UnsettledScan gives the unsettled events of a Consumer, a Queue, or a
-// Schedule, each with the columns of its UnsettledColumns and then the
+// UnsettledScan gives the unsettled events of a Consumer or a Queue,
+// each with the columns of its UnsettledColumns and then the
 // columns of the events.
 type UnsettledScan struct {
 	Source bind.UnsettledEvents

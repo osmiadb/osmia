@@ -624,7 +624,7 @@ func m33WaitScenePast(ctl *control, name string, before uint64, stepFn func() er
 }
 
 // statsDrive drives the M33 query-cancellation, slot-bypass, and statistics
-// scenes against a frozen-clock server process without CREATE SCHEDULE state.
+// scenes against a frozen-clock server process.
 type statsDrive struct {
 	p      *workload.Planner
 	s      scriptServer

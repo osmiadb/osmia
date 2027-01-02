@@ -436,7 +436,7 @@ func (s *Service) newWorker(onEvict func(error)) *Worker {
 // rejects attachment when w was already failed before attach acquired s.mu.
 // After the service stopped, w is marked closed.
 func (s *Service) attach(w *Worker, id ids.ObjectID, stream logentry.StreamID, kind catalog.ObjectKind, schema, object string, nameIdent dberr.Ident, tn tenant.Key, hasTenant bool, maxDeliver uint64) error {
-	shards, err := s.eventShards(tn, kind == catalog.KindSchedule, hasTenant)
+	shards, err := s.eventShards(tn, hasTenant)
 	if err != nil {
 		return err
 	}
@@ -554,7 +554,7 @@ func (q *shardQueue) reset() {
 	q.len = 0
 }
 
-// subscription is a Consumer, Queue, or Schedule with workers, bound to one
+// subscription is a Consumer or Queue with workers, bound to one
 // qualified name and tenant (or every tenant when tenant is zero). Each shard
 // that can hold its events owns a dispatcher task so a slow or failing shard
 // does not stall delivery on another shard when unreserved credits remain.
@@ -687,7 +687,7 @@ func (s *Service) Subscribe(ctx context.Context, name string, tn tenant.Key, min
 			return nil, err
 		}
 	}
-	shards, err := s.eventShards(tn, t.kind == catalog.KindSchedule, hasTenant)
+	shards, err := s.eventShards(tn, hasTenant)
 	if err != nil {
 		return nil, err
 	}
@@ -766,11 +766,11 @@ func (s *Service) Subscribe(ctx context.Context, name string, tn tenant.Key, min
 }
 
 // eventShards returns the Data Shards that can hold events for a worker of tn:
-// the Global Shard for a Schedule or a non-tenant target, the owning shard for
+// the Global Shard for a non-tenant target, the owning shard for
 // a single-tenant worker, and the tenant Data Shards (excluding the Global
 // Shard) for a multi-tenant wildcard worker.
-func (s *Service) eventShards(tn tenant.Key, schedule, hasTenant bool) ([]ids.ShardID, error) {
-	if schedule || !hasTenant {
+func (s *Service) eventShards(tn tenant.Key, hasTenant bool) ([]ids.ShardID, error) {
+	if !hasTenant {
 		return []ids.ShardID{s.shards.GlobalShard()}, nil
 	}
 	if _, has := tn.Get(); !has {
@@ -927,7 +927,7 @@ func (sub *subscription) credits() uint64 {
 }
 
 func (sub *subscription) shards() ([]ids.ShardID, error) {
-	return sub.s.eventShards(sub.tenant, sub.kind == catalog.KindSchedule, sub.hasTenant)
+	return sub.s.eventShards(sub.tenant, sub.hasTenant)
 }
 
 func (sub *subscription) reads(shardID ids.ShardID) bool {

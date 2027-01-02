@@ -55,8 +55,8 @@ import (
 //   - DROP OUTBOX FROM a tenant ON a Stream, TO a tenant, and FROM GLOBAL
 //     ON a Stream while the outbox is paused, and a DROP STREAM of the
 //     target of events that wait.
-//   - A PURGE TENANT of a tenant with an event of each category that it
-//     has not finished, which fails with TENANT_NOT_DRAINED, then PURGE
+//   - A PURGE TENANT of a tenant with an event in the outbox that it has
+//     not finished, which fails with TENANT_NOT_DRAINED, then PURGE
 //     TENANT FORCE, a PURGE TENANT of a receiver that sent events and has
 //     no event to finish, and events to it after the purge.
 //   - A move of the clock by outboxSweepAdvance, after which the drive
@@ -199,7 +199,7 @@ var outboxClockScenes = []string{check.SceneOutboxClockBack, check.SceneOutboxRe
 // OutboxRefusalSceneNames are the refusals of the requests of the outboxes.
 var OutboxRefusalSceneNames = []string{
 	workload.RefusalEmitAsyncVisible, workload.RefusalEmitAsyncReceipt, workload.RefusalEmitAsyncTenantKey,
-	workload.RefusalPurgePending, workload.RefusalPurgeDLQ, workload.RefusalPurgeScheduled, workload.RefusalPurgeOutbox,
+	workload.RefusalPurgeOutbox,
 }
 
 // OutboxRun is the run of the outboxes of the seed s with no fault, with
@@ -848,42 +848,25 @@ func (d *outboxDrive) targetDropped(ctx context.Context) error {
 	return d.drained(ctx)
 }
 
-// purges sends a PURGE TENANT of a tenant with events of each category
-// that it has not finished, which the server refuses, and then PURGE
-// TENANT FORCE; a PURGE TENANT of obR, which has none; and events to obR
-// after its purge.
+// purges sends a PURGE TENANT of a tenant with events in the outbox that it
+// has not finished, which the server refuses, and then PURGE TENANT FORCE;
+// a PURGE TENANT of obR, which has none; and events to obR after its purge.
 func (d *outboxDrive) purges(ctx context.Context) error {
-	scheduled := d.later(d.emitSync(workload.QueueName))
-	for k, c := range []struct {
-		step, category string
-		steps          []history.Step
-	}{
-		{workload.RefusalPurgePending, "pending", []history.Step{d.emitSync(workload.QueueName)}},
-		{workload.RefusalPurgeDLQ, "dlq", []history.Step{{SQL: "INSERT INTO dead_letters(" + workload.QueueName + ") (type, payload) VALUES ('ob.job', $p1)", Params: []history.Value{d.payload(0)}}}},
-		{workload.RefusalPurgeScheduled, "scheduled", []history.Step{scheduled}},
-		{workload.RefusalPurgeOutbox, "outbox", nil},
-	} {
-		tn := fmt.Sprintf("%s%d", obPurged, k)
-		if c.steps == nil {
-			if err := d.pause(ctx, false); err != nil {
-				return err
-			}
-			c.steps = []history.Step{d.emitTo(workload.KeepStream, []string{d.other}, "")}
-		}
-		if err := d.sendAll(ctx, d.batch(tn, c.steps...)); err != nil {
-			return err
-		}
-		if err := d.refusePurge(ctx, c.step, tn, c.category); err != nil {
-			return err
-		}
-		if err := d.sendAll(ctx, d.batch(tn, history.Step{SQL: "PURGE TENANT FORCE"})); err != nil {
-			return err
-		}
-		if c.category == "outbox" {
-			if err := d.pause(ctx, true); err != nil {
-				return err
-			}
-		}
+	tn := obPurged + "0"
+	if err := d.pause(ctx, false); err != nil {
+		return err
+	}
+	if err := d.sendAll(ctx, d.batch(tn, d.emitTo(workload.KeepStream, []string{d.other}, ""))); err != nil {
+		return err
+	}
+	if _, err := d.cw.refusePurge(ctx, workload.RefusalPurgeOutbox, tn, "outbox"); err != nil {
+		return err
+	}
+	if err := d.sendAll(ctx, d.batch(tn, history.Step{SQL: "PURGE TENANT FORCE"})); err != nil {
+		return err
+	}
+	if err := d.pause(ctx, true); err != nil {
+		return err
 	}
 	fanOut := history.Step{SQL: "EMIT ASYNC INTO " + workload.KeepStream + " (g, type, payload) VALUES (CAST(h.d AS h_tenant), 'ob.fan', $p1) FROM " + obDst + " AS h ORDER BY h.k", Params: []history.Value{d.payload(0)}}
 	if err := d.sendAll(ctx, d.batch(obR, history.Step{SQL: "PURGE TENANT"}), d.batch("", fanOut)); err != nil {
@@ -898,32 +881,6 @@ func (d *outboxDrive) later(st history.Step) history.Step {
 	st.SQL += " VISIBLE AFTER " + workload.Mark(len(st.Params))
 	st.Params = append(slices.Clone(st.Params), sqlmodel.IntervalValue(iv))
 	return st
-}
-
-// emitSync returns an EMIT INTO the Queue of h_tenant target of one event
-// of the tenant of the batch.
-func (d *outboxDrive) emitSync(target string) history.Step {
-	return history.Step{SQL: "EMIT INTO " + target + " (type, payload) VALUES ('ob.job', $p1)", Params: []history.Value{d.payload(0)}}
-}
-
-// refusePurge sends PURGE TENANT in a batch of the tenant tn, which has
-// events of the category category that it has not finished first, and
-// records its answer as the step step. The batch is not in the history.
-func (d *outboxDrive) refusePurge(ctx context.Context, step, tn, category string) error {
-	cw := d.cw
-	cw.markers++
-	var steps []*osmiav1.SqlStep
-	for _, s := range []history.Step{{SQL: "PURGE TENANT"}, workload.MarkerStepIn(tn, cw.markers)} {
-		p, err := protoStep(s)
-		if err != nil {
-			return err
-		}
-		steps = append(steps, p)
-	}
-	invoked := cw.rec.position()
-	_, err := cw.client.db.ExecuteTx(ctx, &osmiav1.ExecuteTxRequest{Tenant: check.RequestTenant(tn), Steps: steps})
-	_, err = cw.recordAnswer(&history.ProbeRecord{Step: step, Want: reasons.TenantNotDrained.Reason(), WantCategory: category}, invoked, err, true)
-	return err
 }
 
 // sweeps moves the clock by outboxSweepAdvance, and waits as sweepsBy

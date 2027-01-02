@@ -11,14 +11,13 @@ import (
 
 // drainTargets are the statements that create the objects of the tests of
 // the drain check of PURGE TENANT: a Stream with a Consumer and a Queue of
-// tk_string, and a Stream without TENANT KEY that EMIT ASYNC INTO sends
-// to. tk_int64 has no Stream and no Queue.
+// tk_string, and a table of tk_int64, which has no Stream and no Queue.
 var drainTargets = []*osmiav1.SqlStep{
 	sqlStep(createTKString), sqlStep(createTKInt64),
 	sqlStep("CREATE STREAM events " + tenantEvents),
 	sqlStep("CREATE CONSUMER w ON events"),
 	sqlStep("CREATE QUEUE jobs (ws tk_string, type Nullable(STRING)) TENANT KEY (ws)"),
-	sqlStep("CREATE STREAM inbox (n INT64)"),
+	sqlStep("CREATE TABLE notes (k tk_int64, v INT64, PRIMARY KEY (v)) TENANT KEY (k)"),
 }
 
 // notDrained fails the test unless got is TENANT_NOT_DRAINED with the
@@ -35,15 +34,13 @@ func notDrained(t *testing.T, what string, got outcome, category string, count i
 
 // PURGE TENANT without FORCE fails with TENANT_NOT_DRAINED while the tenant
 // has events that are not finished, and names the first kind of them in the
-// order pending, dlq, scheduled, outbox, with their number: the events that
-// wait for a Queue, the events in the DLQ of a Consumer, the events that are
-// not visible yet, and the events of EMIT ASYNC INTO that the outbox holds,
-// which PAUSE OUTBOX keeps there. It checks the state of the transaction at
-// the statement: the statements before it in the same transaction count,
-// and the ones after it do not. A tenant of a tenant type with no Stream and
-// no Queue is checked too. PURGE TENANT FORCE removes them all, and an EMIT
-// ASYNC INTO after it in the same transaction stays. A PURGE TENANT FORCE
-// after FENCE TENANT keeps the fence.
+// order pending, dlq, scheduled, with their number: the events that wait for
+// a Queue, the events in the DLQ of a Consumer, and the events that are not
+// visible yet. It checks the state of the transaction at the statement: the
+// statements before it in the same transaction count, and the ones after it
+// do not. A tenant of a tenant type with no Stream and no Queue is purged
+// without FORCE once it has no unfinished events. PURGE TENANT FORCE removes
+// them all. A PURGE TENANT FORCE after FENCE TENANT keeps the fence.
 func TestPurgeTenantChecksTheEventsThatAreNotFinished(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -54,7 +51,6 @@ func TestPurgeTenantChecksTheEventsThatAreNotFinished(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, drainTargets...)
-			controlled(t, cl, "PAUSE OUTBOX", true)
 			purge := func(tenant string, steps ...*osmiav1.SqlStep) outcome {
 				t.Helper()
 				return cl.executeTx(t, inTenant(tenant, append(steps, sqlStep("PURGE TENANT"))...))
@@ -64,33 +60,28 @@ func TestPurgeTenantChecksTheEventsThatAreNotFinished(t *testing.T) {
 				sqlStep("EMIT INTO jobs (type) VALUES ('p1'), ('p2')"),
 				sqlStep("INSERT INTO dead_letters(w) (type) VALUES ('d1')"),
 				sqlStep("EMIT INTO events (type) VALUES ('s1') VISIBLE AFTER 1h"),
-				sqlStep("EMIT ASYNC INTO inbox (n) VALUES (1), (2), (3)"),
 			)
 			truncateJobs, truncateEvents := sqlStep("TRUNCATE QUEUE jobs"), sqlStep("TRUNCATE STREAM events")
 			notDrained(t, "PURGE TENANT of a tenant with each kind", purge("acme"), "pending", 2)
 			notDrained(t, "PURGE TENANT after TRUNCATE QUEUE", purge("acme", truncateJobs), "dlq", 1)
 			notDrained(t, "PURGE TENANT after TRUNCATE QUEUE and DELETE FROM dead_letters()", purge("acme", truncateJobs, sqlStep("DELETE FROM dead_letters(w)")), "scheduled", 1)
-			notDrained(t, "PURGE TENANT after TRUNCATE QUEUE and TRUNCATE STREAM", purge("acme", truncateJobs, truncateEvents), "outbox", 3)
 			notDrained(t, "PURGE TENANT after an EMIT of the same transaction", purge("acme", sqlStep("PURGE TENANT FORCE"), sqlStep("EMIT INTO jobs (type) VALUES ('p3')")), "pending", 1)
 			notDrained(t, "PURGE TENANT after an INSERT INTO dead_letters() of the same transaction", purge("acme", sqlStep("PURGE TENANT FORCE"), sqlStep("INSERT INTO dead_letters(w) (type) VALUES ('d2')")), "dlq", 1)
 			notDrained(t, "PURGE TENANT after a scheduled EMIT of the same transaction", purge("acme", sqlStep("PURGE TENANT FORCE"), sqlStep("EMIT INTO jobs (type) VALUES ('s2') VISIBLE AFTER 1h")), "scheduled", 1)
-			notDrained(t, "PURGE TENANT after an EMIT ASYNC INTO of the same transaction", purge("acme", sqlStep("PURGE TENANT FORCE"), sqlStep("EMIT ASYNC INTO inbox (n) VALUES (4)")), "outbox", 1)
 			notDrained(t, "PURGE TENANT after an EMIT VISIBLE AT of the same transaction", purge("acme", sqlStep("PURGE TENANT FORCE"), sqlStep("EMIT INTO jobs (type) VALUES ('s3') VISIBLE AT NOW() + 1h")), "scheduled", 1)
 			notDrained(t, "PURGE TENANT after the failures", purge("acme"), "pending", 2)
 
-			cl.emitIn(t, "acme", sqlStep("PURGE TENANT FORCE"), sqlStep("EMIT ASYNC INTO inbox (n) VALUES (5)"))
-			notDrained(t, "PURGE TENANT after PURGE TENANT FORCE and EMIT ASYNC INTO", purge("acme"), "outbox", 1)
 			cl.emitIn(t, "acme", sqlStep("EMIT INTO jobs (type) VALUES ('p4')"), sqlStep("PURGE TENANT FORCE"), sqlStep("PURGE TENANT"), sqlStep("EMIT INTO jobs (type) VALUES ('p5')"))
 			notDrained(t, "PURGE TENANT after an EMIT that followed PURGE TENANT", purge("acme"), "pending", 1)
 			cl.checkTx(t, "acme", "SELECT type FROM dead_letters(w)", typeColumn, nil, false)
 			cl.checkTx(t, "acme", "SELECT type FROM scheduled_events(events)", typeColumn, nil, false)
-			cl.emitIn(t, "acme", sqlStep("TRUNCATE QUEUE jobs"), sqlStep("PURGE TENANT"))
+			cl.emitIn(t, "acme", truncateJobs, truncateEvents, sqlStep("PURGE TENANT"))
 
 			seven := ofType("tk_int64", "7")
-			cl.emitIn(t, seven, sqlStep("EMIT ASYNC INTO inbox (n) VALUES (6), (7)"))
-			notDrained(t, "PURGE TENANT of a tenant type with no Stream and no Queue", purge(seven), "outbox", 2)
-			cl.emitIn(t, seven, sqlStep("PURGE TENANT FORCE"))
+			cl.emitIn(t, seven, sqlStep("INSERT INTO notes (v) VALUES (1)"))
+			cl.checkTx(t, seven, "SELECT v FROM notes", []*osmiav1.Column{{Name: "v", Type: "INT64"}}, int64Rows(1), false)
 			cl.emitIn(t, seven, sqlStep("PURGE TENANT"))
+			cl.checkTx(t, seven, "SELECT v FROM notes", []*osmiav1.Column{{Name: "v", Type: "INT64"}}, nil, false)
 
 			cl.emitIn(t, "beta", sqlStep("EMIT INTO jobs (type) VALUES ('b1')"))
 			f := fenceClient{cl}
@@ -190,7 +181,6 @@ func TestPurgeTenantSkipsAConsumerThatStartsAfterAnEmit(t *testing.T) {
 				sqlStep("CREATE STREAM events "+tenantEvents),
 				sqlStep("CREATE CONSUMER w ON events START AT TIMESTAMP '2099-01-01T00:00:00Z'"),
 				sqlStep("CREATE QUEUE jobs (ws tk_string, type Nullable(STRING)) TENANT KEY (ws)"),
-				sqlStep("CREATE STREAM inbox (n INT64)"),
 			)
 			cl.emitIn(t, "acme", sqlStep("EMIT INTO events (type) VALUES ('x')"), sqlStep("PURGE TENANT"))
 		},

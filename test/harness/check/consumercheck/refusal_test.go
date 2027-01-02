@@ -11,20 +11,31 @@ import (
 )
 
 func TestARefusedPurgeNamesTheCategoryOfItsEvents(t *testing.T) {
-	for _, got := range []string{"outbox", "pending"} {
-		cc := NewChecker()
-		var f checkcore.Findings
-		env := Env{Findings: &f}
-		rec := history.ConsumeRecord{Kind: workload.ConsumeRefusal, Probe: &history.ProbeRecord{
-			Step: workload.RefusalPurgeOutbox, Want: reasons.TenantNotDrained.Reason(), WantCategory: "outbox",
-			Outcome: history.Fail, Reason: reasons.TenantNotDrained.Reason(), Category: got,
-		}}
-		cc.checkRefusal(env, rec)
-		switch {
-		case got == "outbox" && (len(f.Violations()) != 0 || cc.scenes[workload.RefusalPurgeOutbox] != 1):
-			t.Errorf("a refusal with its category gave the violations %v and the scenes %v, want none and the scene", f.Violations(), cc.scenes)
-		case got != "outbox" && (len(f.Violations()) != 1 || f.Violations()[0].Invariant != "TN-2"):
-			t.Errorf("a refusal with the category %q gave the violations %v, want one of TN-2", got, f.Violations())
+	for _, tc := range []struct {
+		step     string
+		want     string
+		mismatch string
+	}{
+		{workload.RefusalPurgePending, "pending", "dlq"},
+		{workload.RefusalPurgeDLQ, "dlq", "scheduled"},
+		{workload.RefusalPurgeScheduled, "scheduled", "pending"},
+		{workload.RefusalPurgeOutbox, "outbox", "pending"},
+	} {
+		for _, got := range []string{tc.want, tc.mismatch} {
+			cc := NewChecker()
+			var f checkcore.Findings
+			env := Env{Findings: &f}
+			rec := history.ConsumeRecord{Kind: workload.ConsumeRefusal, Probe: &history.ProbeRecord{
+				Step: tc.step, Want: reasons.TenantNotDrained.Reason(), WantCategory: tc.want,
+				Outcome: history.Fail, Reason: reasons.TenantNotDrained.Reason(), Category: got,
+			}}
+			cc.checkRefusal(env, rec)
+			switch {
+			case got == tc.want && (len(f.Violations()) != 0 || cc.scenes[tc.step] != 1):
+				t.Errorf("%s with its category %q gave the violations %v and the scenes %v, want none and the scene", tc.step, got, f.Violations(), cc.scenes)
+			case got != tc.want && (len(f.Violations()) != 1 || f.Violations()[0].Invariant != "TN-2" || cc.scenes[tc.step] != 0):
+				t.Errorf("%s with the category %q gave the violations %v and the scenes %v, want one of TN-2 and no scene", tc.step, got, f.Violations(), cc.scenes)
+			}
 		}
 	}
 }

@@ -29,7 +29,7 @@
 
 予約語の一覧は [`defs/reservedwords.txtpb`](../../defs/reservedwords.txtpb) にある。予約語は、引用符で囲まなければ名前に使えない。
 
-* 一覧にない語は、キーワードであっても名前に使える。`EMIT`、`VISIBLE`、`OPTIONAL`、`SWITCH`、および `ON ROW ERROR SKIP` の `ROW`・`ERROR`・`SKIP` のような OsmiaDB 独自の文や句のキーワードは、書かれた位置で見分ける。
+* 一覧にない語は、キーワードであっても名前に使える。`EMIT`、`VISIBLE`、`OPTIONAL`、`SWITCH`、`ON ROW ERROR SKIP` の `ROW`・`ERROR`・`SKIP`、ならびに Milestone 57 で加わる `LET`・`FOREIGN`・`KEY`・`REFERENCES` のような文や句のキーワードは、書かれた位置で見分ける（予約語は 1 語も増やさない）。
 * 引用符で囲んだ名前は、キーワードとして扱わない。
 * 予約語を増やすことは、互換性を壊す変更として扱う（[互換性](operations.ja.md#互換性)）。
 * `INNER`、`JOIN`、`LEFT`、`OFFSET` は、文法のどこにも現れない（[SQL のスコープ](#sql-のスコープ)。`CROSS` はテナント横断読み取りを明示する最上位の `CROSS TENANT <query>` と全テナント横断 DML ジョブの `START JOB CROSS TENANT ...` にだけ現れ、`CROSS JOIN` は持たない）。それでも予約語に残す。外した後で構文を足すと、予約語を増やすことになるためである。
@@ -42,7 +42,7 @@ OsmiaDB は、標準 SQL のクエリ・DML・DDL に加えて、Stream・Consum
 * テーブル DML：`INSERT` は、`ON CONFLICT` と `INSERT ... SELECT` を含む。`UPDATE`、`DELETE`、`TRUNCATE TABLE`、`SET AUTO_INCREMENT` を含む。すべて `ExecuteTx` または `Transaction` で送り、その場で件数と可視性が確定する。仕様の正本は、[`upsert`](#upsert)、[テーブル](tables.ja.md#自動採番)、[テナント](tenants.ja.md#truncate-と-purge)である。
 * イベント操作（Stream / Queue / Consumer / Schedule DML）：`EMIT [ASYNC] INTO <stream|queue>`、対象を明示した `ACK / NAK / DEFER / TERM ON <consumer|queue|schedule>`、`CANCEL ON <stream|queue> { RECEIPT | NAMED }`、`INSERT INTO dead_letters(<consumer|queue>)`、`REDRIVE FROM dead_letters(<consumer|queue|schedule>)`、`DELETE FROM dead_letters(<consumer|queue|schedule>)`、`TRUNCATE STREAM`、`TRUNCATE QUEUE`、`TRIGGER SCHEDULE` を含む。仕様の正本は、[Stream](streams.ja.md)、[Queue](queues.ja.md)、[Consumer](consumers.ja.md)、[Schedule](schedules.ja.md)、[テナント](tenants.ja.md#truncate-と-purge)である。
 * テナント操作（`tenant`）：`PURGE TENANT`、`FENCE TENANT`、`UNFENCE TENANT` を含む。リクエストに `tenant` を指定したデータプレーンの書き込みトランザクション（`ExecuteTx` および `Transaction`）でのみ実行でき（`tenant` 省略および `read_only = true` は `INVALID_REQUEST`）、`EXPLAIN` は付けられない（`INVALID_REQUEST`）。仕様の正本は、[テナント](tenants.ja.md#truncate-と-purge)、[`FENCE TENANT` と `UNFENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant)である。
-* DDL：`CREATE / DROP TYPE`（`CREATE TENANT TYPE` を含む）、`CREATE / ALTER / DROP TABLE`、`CREATE / ALTER / DROP STREAM`、`CREATE / ALTER / DROP QUEUE`、`CREATE / ALTER / DROP CONSUMER`、`CREATE / ALTER / DROP SCHEDULE` は、次の 3 層構造に従う。(1) `(...)` 内の構造要素（列、`ADD` / `DROP` / `RENAME` / `ALTER COLUMN`、`LINK ... [ENFORCED]`、`INDEX`）、(2) 閉じ括弧の後のスコープ・対象句（`ON <stream>`、`START AT ...`、`FOR '<issuer>'`、`TENANT KEY (<列>)`、`SHARED`）、(3) 括弧なしの `SET <列> = <式>, ...`（`CREATE` と `ALTER` の両方で使い、`system.*` の設定列と 1 対 1 に対応する。`WITH` は CTE の `WITH name AS (...)` 専用とする）。即座に完了する DDL と認証・権限の文は Meta Shard 専用の `ExecuteCatalogTx` として実行し、データプレーンの `ExecuteTx` / `Transaction` とは分離する（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。仕様の正本は、[オブジェクトと名前空間](objects.ja.md)、[型](types.ja.md#名目型)、[テーブル](tables.ja.md)、[Stream](streams.ja.md)、[Queue](queues.ja.md)、[Consumer](consumers.ja.md)、[Schedule](schedules.ja.md)、[スキーマの変更](schema-changes.ja.md)である。
+* DDL：`CREATE / DROP TYPE`（`CREATE TENANT TYPE` を含む）、`CREATE / ALTER / DROP TABLE`、`CREATE / ALTER / DROP STREAM`、`CREATE / ALTER / DROP QUEUE`、`CREATE / ALTER / DROP CONSUMER`、`CREATE / ALTER / DROP SCHEDULE` は、次の 3 層構造に従う。(1) `(...)` 内の構造要素（列、主キー・`UNIQUE`・`CHECK`・Milestone 57 の [`FOREIGN KEY ... REFERENCES`](tables.ja.md#外部キー制約foreign-key)、`ADD` / `DROP` / `RENAME` / `ALTER COLUMN`、Milestone 58 で廃止する `LINK ... [ENFORCED]`、`INDEX`）、(2) 閉じ括弧の後のスコープ・対象句（`ON <stream>`、`START AT ...`、`FOR '<issuer>'`、`TENANT KEY (<列>)`、`SHARED`）、(3) 括弧なしの `SET <列> = <式>, ...`（`CREATE` と `ALTER` の両方で使い、`system.*` の設定列と 1 対 1 に対応する。`WITH` は CTE の `WITH name AS (...)` 専用とする）。即座に完了する DDL と認証・権限の文は Meta Shard 専用の `ExecuteCatalogTx` として実行し、データプレーンの `ExecuteTx` / `Transaction` とは分離する（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。仕様の正本は、[オブジェクトと名前空間](objects.ja.md)、[型](types.ja.md#名目型)、[テーブル](tables.ja.md)、[Stream](streams.ja.md)、[Queue](queues.ja.md)、[Consumer](consumers.ja.md)、[Schedule](schedules.ja.md)、[スキーマの変更](schema-changes.ja.md)である。
 * 認証・権限：仕様の正本は、[認証と権限](security.ja.md)である。
 * ジョブ起動：`START JOB ALTER TABLE <テーブル> <操作>` および `START JOB [CROSS TENANT] { UPDATE ... | DELETE ... | INSERT INTO ... SELECT ... }` を含む。複数の塊に分けてバックグラウンドで進む DDL ジョブと DML ジョブを専用の単一 RPC `StartJob` で登録する（DML のジョブ起動文には `EXPLAIN` を付けられる）。仕様の正本は、[ジョブ](jobs.ja.md)および[変更できるもの](schema-changes.ja.md#変更できるもの)である。
 * ジョブ制御（`job_control`）：`{ PAUSE | RESUME | KILL } JOB <式>` を含む。登録済みジョブの状態を専用の単一 RPC `ControlJob`（単一テナント DML ジョブでは `tenant` 指定、非テナントジョブでは `tenant` 省略）で操作し、`EXPLAIN` は付けられない（`INVALID_REQUEST`）。仕様の正本は、[状態と操作](jobs.ja.md#状態と操作)である。
@@ -72,29 +72,29 @@ SQL の構文は、OLTP とアプリ内蔵の時系列集計（管理画面・�
 
 | 機能 | 扱い |
 | --- | --- |
-| 厳格な型定義、名目型とテナント型（`CREATE [TENANT] TYPE`）、主キー、単一列ビットマップ索引（読み取り時の集合演算結合）、ユニーク制約、`CHECK` 制約、生成列（`STORED`）、`Array(T)` の列への multi-valued index、自動採番、`SHARED` 共有テーブル | 採用（[型](types.ja.md#名目型)、[テーブル](tables.ja.md)、[テナント](tenants.ja.md#テナントなしのデータ)） |
+| 厳格な型定義、名目型とテナント型（`CREATE [TENANT] TYPE`）、主キー、単一列ビットマップ索引（読み取り時の集合演算結合）、ユニーク制約、`CHECK` 制約、外部キー制約（`FOREIGN KEY ... REFERENCES`、Milestone 57）、生成列（`STORED`）、`Array(T)` の列への multi-valued index、自動採番、`SHARED` 共有テーブル | 採用（[型](types.ja.md#名目型)、[テーブル](tables.ja.md)、[外部キー制約（`FOREIGN KEY`）](tables.ja.md#外部キー制約foreign-key)、[テナント](tenants.ja.md#テナントなしのデータ)） |
 | 時系列・暦関数とギャップ補完（`GROUP BY ... FILL`、`to_date`、`to_timestamp`、`parse_timestamp`、`add_months`、`date_trunc`、`time_bucket`、`date_part`、`percentile`）、条件付き集計（`FILTER (WHERE ...)`）、および決定論的スケッチ集計（`approx_count_distinct`、`approx_percentile`） | 採用（[時系列バケットの補完（`GROUP BY ... FILL`）](#時系列バケットの補完group-by--fill)、[式と関数](expressions.ja.md)） |
-| 演算子、条件式、組み込み関数（`non_null` を含む）、集計関数、ID 生成関数、名前付きパラメータ（`$<名前>`）と静的パラメータ型推論 | 採用（[式と関数](expressions.ja.md)） |
-| `SELECT` の基本（`WHERE`、`ORDER BY`、`LIMIT`、`DISTINCT`、`GROUP BY` / `HAVING`）、宣言的な動的句（`OPTIONAL`、`ORDER BY SWITCH`）、および `FROM unnest(...)` | 採用（[オプショナルな条件と代入（`OPTIONAL`）](#オプショナルな条件と代入optional)、[動的な並べ替え（`ORDER BY SWITCH`）](#動的な並べ替えorder-by-switch)、[配列を行に展開する](expressions.ja.md#配列を行に展開する)） |
+| 演算子、条件式、組み込み関数（`non_null` を含む）、候補キー参照関数（`@<table><key>`、Milestone 57）、インライン `Func`・パイプライン `\|>`・ラムダ `{(...) -> ...}`（Milestone 57）、集計関数、ID 生成関数、名前付きパラメータ（`$<名前>`）と静的パラメータ型推論 | 採用（[式と関数](expressions.ja.md)、[候補キー参照関数（`@<table><key>`）](expressions.ja.md#候補キー参照関数tablekey)、[`Func` 型とパイプラインとラムダ](expressions.ja.md#func-型とパイプラインとラムダ)） |
+| `SELECT` の基本（`WHERE`、`ORDER BY`、`LIMIT`、`DISTINCT`、`GROUP BY` / `HAVING`）、行ローカル束縛（`FROM ... LET`、Milestone 57）、宣言的な動的句（`OPTIONAL`、`ORDER BY SWITCH`）、および `FROM unnest(...)` | 採用（[行ローカル束縛（`FROM ... LET`）](#行ローカル束縛from--let)、[オプショナルな条件と代入（`OPTIONAL`）](#オプショナルな条件と代入optional)、[動的な並べ替え（`ORDER BY SWITCH`）](#動的な並べ替えorder-by-switch)、[配列を行に展開する](expressions.ja.md#配列を行に展開する)） |
 | `OFFSET` | 持たない。結果の分割読み取りは、リクエストのページングで行う（[行の順序](#行の順序)、[ページング](api.ja.md#ページング)） |
-| `JOIN`（`INNER`、`LEFT`、`CROSS`、`RIGHT`、`FULL`）と、`FROM` の複数の項目 | 持たない。宣言した関係は `LINK` でたどり、それ以外の関係はサブクエリで読む（下記）。`FROM` に 2 つの項目を書けるのは、配列の列を行に展開する `unnest` だけである（[配列を行に展開する](expressions.ja.md#配列を行に展開する)） |
+| `JOIN`（`INNER`、`LEFT`、`CROSS`、`RIGHT`、`FULL`）と、`FROM` の複数の項目 | 持たない。候補キー（`PRIMARY KEY` / `UNIQUE`）を引く関連行は [`@<table><key>`](expressions.ja.md#候補キー参照関数tablekey)・[`FROM ... LET`](#行ローカル束縛from--let)（Milestone 57。Milestone 58 までは旧 `LINK` も並存）でたどり、それ以外の関係はサブクエリで読む（下記）。`FROM` に 2 つの項目を書けるのは、配列の列を行に展開する `unnest` だけである（[配列を行に展開する](expressions.ja.md#配列を行に展開する)） |
 | サブクエリ（`IN`、`EXISTS`、1 列および 2 列以上のスカラーサブクエリ、`ARRAY(<query>)`。相関するものを含む） | 採用。相関を外して結合に書き換えるような最適化はしない（[入れ子の結果](expressions.ja.md#入れ子の結果)）。`WHERE` のセミジョインは、結果の行を変えずに、内側の行の読み方を実行時に選ぶ（[索引の選び方](#索引の選び方)） |
 | `WITH`（共通テーブル式） | 再帰しないものだけを採用。木構造は、経路を列に持つ（materialized path）などの設計で表す |
 | `UNION` / `UNION ALL`、`INSERT ... SELECT`、`RETURNING`（`INSERT`、`UPDATE`、`DELETE`） | 採用 |
 | upsert（`INSERT ... ON CONFLICT`）と一括書き込みの行単位エラー捕捉（`ON ROW ERROR SKIP`） | 採用（下記） |
 | `EXPLAIN` | 採用（[`EXPLAIN`](#explain)） |
 | ウィンドウ関数、再帰する `WITH`、`MERGE` | 持たない |
-| `UPDATE ... FROM`、`DELETE ... USING` | 持たない。サブクエリで書く |
+| `UPDATE ... FROM`、`DELETE ... USING` | 持たない。サブクエリまたは [`@<table><key>`](expressions.ja.md#候補キー参照関数tablekey) で書く |
 | `SELECT ... FOR UPDATE` / `SKIP LOCKED` | 持たない。Serializable なのでロックは要らず、ワークキューは `CREATE QUEUE` で作る |
-| ビュー、トリガー、ストアドプロシージャ、ユーザー定義関数、一時テーブル、シーケンス | 持たない。トリガーの役目は `EMIT` と Consumer・Queue が担い、ロジックはアプリに置く |
-| リンク（テーブル・Stream・Queue および `SHARED` 横断の既定 `LINK` と同一合意シャードのテーブル間の `LINK ... ENFORCED`）と、リンクをたどる `.` および複数項目射影 `.(...)` | 採用（[リンク](tables.ja.md#リンク)、[リンクをたどる](expressions.ja.md#リンクをたどる)） |
-| 外部キー（`FOREIGN KEY`、`REFERENCES`） | 持たない。テーブルの間の関係は、リンクで宣言する |
+| ビュー、トリガー、ストアドプロシージャ、カタログに保存するユーザー定義関数（`CREATE FUNCTION`）、一時テーブル、シーケンス | 持たない。トリガーの役目は `EMIT` と [`TASK`](tasks.ja.md)（および移行期の Consumer・Queue）が担い、カタログに保存する業務ロジックは置かない（1 文の中でコンパイル時にインライン展開される式専用のラムダ `{(...) -> ...}` と [`FROM ... LET`](#行ローカル束縛from--let) だけを Milestone 57 で持つ） |
+| リンク（テーブル・Stream・Queue および `SHARED` 横断の既定 `LINK` と同一合意シャードのテーブル間の `LINK ... ENFORCED`）と、リンクをたどる `.` および複数項目射影 `.(...)` | Milestone 57 の間のみ並存し、**Milestone 58 で廃止**する（参照整合性は [`FOREIGN KEY`](tables.ja.md#外部キー制約foreign-key)、関連行の読み取りは [`@<table><key>`](expressions.ja.md#候補キー参照関数tablekey) へ分離し、`Struct` 上の `.` と複数項目射影 `.(...)` はそのまま残す。[リンク](tables.ja.md#リンク)、[リンクをたどる](expressions.ja.md#リンクをたどる)） |
+| 外部キー（`FOREIGN KEY`、`REFERENCES`） | **Milestone 57 で採用**（`RESTRICT` 専用。同一合意シャード内のテーブル間の参照整合性を強制し、旧 `LINK ... ENFORCED` を置き換える。[外部キー制約（`FOREIGN KEY`）](tables.ja.md#外部キー制約foreign-key)） |
 | 塊に分けて実行する、原子的でない更新、削除、挿入 | 採用。`START JOB [CROSS TENANT] { UPDATE ... \| DELETE ... \| INSERT INTO ... SELECT ... }` を専用の `StartJob` RPC で送る（[バックグラウンドの `UPDATE` と `DELETE`](jobs.ja.md#バックグラウンドの-update-と-delete)、[バックグラウンドの `INSERT ... SELECT`](jobs.ja.md#バックグラウンドの-insert--select)） |
 
 * **広く定着した標準との違い（[広く定着した標準に従う](../principles.ja.md#広く定着した標準に従う)）：** 多くの DB は `JOIN` を持つ。OsmiaDB は持たない。
-  * 宣言した関係は、リンクでたどる（[リンクをたどる](expressions.ja.md#リンクをたどる)）。1 つの行と、それを指す行の一覧は、`ARRAY(<query>)` で読む（[入れ子の結果](expressions.ja.md#入れ子の結果)）。宣言していない関係は、`EXISTS`、`IN`、スカラーのサブクエリで読む。そのため、関係の形ごとに、書き方が 1 つになる（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。
+  * 候補キー（`PRIMARY KEY` または `UNIQUE` 制約）で結ばれる 1 行の参照は、[候補キー参照関数 `@<table><key>`](expressions.ja.md#候補キー参照関数tablekey)と[`FROM ... LET`](#行ローカル束縛from--let)（Milestone 57。Milestone 58 までは旧[リンク](expressions.ja.md#リンクをたどる)も並存）でたどる。1 つの行と、それを指す行の一覧は、`ARRAY(<query>)` で読む（[入れ子の結果](expressions.ja.md#入れ子の結果)）。候補キー以外の関係は、`EXISTS`、`IN`、スカラーのサブクエリで読む。そのため、関係の形ごとに、書き方が 1 つになる（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。
   * 平らな結合が親の行を子の数だけ繰り返す誤りと、`INNER` と `LEFT` の取り違え（`ON` の条件を `WHERE` に書く誤りを含む）は、書けない（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
-  * 代わりに、決まった形のない調査のクエリは長くなる。宣言していない関係から列を読み、合う行のない行を落とす文は、同じ条件を、スカラーのサブクエリと `EXISTS` の両方に書く。
+  * 代わりに、決まった形のない調査のクエリは長くなる。候補キー以外の関係から列を読み、合う行のない行を落とす文は、同じ条件を、スカラーのサブクエリと `EXISTS` の両方に書く。
   * `JOIN` を書いた文は、他の持たない構文と同じく、エラー（`SQL_SYNTAX`）とする（[エラー](api.ja.md#エラー)）。
 
 ## 実行規則
@@ -110,6 +110,122 @@ SQL の構文は、OLTP とアプリ内蔵の時系列集計（管理画面・�
 * `INSERT ... VALUES` または `EMIT ... VALUES` の 1 つの組の値の数が、指定した列の数と違う場合は、エラー（`INVALID_REQUEST`）とする。値の数は文法では決まらず、文の形が列の数と合わないという誤りなので、パラメータの数の誤りと同じに扱う。
 * 1 つの `SqlStep` には 1 つの文だけを書ける。1 つの文字列に複数の文は書けない。
 * 句に書く値は式であり、型の規則に従う。文字列リテラルは、句が期待する型のリテラルとして扱う（[定数リテラルの型](types.ja.md#定数リテラルの型)）。
+
+### 行ローカル束縛（`FROM ... LET`）
+
+Milestone 57 で導入し、クエリの起点行集合を変えずに同一行内の値または [`Func` 式](expressions.ja.md#func-型とパイプラインとラムダ)を名前で共有する `FROM ... LET` 句を定める。
+
+```sql
+SELECT <選択リスト>
+FROM <項目> [, unnest(<式>) [AS <名前>]]
+[LET <名前> = <式>, ...]
+[WHERE <条件>] ...
+```
+
+```text
+-- ① 1 段参照・複数項目射影・非 Nullable 確定（組み込み関数は ident(...) 専用）
+SELECT o.id,
+       @customers<id>(o.customer_id).name                 AS customer_name,
+       @customers<id>(o.customer_id).(id, name, status)   AS customer,
+       non_null(@customers<id>(o.customer_id).name)       AS strict_customer_name
+FROM orders AS o
+WHERE o.id = $order_id;
+
+-- ② 3 段参照（LET 共有 / パイプ連鎖 / ラムダによる NULL 短絡 Struct 構築）
+SELECT o.id,
+       c.name     AS customer_name,
+       co.name    AS company_name,
+       r.tax_rate AS tax_rate
+FROM orders AS o
+LET c  = @customers<id>(o.customer_id),
+    co = @companies<id>(c.company_id),
+    r  = @regions<code>(co.region_code)
+WHERE o.id = $order_id;
+
+SELECT o.id,
+       o.customer_id
+         |> @customers<id>.company_id
+         |> @companies<id>.region_code
+         |> @regions<code>.tax_rate AS tax_rate
+FROM orders AS o
+WHERE o.id = $order_id;
+
+SELECT o.id,
+       o.customer_id |> @customers<id> |> {(c) ->
+         c.company_id |> @companies<id> |> {(co) ->
+           STRUCT(
+             c.name AS customer_name,
+             co.name AS company_name,
+             (co.region_code |> @regions<code>.tax_rate) AS tax_rate
+           )
+         }
+       } AS summary
+FROM orders AS o
+WHERE o.id = $order_id;
+
+-- ③ LET 関数束縛（Nullable 引数切り替え・パイプ専用呼び出し・射影合成の括り出し）
+SELECT o.id,
+       (o.price, o.discount) |> net_price AS total,
+       o.customer_id |> find_customer.name AS customer_name
+FROM orders AS o
+LET net_price = {(price DECIMAL(12, 2), discount Nullable(DECIMAL(12, 2))) ->
+      price - COALESCE(discount, 0)
+    },
+    find_customer = @customers<id>
+WHERE o.id = $order_id;
+
+-- ④ 1 対多・値呼び UUID 共有・集計結果のパイプ適用
+SELECT a.id,
+       uuidv7() |> {(id) -> STRUCT(id AS primary_id, id AS trace_id)} AS trace,
+       ARRAY(
+         SELECT non_null(t).(id, name, color)
+         FROM article_tags AS at
+         LET t = @tags<id>(at.tag_id)
+         WHERE at.article_id = a.id AND t IS NOT NULL
+         ORDER BY at.seq ASC
+       ) AS tags
+FROM articles AS a
+WHERE a.id = $article_id;
+
+SELECT o.customer_id,
+       SUM(o.amount) |> {(total) -> total * 1.1} AS total_with_tax
+FROM orders AS o
+GROUP BY o.customer_id;
+
+-- ⑤ UPDATE（更新前 SET と更新後 RETURNING の行状態スコープ分離・複合キー）
+UPDATE orders AS o
+SET unit_price         = (o.catalog_id, o.sku) |> @products<catalog_id, sku>.price,
+    prev_assignee_name = @users<email>(o.assignee_email).name,
+    assignee_email     = lower(trim($assignee_email))
+WHERE o.id = $order_id
+RETURNING o.id,
+          o.unit_price,
+          @users<email>(o.assignee_email).name AS assignee_name;
+```
+
+* **書ける場所と禁止される場所：**
+  * `<query>` を書けるすべての位置（最上位の `SELECT`、サブクエリ、`WITH` の共通テーブル式、`INSERT INTO ... <query>`、[`EMIT INTO <event> <query>`](events.ja.md#emit-into-とシステム列)、`EXISTS (<query>)`、`IN (<query>)`、`ARRAY(<query>)`、`CROSS TENANT <query>`、`EXPLAIN` の対象、集合演算の各枝など）で、`FROM <項目>`（2 項目の `, unnest(...)` を伴う場合はその後ろ）の直後、`WHERE` の前に `LET <名前> = <式>, ...` を書ける。
+  * 旧 `EMIT ... VALUES (...) FROM ...` には `LET` を追加しない。
+  * `UPDATE`・`DELETE`・および [`TASK`](tasks.ja.md#利用者の文) の専用 3 文には文レベルの `LET` を持たない（更新前の `WHERE` / `SET` と更新後の `RETURNING` で行の状態時点が異なり誤用の温床になるためであり、式内の多段参照や局所束縛は [`|>` と `{(...) -> ...}`](expressions.ja.md#func-型とパイプラインとラムダ) で書く）。
+* **名前解決・スコープ衝突規則・集計禁止：**
+  * `LET` の並びでは、自分より前に宣言された `LET` 変数だけを参照できる。前方参照および循環参照は `INVALID_REQUEST` とする。
+  * **`FROM ... LET` 変数の衝突禁止（`FROM` と同一の句スコープ）：** `LET` 変数名が、同じクエリブロックの `FROM` 範囲名（別名があれば別名、なければテーブル名）、先行する `LET` 変数名、または **`FROM` 対象の列名**のいずれかと一致する場合は、無修飾識別子の曖昧さを防ぐためバインド時に `INVALID_REQUEST` とする（内側の閉じた関数スコープを持つラムダ仮引数 `{(<param>, ...) -> ...}` が `FROM` 列名との一致を許容する規則との違いは [`Func` 型とパイプラインとラムダ](expressions.ja.md#func-型とパイプラインとラムダ)にある）。
+  * `LET` の右辺 `<式>` の中に集計関数は書けない（`INVALID_REQUEST`）。`SELECT SUM(net) FROM orders AS o LET net = ...` のように、集計関数の引数として値 `LET` 変数を参照することはできる。
+* **評価意味論（値呼び・到達時オンデマンドメモ化・`GROUP BY` 整合）：**
+  * **値呼びと到達時オンデマンドキャッシュ（先行巻き上げ禁止）：** 値を束縛する `LET x = <式>` は先行評価・先行巻き上げ（Hoisting）を一切行わない。[評価の順](expressions.ja.md#評価の順)に従ってその行で最初に `x` へ到達した時点で 1 回だけ `<式>` を評価し、同一行内の後続参照でその値を共有する。`WHERE`・`AND` / `OR`・`CASE`・省略された [`OPTIONAL`](#オプショナルな条件と代入optional)・`LIMIT`・ページング打ち切りによって一度も `x` に到達しなかった行では評価せず、式の評価エラーも KV 読み取りも OCC 読取範囲の記録も一切発生しない。
+  * **`GROUP BY` との整合：** `Func` 展開後の DAG において、選択リスト・`HAVING`・`ORDER BY` の集計関数の外側で参照される起点行の列がすべて `GROUP BY` キーに含まれていれば、値 `LET` 変数（およびそこから続く式）をそのまま参照でき、グループごとに 1 回評価する。`GROUP BY` のキーに書いた式（`c.region` など）は、同じ式をそのまま書ける。キーの式が内部で読む起点行の列は、キーに含まれる列に数えない（`GROUP BY c.region` があっても `c.name` は書けない）。`CROSS TENANT` クエリで `TENANT(T)` テーブルを引く `@<table><key>` では、起点の行の `TENANT KEY` 列も参照する列に数える（`GROUP BY` のキーになければ `INVALID_REQUEST`）。
+
+#### 2 フェーズ静的解析と索引抽出
+
+非再帰 `LET` の多段連鎖によるバインダメモリ爆発・1 行あたりの CPU 爆発・プランナ爆発を防ぐため、`Func` と `LET` を含む文の静的解析を次の 2 フェーズで行う。
+
+1. **フェーズ 1（`Func` 適用のみの展開と上限検査）：**
+   * 各 `LET` 右辺および各句内の `Func` 適用（`@<table><key>`・ラムダ・`LET` 束縛された `Func`）だけを展開し、値を束縛する `LET` 変数への参照は木として複製せず DAG 参照ノードのまま保持する（ラムダ実引数は値呼び意味論を保つ）。
+   * 文全体の `Func` 展開後のべ式ノード数が **`100,000`** を超えた場合、または展開後の文の入れ子深さが **`1,000` 段**を超えた場合は、バインド時にエラー（`INVALID_VALUE`）とする（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
+2. **フェーズ 2（値 `LET` の DAG メモ化と極性付き索引抽出）：**
+   * 型検査、`GROUP BY` 起点列集合の算出、集計有無検査、および入れ子読み取り段数の算出は、値 `LET` を複製せず DAG メモ化（$O(|\text{DAG}|)$）で行う。
+   * `WHERE` の一番外側の `AND` 項収集は訪問済み集合で重複ノードを飛ばす（たとえば `LET k1 = (a = 1), k2 = (b = 2) WHERE k1 AND k2` でも複合主キーの直接引きがそのまま効く）。
+   * ビットマップ索引抽出は **`(let_id, polarity ∈ {POS, NEG})`** をキーにメモ化する（状態数最大 $2|\text{DAG}|$、計算量 $O(|\text{DAG}|)$）。`NOT` の下の負極性（`NEG`）と `IS NULL` では、[`@<table><key>`](expressions.ja.md#候補キー参照関数tablekey) の参照先の索引を、すべての段が `FOREIGN KEY` に対応する参照に限って使用する。不在行（`NULL`）に対する 3 値論理の誤判定を防ぎ、かつノード数上限超過による黙っての全件走査フォールバックを一切起こさない。
 
 ### オプショナルな条件と代入（`OPTIONAL`）
 
@@ -253,6 +369,15 @@ END;
   * `CROSS TENANT <query>` で `FROM` が `TENANT KEY` を宣言したテーブルを読むときは、各 Tenant Shard 内でテナントごとにキーがまとまっているため、単一テナントの索引範囲には狭めず主キー（`WHERE` に `TENANT KEY` 列の絞り込みがあればそのテナント範囲）で読む。パスの読み取りはこれに当たらず、パスが始まる行のテナント（またはローカル `RefKV` の `SHARED` テーブル）の中で 1 つのキーを読む（[リンクとテナント](tenants.ja.md#リンクとテナント)）。`EXPLAIN CROSS TENANT <query>` がこの読み方を示す。
 * 索引やユニーク制約を作ったり消したりすると、すでにある文が使うキーや索引が変わることがある。文が返す行の集合は、変わらない（[索引](tables.ja.md#索引)）。行の順序は、変わることがある（[行の順序](#行の順序)）。
 
+* **候補キー参照 [`@<table><key>`](expressions.ja.md#候補キー参照関数tablekey)・`FOREIGN KEY`・決定論的 CSE と行状態スコープ境界（Milestone 57）：**
+  * **射影プッシュダウン：** 後続の `.col`・`.(...)`・`IS [NOT] NULL`・ラムダ内参照から必要な列集合を静的に集め、ストレージからはその列だけを復号する（`IS [NOT] NULL` やキー列のみの参照では行本体や `16 KiB` 超の大値セルを読まない）。
+  * **選択リストの一括前方マルチシーク：** `ORDER BY` と `DISTINCT` が使わない選択リストの `@<table><key>` は、`LIMIT` またはページングの 1 ページ分の出力行が確定した後に、キャッシュ未ヒットの行について対象キー昇順の前方マルチシークで一括取得する。
+  * **`WHERE` の関係横断絞り込みとテナント内定数巻き上げ：** 一番外側の `AND`（正極性 `POS`）の `@<table><key>(...).col = ...`（および範囲条件）は上のリンクをまたぐ条件と同じく自テーブル側と参照先側の双方に使える主キー／`UNIQUE`／単一列索引があるとき双方向適応ビットマップで絞り込み、片方の側にだけ索引がある場合は、外側を走査して参照先を主キーで 1 点引きする（`IS NULL` および `NOT` 下の負極性 `NEG` で参照先の索引へ引き戻すのは、すべての段が [`FOREIGN KEY`](tables.ja.md#外部キー制約foreign-key) に対応する参照に限る。`FOREIGN KEY` のない段では、親の行がない子の行が参照先の索引では求まらないため、自テーブル側から評価する）。また、引数が自テーブルの `TENANT KEY` 列のみからなる `@<table><key>`（およびそこから `SHARED` テーブルへ続く式）はクエリと [`SET ttl`](tables.ja.md#宣言の規則) の双方でテナントごとに 1 回だけ評価して定数へ巻き上げ、`<列> ± <定数式>` の範囲索引変換に使う。
+  * **`ORDER BY` の `key_ordered`：** `@<table><key>` の返り値型が常に `Nullable(Struct(...))` であることとは直交して、**1 段の主キー [`FOREIGN KEY`](tables.ja.md#外部キー制約foreign-key)**（構成列に `Nullable` 列を含む場合も含む）に対応する `@<親><<主キー>>(s.<構成列>, ...).<列>` であり、かつ参照先 `<親>` の `<列>` に単一列 `INDEX`（または主キー先頭列）がある場合は、上の 1 段強制リンクと同じく参照先索引順走査（`key_ordered = TRUE`、同値および `NULL` 群は自テーブル主キー順タイブレーク）を使う。それ以外（`FOREIGN KEY` のない参照、2 段以上、`UNIQUE` 制約参照）は子側走査＋有界ヒープ並べ替え（`key_ordered = FALSE`）とする。
+  * **同一行状態スコープ内の決定論的 CSE と更新前後のスコープ分離：**
+    * 同一行状態スコープ内では、値 `LET` 経由の共有、または同一の型付き正規化引数式を持つ決定論的なインライン `@<table><key>(args)` 呼び出しを 1 読み取りに集約し、到達時オンデマンドキャッシュを共有する。ただし **`uuidv7()` または `uuidv4()` を直接引数に含むインライン呼び出しは集約しない**（値 `LET` で一度束縛した場合のみ共有する。トランザクション内で定数の `NOW()` は決定論的式として集約する）。
+    * **`UPDATE`・`INSERT ... ON CONFLICT DO UPDATE`・および [`TASK`](tasks.ja.md#利用者の文) の `CANCEL TASK` / `REDRIVE TASK` / `DISMISS TASK` における前後スコープ分離：** 変更前の行を見る句（`WHERE`・`SET`・`ORDER BY`）と変更後の行を見る `RETURNING` は**異なる行状態スコープ**とし、両者をまたぐメモ化キャッシュ共有も `EXPLAIN` 行の統合も一切行わない。`RETURNING` の `@<table><key>` は、その文の書き込みをすべて適用した後のテーブルを読む。`ON CONFLICT` のない `INSERT` と `DELETE` でも同じで、書き込みの前に読んだ値を使い回さない。
+
 ## `EXPLAIN`
 
 ```sql
@@ -287,6 +412,16 @@ EXPLAIN UPDATE orders SET customer_name = $customer_name WHERE customer_id = $cu
   * `sort_branch` は、[`ORDER BY SWITCH`](#動的な並べ替えorder-by-switch) を持つ最上位 `SELECT` において、`WHEN` の記述順に各分岐につき必ず出力する最上位の並べ替え・走査行（その分岐固有の並べ替え索引を使う場合は、その分岐の `ORDER BY` の項目の順にその各索引の行、並べ替え索引を使わない場合はその分岐の最上位ベース走査行）にその分岐のラベル文字列を入れ、全分岐に共通の `WHERE` 絞り込み索引の行・`ORDER BY SWITCH` を持たない文・パス・サブクエリ・リンク検査の行では `NULL` とする。分岐の並べ替え索引が共通の `WHERE` でも範囲を狭める場合、その索引は、分岐の行に加えて、共通の `WHERE` 絞り込み行として `sort_branch = NULL`・`key_ordered = NULL` の行にも 1 回現れる。
   * `key_ordered` は、`EXPLAIN <SELECT>` を `page_size > 0`（[ページング](api.ja.md#ページング)）で実行したとき、最上位の読み取り（`ORDER BY SWITCH` では各 `sort_branch` の行）がキーの順に読める読み取り（1 ページ `64 MiB` で打ち切り可能）であれば `TRUE`、一致行をすべて読むヒープページングであれば `FALSE` とする。同じキーに 2 つの幅があるときは、`sort_branch` と `key_ordered` は短い方の行に付け、もう一方の行では `NULL` とする。`page_size = 0` のとき、`SELECT` 以外の文の `EXPLAIN`、共通 `WHERE` 絞り込み行、およびパス・サブクエリ・リンク検査の行では `NULL` とする。
 
+* **`@<table><key>`・`LET`・`FOREIGN KEY` における `EXPLAIN` 計上と正規 `path`（Milestone 57）：**
+  * **常時 1 行・1 段の計上：** [`@<table><key>(...)`](expressions.ja.md#候補キー参照関数tablekey) は [`FOREIGN KEY`](tables.ja.md#外部キー制約foreign-key) の有無によらず常に対象キーの存在を読むため、`.id` のようなキー列のみの参照を含め常に文の入れ子を 1 段消費して `EXPLAIN` に 1 行（主キー参照は `'PRIMARY_KEY'`、`UNIQUE` 参照は `'UNIQUE'`）を出力する。関係横断の `WHERE` / `ORDER BY` が参照先の単一列索引を使うときは、その `'INDEX'` の行も同じ `path` で、上の規則の順に加える（旧 `LINK ... ENFORCED` のキー列ショートカットは `@<table><key>` には設けない）。`FOREIGN KEY` の書き込み・削除検査に伴う読み取り行は、上の強制リンク検査と同じく全走査・参照行の末尾に `path = NULL`（[`TX_CONFLICT`](api.ja.md#エラー) では `path` 省略）で出力する。子の行を書く `INSERT`・`UPDATE`・`DO UPDATE` の親存在検査の行は、`object_name` が親テーブル、`key_type` が参照先キーの `'PRIMARY_KEY'` または `'UNIQUE'`、`path` が `NULL` である（実行時に `row_id_map` を記録する場合も同じ）。
+  * **集約と `path`・`optional` 決定の順序：**
+    1. リテラルマスクや切り詰めを行う**前**の**型付き正規化式**によって、同一行状態スコープ内の読み取りを集約する（たとえば `@users<email>('alice@example.com')` と `@users<email>('bob@example.com')` は別々の 2 行になり、`UPDATE` / `DO UPDATE` / `CANCEL TASK` / `REDRIVE TASK` / `DISMISS TASK` の変更前句と `RETURNING` は別スコープのため統合しない）。
+    2. 同一行状態スコープ内で値 `LET` 束縛とインライン呼び出しが同じ読み取りを指す場合は 1 行に集約し、`path` には先に宣言された **`<LET 変数名>`** を採用する。
+    3. 集約されたすべての出現箇所が `WHERE` または `HAVING` の [`OPTIONAL`](#オプショナルな条件と代入optional) 項の内側にあるときのみ `EXPLAIN.optional = TRUE` とし、1 か所でも必須位置に現れる場合は `FALSE` とする。
+  * **`EXPLAIN.path`（＝[`TX_CONFLICT.metadata.path`](api.ja.md#エラー)）の単一共通フォーマット：**
+    * 値 `LET` 束縛に集約された読み取り：`<LET 変数名>`（例：`'manager'`）。使うのは、`Func` 展開後の右辺が 1 つの `@<table><key>(...)` とその射影（`non_null(...)` で包む形を含む）だけである束縛の、外側の読み取りに限る。それ以外の読み取り（引数の中の呼び出しや、`COALESCE` などの式の中の呼び出し）は、インライン読み取りと同じ形で書く。
+    * インライン読み取り：`Func`・`|>` 展開後の正規の関数呼び出し形 1 本に統一する（パイプライン専用の別表記は持たない）。複合キーの `<<k1>, ...>` は対象の `PRIMARY KEY` または `UNIQUE` 制約の宣言順に並べ、引数の式も同じ順に入れ替える。引数の中の範囲名付きの列参照（`o.customer_id`）は範囲名を残し、値 `LET` 変数への参照は展開せず `<LET 変数名>` のまま書く。スキーマ名は対象テーブルが `public` スキーマなら省略して `@<table><...>`、`public` 以外なら `@<schema>.<table><...>` の単一正規形に固定し、空白とキーワードの大文字・小文字を正規化し、[エラーとログに書かないもの](errors-and-logs.ja.md#エラーとログに書かないもの)（EL-1）に従ってすべての定数リテラルを `?` にマスク（名前付きパラメータ `$<名前>` はそのまま保持）したうえで、末尾の `'...'` を含めて **`512` バイト以内**の UTF-8 文字境界で切り詰める（`EXPLAIN.path` と `TX_CONFLICT.metadata.path` は単一の共通関数で生成し、エラー 1 件 `2 KiB` の上限を守る。例：`'@users<id>(o.created_by)'`、`'@users<id>(o.updated_by)'`、`'@customers<id>($id)'`、`'@products<catalog_id, sku>(o.catalog_id, c.sku)'`、`'@companies<id>(@customers<id>(o.customer_id).company_id)'`、`'@users<email>(?)'`）。
+
 ```sql
 EXPLAIN SELECT e.name,
                e.manager.name AS manager_name,
@@ -310,7 +445,7 @@ EXPLAIN SELECT e.name,
 
 * `INSERT` の `DO NOTHING` と `DO UPDATE` は[upsert](#upsert)に、`INSERT`（テーブルおよび [`dead_letters()`](consumers.ja.md#直接投入)）と [`EMIT`](streams.ja.md#emit) の `ON ROW ERROR SKIP` は[行単位エラーの捕捉とスキップ（`ON ROW ERROR SKIP`）](#行単位エラーの捕捉とスキップon-row-error-skip)にある。`DO NOTHING`・`DO UPDATE ... WHERE` 不一致・`EMIT` の `ON CONFLICT IGNORE`・および `ON ROW ERROR SKIP` によってスキップされた入力行やイベントは、`matched_count`、`changed_count`、`RETURNING` の `rows` のいずれにも含めない。
 * **入力位置に対応する `RETURNING` の行番号（`StepResult.returned_row_indices`）：** 入力要素の `0..N-1` と 1 対 1 に対応する形（**Row-Indexed**。[行単位エラーの捕捉とスキップ（`ON ROW ERROR SKIP`）](#行単位エラーの捕捉とスキップon-row-error-skip)）の `INSERT`（テーブルおよび `dead_letters()`）または `EMIT` に `RETURNING` を付けた場合は、`ON ROW ERROR SKIP` の有無にかかわらず `StepResult.returned_row_indices`（`repeated uint32`）に `StepResult.rows` の各行が対応する元の入力位置（0 始まり、厳密単調増加、`len(rows) == len(returned_row_indices)`）を返す。これにより、`ON CONFLICT DO NOTHING`・`ON CONFLICT ... DO UPDATE WHERE ...`・`EMIT ... ON CONFLICT IGNORE`・`ON ROW ERROR SKIP` のいずれで途中の行がスキップされても、結果の各行に自動採番や `_event_id`・`_receipt` が元のどの入力要素に対応するかを入力データのダミー列なしに一意に復元できる。Row-Indexed でない `INSERT ... SELECT` / `EMIT ... FROM`（`VALUES` も `FROM` も持たない単発の `EMIT` を含む）、および `INSERT` / `EMIT` 以外のすべての文（`SELECT`、`UPDATE ... RETURNING`、`DELETE ... RETURNING`、`REDRIVE ... RETURNING` を含む）では、`returned_row_indices` は常に空とする。
-* 結果の列のうち、`AS` がないものの列名は、列への参照、単純な `.` チェーン `a.b.c`（既定名 `c`）、および複数項目射影 `a.b.(...)`（既定名 `b`）ではその末尾の名前とし（[リンクをたどる](expressions.ja.md#リンクをたどる)）、それ以外の式では空の文字列とする。任意の演算式の字面から名前を作ると、同じ意味の文でも書き方によって名前が変わるためである。
+* 結果の列のうち、`AS` がないものの列名は、列または [`FROM ... LET`](#行ローカル束縛from--let) 変数への参照、それら識別子を起点とする単純な `.` チェーン `a.b.c`（既定名 `c`）、および複数項目射影 `a.b.(...)`（既定名 `b`）ではその末尾の名前とし（[リンクをたどる](expressions.ja.md#リンクをたどる)）、それ以外の式（パイプライン `|>` 式、ならびに `@<table><key>(...).col` や `@<table><key>(...).(...)` を含む関数呼び出し直後の `.col` / `.(...)` を含む）では空の文字列とする（2 列以上のスカラーサブクエリおよび 2 列以上の `ARRAY(<query>)` の選択リストで既定列名が空になる式には `AS <別名>` が必須であり、欠落時は `INVALID_REQUEST` とする。[入れ子の結果](expressions.ja.md#入れ子の結果)）。任意の演算式の字面から名前を作ると、同じ意味の文でも書き方によって名前が変わるためである。また、`RETURNING` 句ではコミット時に確定する列（`_seq`、`_emitted_at`、`_visible_at`、`_caused_by`、`_dead_lettered_at`、および [`TASK`](tasks.ja.md#利用者の文) のコミット時確定節目列）またはそれに依存する式を [`@<table><key>(...)`](expressions.ja.md#候補キー参照関数tablekey) の引数に渡すことはできない（`INVALID_REQUEST`）。
 * `INSERT` では、`ON CONFLICT ... DO UPDATE` を持たない形（`DO NOTHING` を含む）は `matched_count` を持たず、挿入された行数を `changed_count` で返す。`ON CONFLICT ... DO UPDATE` を持つ形は、衝突して `DO UPDATE`（およびその `WHERE`）に一致した既存行数を `matched_count` で、新しく挿入された行数と `DO UPDATE` で実際に値が変わった行数の合計を `changed_count` で返す（ページングなしの `RETURNING` の行数は、挿入された行数と `matched_count` の合計に等しい）。
 * `UPDATE` および `INSERT ... ON CONFLICT DO UPDATE` では、現在のテーブルスキーマのすべての列（削除済みの列の残存バイトは除く）の正規化された格納表現（`JSON` は正規化後の数値表記を含めた文字列として比較する）が変わらなかった行（すべての `SET` 項目が [`OPTIONAL`](#オプショナルな条件と代入optional) で省略された場合を含む）も `matched_count` と `RETURNING` に含めるが、`changed_count` には含めない。`WHERE version = $version` のような条件で対象行が存在・一致したかどうかと、永続状態が実際に変わったかどうかを 1 回の実行で区別できるようにするためである。**例外として、[`TASK`](tasks.ja.md#利用者の文) に対する `INSERT ... ON CONFLICT DO UPDATE` は、定義列の値が同じであっても依頼の受付によって節目の列（`_gen` など）が必ず進むため、`DO UPDATE`（およびその `WHERE`）に一致した行を常に `changed_count` にも数える**（通常の `UPDATE <task>` は仕事の依頼ではないため、テーブルと同じく定義列の値が変わった行だけを `changed_count` に数える）。
 
@@ -409,7 +544,7 @@ RETURNING _event_id, _receipt;
 
 * **書ける文の形（Row-Indexed の条件）：**
   * `ON ROW ERROR SKIP` を書けるのは、データトランザクション（`ExecuteTx` および `Transaction`）で送る次の **Row-Indexed** な文だけである。入力の `0` 番目から `N - 1` 番目までの要素が静的に一意に定まる形に限定することで、`RowError.row_index` と `StepResult.returned_row_indices` が常にリクエストの入力位置を曖昧さなく指すようにする（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
-    1. **`INSERT`（テーブルおよび `dead_letters()`）：** 入力が `1` 組以上の `VALUES (<式>, ...), ...` である形、または `WITH`・`DISTINCT`・`WHERE`・`GROUP BY`・`HAVING`・集計関数・集合演算（`UNION` / `UNION ALL`）・`ORDER BY`（[`ORDER BY SWITCH`](#動的な並べ替えorder-by-switch) を含む）・`LIMIT` のいずれも持たない単独 1 項目の `SELECT ... FROM unnest($<名前>) [AS ...]` である形。
+    1. **`INSERT`（テーブルおよび `dead_letters()`）：** 入力が `1` 組以上の `VALUES (<式>, ...), ...` である形、または `WITH`・`DISTINCT`・`WHERE`・`GROUP BY`・`HAVING`・集計関数・集合演算（`UNION` / `UNION ALL`）・`ORDER BY`（[`ORDER BY SWITCH`](#動的な並べ替えorder-by-switch) を含む）・`LIMIT` のいずれも持たない単独 1 項目の `SELECT ... FROM unnest($<名前>) [AS ...] [LET ...]` である形。
     2. **`EMIT`（同期 `EMIT INTO` および非同期 `EMIT ASYNC INTO`）：** `FROM` を持たず `1` 組以上の `(<列>, ...) VALUES (<式>, ...), ...` を持つ形、または `VALUES` を省略もしくは `1` 組だけ持ち `WHERE` と `ORDER BY`（`ORDER BY SWITCH` を含む）を持たない単独 1 項目の `FROM unnest($<名前>) [AS ...]` を持つ形。
   * Row-Indexed の条件を満たさない `INSERT ... SELECT` や `EMIT ... FROM`（テーブルを読むクエリ、`WHERE` や `ORDER BY` 付きの `FROM unnest(...)`、`VALUES` も `FROM` も持たない単発の `EMIT` を含む）、およびバックグラウンドジョブの `START JOB [CROSS TENANT] INSERT ...` に `ON ROW ERROR SKIP` を書いた場合は、エラー（`INVALID_REQUEST`）とする（`INSERT` と `EMIT` 以外の文には文法上書けず、`SQL_SYNTAX` となる）。
 * **リクエスト・パラメータの事前検査と捕捉対象の境界：**
@@ -417,7 +552,7 @@ RETURNING _event_id, _receipt;
   * **捕捉してスキップするエラー（当該入力要素に固有の SQL 実行時エラー）：**
     * 式・`CAST`・関数の評価エラー（`INVALID_VALUE`、`VALUE_OUT_OF_RANGE`、`DIVISION_BY_ZERO`、および `limit = "computed_value"` の `SIZE_LIMIT_EXCEEDED`）
     * 行・イベントの値の構築、大きさ上限、および時刻指定範囲の違反（`INVALID_VALUE`［`AS STRING` テナント型への `CAST`、ヘッダ、`NAMED` の名前、`dead_letters()` システム列、`VISIBLE AT` / `VISIBLE AFTER` の範囲超過を含む］、`VALUE_OUT_OF_RANGE`、`TENANT_MISMATCH`、ならびに `limit` が `"row"` または `"event"` の `SIZE_LIMIT_EXCEEDED`）
-    * 列・制約・強制リンク・予約名の違反（`NOT_NULL_VIOLATION`［[`non_null(<式>)`](expressions.ja.md#null-の剥がしnon_null) を含む］、`CHECK_VIOLATION`、`UNIQUE_VIOLATION`、`REFERENCE_VIOLATION`、`NAMED_EVENT_EXISTS`、および `DO UPDATE` がリンクの指すユニーク制約の値の組を変える行の `DEPENDENTS_EXIST`）
+    * 列・制約・外部キー制約（Milestone 57、[`FOREIGN KEY`](tables.ja.md#外部キー制約foreign-key)）・強制リンク・予約名の違反（`NOT_NULL_VIOLATION`［[`non_null(<式>)`](expressions.ja.md#null-の剥がしnon_null) を含む］、`CHECK_VIOLATION`、`UNIQUE_VIOLATION`、`REFERENCE_VIOLATION`［`FOREIGN KEY` では `metadata.constraint`、旧 `LINK ... ENFORCED` では `metadata.link`］、`NAMED_EVENT_EXISTS`、および `DO UPDATE` が `FOREIGN KEY` またはリンクの指すユニーク制約の値の組を変える行の `DEPENDENTS_EXIST`［`FOREIGN KEY` では `objectType = "CONSTRAINT"`］）
   * **捕捉せず文・トランザクション全体を失敗させるエラー：**
     * 構文・バインド・権限・遮断・対象不在・パラメータのエラー（`SQL_SYNTAX`、`INVALID_REQUEST`、`TYPE_MISMATCH`、`OBJECT_NOT_FOUND`、`PERMISSION_DENIED`、`UNAUTHENTICATED`、`TENANT_FENCED`）
     * 文・トランザクション・容量・環境の制限や競合・内部異常（`TX_TOO_LARGE`、`SNAPSHOT_EXPIRED`、`limit` が `"statement_memory"`・`"request"`・`"response"`・`"shared_data_size"` の `SIZE_LIMIT_EXCEEDED`、`BUFFER_FULL`、`TENANT_QUOTA_EXCEEDED`、`DISK_FULL`、`TX_CONFLICT`、`QUERY_KILLED`、`CANCELLED`、`DEADLINE_EXCEEDED`、`LEADER_UNAVAILABLE`、`SERVER_BUSY`、`ASSERTION_FAILED`、`INTERNAL`）
@@ -426,9 +561,9 @@ RETURNING _event_id, _receipt;
   * **`ON CONFLICT` および `NAMED ... ON CONFLICT` との組み合わせ：**
     * `ON CONFLICT [ (<列>, ...) ] DO NOTHING` および `EMIT ... NAMED ... ON CONFLICT IGNORE` で衝突により無視された行は正常なスキップであり、`matched_count`・`changed_count`・`rows`・`returned_row_indices`・`row_errors` のいずれにも含めない（ただしテーブルへの `INSERT` では、[upsert](#upsert)と同じく衝突判定より前に挿入候補行の式・`NOT NULL`・`CHECK` 制約を検証するため、それらに違反した行は `row_errors` に記録する）。
     * `ON CONFLICT (<列>, ...) DO UPDATE` では、同じ文の中で先行する受理行が挿入または更新した既存の主キー行に対して後続行が 2 回目の衝突を起こした場合（`DO UPDATE` の `WHERE` 条件を評価する前に判定する）、厳格モードの `INVALID_REQUEST` で文全体を止めず、その後続行を `ON CONFLICT` 対象制約の `UNIQUE_VIOLATION` として `row_errors` に記録してスキップする。`DO UPDATE` の `WHERE` 条件が `FALSE` または `UNKNOWN` となって更新しなかった衝突行は、既存行を更新していないため `matched_count`・`changed_count`・`rows`・`returned_row_indices`・`row_errors` のいずれにも含めず、さらに後の行がその既存行を 1 回更新することも妨げない。`DO UPDATE` 適用後の行が他の制約・強制リンクの検証に違反した場合は、更新前の行の状態を保ったまま当該入力行を `row_errors` に記録してスキップする。
-  * **式評価のスナップショットと `LINK ... ENFORCED` の逐次検証：**
-    * `VALUES` または `SELECT ... FROM unnest($<名前>)` の式がサブクエリもリンクパスも含まない場合は、入力行 `0..N-1` を 1 行ずつ評価・検証・適用する。サブクエリまたはリンクパスを含む場合は、同じ文の先行受理行によってサブクエリ等の読み取り結果が変わらないよう、① 文開始時点（同じトランザクションの先行ステップの書き込みを含む）の状態の上で全入力行 `0..N-1` の式を順に評価して式段階の `RowError` を記録し、② 通過した候補行（文の作業メモリに数える。[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）を入力位置の昇順で対象へ検証・適用して制約段階の `RowError` を記録し、両者を `row_index` の昇順で統合する。
-    * `ON ROW ERROR SKIP` を付けたテーブルへの `INSERT` では、`LINK ... ENFORCED` の参照先存在検査を文末一括ではなく各候補行の適用時に即座に行う。リンクが指す参照先のキーの値の組が、スナップショット・同じトランザクションの先行ステップ・同じ文の先行受理行 `0..i-1`・または行 `i` 自身（自己参照）のいずれかに存在すれば通過し、存在しなければ行 `i` を `REFERENCE_VIOLATION` としてスキップする（そのため、厳格モードと異なり同じ文の後方行 `row 0 -> row 1` への前方参照は `row 0` が `REFERENCE_VIOLATION` となる。同一テーブル内の循環を一括投入する場合は、親行を先に並べるか `ON ROW ERROR SKIP` を付けない通常の `INSERT` を使う）。
+  * **式評価のスナップショットと `FOREIGN KEY` / `LINK ... ENFORCED` の逐次検証：**
+    * `VALUES` または `SELECT ... FROM unnest($<名前>)` の式がサブクエリ、[`@<table><key>`](expressions.ja.md#候補キー参照関数tablekey)、リンクパスのいずれも含まない場合は、入力行 `0..N-1` を 1 行ずつ評価・検証・適用する。サブクエリ、`@<table><key>`、またはリンクパスを含む場合は、同じ文の先行受理行によってサブクエリ等の読み取り結果が変わらないよう、① 文開始時点（同じトランザクションの先行ステップの書き込みを含む）の状態の上で全入力行 `0..N-1` の式を順に評価して式段階の `RowError` を記録し、② 通過した候補行（文の作業メモリに数える。[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）を入力位置の昇順で対象へ検証・適用して制約段階の `RowError` を記録し、両者を `row_index` の昇順で統合する。
+    * `ON ROW ERROR SKIP` を付けたテーブルへの `INSERT` では、[`FOREIGN KEY`](tables.ja.md#外部キー制約foreign-key)（および廃止前の `LINK ... ENFORCED`）の参照先存在検査を文末一括ではなく各候補行の適用時に即座に行う。参照先のキーの値の組が、スナップショット・同じトランザクションの先行ステップ・同じ文の先行受理行 `0..i-1`・または行 `i` 自身（自己参照）のいずれかに存在すれば通過し、存在しなければ行 `i` を `REFERENCE_VIOLATION` としてスキップする（そのため、厳格モードと異なり同じ文の後方行 `row 0 -> row 1` への前方参照は `row 0` が `REFERENCE_VIOLATION` となる。同一テーブル内の循環を一括投入する場合は、親行を先に並べるか `ON ROW ERROR SKIP` を付けない通常の `INSERT` を使う）。
 * **部分確定と全件成功（All-or-Nothing）検証の使い分け：**
   * **部分確定（妥当な行だけをコミットし、失敗行を返す）：** `ExecuteTx`（`dry_run = false`）または対話型 `Transaction` で `ON ROW ERROR SKIP` 付きの文を実行してコミットする。
   * **全件成功時のみコミットし、1 行でも失敗があればロールバックして全行のエラーを返す：** 事前の検査だけを行う場合は `ExecuteTx(dry_run = true)` で `ON ROW ERROR SKIP` 付きの文を送る。検証から確定までを 1 つのトランザクションで完結させる場合は、対話型 `Transaction` の中で `ON ROW ERROR SKIP` 付きの文を実行し、`StepResult.row_errors` が空ならコミット・非空ならロールバックする（`ON CONFLICT DO NOTHING` 等を含まず受理された全行が `changed_count` に数えられ、受理件数が入力件数 $N$ と一致すべき文では、同じ `ON ROW ERROR SKIP` 付き SQL を `dry_run = true` で検証した後、`SqlStep.assert` に `changed`（`op = BOUND_OP_EQ`、`count = N`）を付けて `dry_run = false` で送ることもできる）。

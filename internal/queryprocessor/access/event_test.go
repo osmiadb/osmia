@@ -207,9 +207,8 @@ func TestScanEventLogPageClippedTailAndMaxStampLead(t *testing.T) {
 	tx.setStats(t, kt, 150)
 	tx.sortEntries()
 
-	// Reverse page with boundary=10 (exclusive) and TimeUpper=800:
-	// hiStamp = 800 + 150 = 950 -> firstEventSeqFrom(950) = 10? Wait: seq 10 has Stamp=1000 >= 950.
-	// Use TimeUpper=650 so hiStamp = 800 -> upperSeq = 8 < unclippedUpper(10).
+	// Reverse page with boundary=10 (exclusive) and TimeUpper=650:
+	// hiStamp = 650 + 150 = 800 -> upperSeq = 8 < unclippedUpper(10).
 	timeRng := EventLogRange{Tenant: kt, Index: catalog.IndexEmittedAt, TimeLower: opt.Some[ids.EpochMicros](200), TimeUpper: opt.Some[ids.EpochMicros](650)}
 	var got []uint64
 	_, err := ScanEventLogPage(
@@ -397,5 +396,83 @@ func TestReadTenantEventStatsUsesMinPosNotEventScan(t *testing.T) {
 	// 3 EventShardMinPos keys + 3 EventTenantStats keys = 6 reads (never scanning the 150 EventBySeq keys).
 	if count != 3 || reads != 6 {
 		t.Fatalf("count=%d reads=%d, want count=3 reads=6", count, reads)
+	}
+}
+
+func TestScanEventLogPageScanLimitCountsSkippedEntries(t *testing.T) {
+	kt := keyspace.ForTenant(typestest.TenantTypeID, "acme")
+	ev := testEventRef()
+	tx := newCountingEventLogTxn()
+	// Events 1..3 carry Stamp=200 with EmittedAt < TimeLower(150) (skipped on forward scan);
+	// events 4..6 carry Stamp=300..320 with EmittedAt >= TimeUpper(250) (skipped on reverse scan);
+	// event 7 carries Stamp=500 so firstEventSeqFrom(hiStamp=450) sets SeqUpper=7.
+	for _, e := range []struct {
+		seq     ids.StreamSeq
+		stamp   ids.Stamp
+		emitted ids.EpochMicros
+	}{
+		{1, 200, 50},
+		{2, 200, 60},
+		{3, 200, 70},
+		{4, 300, 300},
+		{5, 310, 310},
+		{6, 320, 320},
+		{7, 500, 500},
+	} {
+		tx.add(t, kt, e.seq, e.stamp, e.emitted, true)
+	}
+	tx.setStats(t, kt, 200)
+	tx.sortEntries()
+
+	k1, err := eventkey.EventBySeqKey(testEventID, kt, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entryBytes := int64(len(k1) + eventkey.EventBySeqValueSize)
+	timeRng := EventLogRange{
+		Tenant:    kt,
+		Index:     catalog.IndexEmittedAt,
+		TimeLower: opt.Some[ids.EpochMicros](150),
+		TimeUpper: opt.Some[ids.EpochMicros](250),
+	}
+
+	for _, tc := range []struct {
+		name    string
+		reverse bool
+		wantSeq uint64
+	}{
+		{name: "lower bound skip charges bytes and stops", reverse: false, wantSeq: 2},
+		{name: "upper bound skip charges bytes and stops", reverse: true, wantSeq: 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx.resetCounts()
+			res, err := ScanEventLogPage(
+				source.TransactionalEventScan(tx, tx), nil, pageStatement(t), ev,
+				EventLogRange{Tenant: kt}, timeRng,
+				StreamPageOptions{Reverse: tc.reverse, ScanLimit: mustBytesLimit(t, 2*entryBytes)},
+				func([]types.Value, int) (PageAction, error) {
+					t.Fatal("unexpected emitted row for skipped entries")
+					return PageStop, nil
+				},
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !res.CutOff || !res.HasMore {
+				t.Fatalf("res = %+v, want CutOff=true HasMore=true", res)
+			}
+			if res.ScannedBytes != 2*entryBytes {
+				t.Fatalf("ScannedBytes = %d, want %d", res.ScannedBytes, 2*entryBytes)
+			}
+			if tx.segReads != 0 {
+				t.Fatalf("segReads = %d, want 0 for skipped entries", tx.segReads)
+			}
+			if gotSeq := res.LastScannedRow[catalog.EventLogSeqColumn].AsUint64(); gotSeq != tc.wantSeq {
+				t.Fatalf("LastScannedRow[_seq] = %d, want %d", gotSeq, tc.wantSeq)
+			}
+			if gotTenant := res.LastScannedRow[catalog.EventLogSystemColumnCount].AsString(); gotTenant != "acme" {
+				t.Fatalf("LastScannedRow[tn] = %q, want %q", gotTenant, "acme")
+			}
+		})
 	}
 }

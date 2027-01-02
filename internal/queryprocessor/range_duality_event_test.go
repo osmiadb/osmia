@@ -420,11 +420,10 @@ func TestRangeDualityEventEmittedAtMaxStampLeadAndClockBackstep(t *testing.T) {
 
 func TestRangeDualityEventReverseClippedTailBoundaryConflict(t *testing.T) {
 	clk := newEventWallClock(t0)
-	p, e := startEventProcessorWithClock(t, clk)
+	p, _ := startEventProcessorWithClock(t, clk)
 	if _, _, err := p.ExecuteCatalogTx(t.Context(), []Step{step("CREATE EVENT ev (v INT64)")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	evObj := lookupEventObj(t, e, "ev")
 	// Emit 10 events at t0+1s .. t0+10s (seq 1..10, MaxStampLead == 0).
 	for i := int64(1); i <= 10; i++ {
 		clk.setWall(t0.Add(time.Duration(i) * time.Second))
@@ -465,20 +464,8 @@ func TestRangeDualityEventReverseClippedTailBoundaryConflict(t *testing.T) {
 		t.Fatalf("DESC page 2 = %+v toks=%+v, want [3, 2]", p2Sink.rows, toks2)
 	}
 
-	// Verify #2602 clipped-tail directly on the transaction's recorded read range:
-	// open a DESC page with TimeUpper=t0+6s and exclusive boundary=10 (from a token
-	// generated on the same query with an event at seq=10 emitted first — Wait:
-	// to construct a real token at seq=10 on descSQL, emit seq=11 inside [lo,hi)
-	// isn't possible without backstep; instead use a backstep so seq=10 is in [lo,hi)
-	// OR inject a direct EventBySeq write at seq=8 (inside clipped tail [6, 10)) and
-	// seq=10 (outside boundary < 10) via Adjudicator!).
-	// Wait: use a fresh event ev2 where seq=10 has emitted_at=t0+5s (wait: emit 1..5 at t0+1s..5s,
-	// emit 6..9 at t0+10s..13s, then backstep to t0+5s and emit seq=10 -> MaxStampLead > 0!).
-	// Even cleaner and exact: emit seq 1..5 at t0+1..5s, seq 6..9 at t0+10..13s, step back to t0+5s
-	// and query descSQL with hi=t0+6s AND a direct Request check over the exact clipped range!
-	_ = evObj
-	// On a real reverse transaction on ev with descSQL page 1 (hi=t0+6s, no boundary) and
-	// page 2 (next_page_token): verify prev_page_token and next_page_token OCC behavior too!
+	// Verify next_page_token OCC behavior across concurrent writes outside the
+	// queried [lo, hi) window and outside the reverse boundary.
 	_ = runEventInteractive(t, p, tenant.Key{}, false, func(it *Interactive) error {
 		if _, err := it.Execute(Step{SQL: descSQL, Params: params, PageSize: 2, PageToken: fullToks.Next}); err != nil {
 			return err
@@ -511,10 +498,10 @@ func TestRangeDualityEventReverseClippedTailBoundaryConflict(t *testing.T) {
 	})
 	checkEventConflictMetadata(t, cerr, "EVENT", "public.ev", "EVENT_SEQ")
 
-	// Explicit #2602 clipped-tail check: execute ScanEventLogPage on a real
-	// Processor snapshot with reverse exclusive boundary=10 and TimeUpper
-	// clipping r.SeqUpper to 6, verifying EventBySeq read range overlaps seq=8
-	// (inside clipped tail [6, 10)) and does NOT overlap seq=10 (at/above boundary).
+	// Verify reverse clipped-tail anchoring on a real Processor snapshot: with
+	// exclusive boundary=10 and TimeUpper clipping r.SeqUpper to 6, the recorded
+	// EventBySeq read range overlaps seq=8 (inside [6, 10)) and does not overlap
+	// seq=10 (at or above the boundary).
 	clk2 := newEventWallClock(t0)
 	p2, e2 := startEventProcessorWithClock(t, clk2)
 	if _, _, err := p2.ExecuteCatalogTx(t.Context(), []Step{step("CREATE EVENT ev2 (v INT64)")}, nil, nil); err != nil {
@@ -582,7 +569,7 @@ func TestRangeDualityEventReverseClippedTailBoundaryConflict(t *testing.T) {
 		return false
 	}
 	if !overlaps(key8) {
-		t.Fatalf("clipped tail key seq=8 did NOT overlap recorded read ranges (violates #2602)")
+		t.Fatalf("clipped tail key seq=8 did not overlap recorded read ranges")
 	}
 	if overlaps(key10) {
 		t.Fatalf("out-of-boundary key seq=10 overlapped recorded read ranges (widened past boundary)")

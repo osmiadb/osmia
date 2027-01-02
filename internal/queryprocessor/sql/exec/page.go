@@ -316,12 +316,10 @@ func (pe *pageExecutor) tableKeyOrderPage(kind pageKind, pp *plan.PagePlan, tokO
 // reports how the read ended.
 type pageScan func(reverse bool, fn pageRowFunc) (pageEnd, error)
 
-// streamSelectPage runs the paginated SELECT pp of the events of a Stream.
-// A read of the visible events in the order of seq reads a page of the index
-// by sequence number, and a read of the scheduled events in the order of
-// visible_at a page of their index by visible_at. A read in another order
-// reads every event of the range, as runHeapPage does. A paginated SELECT
-// reads one tenant, or the events with no tenant.
+// eventSelectPage runs a paginated SELECT pp over an EVENT log. A read ordered
+// by _seq scans a page of EventBySeq (0x2e/0x01); any other order scans every
+// matching event as runHeapPage does. A paginated SELECT reads one tenant, or
+// the events of a global EVENT.
 func (pe *pageExecutor) eventSelectPage(pp *plan.PagePlan, tokOpt opt.Val[decodedPageToken], page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
 	tok, hasTok := tokOpt.Get()
 	if hasTok && tok.skipValue {
@@ -380,6 +378,12 @@ func (pe *pageExecutor) eventSelectPage(pp *plan.PagePlan, tokOpt opt.Val[decode
 	return pe.runKeyOrderPage(pp, scan, tokOpt, page, env, out)
 }
 
+// streamSelectPage runs the paginated SELECT pp of the events of a Stream.
+// A read of the visible events in the order of seq reads a page of the index
+// by sequence number, and a read of the scheduled events in the order of
+// visible_at a page of their index by visible_at. A read in another order
+// reads every event of the range, as runHeapPage does. A paginated SELECT
+// reads one tenant, or the events with no tenant.
 func (pe *pageExecutor) streamSelectPage(pp *plan.PagePlan, tokOpt opt.Val[decodedPageToken], page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
 	tok, hasTok := tokOpt.Get()
 	if hasTok && tok.skipValue {

@@ -82,17 +82,49 @@ func TestFromEventBindingPrivilegesAndRejections(t *testing.T) {
 		sel.Columns[4].Name != "_caused_by" || sel.Columns[5].Name != "payload" {
 		t.Fatalf("columns = %+v", sel.Columns)
 	}
-	if len(res.Privileges) != 1 || res.Privileges[0].Privilege != authz.PrivSelect {
-		t.Fatalf("privileges = %+v, want [SELECT on public.gev]", res.Privileges)
+	pub, err := types.ParseName("schema", catalog.PublicName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gevName, err := types.ParseName("event", "gev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tevName, err := types.ParseName("event", "tev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantGev := []authz.RequiredPrivilege{
+		{Privilege: authz.PrivSelect, Target: authz.EventTarget(pub, gevName)},
+	}
+	if len(res.Privileges) != 1 || res.Privileges[0] != wantGev[0] {
+		t.Fatalf("privileges = %+v, want %+v", res.Privileges, wantGev)
 	}
 
-	// CROSS TENANT on tenant EVENT requires PrivSelect + PrivCrossTenantSelect.
+	// CROSS TENANT on tenant EVENT requires PrivSelect on the EVENT target and
+	// PrivCrossTenantSelect on the tenant type.
 	crossRes, err := bindSQL("CROSS TENANT SELECT * FROM tev", Request{Query: true})
 	if err != nil {
 		t.Fatalf("CROSS TENANT SELECT * FROM tev: %v", err)
 	}
-	if len(crossRes.Privileges) != 2 {
-		t.Fatalf("cross privileges = %+v, want 2 (SELECT + CROSS TENANT SELECT)", crossRes.Privileges)
+	wantCross := []authz.RequiredPrivilege{
+		{Privilege: authz.PrivSelect, Target: authz.EventTarget(pub, tevName)},
+		{Privilege: authz.PrivCrossTenantSelect, Target: authz.TenantTypeTarget(typestest.TenantTypeID)},
+	}
+	for _, w := range wantCross {
+		found := false
+		for _, g := range crossRes.Privileges {
+			if g == w {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("cross privileges = %+v, missing %+v", crossRes.Privileges, w)
+		}
+	}
+	if len(crossRes.Privileges) != len(wantCross) {
+		t.Fatalf("cross privileges = %+v, want exact %+v", crossRes.Privileges, wantCross)
 	}
 	if _, err := bindSQL("CROSS TENANT EXCLUDING FENCED SELECT * FROM tev", Request{Query: true}); err != nil {
 		t.Fatalf("CROSS TENANT EXCLUDING FENCED: %v", err)

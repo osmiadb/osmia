@@ -19,6 +19,7 @@ import (
 
 type watchTestCatalog struct {
 	tables    map[string]*catalog.Table
+	events    map[string]*catalog.Event
 	streams   map[string]*catalog.Stream
 	queues    map[string]*catalog.Queue
 	consumers map[string]*catalog.Consumer
@@ -33,6 +34,9 @@ func (c watchTestCatalog) Name(ns catalog.ObjectID, name string) (catalog.NameTa
 	}
 	if t := c.tables[name]; t != nil {
 		return t.Object(), true, nil
+	}
+	if ev := c.events[name]; ev != nil {
+		return ev.Object(), true, nil
 	}
 	if s := c.streams[name]; s != nil {
 		return s.Object(), true, nil
@@ -53,6 +57,11 @@ func (c watchTestCatalog) Descriptor(id catalog.ObjectID) (catalog.Descriptor, b
 	for _, t := range c.tables {
 		if t.ID == id {
 			return t, true, nil
+		}
+	}
+	for _, ev := range c.events {
+		if ev.ID == id {
+			return ev, true, nil
 		}
 	}
 	for _, s := range c.streams {
@@ -203,6 +212,9 @@ func newWatchTestCatalog(t *testing.T) watchTestCatalog {
 	if _, err := st.Schema.AddColumn("msg", str); err != nil {
 		t.Fatal(err)
 	}
+	ev := catalog.NewEvent(204)
+	ev.Columns = []catalog.Column{{ID: 1, Name: "msg", Type: str, Stage: catalog.StagePublic}}
+	ev.MaxColumnID = 1
 	q := &catalog.Queue{ID: 202}
 	if _, err := q.Schema.AddColumn("msg", str); err != nil {
 		t.Fatal(err)
@@ -215,6 +227,7 @@ func newWatchTestCatalog(t *testing.T) watchTestCatalog {
 			"t": tbl, "comp": comp, "tn": tnTbl,
 			"au": au, "o": o, "settings": settings, "tn_uniq": tnUniq,
 		},
+		events:    map[string]*catalog.Event{"ev": ev},
 		streams:   map[string]*catalog.Stream{"s": st},
 		queues:    map[string]*catalog.Queue{"q": q},
 		consumers: map[string]*catalog.Consumer{"c": cn},
@@ -339,6 +352,9 @@ func TestWatchabilityRulesAllCategories(t *testing.T) {
 		{"exists with nested unordered IN limit", "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t AS t1 WHERE t1.id IN (SELECT id FROM t AS v LIMIT 1) LIMIT 1)", ro, false},
 
 		// Events unique order.
+		{"event limit seq", "SELECT msg FROM ev ORDER BY _seq LIMIT 5", ro, true},
+		{"event limit event_id", "SELECT msg FROM ev ORDER BY _event_id LIMIT 5", ro, true},
+		{"event limit emitted_at", "SELECT msg FROM ev ORDER BY _emitted_at LIMIT 5", ro, false},
 		{"stream limit seq", "SELECT msg FROM s ORDER BY _seq LIMIT 5", ro, true},
 		{"stream limit event_id", "SELECT msg FROM s ORDER BY _event_id LIMIT 5", ro, true},
 		{"stream limit emitted_at", "SELECT msg FROM s ORDER BY _emitted_at LIMIT 5", ro, false},

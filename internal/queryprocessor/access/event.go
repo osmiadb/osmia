@@ -197,7 +197,7 @@ func readTenantEventStats(look Look, acct *account.Statement, id catalog.ObjectI
 	if err != nil {
 		return TenantEventStats{}, false, nil
 	}
-	var stats *eventkey.EventTenantStats
+	var stats opt.Val[eventkey.EventTenantStats]
 	err = look(key, append(bytes.Clone(key), 0), func(k, v []byte) error {
 		if err := pass(acct, len(k)+len(v)); err != nil {
 			return err
@@ -206,16 +206,17 @@ func readTenantEventStats(look Look, acct *account.Statement, id catalog.ObjectI
 		if err != nil {
 			return err
 		}
-		stats = &s
+		stats = opt.Some(s)
 		return nil
 	})
-	if err != nil || stats == nil {
+	st, ok := stats.Get()
+	if err != nil || !ok {
 		return TenantEventStats{}, false, err
 	}
 	var ten opt.Val[keyspace.Tenant]
 	if _, has := kt.ID(); has {
 		ten = opt.Some(kt)
 	}
-	count, size := stats.Events()
+	count, size := st.Events()
 	return TenantEventStats{Tenant: ten, EventCount: count, SizeBytes: size}, true, nil
 }

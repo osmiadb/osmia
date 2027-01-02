@@ -212,7 +212,7 @@ func TestAStatementUsesTheColumnsOfTheEventsThatItNames(t *testing.T) {
 			{sql: "INSERT INTO dead_letters(" + dlq + ") (k, _deliver_count) VALUES (1, 2)", use: txn.ColumnUse{Read: ids{1}, Written: ids{1}, Defaults: ids{2, 3, 5}, Generated: ids{4}}, legacy: true},
 			{sql: "INSERT INTO dead_letters(" + dlq + ") (k, e) VALUES (1, 2) RETURNING e, _dead_letter_reason", use: txn.ColumnUse{Read: ids{1, 3}, Written: ids{1, 3}, Defaults: ids{2, 5}, Generated: ids{4}}, legacy: true},
 		} {
-			if c.stream && kind != catalog.KindStream {
+			if c.stream && kind != catalog.KindStream && kind != catalog.KindEvent {
 				continue
 			}
 			if c.legacy && kind == catalog.KindEvent {
@@ -301,6 +301,9 @@ func TestExplainAndSelectEventRecordColumnAndNominalTypeUses(t *testing.T) {
 	uExec := runUse("SELECT k, v FROM ev WHERE e IS NULL")
 	uExp := runUse("EXPLAIN SELECT k, v FROM ev WHERE e IS NULL")
 	for label, u := range map[string]*usedEvents{"useTables": uExec, "EXPLAIN": uExp} {
+		if u.defs == 0 {
+			t.Errorf("%s recorded no definition use of public.ev", label)
+		}
 		if !slices.Equal(u.use.Read, []catalog.ColumnID{1, 2, 3}) {
 			t.Errorf("%s Read = %v, want [1 2 3]", label, u.use.Read)
 		}

@@ -191,27 +191,27 @@ func (o *stmtOutput) recordEventRead(kind catalog.ObjectKind, schema, name strin
 	if across && events == nil {
 		return dberr.Internal(errors.New("cross-tenant event read has nil event schema"))
 	}
-	hasTenant := events != nil && events.HasTenant()
-	var tenantType ids.TenantTypeID
-	if hasTenant {
-		tenantType = events.TenantType
+	var tenantType opt.Val[ids.TenantTypeID]
+	if events != nil && events.HasTenant() {
+		tenantType = opt.Some(events.TenantType)
 	}
-	return o.recordEventScopeRead(ek, schema, name, hasTenant, tenantType, across, crossPriv)
+	return o.recordEventScopeRead(ek, schema, name, tenantType, across, crossPriv)
 }
 
 func (o *stmtOutput) recordEventLogRead(schema, name string, def *catalog.Event, across bool, crossPriv authz.Privilege) error {
-	if across && def == nil {
-		return dberr.Internal(errors.New("cross-tenant event read has nil event descriptor"))
+	var tenantType opt.Val[ids.TenantTypeID]
+	if spec, ok := def.TenantKey.Get(); ok {
+		tenantType = opt.Some(spec.Type)
 	}
-	return o.recordEventScopeRead(eventEvent, schema, name, def != nil && def.HasTenant(), def.TenantTypeID(), across, crossPriv)
+	return o.recordEventScopeRead(eventEvent, schema, name, tenantType, across, crossPriv)
 }
 
-func (o *stmtOutput) recordEventScopeRead(ek eventKind, schema, name string, hasTenant bool, tenantType ids.TenantTypeID, across bool, crossPriv authz.Privilege) error {
+func (o *stmtOutput) recordEventScopeRead(ek eventKind, schema, name string, tenantType opt.Val[ids.TenantTypeID], across bool, crossPriv authz.Privilege) error {
 	if err := o.recordEventPriv(authz.PrivSelect, ek, schema, name); err != nil {
 		return err
 	}
-	if across && hasTenant {
-		return o.recordTenantTypePriv(crossPriv, tenantType)
+	if tt, hasTenant := tenantType.Get(); across && hasTenant {
+		return o.recordTenantTypePriv(crossPriv, tt)
 	}
 	return nil
 }

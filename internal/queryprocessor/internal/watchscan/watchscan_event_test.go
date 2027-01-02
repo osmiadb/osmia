@@ -65,10 +65,14 @@ func TestSurvivingSelectPrivilegesEventLogLifecycle(t *testing.T) {
 	if !slices.Equal(gotShadow, []string{"3:public\x00local", "9:public\x00ev"}) {
 		t.Fatalf("ev.sh should shadow local.sh link, got %v", gotShadow)
 	}
-	// System column _emitted_at on ev must also be recognized.
+	// System columns (_event_id, _seq) on ev must shadow outer links of the same name.
 	gotSys := gotTargets("SELECT _event_id, _seq, _emitted_at, _headers, _caused_by FROM ev")
 	if !slices.Equal(gotSys, []string{"9:public\x00ev"}) {
 		t.Fatalf("SELECT system cols from ev = %v, want [9:public\\x00ev]", gotSys)
+	}
+	gotSysShadow := gotTargets("SELECT 1 FROM local AS l WHERE EXISTS (SELECT 1 FROM ev WHERE _seq = 1 AND _event_id IS NOT NULL)")
+	if !slices.Equal(gotSysShadow, []string{"3:public\x00local", "9:public\x00ev"}) {
+		t.Fatalf("ev system columns should shadow local._seq and local._event_id links, got %v", gotSysShadow)
 	}
 
 	// After ALTER EVENT adds a column, SELECT privilege still survives.

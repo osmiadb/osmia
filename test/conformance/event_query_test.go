@@ -13,6 +13,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 	"github.com/osmiadb/osmia/internal/testkit/procrunner"
 )
 
@@ -32,6 +33,30 @@ func eventMetric(families map[string]*dto.MetricFamily, name, objectName string)
 
 func TestEventQueryReadExplainPaginationAndAlterBackfill(t *testing.T) {
 	parallel(t)
+	other := startIn(t, configInMemory)
+	otherCl := newClient(t, other, entryGRPC)
+	otherCl.execDDL(t, sqlStep("CREATE EVENT other_ev (k INT64)"))
+	otherStream, err := otherCl.db.Query(t.Context(), &osmiav1.QueryRequest{Sql: "SELECT _seq FROM other_ev"})
+	if err != nil {
+		t.Fatalf("other server Query open: %v", err)
+	}
+	var foreignWM string
+	for {
+		part, rerr := otherStream.Receive()
+		if rerr != nil {
+			if !errors.Is(rerr, io.EOF) {
+				t.Fatalf("other server Query recv: %v", rerr)
+			}
+			break
+		}
+		if wm := part.GetWatermark(); wm != "" {
+			foreignWM = wm
+		}
+	}
+	_ = otherStream.Close()
+	if foreignWM == "" {
+		t.Fatalf("other server returned empty watermark")
+	}
 	runScenario(t, scenario{
 		entry:  AllEntryPoints(),
 		config: AllConfigs(),
@@ -97,8 +122,22 @@ func TestEventQueryReadExplainPaginationAndAlterBackfill(t *testing.T) {
 			if starWM == "" {
 				t.Fatalf("SELECT * FROM gev returned empty watermark")
 			}
+			for i, r := range starRows {
+				hdrEntries := r.GetValues()[3].GetMapValue().GetEntries()
+				if i == 0 {
+					if len(hdrEntries) != 1 || hdrEntries[0].GetKey().GetStringValue() != "x-k" || hdrEntries[0].GetValue().GetStringValue() != "v1" {
+						t.Fatalf("row 0 _headers = %+v, want {x-k: v1}", hdrEntries)
+					}
+				} else if len(hdrEntries) != 0 {
+					t.Fatalf("row %d _headers = %+v, want empty map", i, hdrEntries)
+				}
+				if cb := causedByStrings(r.GetValues()[4]); len(cb) != 0 {
+					t.Fatalf("row %d _caused_by = %v, want empty", i, cb)
+				}
+			}
 
-			// min_watermark round-trip succeeds with the returned watermark.
+			// min_watermark round-trip succeeds with the returned watermark, and a
+			// watermark from a different database fails with WATERMARK_INVALID.
 			wmOut, wmRes := queryPage(t, cl, &osmiav1.QueryRequest{
 				Sql:          "SELECT _seq FROM gev WHERE _seq > 2 ORDER BY _seq",
 				MinWatermark: starWM,
@@ -106,6 +145,11 @@ func TestEventQueryReadExplainPaginationAndAlterBackfill(t *testing.T) {
 			if wmOut.code != 0 || len(wmRes.GetRows()) != 2 {
 				t.Fatalf("min_watermark Query = (%v, %d rows), want OK with 2 rows", wmOut, len(wmRes.GetRows()))
 			}
+			badWMOut, _ := queryPage(t, cl, &osmiav1.QueryRequest{
+				Sql:          "SELECT _seq FROM gev ORDER BY _seq",
+				MinWatermark: foreignWM,
+			})
+			wantError(t, "FROM event WATERMARK_INVALID", badWMOut, connect.CodeFailedPrecondition, "WATERMARK_INVALID", map[string]string{"watermarkCause": "different_database"})
 
 			// ExecuteTx / Transaction read sees committed events, not uncommitted intra-tx emits/truncates.
 			txRes := cl.batchIn(t, "",
@@ -146,29 +190,45 @@ func TestEventQueryReadExplainPaginationAndAlterBackfill(t *testing.T) {
 				true,
 			)
 
-			// EXPLAIN reports object_type='EVENT', key_type='EVENT_SEQ', read_scope, and key_ordered.
+			// EXPLAIN reports object_type='EVENT', key_type='EVENT_SEQ', read_scope,
+			// range_columns, and key_ordered.
 			for _, tc := range []struct {
 				sql       string
+				tenant    string
 				pageSize  uint32
 				wantScope string
-				wantCols  []*osmiav1.Value
+				wantCols  []string
 				wantOrder *osmiav1.Value
 			}{
-				{"SELECT _seq FROM tev WHERE _seq > 1 ORDER BY _seq", 2, "RANGE", []*osmiav1.Value{stringValue("_seq")}, boolValue(true)},
-				{"SELECT _seq FROM tev WHERE _emitted_at < NOW() ORDER BY _seq", 2, "RANGE", []*osmiav1.Value{stringValue("_emitted_at")}, boolValue(true)},
-				{"SELECT _seq FROM tev", 0, "FULL", nil, nullValue()},
+				{"SELECT _seq FROM tev WHERE _seq > 1 ORDER BY _seq", "acme", 2, "RANGE", []string{"_seq"}, boolValue(true)},
+				{"SELECT _seq FROM tev WHERE _emitted_at < NOW() ORDER BY _seq", "acme", 2, "RANGE", []string{"_emitted_at"}, boolValue(true)},
+				{"SELECT _seq FROM tev", "acme", 0, "FULL", nil, nullValue()},
+				{"CROSS TENANT SELECT _seq FROM tev WHERE ws = 'acme' ORDER BY _seq", "", 0, "RANGE", []string{"ws"}, nullValue()},
 			} {
-				eOut, eRes := queryPage(t, cl, &osmiav1.QueryRequest{
+				req := &osmiav1.QueryRequest{
 					Sql:      "EXPLAIN " + tc.sql,
-					Tenant:   tenantKey("acme"),
 					PageSize: tc.pageSize,
-				})
+				}
+				if tc.tenant != "" {
+					req.Tenant = tenantKey(tc.tenant)
+				}
+				eOut, eRes := queryPage(t, cl, req)
 				if eOut.code != 0 || len(eRes.GetRows()) != 1 {
 					t.Fatalf("EXPLAIN %q = (%v, %+v)", tc.sql, eOut, eRes.GetRows())
 				}
 				m := rowMap(eRes.GetColumns(), eRes.GetRows()[0])
 				if m["object_type"].GetStringValue() != "EVENT" || m["key_type"].GetStringValue() != "EVENT_SEQ" || m["read_scope"].GetStringValue() != tc.wantScope {
 					t.Errorf("EXPLAIN %q = %+v, want EVENT/EVENT_SEQ/%s", tc.sql, m, tc.wantScope)
+				}
+				gotCols := m["range_columns"].GetArrayValue().GetValues()
+				if len(gotCols) != len(tc.wantCols) {
+					t.Errorf("EXPLAIN %q range_columns = %+v, want %v", tc.sql, gotCols, tc.wantCols)
+				} else {
+					for i, want := range tc.wantCols {
+						if gotCols[i].GetStringValue() != want {
+							t.Errorf("EXPLAIN %q range_columns[%d] = %q, want %q", tc.sql, i, gotCols[i].GetStringValue(), want)
+						}
+					}
 				}
 				if _, wantNull := tc.wantOrder.GetKind().(*osmiav1.Value_Null); wantNull {
 					if _, gotNull := m["key_ordered"].GetKind().(*osmiav1.Value_Null); !gotNull {
@@ -221,59 +281,263 @@ func TestEventMaxAgeExpiryVisibility(t *testing.T) {
 	})
 }
 
+func TestEventGlobalTimeWindowPagination(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("exercises MultiView edge lookups for global EVENT time-window pagination"),
+		run: func(t *testing.T, c combination) {
+			s, _, advance := startClockControlledIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t, sqlStep("CREATE EVENT gev (k INT64, note STRING)"))
+			cl.emitIn(t, "", sqlStep("EMIT INTO gev (k, note) VALUES (1, 'early1'), (2, 'early2')"))
+			mid := advance(10 * time.Second).UTC().Format(time.RFC3339)
+			cl.emitIn(t, "", sqlStep("EMIT INTO gev (k, note) VALUES (3, 'mid1'), (4, 'mid2')"))
+			advance(10 * time.Second)
+			cl.emitIn(t, "", sqlStep("EMIT INTO gev (k, note) VALUES (5, 'late1')"))
+
+			ascSQL := "SELECT note FROM gev WHERE _emitted_at >= TIMESTAMP '" + mid + "' ORDER BY _seq ASC"
+			descSQL := "SELECT note FROM gev WHERE _emitted_at >= TIMESTAMP '" + mid + "' ORDER BY _seq DESC"
+			walkQuery(t, cl, "", ascSQL, 2).check(t, "global gev time-window ASC", []string{"mid1", "mid2", "late1"})
+			walkQuery(t, cl, "", descSQL, 2).check(t, "global gev time-window DESC", []string{"late1", "mid2", "mid1"})
+		},
+	})
+}
+
+func TestEventCrossTenantPrivilegeDenial(t *testing.T) {
+	parallel(t)
+	s, admin, _, _ := startAuthMatrixServer(t, false)
+	if err := execCatalogErr(t, admin,
+		createTKString,
+		"CREATE SCHEMA evs",
+		"CREATE EVENT evs.tev (ws tk_string, k INT64) TENANT KEY (ws)",
+	); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	admin.emitIn(t, "acme", sqlStep("EMIT INTO evs.tev (k) VALUES (10)"))
+	admin.emitIn(t, "beta", sqlStep("EMIT INTO evs.tev (k) VALUES (20)"))
+
+	reader := createRoleWithToken(t, s, admin, "r_ev_cross", "tok_ev_cross",
+		"GRANT SELECT ON EVENT evs.tev TO r_ev_cross",
+	)
+	assertPermDenied(t, "CROSS TENANT EVENT without tenant-type grant", drainQueryErr(t, reader, &osmiav1.QueryRequest{
+		Sql: "CROSS TENANT SELECT k FROM evs.tev ORDER BY k",
+	}))
+
+	if err := execCatalogErr(t, admin, "GRANT CROSS TENANT SELECT ON TENANT TYPE tk_string TO r_ev_cross"); err != nil {
+		t.Fatalf("grant CROSS TENANT SELECT: %v", err)
+	}
+	rows := reader.queryRows(t, "CROSS TENANT SELECT k FROM evs.tev ORDER BY k")
+	wantEventRows(t, "CROSS TENANT EVENT after grant", rows, []*osmiav1.Row{
+		values(int64Value(10)),
+		values(int64Value(20)),
+	})
+}
+
 func TestEventWatchWakeupAndRangeSilence(t *testing.T) {
 	parallel(t)
-	s := startIn(t, configInMemory)
-	cl := newClient(t, s, entryGRPC)
-	cl.execDDL(t, sqlSteps(
-		createTKString,
-		"CREATE EVENT tev (ws tk_string, v INT64) TENANT KEY (ws)",
-	)...)
-	cl.emitIn(t, "acme", sqlStep("EMIT INTO tev (v) VALUES (1)"))
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("exercises EVENT Watch silence and wakeups across entrypoints and configs"),
+		run: func(t *testing.T, c combination) {
+			s, start, advance := startClockControlledIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t, sqlSteps(
+				createTKString,
+				"CREATE EVENT tev (ws tk_string, v INT64) TENANT KEY (ws)",
+				"CREATE EVENT dev (ws tk_string, v INT64) TENANT KEY (ws)",
+				"CREATE EVENT alt_ev (v INT64)",
+				"CREATE EVENT aev (v INT64) SET max_age = 10s",
+			)...)
+			cl.emitIn(t, "acme", sqlStep("EMIT INTO tev (v) VALUES (1)"))
+			cl.emitIn(t, "", sqlStep("EMIT INTO aev (v) VALUES (1)"))
 
-	// Watch on _seq > 10 must stay silent on seq=2 and other tenant writes, then wake on DROP.
-	silentCtx, silentCancel := context.WithCancel(t.Context())
-	defer silentCancel()
-	initSilent, stSilent := openWatch(t, silentCtx, cl, &osmiav1.WatchRequest{
-		Tenant: tenantKey("acme"),
-		Sql:    "SELECT _seq, v FROM tev WHERE _seq > 10 ORDER BY _seq",
-	})
-	if initSilent.GetState() != osmiav1.WatchState_WATCH_STATE_WATCHING {
-		t.Fatalf("silent watch initial state = %v, want WATCHING", initSilent.GetState())
-	}
-	// Matching Watch on acme wakes on matching EMIT.
-	matchCtx, matchCancel := context.WithCancel(t.Context())
-	defer matchCancel()
-	_, stMatch := openWatch(t, matchCtx, cl, &osmiav1.WatchRequest{
-		Tenant: tenantKey("acme"),
-		Sql:    "SELECT _seq, v FROM tev WHERE _seq >= 1 ORDER BY _seq",
-	})
-	cl.emitIn(t, "beta", sqlStep("EMIT INTO tev (v) VALUES (99)"))
-	cl.emitIn(t, "acme", sqlStep("EMIT INTO tev (v) VALUES (2)"))
-	endMatch, outMatch := awaitWatchEnd(t, stMatch)
-	if outMatch.code != 0 || endMatch.GetState() != osmiav1.WatchState_WATCH_STATE_CHANGED {
-		t.Fatalf("matching Watch end = (%+v, %v), want CHANGED", endMatch, outMatch)
-	}
+			// Read system.watches directly so per-run Watch UUIDs stay out of the
+			// cross-combination scenario comparison.
+			listWatches := func() []map[string]*osmiav1.Value {
+				t.Helper()
+				st, err := cl.db.Query(t.Context(), &osmiav1.QueryRequest{Sql: "SELECT * FROM system.watches"})
+				if err != nil {
+					t.Fatalf("system.watches open: %v", err)
+				}
+				var cols []*osmiav1.Column
+				var rows []*osmiav1.Row
+				for {
+					part, rerr := st.Receive()
+					if rerr != nil {
+						if !errors.Is(rerr, io.EOF) {
+							t.Fatalf("system.watches recv: %v", rerr)
+						}
+						break
+					}
+					if len(cols) == 0 {
+						cols = part.GetColumns()
+					}
+					rows = append(rows, part.GetRows()...)
+				}
+				_ = st.Close()
+				out := make([]map[string]*osmiav1.Value, len(rows))
+				for i, r := range rows {
+					out[i] = rowMap(cols, r)
+				}
+				return out
+			}
+			findWatchID := func(pred func(map[string]*osmiav1.Value) bool) string {
+				t.Helper()
+				var found string
+				if !procrunner.Until(5*time.Second, func() bool {
+					for _, r := range listWatches() {
+						if pred(r) {
+							found = r["id"].GetUuidValue()
+							return true
+						}
+					}
+					return false
+				}) {
+					t.Fatalf("did not find expected row in system.watches; got %v", listWatches())
+				}
+				return found
+			}
+			hasWatchID := func(label, wantID string) {
+				t.Helper()
+				rows := listWatches()
+				for _, r := range rows {
+					if r["id"].GetUuidValue() == wantID {
+						return
+					}
+				}
+				t.Fatalf("%s: watch %s no longer active in system.watches; got %v", label, wantID, rows)
+			}
+			awaitChanged := func(label string, st osmiav1connect.DatabaseServiceWatchClientStream) {
+				t.Helper()
+				end, out := awaitWatchEnd(t, st)
+				if out.code != 0 || end.GetState() != osmiav1.WatchState_WATCH_STATE_CHANGED {
+					t.Fatalf("%s Watch end = (%+v, %v), want CHANGED", label, end, out)
+				}
+			}
 
-	// TRUNCATE EVENT wakes a Watch on the truncated tenant.
-	truncCtx, truncCancel := context.WithCancel(t.Context())
-	defer truncCancel()
-	_, stTrunc := openWatch(t, truncCtx, cl, &osmiav1.WatchRequest{
-		Tenant: tenantKey("acme"),
-		Sql:    "SELECT _seq, v FROM tev WHERE _seq >= 1 ORDER BY _seq",
-	})
-	cl.batchIn(t, "acme", sqlStep("TRUNCATE EVENT tev"))
-	endTrunc, outTrunc := awaitWatchEnd(t, stTrunc)
-	if outTrunc.code != 0 || endTrunc.GetState() != osmiav1.WatchState_WATCH_STATE_CHANGED {
-		t.Fatalf("truncate Watch end = (%+v, %v), want CHANGED", endTrunc, outTrunc)
-	}
+			// 1. Open silent Watches for _seq > 10 and future _emitted_at on acme.
+			seqCtx, seqCancel := context.WithCancel(t.Context())
+			defer seqCancel()
+			initSeq, stSeqSilent := openWatch(t, seqCtx, cl, &osmiav1.WatchRequest{
+				Tenant: tenantKey("acme"),
+				Sql:    "SELECT _seq, v FROM tev WHERE _seq > 10 ORDER BY _seq",
+			})
+			if initSeq.GetState() != osmiav1.WatchState_WATCH_STATE_WATCHING {
+				t.Fatalf("seq silent watch initial state = %v, want WATCHING", initSeq.GetState())
+			}
+			seqID := findWatchID(func(r map[string]*osmiav1.Value) bool {
+				return r["tenant"].GetStringValue() == "acme"
+			})
 
-	// DROP EVENT wakes the previously silent Watch!
-	cl.execDDL(t, sqlStep("DROP EVENT tev"))
-	endDrop, outDrop := awaitWatchEnd(t, stSilent)
-	if outDrop.code != 0 || endDrop.GetState() != osmiav1.WatchState_WATCH_STATE_CHANGED {
-		t.Fatalf("drop Watch end = (%+v, %v), want CHANGED", endDrop, outDrop)
-	}
+			futureTS := start.Add(time.Hour).UTC().Format(time.RFC3339)
+			timeCtx, timeCancel := context.WithCancel(t.Context())
+			defer timeCancel()
+			initTime, stTimeSilent := openWatch(t, timeCtx, cl, &osmiav1.WatchRequest{
+				Tenant: tenantKey("acme"),
+				Sql:    "SELECT _seq, v FROM tev WHERE _emitted_at >= TIMESTAMP '" + futureTS + "' ORDER BY _seq",
+			})
+			if initTime.GetState() != osmiav1.WatchState_WATCH_STATE_WATCHING {
+				t.Fatalf("time silent watch initial state = %v, want WATCHING", initTime.GetState())
+			}
+			timeID := findWatchID(func(r map[string]*osmiav1.Value) bool {
+				return r["tenant"].GetStringValue() == "acme" && r["id"].GetUuidValue() != seqID
+			})
+
+			// Non-matching EMIT on beta wakes a matching beta Watch while leaving both acme Watches active.
+			eventsBefore := watchAllEventsSum(t, s, "")
+			betaMatchCtx, betaMatchCancel := context.WithCancel(t.Context())
+			defer betaMatchCancel()
+			_, stBetaMatch := openWatch(t, betaMatchCtx, cl, &osmiav1.WatchRequest{
+				Tenant: tenantKey("beta"),
+				Sql:    "SELECT _seq, v FROM tev WHERE _seq >= 1 ORDER BY _seq",
+			})
+			cl.emitIn(t, "beta", sqlStep("EMIT INTO tev (v) VALUES (99)"))
+			awaitChanged("beta matching", stBetaMatch)
+			hasWatchID("after beta emit (seq)", seqID)
+			hasWatchID("after beta emit (time)", timeID)
+			if got := watchAllEventsSum(t, s, ""); got != eventsBefore+1 {
+				t.Fatalf("after beta emit osmia_watch_events_total = %v, want %v", got, eventsBefore+1)
+			}
+
+			// Non-matching EMIT on acme (_seq=2, emitted_at=start) wakes a matching acme Watch
+			// while leaving both _seq > 10 and future _emitted_at Watches active and silent.
+			acmeMatchCtx, acmeMatchCancel := context.WithCancel(t.Context())
+			defer acmeMatchCancel()
+			_, stAcmeMatch := openWatch(t, acmeMatchCtx, cl, &osmiav1.WatchRequest{
+				Tenant: tenantKey("acme"),
+				Sql:    "SELECT _seq, v FROM tev WHERE _seq >= 1 ORDER BY _seq",
+			})
+			cl.emitIn(t, "acme", sqlStep("EMIT INTO tev (v) VALUES (2)"))
+			awaitChanged("acme matching", stAcmeMatch)
+			hasWatchID("after acme seq=2 emit (seq)", seqID)
+			hasWatchID("after acme seq=2 emit (time)", timeID)
+			if got := watchAllEventsSum(t, s, ""); got != eventsBefore+2 {
+				t.Fatalf("after acme seq=2 emit osmia_watch_events_total = %v, want %v", got, eventsBefore+2)
+			}
+
+			// 2. TRUNCATE EVENT wakes the still-active acme Watches.
+			cl.batchIn(t, "acme", sqlStep("TRUNCATE EVENT tev"))
+			awaitChanged("truncate seq", stSeqSilent)
+			awaitChanged("truncate time", stTimeSilent)
+
+			// 3. Separate Watch on untouched event dev wakes on DROP EVENT.
+			dropCtx, dropCancel := context.WithCancel(t.Context())
+			defer dropCancel()
+			_, stDrop := openWatch(t, dropCtx, cl, &osmiav1.WatchRequest{
+				Tenant: tenantKey("acme"),
+				Sql:    "SELECT _seq, v FROM dev WHERE _seq > 10 ORDER BY _seq",
+			})
+			dropID := findWatchID(func(r map[string]*osmiav1.Value) bool {
+				return r["tenant"].GetStringValue() == "acme" && r["id"].GetUuidValue() != seqID && r["id"].GetUuidValue() != timeID
+			})
+			hasWatchID("before DROP EVENT", dropID)
+			cl.execDDL(t, sqlStep("DROP EVENT dev"))
+			awaitChanged("DROP EVENT", stDrop)
+
+			// 4. ALTER EVENT wakes a Watch on an untouched range.
+			altCtx, altCancel := context.WithCancel(t.Context())
+			defer altCancel()
+			_, stAlt := openWatch(t, altCtx, cl, &osmiav1.WatchRequest{
+				Sql: "SELECT _seq, v FROM alt_ev WHERE _seq > 10 ORDER BY _seq",
+			})
+			altID := findWatchID(func(r map[string]*osmiav1.Value) bool {
+				return r["tenant"].GetStringValue() == ""
+			})
+			hasWatchID("before ALTER EVENT", altID)
+			cl.execDDL(t, sqlStep("ALTER EVENT alt_ev ADD COLUMN note STRING DEFAULT ''"))
+			awaitChanged("ALTER EVENT", stAlt)
+
+			// 5. PURGE TENANT wakes a Watch on the purged tenant.
+			purgeCtx, purgeCancel := context.WithCancel(t.Context())
+			defer purgeCancel()
+			_, stPurge := openWatch(t, purgeCtx, cl, &osmiav1.WatchRequest{
+				Tenant: tenantKey("acme"),
+				Sql:    "SELECT _seq, v FROM tev WHERE _seq > 10 ORDER BY _seq",
+			})
+			purgeID := findWatchID(func(r map[string]*osmiav1.Value) bool {
+				return r["tenant"].GetStringValue() == "acme" && r["id"].GetUuidValue() != dropID
+			})
+			hasWatchID("before PURGE TENANT", purgeID)
+			cl.batchIn(t, "acme", sqlStep("PURGE TENANT"))
+			awaitChanged("PURGE TENANT", stPurge)
+
+			// 6. max_age expiry wakes a Watch on the expired event.
+			ageCtx, ageCancel := context.WithCancel(t.Context())
+			defer ageCancel()
+			_, stAge := openWatch(t, ageCtx, cl, &osmiav1.WatchRequest{
+				Sql: "SELECT _seq, v FROM aev WHERE _seq >= 1 ORDER BY _seq",
+			})
+			ageID := findWatchID(func(r map[string]*osmiav1.Value) bool {
+				return r["tenant"].GetStringValue() == "" && r["id"].GetUuidValue() != altID
+			})
+			hasWatchID("before max_age expiry", ageID)
+			advance(11 * time.Second)
+			awaitChanged("max_age expiry", stAge)
+		},
+	})
 }
 
 func TestEventSystemViewsTenantStatsAndMetrics(t *testing.T) {

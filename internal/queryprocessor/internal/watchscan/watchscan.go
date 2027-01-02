@@ -795,9 +795,7 @@ func (w *privilegeWalker) loadRelSchema(target catalog.NameTarget, evKind eventT
 		case *catalog.Schedule:
 			ev = def.Events()
 		case *catalog.Event:
-			if evKind == eventTableNone {
-				sysCols = catalog.EventLogSystemColumns()
-			}
+			sysCols = catalog.EventLogSystemColumns()
 			userCols = def.Columns
 		case *catalog.Namespace, *catalog.NominalType:
 		}

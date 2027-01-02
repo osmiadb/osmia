@@ -57,10 +57,12 @@ type SnapshotReader interface {
 type EventSnapshotReader interface {
 	SnapshotReader
 	// SnapshotLookupFirst returns the first key-value pair in [lower, upper)
-	// without buffering a multi-entry scan chunk.
+	// without buffering a multi-entry scan chunk. The range [lower, upper)
+	// must lie within one shard.
 	SnapshotLookupFirst(lower, upper []byte) (key, value []byte, found bool, err error)
 	// SnapshotLookupLast returns the last key-value pair in [lower, upper)
-	// without buffering a multi-entry scan chunk.
+	// without buffering a multi-entry scan chunk. The range [lower, upper)
+	// must lie within one shard.
 	SnapshotLookupLast(lower, upper []byte) (key, value []byte, found bool, err error)
 	StreamEvent(key []byte, pos uint64) ([]byte, error)
 	StreamEventAt(streamID logentry.StreamID, key []byte, pos uint64) ([]byte, error)
@@ -96,10 +98,12 @@ type OverlayReader interface {
 type EventOverlayReader interface {
 	OverlayReader
 	// LookupFirst returns the first key-value pair in [lower, upper) without
-	// recording an OCC read.
+	// recording an OCC read. The range [lower, upper) must lie within one
+	// shard.
 	LookupFirst(lower, upper []byte) (key, value []byte, found bool, err error)
 	// LookupLast returns the last key-value pair in [lower, upper) without
-	// recording an OCC read.
+	// recording an OCC read. The range [lower, upper) must lie within one
+	// shard.
 	LookupLast(lower, upper []byte) (key, value []byte, found bool, err error)
 	StreamEvent(key []byte, pos uint64) ([]byte, error)
 	StreamEventAt(streamID logentry.StreamID, key []byte, pos uint64) ([]byte, error)
@@ -358,10 +362,12 @@ type EventScanSource interface {
 	ScanSource
 	eventScanSource()
 	// LookupFirst returns the first key-value pair in [lower, upper) without
-	// recording an OCC read or buffering a scan chunk.
+	// recording an OCC read or buffering a scan chunk. The range [lower, upper)
+	// must lie within one shard.
 	LookupFirst(lower, upper []byte) (key, value []byte, found bool, err error)
 	// LookupLast returns the last key-value pair in [lower, upper) without
-	// recording an OCC read or buffering a scan chunk.
+	// recording an OCC read or buffering a scan chunk. The range [lower, upper)
+	// must lie within one shard.
 	LookupLast(lower, upper []byte) (key, value []byte, found bool, err error)
 	StreamEvent(key []byte, pos uint64) ([]byte, error)
 	StreamEventAt(streamID logentry.StreamID, key []byte, pos uint64) ([]byte, error)

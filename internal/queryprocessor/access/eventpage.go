@@ -165,11 +165,11 @@ func ScanEventLogPage(tx source.EventScanSource, src catalog.ReadSource, acct *a
 			recordUpper = opt.Some(gapUpper)
 		}
 	}
-	tenantCol := catalog.ColumnID(0)
+	var tenantCol opt.Val[catalog.ColumnID]
 	if spec, has := ev.Def.TenantKey.Get(); has {
-		tenantCol = spec.Column
+		tenantCol = opt.Some(spec.Column)
 	}
-	tenantPos, tenantValue, err := tenantColumnValue(ev.Def.Columns, tenantCol, ev.Def.HasTenant(), "event", id, seq.Tenant)
+	tenantPos, tenantValue, err := tenantColumnValue(ev.Def.Columns, tenantCol, "event", id, seq.Tenant)
 	if err != nil {
 		return PageScanResult{}, err
 	}
